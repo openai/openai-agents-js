@@ -1,6 +1,8 @@
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
+  ModelSettings,
+  getDefaultModelSettings,
   Usage,
   withResponseSpan,
   createResponseSpan,
@@ -1506,6 +1508,10 @@ export class OpenAIResponsesModel implements Model {
   constructor(client: OpenAIClient, model: string) {
     this._client = client as OpenAI;
     this._model = model;
+  }
+
+  getDefaultModelSettings(): ModelSettings {
+    return getDefaultModelSettings(this._model);
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {

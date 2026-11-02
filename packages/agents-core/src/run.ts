@@ -3779,10 +3779,15 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const implicitModelSettings =
       hasExplicitAgentModelSettings || promptOwnsModel
         ? undefined
-        : getImplicitModelSettingsForResolvedModel(
-            explicitlyModelSet,
-            resolvedModelName,
-          );
+        : !explicitlyModelSet &&
+            typeof model.getDefaultModelSettings === 'function'
+          ? // The provider picked the model, so use that model's defaults
+            // rather than the SDK default model's.
+            model.getDefaultModelSettings()
+          : getImplicitModelSettingsForResolvedModel(
+              explicitlyModelSet,
+              resolvedModelName,
+            );
     let modelSettings = mergeModelSettings(
       implicitModelSettings,
       this.config.modelSettings,

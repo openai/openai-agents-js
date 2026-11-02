@@ -1,7 +1,9 @@
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
+  ModelSettings,
   NoopSpan,
+  getDefaultModelSettings,
   Usage,
   UserError,
   withGenerationSpan,
@@ -137,6 +139,10 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#client = client as OpenAI;
     this.#model = model;
     this.#strictFeatureValidation = options.strictFeatureValidation ?? false;
+  }
+
+  getDefaultModelSettings(): ModelSettings {
+    return getDefaultModelSettings(this.#model);
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {

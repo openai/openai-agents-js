@@ -695,6 +695,13 @@ export interface Model {
   readonly supportsPromptModelSelection?: boolean;
 
   /**
+   * Default settings for the model this adapter calls. When neither the agent
+   * nor the run config names a model and a model provider picks one, the
+   * Runner uses these instead of the SDK default model's settings.
+   */
+  getDefaultModelSettings?(): ModelSettings;
+
+  /**
    * Get a response from the model.
    *
    * @param request - The request to get a response for.
