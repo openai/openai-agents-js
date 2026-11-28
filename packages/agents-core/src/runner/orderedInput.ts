@@ -178,9 +178,31 @@ function writerForPartOrder(names: string[], write: WriteText): WriteText {
   return restore;
 }
 
-let recent:
-  | Map<string[], { names: string[]; write: WriteText; restore: WriteText }>
-  | undefined;
+// Templates contain fixed fields and placeholders, never the caller's IDs.
+function withContent(
+  row: Readonly<Record<string, unknown>>,
+  write: WriteText,
+  id?: string,
+  phase?: string,
+): WriteText {
+  return (text) => {
+    const restored: Record<string, unknown> = {
+      ...row,
+      content: write(text).content,
+    };
+    if (id !== undefined) restored.id = id;
+    if (phase !== undefined) restored.phase = phase;
+    return restored as MessageItem;
+  };
+}
+
+type HeaderTemplate = {
+  names: string[];
+  write: WriteText;
+  row: Readonly<Record<string, unknown>>;
+  restore: WriteText;
+};
+let recent: Map<number, HeaderTemplate> | undefined;
 
 function textFormat(
   item: unknown,
@@ -194,7 +216,12 @@ function textFormat(
   const keys = reply ? layout.replyKeys : layout.keys;
   if (hasTextFields(item, runtime, keys))
     return selectWriter(item, layout, reply, runtime);
-  const cached = recent?.get(keys);
+  const slot =
+    (helper ? 1 : 0) +
+    (reply ? 2 : 0) +
+    ('id' in item ? 4 : 0) +
+    ('phase' in item ? 8 : 0);
+  const cached = recent?.get(slot);
   let names: string[];
   if (cached && hasTextFields(item, runtime, cached.names)) {
     names = cached.names;
@@ -214,27 +241,41 @@ function textFormat(
   if (metadata && item.providerData !== undefined) return;
   const write = selectWriter(item, layout, reply, runtime);
   if (!write) return;
-  if (cached && names === cached.names && write === cached.write)
-    return cached.restore;
-  // Copy the scalar header in the caller's order, without its content graph.
-  const header: Record<string, unknown> = { __proto__: null };
-  let extra = 0;
-  for (const key of names) {
-    if (key === 'id' || key === 'phase') {
-      const value = item[key];
-      if (typeof value === 'string') extra += value.length;
-      else if (value !== undefined) return;
-    } else if (key !== 'providerData' && !keys.includes(key)) return;
-    header[key] = key === 'content' ? undefined : item[key];
+  let template = cached;
+  if (
+    !template ||
+    names !== template.names ||
+    write !== template.write ||
+    template.row.role !== item.role
+  ) {
+    const header: Record<string, unknown> = { __proto__: null };
+    for (const key of names) {
+      if (
+        key !== 'id' &&
+        key !== 'phase' &&
+        key !== 'providerData' &&
+        !keys.includes(key)
+      )
+        return;
+      header[key] =
+        key === 'role' || key === 'type' || key === 'status'
+          ? item[key]
+          : undefined;
+    }
+    const row = { ...header };
+    template = { names, write, row, restore: withContent(row, write) };
+    (recent ??= new Map()).set(slot, template);
   }
-  proof.textBudget -= extra;
-  const row = { ...header };
-  const restore: WriteText = (text) =>
-    ({ ...row, content: write(text).content }) as MessageItem;
-  // Even undefined or empty enumerable IDs and phases stay out of the cache.
-  if (!names.includes('id') && !names.includes('phase'))
-    (recent ??= new Map()).set(keys, { names, write, restore });
-  return restore;
+  const id = names.includes('id') ? item.id : undefined;
+  const phase = names.includes('phase') ? item.phase : undefined;
+  if (id === undefined && phase === undefined) return template.restore;
+  if (
+    (id !== undefined && typeof id !== 'string') ||
+    (phase !== undefined && typeof phase !== 'string')
+  )
+    return;
+  proof.textBudget -= (id?.length ?? 0) + (phase?.length ?? 0);
+  return withContent(template.row, write, id, phase);
 }
 
 function selectWriter(
@@ -302,6 +343,7 @@ export function captureTextHistory(
   const runtime = matchingRuntime();
   if (
     !runtime ||
+    Object.keys(Object.prototype).length !== 0 ||
     runtime.isProxy(items) ||
     !Array.isArray(items) ||
     items.length < 32 ||
