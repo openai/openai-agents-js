@@ -153,21 +153,6 @@ const helpers = {
 const textKeys = ['type', 'text'];
 const annotatedKeys = ['type', 'text', 'annotations'];
 
-let alternateOrders:
-  | Map<string[], { names: string[]; writers: Map<WriteText, WriteText> }>
-  | undefined;
-
-function writerForOrder(names: string[], write: WriteText): WriteText {
-  const blank = write('');
-  const ordered: Record<string, unknown> = { __proto__: null };
-  for (const key of names)
-    ordered[key] =
-      key === 'content' ? undefined : blank[key as keyof MessageItem];
-  const template = { ...ordered };
-  return (text) =>
-    ({ ...template, content: write(text).content }) as MessageItem;
-}
-
 let partOrders:
   Map<WriteText, Record<string, WriteText | null | undefined>> | undefined;
 
@@ -193,7 +178,15 @@ function writerForPartOrder(names: string[], write: WriteText): WriteText {
   return restore;
 }
 
-function textFormat(item: unknown, runtime: Runtime): WriteText | undefined {
+let recent:
+  | Map<string[], { names: string[]; write: WriteText; restore: WriteText }>
+  | undefined;
+
+function textFormat(
+  item: unknown,
+  runtime: Runtime,
+  proof: { textBudget: number },
+): WriteText | undefined {
   if (!isTextRecord(item, runtime)) return;
   const helper = 'type' in item;
   const reply = 'status' in item;
@@ -201,42 +194,46 @@ function textFormat(item: unknown, runtime: Runtime): WriteText | undefined {
   const keys = reply ? layout.replyKeys : layout.keys;
   if (hasTextFields(item, runtime, keys))
     return selectWriter(item, layout, reply, runtime);
-  alternateOrders ??= new Map();
-  let order = alternateOrders.get(keys);
-  const field = helper
-    ? undefined
-    : Object.getOwnPropertyDescriptor(item, 'providerData');
-  const metadata =
-    field?.enumerable === true && 'value' in field && field.value === undefined;
-  // Require true absence: hidden helper metadata must still count.
-  const count =
-    helper && !('providerData' in item)
-      ? keys.length - 1
-      : keys.length + (metadata ? 1 : 0);
-  if (
-    !order ||
-    order.names.length !== count ||
-    !hasTextFields(item, runtime, order.names)
-  ) {
-    const names = Object.keys(item);
+  const cached = recent?.get(keys);
+  let names: string[];
+  if (cached && hasTextFields(item, runtime, cached.names)) {
+    names = cached.names;
+  } else {
+    names = Object.keys(item);
     if (
-      names.length !== count ||
-      !names.every(
-        (key) => keys.includes(key) || (metadata && key === 'providerData'),
-      ) ||
+      !names.includes('role') ||
+      !names.includes('content') ||
+      helper !== names.includes('type') ||
+      reply !== names.includes('status') ||
       !hasTextFields(item, runtime, names)
     )
       return;
-    order = { names, writers: new Map() };
-    alternateOrders.set(keys, order);
   }
+  const metadata = names.includes('providerData');
+  if ('providerData' in item !== metadata) return;
+  if (metadata && item.providerData !== undefined) return;
   const write = selectWriter(item, layout, reply, runtime);
   if (!write) return;
-  let restore = order.writers.get(write);
-  if (!restore) {
-    restore = writerForOrder(order.names, write);
-    order.writers.set(write, restore);
+  if (cached && names === cached.names && write === cached.write)
+    return cached.restore;
+  // Copy the scalar header in the caller's order, without its content graph.
+  const header: Record<string, unknown> = { __proto__: null };
+  let extra = 0;
+  for (const key of names) {
+    if (key === 'id' || key === 'phase') {
+      const value = item[key];
+      if (typeof value === 'string') extra += value.length;
+      else if (value !== undefined) return;
+    } else if (key !== 'providerData' && !keys.includes(key)) return;
+    header[key] = key === 'content' ? undefined : item[key];
   }
+  proof.textBudget -= extra;
+  const row = { ...header };
+  const restore: WriteText = (text) =>
+    ({ ...row, content: write(text).content }) as MessageItem;
+  // Even undefined or empty enumerable IDs and phases stay out of the cache.
+  if (!names.includes('id') && !names.includes('phase'))
+    (recent ??= new Map()).set(keys, { names, write, restore });
   return restore;
 }
 
@@ -317,18 +314,18 @@ export function captureTextHistory(
   const formats: WriteText[] = [];
   const texts: string[] = [];
   // Bound the temporary native graph. Oversized histories use individual copies.
-  let textBudget = 8 * 1024 * 1024;
+  const proof = { textBudget: 8 * 1024 * 1024 };
   for (let index = 0; index < sources.length; index++) {
     const item = sources[index];
     if (item !== items[index]) return;
-    const write = textFormat(item, runtime);
+    const write = textFormat(item, runtime, proof);
     if (!write || !('role' in item)) {
       if (
         mode !== 'model' ||
         original !== undefined ||
         index < 32 ||
         index > 32768 ||
-        textBudget < 0
+        proof.textBudget < 0
       )
         return;
       // Only the local model copy can stop at a validated text prefix.
@@ -340,10 +337,10 @@ export function captureTextHistory(
     if (typeof content === 'string') texts.push(content);
     else if ('text' in content[0]) texts.push(content[0].text);
     else return;
-    textBudget -= texts[index].length;
-    if (textBudget < 0 && original) return;
+    proof.textBudget -= texts[index].length;
+    if (proof.textBudget < 0 && original) return;
   }
-  const individual = texts.length > 32768 || textBudget < 0;
+  const individual = texts.length > 32768 || proof.textBudget < 0;
   // Validate the live native clone policy at each boundary. Built-ins with
   // ordinary prototypes can still serialize as a different kind of value.
   const copies = individual ? sources : structuredClone(sources);
@@ -421,7 +418,7 @@ function sameText(
   }
   const first = Object.keys(a);
   const second = Object.keys(b);
-  if (first.length !== second.length || first.length > (depth ? 4 : 5))
+  if (first.length !== second.length || first.length > (depth ? 4 : 7))
     return false;
   let hasType = false;
   for (let i = 0; i < first.length; i++) {
@@ -431,8 +428,12 @@ function sameText(
       return false;
     const left = (a as Record<string, unknown>)[key];
     const right = (b as Record<string, unknown>)[key];
-    // The message helpers include this field even without provider metadata.
-    if (key === 'providerData' && left === undefined && right === undefined)
+    // Helpers and saved messages can carry optional fields set to undefined.
+    if (
+      left === undefined &&
+      right === undefined &&
+      (key === 'id' || key === 'phase' || key === 'providerData')
+    )
       continue;
     if (key === 'type') {
       if (left === 'Buffer') return false;

@@ -803,4 +803,95 @@ describe('ownership of a complete input history', () => {
     await expect(result.completed).rejects.toThrow(/iterable/);
     expect(model.calls).toHaveLength(0);
   });
+  it.each([false, true])(
+    'preserves optional reply headers through shared parts and late edits (getter: %s)',
+    async (getter) => {
+      const input = Array.from({ length: 40 }, (_, i) => ({
+        phase: undefined as 'commentary' | 'final_answer' | undefined,
+        id: i % 2 ? `reply-${i}` : undefined,
+        providerData: undefined,
+        status: 'completed' as const,
+        content: [
+          { type: 'output_text' as const, text: String(i), annotations: [] },
+        ],
+        role: 'assistant' as const,
+        type: 'message' as const,
+      }));
+      input[39].content[0] = input[37].content[0];
+      const original = structuredClone(input);
+      let live: AgentInputItem[] = [];
+      let reads = 0;
+      const check = (items: AgentInputItem[]) => {
+        const copy = items as typeof input;
+        expect(Object.keys(copy[39])).toEqual(Object.keys(input[39]));
+        expect(copy[39]).toMatchObject({
+          id: 'late-id',
+          phase: 'final_answer',
+        });
+        expect(copy[37].content[0].text).toBe('late-part');
+        expect(copy[39].content[0]).not.toBe(copy[37].content[0]);
+        expect(copy[39] === live[39]).toBe(false);
+        for (const descriptor of Object.values(
+          Object.getOwnPropertyDescriptors(copy[39]),
+        ))
+          expect(descriptor).toMatchObject({
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        copy[39].id = 'request edit';
+        copy[39].content[0].text = 'request text';
+        expect(copy[37].content[0].text).toBe('late-part');
+        expect(input).toStrictEqual(original);
+      };
+      const model = new ScriptedModel([
+        modelResponder(({ request }) => {
+          if (typeof request.input === 'string')
+            throw new Error('Expected a list');
+          check(request.input);
+          return [assistantMessage('ok')];
+        }),
+      ]);
+      const runner = new Runner({ tracingDisabled: true });
+      runner.on('agent_start', (_context, _agent, items) => {
+        live = items!;
+      });
+      const result = await runner.run(
+        new Agent({
+          name: 'Optional reply headers',
+          model,
+          instructions() {
+            Object.assign(live[39], { id: 'late-id', phase: 'final_answer' });
+            const item = live[39];
+            if ('content' in item && Array.isArray(item.content))
+              Object.assign(item.content[0], { text: 'late-part' });
+            if (getter)
+              Object.defineProperty(item, 'phase', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                  reads++;
+                  return 'final_answer';
+                },
+              });
+            return 'Reply';
+          },
+        }),
+        input,
+        { stream: true },
+      );
+      for await (const _event of result) {
+        /* Drain the public stream. */
+      }
+      await result.completed;
+      expect(result.finalOutput).toBe('ok');
+      check(result.state._currentTurnSessionHistoryTransactionInputItems!);
+      expect(reads).toBe(getter ? 1 : 0);
+      const state = result.input as typeof input;
+      expect(state[39].id).toBe('late-id');
+      expect(state[39].content[0]).toBe(state[37].content[0]);
+      expect(state[39].content[0].text).toBe('late-part');
+      expect(input).toStrictEqual(original);
+    },
+  );
 });
