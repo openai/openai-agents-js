@@ -1379,7 +1379,7 @@ export function createSessionPersistenceTracker(options: {
       if (!this.initialPreparedItems || !this.initialSourcePositions) {
         return;
       }
-      if (
+      const matched =
         this.session === undefined &&
         !this.hasCallModelInputFilter &&
         matchesOrderedInput(
@@ -1387,8 +1387,19 @@ export function createSessionPersistenceTracker(options: {
           preparedItems,
           processedItems,
           this.initialSourcePositions,
-        )
-      ) {
+        );
+      if (matched && matched !== true) {
+        const from = Array.from;
+        const range = { __proto__: null, length: matched.length };
+        this.preparedSources = from(range, (_, index) => {
+          const ownerIndex = matched[index];
+          return { item: processedItems[ownerIndex], ownerIndex };
+        });
+        const ordered = { __proto__: null, eager: true as const };
+        this.orderedInput = ordered;
+        return;
+      }
+      if (matched) {
         this.preparedSources = processedItems.map((item, ownerIndex) => ({
           item,
           ownerIndex,

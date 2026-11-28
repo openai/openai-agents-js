@@ -1,5 +1,6 @@
 import { matchingRuntime } from '@openai/agents-core/_shims';
 import { user, assistant, system } from '../helpers/message';
+import { getAgentInputItemKey } from './items';
 import type { AgentInputItem } from '../types';
 import type { AssistantMessageItem, MessageItem } from '../types/protocol';
 import type { FilterApplicationResult } from './conversation';
@@ -491,7 +492,7 @@ export function matchesOrderedInput(
   prepared: AgentInputItem[],
   processed: AgentInputItem[],
   positions: { preparedIndex: number; ownerIndex: number }[] | number,
-): boolean {
+): boolean | number[] {
   // On short inputs the existing lookup costs less than checking traversal.
   const count = typeof positions === 'number' ? positions : positions.length;
   if (count < 32) return false;
@@ -509,6 +510,7 @@ export function matchesOrderedInput(
     return false;
   // A reused root takes precedence over an equal clone from another position.
   const references = new Set(original);
+  let changed: number[] | undefined;
   for (let i = 0; i < prepared.length; i++) {
     if (typeof positions !== 'number') {
       const position = positions[i];
@@ -526,12 +528,59 @@ export function matchesOrderedInput(
     }
     if (prepared[i] !== processed[i] || references.has(prepared[i]))
       return false;
-    if (!sameText(original[i], prepared[i], runtime, 0)) return false;
+    if (!sameText(original[i], prepared[i], runtime, 0)) {
+      if (
+        !sameText(original[i], original[i], runtime, 0) ||
+        !sameText(prepared[i], prepared[i], runtime, 0)
+      )
+        return false;
+      (changed ??= []).push(i);
+    }
   }
-  return true;
+  return changed ? matchEditedOwners(original, prepared, changed) : true;
+}
+
+// The unchanged path has been avoiding serialization and extra ownership tables.
+function matchEditedOwners(
+  original: AgentInputItem[],
+  prepared: AgentInputItem[],
+  changed: number[],
+): number[] | false {
+  if (Object.keys(Object.prototype).length !== 0) return false;
+  const seen = new Set<AgentInputItem>();
+  const alignedKeys = new Set<string>();
+  const changedKeys = new Set<string>();
+  const indexes: number[] = [];
+  let next = 0;
+  for (let index = 0; index < original.length; index++) {
+    if (seen.has(original[index]) || seen.has(prepared[index])) return false;
+    seen.add(original[index]);
+    seen.add(prepared[index]);
+    const key = getAgentInputItemKey(original[index]);
+    if (index === changed[next]) {
+      const replacement = getAgentInputItemKey(prepared[index]);
+      if (
+        key === replacement ||
+        changedKeys.has(key) ||
+        changedKeys.has(replacement) ||
+        alignedKeys.has(key) ||
+        alignedKeys.has(replacement)
+      )
+        return false;
+      changedKeys.add(key);
+      changedKeys.add(replacement);
+      next++;
+    } else {
+      if (changedKeys.has(key)) return false;
+      alignedKeys.add(key);
+      indexes.push(index);
+    }
+  }
+  return indexes;
 }
 
 export type OrderedInput = {
+  eager?: true;
   restore?: () => MessageItem[];
   unobserved?: (result: FilterApplicationResult) => MessageItem[] | undefined;
 };
@@ -544,6 +593,18 @@ export function prepareTextInput(
   restore = captureTextHistory(input)?.read,
 ): FilterApplicationResult | undefined {
   if (!restore || !canCopyMessages(input)) return;
+  const eager = Object.getOwnPropertyDescriptor(ordered, 'eager');
+  if (eager) {
+    if (Object.getOwnPropertyDescriptor(eager, 'value')?.value !== true) return;
+    return {
+      modelInput: { input, instructions },
+      sourceItems: originals,
+      persistedItems: restore(),
+      sourceMatchKinds: input.map(() => 'identity'),
+      filterApplied: false,
+      preserveInputIdentity: false,
+    };
+  }
   const saved = restore();
   let visible: AgentInputItem[] = saved;
   let unobserved: MessageItem[] | undefined = saved;
