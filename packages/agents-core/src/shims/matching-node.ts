@@ -202,6 +202,7 @@ function ordinaryTraversal(runtime: Runtime) {
       'getOwnPropertyDescriptor',
     ]) ||
     !methods(object, ['hasOwnProperty']) ||
+    descriptor(object.hasOwnProperty, 'call') ||
     !methods(Array, ['isArray']) ||
     !methods(array, [
       'entries',
