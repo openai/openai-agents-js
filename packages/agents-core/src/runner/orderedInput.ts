@@ -370,7 +370,10 @@ function messageReader(formats: WriteText[], texts: string[]): Reader {
 export function captureStateInput(items: string | AgentInputItem[]) {
   if (typeof items !== 'string' && hasCallerGroup?.(items)) {
     const known = captureTextHistory(items, items, 'state');
-    if (known) return known.read(true);
+    if (known)
+      return Object.getOwnPropertyDescriptor(known, 'native')
+        ? known.native!
+        : known.read(true);
   }
   return structuredClone(items);
 }
@@ -379,7 +382,9 @@ export function captureTextHistory(
   items: AgentInputItem[],
   original?: AgentInputItem[],
   mode?: 'model' | 'state',
-): { sources: AgentInputItem[]; read: Reader } | undefined {
+):
+  | { sources: AgentInputItem[]; read: Reader; native?: AgentInputItem[] }
+  | undefined {
   const state = mode === 'state';
   if (!state && original && original.length < 32) return;
   const runtime = matchingRuntime();
@@ -409,6 +414,7 @@ export function captureTextHistory(
   }
   let size = 0;
   const leaves = state ? new Set<unknown>() : undefined;
+  let shared = false;
   const formats: WriteText[] = [],
     texts: string[] = [];
   for (let i = 0; i < items.length; i++) {
@@ -429,11 +435,18 @@ export function captureTextHistory(
         : 'annotations' in part
           ? part.annotations
           : part;
-      if (!proof.known || leaves.has(terminal)) return;
+      if (!proof.known) return;
+      if (leaves.has(terminal)) shared = true;
       leaves.add(terminal);
     }
     texts.push(text);
     formats.push(format);
+  }
+  if (shared) {
+    // State keeps shared identities; later readers copy each occurrence.
+    const native = structuredClone(sources);
+    rememberCaller(native[0], native);
+    return { sources, read: messageReader(formats, texts), native };
   }
   // Native cloning visits sources before the final getter, rejecting hidden clone
   // marks at this handoff. Admitted fields cannot invoke getters, so our token

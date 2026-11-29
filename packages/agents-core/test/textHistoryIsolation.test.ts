@@ -150,16 +150,31 @@ describe('long text history isolation', () => {
     },
   );
 
-  it.each([false, true])(
-    'preserves state aliases and captures application edits independently (stream=%s)',
-    async (stream) => {
+  it.each(
+    ['root', 'part', 'annotations'].flatMap((kind) =>
+      [false, true].map((stream) => [kind, stream] as const),
+    ),
+  )(
+    'preserves shared %s in state and isolates model/recovery owners (stream=%s)',
+    async (kind, stream) => {
       const input = history();
-      input[3] = input[1];
+      const first = assistantAt(input);
+      const last = assistantAt(input, 39);
+      if (kind === 'root') input[39] = input[1];
+      else if (kind === 'part') last.content[0] = first.content[0];
+      else last.content[0].annotations = first.content[0].annotations;
+      const shared = (items: ModelRequest['input'] | undefined, index = 1) => {
+        const row = assistantAt(items, index);
+        return kind === 'root'
+          ? row
+          : kind === 'part'
+            ? row.content[0]
+            : row.content[0].annotations;
+      };
       const model = new ObservedModel([[assistantMessage('done')]]);
       const runner = new Runner({ tracingDisabled: true });
       runner.on('agent_start', (_context, _agent, items) => {
-        expect(items).toBeDefined();
-        expect(items?.[1]).toBe(items?.[3]);
+        expect(shared(items)).toBe(shared(items, 39));
         assistantAt(items).content[0].text = 'application edit';
       });
       const result = await complete(
@@ -169,13 +184,33 @@ describe('long text history isolation', () => {
         stream,
       );
       expect(assistantAt(input).content[0].text).toBe('row-1');
-      expect(assistantAt(result.input)).toBe(assistantAt(result.input, 3));
+      expect(shared(result.input)).toBe(shared(result.input, 39));
       const sent = assistantAt(model.input);
-      const repeated = assistantAt(model.input, 3);
+      const repeated = assistantAt(model.input, 39);
+      const recovery =
+        result.state._currentTurnSessionHistoryTransactionInputItems;
       expect(sent.content[0].text).toBe('application edit');
-      expect(repeated.content[0].text).toBe('application edit');
+      expect(repeated.content[0].text).toBe(
+        kind === 'annotations' ? 'row-39' : 'application edit',
+      );
       expect(sent).not.toBe(repeated);
       expect(sent.content[0]).not.toBe(repeated.content[0]);
+      expect(sent.content[0].annotations).not.toBe(
+        repeated.content[0].annotations,
+      );
+      const savedBefore = structuredClone(recovery);
+      (sent.content[0].annotations as unknown[]).push({
+        type: 'file_citation',
+        file_id: 'file',
+        index: 0,
+        filename: 'notes.txt',
+      });
+      for (const row of [first, repeated, assistantAt(result.input)])
+        expect(row.content[0].annotations).toEqual([]);
+      expect(recovery).toEqual(savedBefore);
+      recovery!.push(user('recovery edit'));
+      for (const items of [input, result.input, model.input])
+        expect(items).toHaveLength(40);
     },
   );
 
