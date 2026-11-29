@@ -1,5 +1,4 @@
 import { matchingRuntime } from '@openai/agents-core/_shims';
-import { user, assistant, system } from '../helpers/message';
 import type { AgentInputItem } from '../types';
 import type { AssistantMessageItem, MessageItem } from '../types/protocol';
 import type { FilterApplicationResult } from './conversation';
@@ -89,121 +88,13 @@ function isTextList(
   );
 }
 
-type CopyProof = { textBudget: number; replies: Set<object> | undefined };
+type CopyProof = {
+  remainingParts: number;
+  textBudget: number;
+  extended: Set<object> | undefined;
+};
 
 type WriteText = (text: string) => MessageItem;
-function annotatedPart(text: string) {
-  return { type: 'output_text' as const, text, annotations: [] };
-}
-
-function userWithTextPart(text: string): MessageItem {
-  return {
-    role: 'user',
-    content: [{ type: 'input_text', text }],
-  };
-}
-
-// These layouts differ in both field order and own undefined metadata.
-function statusWriters<Writer extends (text: string) => AssistantMessageItem>(
-  write: Writer,
-) {
-  return {
-    completed: write,
-    in_progress: (text: string): AssistantMessageItem => ({
-      ...write(text),
-      status: 'in_progress',
-    }),
-    incomplete: (text: string): AssistantMessageItem => ({
-      ...write(text),
-      status: 'incomplete',
-    }),
-  };
-}
-const plain = {
-  keys: ['role', 'content'],
-  replyKeys: ['role', 'content', 'status'],
-  user: (content: string): MessageItem => ({ role: 'user', content }),
-  userWithTextPart,
-  system: (content: string): MessageItem => ({ role: 'system', content }),
-  assistant: statusWriters((text: string): AssistantMessageItem => ({
-    role: 'assistant',
-    content: [{ type: 'output_text', text }],
-    status: 'completed',
-  })),
-  annotated: statusWriters((text: string): AssistantMessageItem => ({
-    role: 'assistant',
-    content: [annotatedPart(text)],
-    status: 'completed',
-  })),
-};
-const helpers = {
-  keys: ['type', 'role', 'content', 'providerData'],
-  replyKeys: ['type', 'role', 'content', 'status', 'providerData'],
-  user: (content: string): MessageItem => ({
-    type: 'message',
-    role: 'user',
-    content,
-    providerData: undefined,
-  }),
-  userWithTextPart: user,
-  system,
-  assistant: statusWriters(assistant),
-  annotated: statusWriters((text: string): AssistantMessageItem =>
-    helpers.assistant.completed([annotatedPart(text)]),
-  ),
-};
-const textKeys = ['type', 'text'];
-const annotatedKeys = ['type', 'text', 'annotations'];
-
-let partOrders:
-  Map<WriteText, Record<string, WriteText | null | undefined>> | undefined;
-
-function writerForPartOrder(names: string[], write: WriteText): WriteText {
-  partOrders ??= new Map();
-  const variants: Record<string, WriteText | null | undefined> = partOrders.get(
-    write,
-  ) ?? { __proto__: null };
-  const key = names[0] + ',' + names[1] + ',' + (names[2] ?? '');
-  const saved = variants[key];
-  if (saved) return saved;
-  const ordered: Record<string, unknown> = { __proto__: null };
-  for (const name of names) ordered[name] = undefined;
-  const template = { ...ordered };
-  const restore: WriteText = (text) => {
-    const row = write(text);
-    if (typeof row.content !== 'string')
-      row.content[0] = { ...template, ...row.content[0] };
-    return row;
-  };
-  variants[key] = restore;
-  partOrders.set(write, variants);
-  return restore;
-}
-
-// Templates contain fixed fields and placeholders, never the caller's IDs.
-function withContent(
-  row: Readonly<Record<string, unknown>>,
-  write: WriteText,
-  id?: string,
-  phase?: string,
-): WriteText {
-  return (text) => {
-    const restored: Record<string, unknown> = {
-      ...row,
-      content: write(text).content,
-    };
-    if (id !== undefined) restored.id = id;
-    if (phase !== undefined) restored.phase = phase;
-    return restored as MessageItem;
-  };
-}
-
-type HeaderTemplate = {
-  names: string[];
-  write: WriteText;
-  row: Readonly<Record<string, unknown>>;
-  restore: WriteText;
-};
 const returnedKeys = {
   plain: ['providerData', 'id', 'type', 'role', 'status', 'content'],
   phased: ['providerData', 'id', 'type', 'role', 'phase', 'status', 'content'],
@@ -257,7 +148,7 @@ function returnedReply(
     return;
   const id = item.id;
   proof.textBudget -= id.length + (tagged ? phase.length * 2 : 0);
-  (proof.replies ??= new Set()).add(item);
+  (proof.extended ??= new Set()).add(item);
   return (text): AssistantMessageItem => ({
     providerData: tagged ? { phase } : {},
     id,
@@ -277,137 +168,228 @@ function returnedReply(
   });
 }
 
-let recent: Map<number, HeaderTemplate> | undefined;
+const plain = {
+  keys: ['role', 'content'],
+  replyKeys: ['role', 'content', 'status'],
+};
+const helpers = {
+  keys: ['type', 'role', 'content', 'providerData'],
+  replyKeys: ['type', 'role', 'content', 'status', 'providerData'],
+};
+const textKeys = ['type', 'text'];
+const annotatedKeys = ['type', 'text', 'annotations'];
+const writeUser: WriteText = (content) => ({ role: 'user', content });
+const writeSystem: WriteText = (content) => ({ role: 'system', content });
+const writeInput: WriteText = (text) => ({
+  role: 'user',
+  content: [{ type: 'input_text', text }],
+});
+const writeOutput: WriteText = (text) => ({
+  role: 'assistant',
+  content: [{ type: 'output_text', text }],
+  status: 'completed',
+});
+const writeAnnotated: WriteText = (text) => ({
+  role: 'assistant',
+  content: [{ type: 'output_text', text, annotations: [] }],
+  status: 'completed',
+});
+
+// Keep one reusable layout per message writer, excluding caller text and IDs.
+function makeHeader(
+  keys: string[],
+  item: Record<string, unknown>,
+  partKeys: string[] | undefined,
+  write: WriteText,
+) {
+  const header: Record<string, unknown> = { __proto__: null };
+  for (const name of keys)
+    header[name] =
+      name === 'role' || name === 'type' || name === 'status'
+        ? item[name]
+        : undefined;
+  const row = { ...header };
+  const part: Record<string, unknown> = {};
+  if (partKeys) {
+    for (const key of partKeys) part[key] = undefined;
+  }
+  const restore = (text: string, id?: string, phase?: string) => {
+    const { content } = write(text);
+    if (partKeys && typeof content !== 'string')
+      content[0] = { ...part, ...content[0] };
+    const result: Record<string, unknown> = { ...row, content };
+    if (id !== undefined) result.id = id;
+    if (phase !== undefined) result.phase = phase;
+    return result as MessageItem;
+  };
+  return { keys, partKeys, restore, status: row.status };
+}
+
+function sameOrder(left?: string[], right?: string[]) {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  return left.every((key, index) => key === right[index]);
+}
+let layouts: Map<WriteText, ReturnType<typeof makeHeader>> | undefined;
 
 function textFormat(
   item: unknown,
   runtime: Runtime,
   proof: CopyProof,
+  singlePart?: unknown,
 ): WriteText | undefined {
   if (!isTextRecord(item, runtime)) return;
-  const helper = 'type' in item;
+  const typed = 'type' in item;
   const reply = 'status' in item;
-  const layout = helper ? helpers : plain;
-  const keys = reply ? layout.replyKeys : layout.keys;
-  if (hasTextFields(item, runtime, keys))
-    return selectWriter(item, layout, reply, runtime);
-  const replyFields =
-    'phase' in item ? returnedKeys.phased : returnedKeys.plain;
-  if (
-    helper &&
-    reply &&
-    hasTextFields(item, runtime, replyFields) &&
-    item.providerData !== undefined
-  )
-    return returnedReply(item, runtime, proof);
-  const slot =
-    (helper ? 1 : 0) +
-    (reply ? 2 : 0) +
-    ('id' in item ? 4 : 0) +
-    ('phase' in item ? 8 : 0);
-  const cached = recent?.get(slot);
-  let names: string[];
-  if (cached && hasTextFields(item, runtime, cached.names)) {
-    names = cached.names;
-  } else {
-    names = Object.keys(item);
+  const layout = typed ? helpers : plain;
+  const expected = reply ? layout.replyKeys : layout.keys;
+  let keys = expected;
+  if (!hasTextFields(item, runtime, keys)) {
+    const fields = 'phase' in item ? returnedKeys.phased : returnedKeys.plain;
     if (
-      !names.includes('role') ||
-      !names.includes('content') ||
-      helper !== names.includes('type') ||
-      reply !== names.includes('status') ||
-      !hasTextFields(item, runtime, names)
+      typed &&
+      reply &&
+      hasTextFields(item, runtime, fields) &&
+      item.providerData !== undefined
+    )
+      return returnedReply(item, runtime, proof);
+    keys = Object.keys(item);
+    if (
+      !keys.includes('role') ||
+      !keys.includes('content') ||
+      typed !== keys.includes('type') ||
+      reply !== keys.includes('status') ||
+      'providerData' in item !== keys.includes('providerData') ||
+      !hasTextFields(item, runtime, keys)
     )
       return;
+    for (const name of keys) {
+      if (name === 'id' || name === 'phase') {
+        const value = item[name];
+        if (value !== undefined && typeof value !== 'string') return;
+        if (singlePart === undefined) proof.textBudget -= value?.length ?? 0;
+      } else if (name !== 'providerData' && !expected.includes(name)) return;
+    }
+    if (item.providerData !== undefined) return;
   }
-  const metadata = names.includes('providerData');
-  if ('providerData' in item !== metadata) return;
-  if (metadata && item.providerData !== undefined) return;
-  const write = selectWriter(item, layout, reply, runtime);
-  if (!write) return;
-  let template = cached;
-  if (
-    !template ||
-    names !== template.names ||
-    write !== template.write ||
-    template.row.role !== item.role
-  ) {
-    const header: Record<string, unknown> = { __proto__: null };
-    for (const key of names) {
+  if (typed && (item.type !== 'message' || item.providerData !== undefined))
+    return;
+  const { role, content } = item;
+  let write: WriteText | undefined;
+  let partKeys: string[] | undefined;
+  if (typeof content === 'string' && !reply) {
+    if (role === 'user') write = writeUser;
+    else if (role === 'system') write = writeSystem;
+  } else {
+    let part = singlePart;
+    if (part === undefined) {
+      if (!isTextList(content, runtime, 1))
+        return sequenceWriter(item, runtime, proof);
+      part = content[0];
+    }
+    if (!isTextRecord(part, runtime)) return;
+    const annotated = 'annotations' in part;
+    const normal = annotated ? annotatedKeys : textKeys;
+    if (!hasTextFields(part, runtime, normal)) {
+      partKeys = Object.keys(part);
       if (
-        key !== 'id' &&
-        key !== 'phase' &&
-        key !== 'providerData' &&
-        !keys.includes(key)
+        partKeys.length !== normal.length ||
+        !partKeys.every((k) => normal.includes(k)) ||
+        !hasTextFields(part, runtime, partKeys)
       )
         return;
-      header[key] =
-        key === 'role' || key === 'type' || key === 'status'
-          ? item[key]
-          : undefined;
     }
-    const row = { ...header };
-    template = { names, write, row, restore: withContent(row, write) };
-    (recent ??= new Map()).set(slot, template);
+    if (typeof part.text !== 'string') return;
+    if (!reply && role === 'user' && part.type === 'input_text' && !annotated)
+      write = writeInput;
+    else if (
+      reply &&
+      role === 'assistant' &&
+      part.type === 'output_text' &&
+      (item.status === 'completed' ||
+        item.status === 'in_progress' ||
+        item.status === 'incomplete')
+    ) {
+      if (!annotated) write = writeOutput;
+      else if (isTextList(part.annotations, runtime, 0)) write = writeAnnotated;
+    }
   }
-  const id = names.includes('id') ? item.id : undefined;
-  const phase = names.includes('phase') ? item.phase : undefined;
-  if (id === undefined && phase === undefined) return template.restore;
+  if (!write) return;
   if (
-    (id !== undefined && typeof id !== 'string') ||
-    (phase !== undefined && typeof phase !== 'string')
+    keys === expected &&
+    !typed &&
+    !partKeys &&
+    (!reply || item.status === 'completed')
   )
-    return;
-  proof.textBudget -= (id?.length ?? 0) + (phase?.length ?? 0);
-  return withContent(template.row, write, id, phase);
+    return write;
+  let cached = layouts?.get(write);
+  const status = reply ? item.status : undefined;
+  if (
+    !cached ||
+    cached.status !== status ||
+    !sameOrder(keys, cached.keys) ||
+    !sameOrder(partKeys, cached.partKeys)
+  ) {
+    cached = makeHeader(keys, item, partKeys, write);
+    (layouts ??= new Map()).set(write, cached);
+  }
+  const { restore } = cached;
+  const id = keys.includes('id') ? (item.id as string | undefined) : undefined;
+  const phase = keys.includes('phase')
+    ? (item.phase as string | undefined)
+    : undefined;
+  return id === undefined && phase === undefined
+    ? restore
+    : (text) => restore(text, id, phase);
 }
 
-function selectWriter(
+function textSequence(parts: unknown, runtime: Runtime): parts is unknown[] {
+  return (
+    !runtime.isProxy(parts) &&
+    Array.isArray(parts) &&
+    parts.length >= 2 &&
+    parts.length <= 32 &&
+    dense(parts, runtime) &&
+    Object.keys(parts).length === parts.length &&
+    Reflect.ownKeys(parts).length === parts.length + 1
+  );
+}
+
+function sequenceWriter(
   item: Record<string, unknown>,
-  layout: typeof plain | typeof helpers,
-  reply: boolean,
   runtime: Runtime,
+  proof: CopyProof,
 ): WriteText | undefined {
-  const helper = layout === helpers;
-  if (helper && (item.type !== 'message' || item.providerData !== undefined))
-    return;
-  if (typeof item.content === 'string' && !reply) {
-    if (item.role === 'system') return layout.system;
-    if (item.role === 'user') return layout.user;
+  const content = item.content;
+  if (!textSequence(content, runtime)) return;
+  // The first part has been counting toward the existing per-message limit.
+  proof.remainingParts -= content.length - 1;
+  if (proof.remainingParts < 0) return;
+  const formats: WriteText[] = [];
+  const texts: string[] = [];
+  const leaves = new Set<unknown>();
+  for (const part of content) {
+    const write = textFormat(item, runtime, proof, part);
+    if (!write) return;
+    const field = part as { text: string; annotations?: unknown };
+    const leaf = 'annotations' in field ? field.annotations : part;
+    if (leaves.has(leaf)) return;
+    leaves.add(leaf);
+    formats.push(write);
+    if (texts.length) proof.textBudget -= field.text.length;
+    texts.push(field.text);
   }
-  if (!isTextList(item.content, runtime, 1)) return;
-  const part = item.content[0];
-  if (!isTextRecord(part, runtime)) return;
-  const annotated = 'annotations' in part;
-  const keys = annotated ? annotatedKeys : textKeys;
-  let names: string[] | undefined;
-  if (!hasTextFields(part, runtime, keys)) {
-    names = Object.keys(part);
-    if (
-      names.length !== keys.length ||
-      !names.every((key) => keys.includes(key)) ||
-      !hasTextFields(part, runtime, names)
-    )
-      return;
-  }
-  if (typeof part.text !== 'string') return;
-  let write: WriteText | undefined;
-  if (!reply) {
-    if (item.role === 'user' && part.type === 'input_text' && !annotated)
-      write = layout.userWithTextPart;
-  } else if (item.role === 'assistant' && part.type === 'output_text') {
-    const status = item.status;
-    if (
-      status !== 'completed' &&
-      status !== 'in_progress' &&
-      status !== 'incomplete'
-    )
-      return;
-    if (!annotated) write = layout.assistant[status];
-    else if (isTextList(part.annotations, runtime, 0))
-      write = layout.annotated[status];
-  }
-  if (write) return names ? writerForPartOrder(names, write) : write;
+  (proof.extended ??= new Set()).add(item);
+  const from = Array.from;
+  const range = { __proto__: null, length: texts.length };
+  return () => {
+    const first = formats[0](texts[0]);
+    const parts = from(range, (_, i) => {
+      const row = i ? formats[i](texts[i]) : first;
+      return row.content[0];
+    });
+    return { ...first, content: parts } as MessageItem;
+  };
 }
 
 function messageReader(formats: WriteText[], texts: string[]) {
@@ -440,7 +422,11 @@ export function captureTextHistory(
   const formats: WriteText[] = [];
   const texts: string[] = [];
   // Bound the temporary native graph. Oversized histories use individual copies.
-  const proof: CopyProof = { textBudget: 8 * 1024 * 1024, replies: undefined };
+  const proof: CopyProof = {
+    remainingParts: 32768 - items.length,
+    textBudget: 8 * 1024 * 1024,
+    extended: undefined,
+  };
   for (let index = 0; index < sources.length; index++) {
     const item = sources[index];
     if (item !== items[index]) return;
@@ -474,7 +460,7 @@ export function captureTextHistory(
   for (let i = 0; i < copies.length; i++) {
     const item = individual ? structuredClone(copies[i]) : copies[i];
     if (
-      proof.replies?.has(sources[i]) &&
+      proof.extended?.has(sources[i]) &&
       !sameText(sources[i], item, runtime, 0)
     )
       return;
@@ -570,7 +556,18 @@ function sameText(
       if (left === 'Buffer') return false;
       hasType = true;
     }
-    if (!sameText(left, right, runtime, depth + 1)) return false;
+    if (sameText(left, right, runtime, depth + 1)) continue;
+    if (
+      depth !== 0 ||
+      key !== 'content' ||
+      !textSequence(left, runtime) ||
+      !textSequence(right, runtime) ||
+      left.length !== right.length
+    )
+      return false;
+    for (let i = 0; i < left.length; i++) {
+      if (!sameText(left[i], right[i], runtime, 2)) return false;
+    }
   }
   return hasType || (!('type' in a) && !('type' in b));
 }

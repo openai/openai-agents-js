@@ -222,6 +222,102 @@ describe('ownership of a complete input history', () => {
     },
   );
 
+  it.each([false, true])(
+    'keeps both text parts isolated from model edits (shared part %s)',
+    async (shared) => {
+      const first = {
+        type: 'output_text' as const,
+        text: 'first',
+        annotations: [] as string[],
+      };
+      const last = shared
+        ? first
+        : { text: 'last', type: first.type, annotations: [] as string[] };
+      const reply = {
+        role: 'assistant' as const,
+        content: [first, last],
+        status: 'completed' as const,
+      };
+      const input = [reply, ...history()];
+      const expected = structuredClone(input);
+      const model = new ScriptedModel([
+        modelResponder(({ request }) => {
+          const row = request.input[0] as typeof reply;
+          expect(row.content[0] === row.content[1]).toBe(shared);
+          expect(Object.keys(row.content[1])).toEqual(Object.keys(last));
+          row.content[1].text = 'edited';
+          row.content[1].annotations.push('changed');
+          return [assistantMessage('ok')];
+        }),
+      ]);
+      const result = await new Runner({ tracingDisabled: true }).run(
+        new Agent({ name: 'Text parts', model }),
+        input,
+      );
+      const saved =
+        result.state._currentTurnSessionHistoryTransactionInputItems;
+      expect(input).toStrictEqual(expected);
+      expect(result.input).toStrictEqual(expected);
+      expect(saved).toStrictEqual(expected);
+      const row = result.input[0] as typeof reply;
+      expect(row.content[0] === row.content[1]).toBe(shared);
+      row.content[1].annotations.push('later');
+      expect(saved).toStrictEqual(expected);
+    },
+  );
+
+  it('keeps inherited phase errors ahead of the model call', async () => {
+    const reply = {
+      role: 'assistant' as const,
+      status: 'completed' as const,
+      phase: 'final_answer' as const,
+      content: ['first', 'second'].map((text) => ({
+        type: 'output_text' as const,
+        text,
+      })),
+    };
+    const model = new ScriptedModel([[assistantMessage('ok')]]);
+    const agent = new Agent({ name: 'Reply phase', model });
+    const runner = new Runner({ tracingDisabled: true });
+    const prior = Object.getOwnPropertyDescriptor(Object.prototype, 'phase');
+    runner.on('agent_start', () => {
+      Object.defineProperty(Object.prototype, 'phase', {
+        configurable: true,
+        get: () => undefined,
+      });
+    });
+    try {
+      await expect(runner.run(agent, [reply, ...history()])).rejects.toThrow(
+        /phase/,
+      );
+      expect(model.calls).toHaveLength(0);
+    } finally {
+      if (prior) Object.defineProperty(Object.prototype, 'phase', prior);
+      else Reflect.deleteProperty(Object.prototype, 'phase');
+    }
+  });
+
+  it('checks a later text part for clone restrictions after agent_start', async () => {
+    const row = {
+      role: 'user' as const,
+      content: ['one', 'two'].map((text) => ({
+        type: 'input_text' as const,
+        text,
+      })),
+    };
+    const runner = new Runner({ tracingDisabled: true });
+    runner.on('agent_start', (_context, _agent, items) => {
+      const copy = items![0] as typeof row;
+      workers.markAsUncloneable(copy.content[1]);
+    });
+    const model = new ScriptedModel([[assistantMessage('ok')]]);
+    await expect(
+      runner.run(new Agent({ name: 'Text parts', model }), [row, ...history()]),
+    ).rejects.toThrow(/clone/i);
+    expect(model.calls).toHaveLength(0);
+    expect(structuredClone(row)).toStrictEqual(row);
+  });
+
   it('preserves reordered roots and independent copies', async () => {
     for (const rotate of [false, true, false]) {
       const annotated = {

@@ -322,6 +322,7 @@ function ordinaryTraversal(runtime: Runtime) {
     'role',
     'content',
     'status',
+    'phase',
     'text',
     'annotations',
     'logprobs',
