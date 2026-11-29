@@ -74,6 +74,109 @@ describe('itemsToLanguageV2Messages', () => {
     ]);
   });
 
+  describe('parallel function results', () => {
+    const call = (callId: string): protocol.FunctionCallItem => ({
+      type: 'function_call',
+      callId,
+      name: 'get_weather',
+      arguments: '{}',
+    });
+    const result = (
+      callId: string,
+      text: string,
+      providerData?: protocol.FunctionCallResultItem['providerData'],
+    ): protocol.FunctionCallResultItem => ({
+      type: 'function_call_result',
+      callId,
+      name: 'get_weather',
+      status: 'completed',
+      output: { type: 'text', text },
+      providerData,
+    });
+
+    test.each([
+      { provider: 'stub', modelId: 'm', first: undefined, second: undefined },
+      {
+        provider: 'google.vertex.chat',
+        modelId: 'gemini-3.1-pro-preview',
+        first: { googleVertex: { thoughtSignature: 'first' } },
+        second: { vertex: { thoughtSignature: 'second' } },
+      },
+      {
+        provider: 'custom',
+        modelId: 'gemini-3.1-pro-preview',
+        first: { google: { thoughtSignature: 'first' } },
+        second: { google: { thoughtSignature: 'second' } },
+      },
+    ])(
+      'groups one step and preserves each result for $provider',
+      ({ provider, modelId, first, second }) => {
+        const messages = itemsToLanguageV2Messages(
+          stubModel({}, { provider, modelId }),
+          [
+            call('1'),
+            call('2'),
+            result('1', 'Sunny in Paris', first),
+            result('2', 'Rainy in Tokyo', second),
+          ],
+        );
+
+        expect(messages.map((m) => m.role)).toEqual(['assistant', 'tool']);
+        expect(messages[1].content).toEqual([
+          {
+            type: 'tool-result',
+            toolCallId: '1',
+            toolName: 'get_weather',
+            output: { type: 'text', value: 'Sunny in Paris' },
+            providerOptions: first ?? {},
+          },
+          {
+            type: 'tool-result',
+            toolCallId: '2',
+            toolName: 'get_weather',
+            output: { type: 'text', value: 'Rainy in Tokyo' },
+            providerOptions: second ?? {},
+          },
+        ]);
+      },
+    );
+
+    test('keeps message-level cache control scoped to the annotated result', () => {
+      const cache = { anthropic: { cacheControl: { type: 'ephemeral' } } };
+      const messages = itemsToLanguageV2Messages(
+        stubModel({}, { provider: 'anthropic.messages' }),
+        [
+          call('1'),
+          call('2'),
+          call('3'),
+          result('1', 'Paris'),
+          result('2', 'Tokyo', cache),
+          result('3', 'London'),
+        ],
+      );
+      expect(
+        messages.filter((m) => m.role === 'tool').map((m) => m.providerOptions),
+      ).toEqual([{}, cache, {}]);
+    });
+
+    test('does not append function results to a caller-supplied tool message', () => {
+      const content = [
+        {
+          type: 'tool-result',
+          toolCallId: '1',
+          toolName: 'other',
+          output: { type: 'text', value: 'first' },
+        },
+      ];
+      const messages = itemsToLanguageV2Messages(stubModel({}), [
+        { type: 'unknown', providerData: { role: 'tool', content } },
+        result('2', 'Tokyo'),
+      ]);
+      expect(messages).toHaveLength(2);
+      expect(content).toHaveLength(1);
+    });
+  });
+
   test('converts assistant refusals to text content', () => {
     const items: protocol.ModelItem[] = [
       {
