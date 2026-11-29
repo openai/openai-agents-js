@@ -612,3 +612,34 @@ export function matchesSources(
     )
   );
 }
+
+// The ordinary reconciler has been ignoring unowned source rows.
+// Native validation has been seeing only retained owner occurrences.
+export function captureRetainedTextHistory(
+  prepared: { item: AgentInputItem; ownerIndex: number }[],
+  sources: (AgentInputItem | undefined)[],
+  saved: AgentInputItem[],
+) {
+  const runtime = matchingRuntime();
+  if (
+    !runtime ||
+    prepared.length === 0 ||
+    prepared.length >= sources.length ||
+    saved.length !== sources.length ||
+    !dense(sources, runtime) ||
+    !dense(saved, runtime)
+  )
+    return;
+  const seen = new Set<AgentInputItem>();
+  for (const item of sources) {
+    if (!item || typeof item !== 'object' || seen.has(item)) return;
+    seen.add(item);
+  }
+  const indexes: number[] = [];
+  for (const { item, ownerIndex } of prepared) {
+    if (sources[ownerIndex] !== item) return;
+    indexes.push(ownerIndex);
+  }
+  const history = captureTextHistory(indexes.map((index) => saved[index]));
+  return history && { read: history.read, indexes };
+}

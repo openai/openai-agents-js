@@ -7,6 +7,7 @@ import type { MessageItem } from '../types/protocol';
 import {
   canCopyMessages,
   captureTextHistory,
+  captureRetainedTextHistory,
   matchesOrderedInput,
   matchesSources,
 } from './orderedInput';
@@ -1276,7 +1277,7 @@ export function createSessionPersistenceTracker(options: {
     orderedInput?: boolean;
     #readOriginal?: () => MessageItem[];
     #expandPositions?: () => PreparedOwnedSourcePosition[];
-    #firstOwners?: () => MessageItem[];
+    #firstOwners?: { read: () => MessageItem[]; indexes: number[] | undefined };
     private readonly session?: Session;
     private readonly runContext?: RunContext<any>;
     private readonly hasCallModelInputFilter: boolean;
@@ -1440,7 +1441,26 @@ export function createSessionPersistenceTracker(options: {
         const history = captureTextHistory(filteredItems);
         if (history) {
           this.#readOriginal = undefined;
-          this.#firstOwners = history.read;
+          this.#firstOwners = { read: history.read, indexes: undefined };
+          return;
+        }
+      }
+
+      if (
+        ordered &&
+        this.preparedSources &&
+        !this.filteredSnapshot &&
+        !this.#firstOwners &&
+        filteredItems
+      ) {
+        const retained = captureRetainedTextHistory(
+          this.preparedSources,
+          sourceItems,
+          filteredItems,
+        );
+        if (retained) {
+          this.#readOriginal = undefined;
+          this.#firstOwners = retained;
           return;
         }
       }
@@ -1449,10 +1469,12 @@ export function createSessionPersistenceTracker(options: {
       // the ordinary tables only when reconciling a subsequent request.
       if (this.#firstOwners) {
         if (filteredItems === undefined) this.getItemsForPersistence();
-        const items = this.#firstOwners();
+        const { read, indexes } = this.#firstOwners;
+        const items = read();
         for (let index = 0; index < items.length; index++) {
-          this.ownedFilteredItems.set(index, items[index]);
-          this.persistedInputOrder.push({ type: 'owned', index });
+          const ownerIndex = indexes?.[index] ?? index;
+          this.ownedFilteredItems.set(ownerIndex, items[index]);
+          this.persistedInputOrder.push({ type: 'owned', index: ownerIndex });
         }
         this.#firstOwners = undefined;
       }
@@ -1487,7 +1509,7 @@ export function createSessionPersistenceTracker(options: {
 
     getItemsForPersistence = () => {
       if (this.#firstOwners && !this.filteredSnapshot) {
-        this.filteredSnapshot = this.#firstOwners();
+        this.filteredSnapshot = this.#firstOwners.read();
       }
       if (this.filteredSnapshot !== undefined) {
         return this.filteredSnapshot;
@@ -1512,7 +1534,7 @@ export function createSessionPersistenceTracker(options: {
         !this.filteredSnapshot &&
         canCopyMessages([])
       ) {
-        state._currentTurnSessionHistoryTransactionInputItems = owners();
+        state._currentTurnSessionHistoryTransactionInputItems = owners.read();
         return;
       }
       captureSessionHistoryTransactionInputItems(

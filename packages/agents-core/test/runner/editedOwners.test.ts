@@ -1,5 +1,6 @@
 import { createHook } from 'node:async_hooks';
 import * as workers from 'node:worker_threads';
+import { runInNewContext } from 'node:vm';
 import { expect, it } from 'vitest';
 import { z } from 'zod';
 import { Agent, Runner, tool } from '../../src';
@@ -186,6 +187,7 @@ it.each([
   ['aligned', 'mark'],
   ['edited', 'edit'],
   ['edited', 'mark'],
+  ['edited', 'unowned mark'],
 ] as const)(
   'preserves %s pre-capture data-descriptor observers: %s',
   async (mode, action) => {
@@ -251,7 +253,10 @@ it.each([
               };
               if (!Array.isArray(field.value))
                 throw new Error('Missing persistedItems data array');
-              const first = field.value[0] as { role: 'user'; content: string };
+              const first = field.value[action === 'unowned mark' ? 35 : 0] as {
+                role: 'user';
+                content: string;
+              };
               if (action === 'edit') first.content = 'descriptor saved edit';
               else workers.markAsUncloneable(first);
             } catch (error) {
@@ -305,7 +310,8 @@ it.each([
       const recovery = expected.filter(
         (_, index) => mode === 'aligned' || index !== 35,
       );
-      recovery[0] = { ...recovery[0], content: 'descriptor saved edit' };
+      if (action === 'edit')
+        recovery[0] = { ...recovery[0], content: 'descriptor saved edit' };
       expect(saved).toEqual(recovery);
     }
     expect(input).toEqual(expected);
@@ -336,4 +342,137 @@ it('does not read Set.size while matching a sparse edit', () => {
   }
   expect(reads).toBe(0);
   expect(owners).toEqual(expected);
+});
+
+it('declines a replaced Buffer accessor without invoking it', () => {
+  const input = history();
+  const prepared = structuredClone(input);
+  const binding = Object.getOwnPropertyDescriptor(globalThis, 'Buffer');
+  const replacement = runInNewContext(
+    '({ get() {\n      return _Buffer;\n    }, set(value) {\n      _Buffer = value;\n    }})',
+    {
+      get _Buffer() {
+        throw new Error('Optimization invoked replacement');
+      },
+    },
+  );
+  let owners: ReturnType<typeof matchesOrderedInput>;
+  try {
+    Object.defineProperty(globalThis, 'Buffer', {
+      configurable: true,
+      get: replacement.get,
+      set: replacement.set,
+    });
+    owners = matchesOrderedInput(input, prepared, prepared, input.length);
+  } finally {
+    if (binding) Object.defineProperty(globalThis, 'Buffer', binding);
+    else Reflect.deleteProperty(globalThis, 'Buffer');
+  }
+  expect(owners!).toBe(false);
+});
+
+it.each(['isBuffer', 'structuredClone'] as const)(
+  'declines a replaced %s wrapper without invoking it',
+  (name) => {
+    const input = history();
+    const prepared = structuredClone(input);
+    const owner = name === 'isBuffer' ? Buffer : globalThis;
+    const binding = Object.getOwnPropertyDescriptor(owner, name);
+    const original = name === 'isBuffer' ? Buffer.isBuffer : structuredClone;
+    const replacement = runInNewContext(
+      `(${Function.prototype.toString.call(original)})`,
+      {},
+    );
+    let owners: ReturnType<typeof matchesOrderedInput>;
+    try {
+      Object.defineProperty(owner, name, {
+        configurable: true,
+        value: replacement,
+      });
+      owners = matchesOrderedInput(input, prepared, prepared, input.length);
+    } finally {
+      if (binding) Object.defineProperty(owner, name, binding);
+      else Reflect.deleteProperty(owner, name);
+    }
+    expect(owners!).toBe(false);
+  },
+);
+
+it('honors the original Buffer constructor behind a borrowed predicate', async () => {
+  const module = process.getBuiltinModule(
+    'node:buffer',
+  ) as typeof import('node:buffer');
+  const Native = module.Buffer;
+  const globalBinding = Object.getOwnPropertyDescriptor(globalThis, 'Buffer')!;
+  const moduleBinding = Object.getOwnPropertyDescriptor(module, 'Buffer')!;
+  const instanceBinding = Object.getOwnPropertyDescriptor(
+    Native,
+    Symbol.hasInstance,
+  );
+  const hasInstance = Function.prototype[Symbol.hasInstance];
+  class BorrowedBuffer extends Uint8Array {}
+  Object.defineProperty(BorrowedBuffer, 'isBuffer', { value: Native.isBuffer });
+  const input = history();
+  const expected = structuredClone(input);
+  const runner = new Runner({ tracingDisabled: true });
+  let installed = false;
+  const restore = () => {
+    if (!installed) return;
+    installed = false;
+    if (instanceBinding)
+      Object.defineProperty(Native, Symbol.hasInstance, instanceBinding);
+    else Reflect.deleteProperty(Native, Symbol.hasInstance);
+    Object.defineProperty(module, 'Buffer', moduleBinding);
+    if (globalBinding.set)
+      Reflect.apply(globalBinding.set, globalThis, [Native]);
+    else Object.defineProperty(globalThis, 'Buffer', globalBinding);
+  };
+  runner.on('agent_start', (_context, _agent, items) => {
+    if (!items) throw new Error('Missing editable input');
+    installed = true;
+    Object.defineProperty(Native, Symbol.hasInstance, {
+      configurable: true,
+      value(value: unknown) {
+        (items[0] as { content: string }).content = 'constructor callback edit';
+        return Reflect.apply(hasInstance, Native, [value]);
+      },
+    });
+    Object.defineProperty(module, 'Buffer', {
+      ...moduleBinding,
+      value: BorrowedBuffer,
+    });
+    if (globalBinding.set)
+      Reflect.apply(globalBinding.set, globalThis, [BorrowedBuffer]);
+    else
+      Object.defineProperty(globalThis, 'Buffer', {
+        configurable: true,
+        value: BorrowedBuffer,
+      });
+  });
+  const model = new ScriptedModel([[assistantMessage('done')]]);
+  const agent = new Agent({
+    name: 'Constructor callbacks',
+    model,
+    instructions: () => {
+      restore();
+      return 'Reply';
+    },
+  });
+  try {
+    const result = await runner.run(agent, input);
+    expect(result.finalOutput).toBe('done');
+    expect(model.calls).toHaveLength(1);
+    const edited = [
+      { ...expected[0], content: 'constructor callback edit' },
+      ...expected.slice(1),
+    ];
+    expect(model.calls[0].request.input).toEqual(edited);
+    expect(result.input).toEqual(edited);
+    expect(
+      result.state._currentTurnSessionHistoryTransactionInputItems,
+    ).toEqual(expected.slice(1));
+    expect(input).toEqual(expected);
+  } finally {
+    restore();
+  }
 });

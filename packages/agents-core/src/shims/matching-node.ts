@@ -17,6 +17,7 @@ const object = Object.prototype;
 const array = Array.prototype;
 const functions = Function.prototype;
 const realm = globalThis;
+const bufferBinding = descriptor(realm, 'Buffer');
 
 function value(owner: object, key: PropertyKey) {
   return descriptor(owner, key)?.value;
@@ -41,6 +42,44 @@ function methods(owner: object, names: string[]): boolean {
   }
   return true;
 }
+
+function initialBinaryBindings() {
+  if ('value' in object || 'get' in object) return;
+  const load = value(process, 'getBuiltinModule');
+  if (
+    !source(load).endsWith(
+      '  return normalizedId ? require(normalizedId) : undefined;\n}',
+    ) ||
+    parent(load) !== functions
+  )
+    return;
+  const cloneFunction = value(realm, 'structuredClone');
+  const clone = source(cloneFunction);
+  if (
+    !clone.startsWith('function structuredClone(value, options) {') ||
+    !clone.endsWith(
+      '  const serializedData = nativeStructuredClone(value, idlOptions);\n  return serializedData;\n}',
+    ) ||
+    parent(cloneFunction) !== functions
+  )
+    return;
+  const buffer = value(load('node:buffer'), 'Buffer');
+  if (
+    !source(buffer).startsWith('function Buffer(') ||
+    parent(buffer) !== value(realm, 'Uint8Array')
+  )
+    return;
+  const isBuffer = value(buffer, 'isBuffer');
+  if (
+    source(isBuffer) !==
+      'function isBuffer(b) {\n  return b instanceof Buffer;\n}' ||
+    parent(isBuffer) !== functions
+  )
+    return;
+  return { load, cloneFunction, buffer, isBuffer };
+}
+
+const binaryBindings = initialBinaryBindings();
 
 let proxyDetector: Runtime['isProxy'] | undefined;
 
@@ -103,18 +142,21 @@ function ordinaryBinaryChecks(
   if (!field || '_Buffer' in realm) return false;
   if (
     !('value' in field) &&
-    (source(field.get) !== 'get() {\n      return _Buffer;\n    }' ||
+    (!bufferBinding ||
+      field.get !== value(bufferBinding, 'get') ||
+      field.set !== value(bufferBinding, 'set') ||
+      source(field.get) !== 'get() {\n      return _Buffer;\n    }' ||
       source(field.set) !== 'set(value) {\n      _Buffer = value;\n    }')
   )
     return false;
   const buffer = 'value' in field ? field.value : apply(field.get!, realm, []);
   if (
+    buffer !== binaryBindings?.buffer ||
     typeof buffer !== 'function' ||
     runtime.isProxy(buffer) ||
     value(module, 'Buffer') !== buffer ||
     parent(buffer) !== Uint8Array ||
-    source(value(buffer, 'isBuffer')) !==
-      'function isBuffer(b) {\n  return b instanceof Buffer;\n}'
+    value(buffer, 'isBuffer') !== binaryBindings?.isBuffer
   )
     return false;
   const prototype = value(buffer, 'prototype');
@@ -294,9 +336,9 @@ export function matchingRuntime(): Runtime | undefined {
   if ('value' in object || 'get' in object) return;
   const load = value(process, 'getBuiltinModule');
   if (
-    !source(load).endsWith(
-      '  return normalizedId ? require(normalizedId) : undefined;\n}',
-    )
+    !binaryBindings ||
+    load !== binaryBindings.load ||
+    value(realm, 'structuredClone') !== binaryBindings.cloneFunction
   )
     return;
   // Loading the CommonJS value on demand avoids reading unrelated ESM exports.
@@ -305,15 +347,6 @@ export function matchingRuntime(): Runtime | undefined {
     !runtime ||
     !ordinaryTraversal(runtime) ||
     !ordinaryBinaryChecks(runtime, load('node:buffer'))
-  )
-    return;
-  // A replacement can expose or mark its copies before the next native capture.
-  const clone = source(value(realm, 'structuredClone'));
-  if (
-    !clone.startsWith('function structuredClone(value, options) {') ||
-    !clone.endsWith(
-      '  const serializedData = nativeStructuredClone(value, idlOptions);\n  return serializedData;\n}',
-    )
   )
     return;
   return runtime;
