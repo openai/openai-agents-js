@@ -4,12 +4,17 @@ import { assistantMessage, ScriptedModel } from '../../src/testing';
 import type { AgentInputItem } from '../../src/types';
 
 // Text replies from result.history have been carrying both metadata records.
-function reply(text: string, id: string) {
+function reply(
+  text: string,
+  id: string,
+  phase?: 'commentary' | 'final_answer',
+) {
   return {
-    providerData: {},
+    providerData: phase ? { phase } : {},
     id,
     type: 'message' as const,
     role: 'assistant' as const,
+    ...(phase ? { phase } : {}),
     status: 'completed' as const,
     content: [
       {
@@ -37,23 +42,29 @@ function objects(value: unknown, found = new Set<object>()) {
   return found;
 }
 
-it.each([false, true])(
-  'keeps returned text histories independently writable (stream: %s)',
-  async (stream) => {
+it.each([
+  [false, undefined],
+  [true, undefined],
+  [false, 'commentary'],
+  [true, 'final_answer'],
+] as const)(
+  'keeps returned text histories independently writable (stream %s, phase %s)',
+  async (stream, phase) => {
     const model = new ScriptedModel([
-      [reply('reply', 'response')],
+      [reply('reply', 'response', phase)],
       [assistantMessage('done')],
       [assistantMessage('done')],
     ]);
     const runner = new Runner({ tracingDisabled: true });
     const agent = new Agent({ name: 'Returned replies', model });
     const returned = (await runner.run(agent, 'start')).history.at(-1)!;
-    expect(returned).toEqual(reply('reply', 'response'));
+    expect(returned).toEqual(reply('reply', 'response', phase));
     expect(Object.keys(returned)).toEqual([
       'providerData',
       'id',
       'type',
       'role',
+      ...(phase ? ['phase'] : []),
       'status',
       'content',
     ]);
@@ -91,7 +102,10 @@ it.each([false, true])(
     const row = input[35] as ReturnType<typeof reply>;
     row.id = 'edited';
     row.content[0].text = 'changed';
-    row.providerData = { changed: true };
+    Object.assign(row.providerData, { changed: true });
+    if (phase)
+      row.providerData.phase =
+        phase === 'commentary' ? 'final_answer' : 'commentary';
     row.content[0].providerData.annotations.push({ changed: true });
     row.content[0].providerData.logprobs.push(1);
     expect(first.history).toEqual(snapshot);

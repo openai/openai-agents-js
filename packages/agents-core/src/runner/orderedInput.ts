@@ -204,14 +204,10 @@ type HeaderTemplate = {
   row: Readonly<Record<string, unknown>>;
   restore: WriteText;
 };
-const returnedKeys = [
-  'providerData',
-  'id',
-  'type',
-  'role',
-  'status',
-  'content',
-];
+const returnedKeys = {
+  plain: ['providerData', 'id', 'type', 'role', 'status', 'content'],
+  phased: ['providerData', 'id', 'type', 'role', 'phase', 'status', 'content'],
+};
 const returnedPartKeys = ['providerData', 'type', 'text'];
 const returnedDataKeys = ['annotations', 'logprobs'];
 const returnedAnnotations = ['annotations'];
@@ -221,13 +217,17 @@ function returnedReply(
   runtime: Runtime,
   proof: CopyProof,
 ): WriteText | undefined {
+  const phase = item.phase;
+  const tagged = phase === 'commentary' || phase === 'final_answer';
   if (
     item.role !== 'assistant' ||
     item.type !== 'message' ||
     item.status !== 'completed' ||
     typeof item.id !== 'string' ||
     !isTextRecord(item.providerData, runtime) ||
-    !hasTextFields(item.providerData, runtime, []) ||
+    ('phase' in item && !tagged) ||
+    !hasTextFields(item.providerData, runtime, tagged ? ['phase'] : []) ||
+    (tagged && item.providerData.phase !== phase) ||
     !isTextList(item.content, runtime, 1)
   )
     return;
@@ -256,13 +256,14 @@ function returnedReply(
   )
     return;
   const id = item.id;
-  proof.textBudget -= id.length;
+  proof.textBudget -= id.length + (tagged ? phase.length * 2 : 0);
   (proof.replies ??= new Set()).add(item);
   return (text): AssistantMessageItem => ({
-    providerData: {},
+    providerData: tagged ? { phase } : {},
     id,
     type: 'message',
     role: 'assistant',
+    ...(tagged ? { phase } : undefined),
     status: 'completed',
     content: [
       {
@@ -290,10 +291,12 @@ function textFormat(
   const keys = reply ? layout.replyKeys : layout.keys;
   if (hasTextFields(item, runtime, keys))
     return selectWriter(item, layout, reply, runtime);
+  const replyFields =
+    'phase' in item ? returnedKeys.phased : returnedKeys.plain;
   if (
     helper &&
     reply &&
-    hasTextFields(item, runtime, returnedKeys) &&
+    hasTextFields(item, runtime, replyFields) &&
     item.providerData !== undefined
   )
     return returnedReply(item, runtime, proof);
