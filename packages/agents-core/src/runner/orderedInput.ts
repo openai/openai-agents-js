@@ -1,6 +1,5 @@
 import { matchingRuntime } from '@openai/agents-core/_shims';
 import { user, assistant, system } from '../helpers/message';
-import { getAgentInputItemKey } from './items';
 import type { AgentInputItem } from '../types';
 import type { AssistantMessageItem, MessageItem } from '../types/protocol';
 import type { FilterApplicationResult } from './conversation';
@@ -556,9 +555,10 @@ function matchEditedOwners(
     if (seen.has(original[index]) || seen.has(prepared[index])) return false;
     seen.add(original[index]);
     seen.add(prepared[index]);
-    const key = getAgentInputItemKey(original[index]);
+    // Both trees have been passing the data-only checks above.
+    const key = JSON.stringify(original[index]);
     if (index === changed[next]) {
-      const replacement = getAgentInputItemKey(prepared[index]);
+      const replacement = JSON.stringify(prepared[index]);
       if (
         key === replacement ||
         changedKeys.has(key) ||
