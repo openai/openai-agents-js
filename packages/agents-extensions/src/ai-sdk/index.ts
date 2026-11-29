@@ -611,6 +611,55 @@ function shouldEmitReasoning(
   return text.length > 0 || providerMetadata !== undefined;
 }
 
+// The same text the Chat Completions model uses for this signal.
+const CONTENT_FILTER_REFUSAL_MESSAGE =
+  "Response withheld by the provider's content filter.";
+
+function isEmptyTextMessage(item: ModelResponse['output'][number]): boolean {
+  return (
+    item.type === 'message' &&
+    item.role === 'assistant' &&
+    item.content.every(
+      (part) => part.type === 'output_text' && part.text === '',
+    )
+  );
+}
+
+/**
+ * Some providers, such as Anthropic on Amazon Bedrock, report a safety block only through the
+ * finish reason and return no output. Without a refusal, the runner treats the turn as empty and
+ * calls the model again until `maxTurns`. AI SDK v2 reports the reason as a string, v3 and v4 as
+ * `{ unified, raw }`.
+ */
+function addContentFilterRefusal(
+  output: ModelResponse['output'],
+  finishReason: unknown,
+  providerData: Record<string, any> | undefined,
+): void {
+  const reason = isRecord(finishReason) ? finishReason.unified : finishReason;
+  if (
+    reason !== 'content-filter' ||
+    !output.every(
+      (item) => item.type === 'reasoning' || isEmptyTextMessage(item),
+    )
+  ) {
+    return;
+  }
+  // OpenAI chat models stream an empty text delta first; drop it so the refusal is the only message.
+  for (let index = output.length - 1; index >= 0; index--) {
+    if (isEmptyTextMessage(output[index])) {
+      output.splice(index, 1);
+    }
+  }
+  output.push({
+    type: 'message',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'refusal', refusal: CONTENT_FILTER_REFUSAL_MESSAGE }],
+    ...(providerData ? { providerData } : {}),
+  });
+}
+
 function getHostedToolArgs(providerData: unknown): Record<string, any> {
   if (!isRecord(providerData)) {
     return {};
@@ -1133,6 +1182,11 @@ export class AiSdkModel implements Model {
           }
         }
         flushPendingText();
+        addContentFilterRefusal(
+          output,
+          (result as any).finishReason,
+          baseProviderData,
+        );
         await this.#transformOutputTextItems(output, request, false);
         const usage = preservedUsage ?? extractUsage((result as any).usage);
 
@@ -1285,6 +1339,7 @@ export class AiSdkModel implements Model {
 
       let started = false;
       let responseId: string | undefined;
+      let finishReason: unknown;
       let usagePromptTokens = 0;
       let usageCompletionTokens = 0;
       let usageInputTokensDetails: Record<string, number> | undefined;
@@ -1540,6 +1595,7 @@ export class AiSdkModel implements Model {
             break;
           }
           case 'finish': {
+            finishReason = (part as any).finishReason;
             if (preservedFinishUsage === undefined) {
               recordUsage(extractUsage((part as any).usage));
             }
@@ -1608,6 +1664,14 @@ export class AiSdkModel implements Model {
           ),
         });
       }
+      addContentFilterRefusal(
+        outputs,
+        finishReason,
+        mergeProviderData(
+          baseProviderData,
+          responseId ? { responseId } : undefined,
+        ),
+      );
       await this.#transformOutputTextItems(outputs, request, true);
 
       const finalEvent: protocol.StreamEventResponseCompleted = {
