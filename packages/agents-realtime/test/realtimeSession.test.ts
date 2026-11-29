@@ -421,6 +421,27 @@ describe('RealtimeSession', () => {
     warnSpy.mockRestore();
   });
 
+  it.each([
+    ['1', null],
+    ['true', null],
+    ['0', { workflow_name: 'test' }],
+  ])(
+    'applies OPENAI_AGENTS_DISABLE_TRACING=%s to Realtime tracing',
+    async (flag, expected) => {
+      vi.stubEnv('OPENAI_AGENTS_DISABLE_TRACING', flag);
+      try {
+        transport.connectCalls = [];
+        session.options.workflowName = 'test';
+        await session.connect({ apiKey: 'test' });
+        expect(
+          transport.connectCalls[0]?.initialSessionConfig?.tracing,
+        ).toEqual(expected);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it('connects with MCP tools when tracing is disabled', async () => {
     const mcpServer = new FakeMCPServer();
     const agent = new RealtimeAgent({

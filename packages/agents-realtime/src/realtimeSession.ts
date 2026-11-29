@@ -28,6 +28,7 @@ import {
   hasInspectableFunctionToolArguments,
   getToolInvocationApproval,
   getToolInvocationRejectionMessage,
+  isTracingDisabledByEnvironment,
   logToolActionError,
   validateHandoffToolInvocation,
   validateToolInvocationApproval,
@@ -627,15 +628,15 @@ export class RealtimeSession<
     };
 
     // Realtime expects tracing to be explicitly null to disable it; leaving the previous config
-    // in place would otherwise continue emitting spans.
-    const tracingConfig: RealtimeTracingConfig | null = this.options
-      .tracingDisabled
-      ? null
-      : this.options.workflowName
-        ? {
-            workflow_name: this.options.workflowName,
-          }
-        : 'auto';
+    // in place would otherwise continue emitting spans. The global environment switch applies too.
+    const tracingConfig: RealtimeTracingConfig | null =
+      this.options.tracingDisabled || isTracingDisabledByEnvironment()
+        ? null
+        : this.options.workflowName
+          ? {
+              workflow_name: this.options.workflowName,
+            }
+          : 'auto';
 
     if (tracingConfig !== null && tracingConfig !== 'auto') {
       if (this.options.groupId) {
