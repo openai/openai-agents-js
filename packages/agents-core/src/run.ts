@@ -2038,6 +2038,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, state, recordUsage),
+                // A parallel input guardrail that already tripped must not resend the input.
+                beforeRetry: () => guardrailTracker.throwIfError(),
                 ...(serverConversationTracker
                   ? {
                       onPossiblyAcceptedRequestFailure: () =>
@@ -3190,6 +3192,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, result.state, recordUsage),
+                // A parallel input guardrail that already tripped must not resend the input.
+                beforeRetry: () => guardrailTracker.throwIfError(),
                 onModelTimeout: () => {
                   timedOutModelCallFailed = true;
                 },

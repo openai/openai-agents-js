@@ -76,6 +76,11 @@ type ModelRetryHandlers = {
   onModelFailureUsage?: (usage: Usage) => void;
   onModelTimeout?: () => void;
   onPossiblyAcceptedRequestFailure?: () => void;
+  /**
+   * Runs after the retry delay, before the next attempt. A throw stops retrying and surfaces that
+   * error, as a failed retry delay does.
+   */
+  beforeRetry?: () => Promise<void>;
 };
 
 type ModelAttemptScope = {
@@ -1287,6 +1292,7 @@ export async function getResponseWithRetry(
 
         try {
           await waitForRetryDelay(request.signal, decision.delayMs ?? 0);
+          await handlers.beforeRetry?.();
         } catch (retryDelayError) {
           markPossiblyAcceptedFailure();
           throw retryDelayError;
@@ -1465,6 +1471,7 @@ export async function* getStreamedResponseWithRetry(
 
         try {
           await waitForRetryDelay(request.signal, decision.delayMs ?? 0);
+          await handlers.beforeRetry?.();
         } catch (retryDelayError) {
           markTimedOutFailure();
           markPossiblyAcceptedFailure();
