@@ -1065,7 +1065,11 @@ export class Agent<
             const rawResponses = completedResult.rawResponses;
             const rawOutputText =
               rawResponses && rawResponses.length > 0
-                ? getOutputText(rawResponses[rawResponses.length - 1])
+                ? getOutputText(rawResponses[rawResponses.length - 1], {
+                    excludeCommentary:
+                      (completedResult.lastAgent?.outputType ??
+                        this.outputType) !== 'text',
+                  })
                 : undefined;
             const normalizedRawOutputText =
               typeof rawOutputText === 'string' && rawOutputText.trim() === ''

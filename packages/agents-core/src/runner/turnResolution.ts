@@ -1683,22 +1683,30 @@ export async function resolveTurnAfterModelResponse<
       { type: 'next_step_run_again' },
     );
   }
-  // No tool calls/actions in this turn; safe to consider a plain assistant message as final.
-  const messageItems = newItems.filter(
-    (item) => item instanceof RunMessageOutputItem,
-  );
-
-  // A model response may split assistant text across multiple messages around
-  // non-message output items such as reasoning. Preserve all of that text while
-  // retaining the last message's refusal semantics.
-  const lastMessageText =
-    messageItems.length > 0
-      ? getTextFromOutputMessage(messageItems[messageItems.length - 1].rawItem)
-      : undefined;
+  // Keep the last message's refusal and fallback text. Commentary stays in
+  // history and streaming events, but its text is not a structured answer.
+  const excludeCommentary = agent.outputType !== 'text';
+  let lastMessageText: string | undefined;
+  let refusal: string | undefined;
+  for (let i = newItems.length - 1; i >= 0; i--) {
+    const item = newItems[i];
+    if (!(item instanceof RunMessageOutputItem)) {
+      continue;
+    }
+    refusal = getRefusalFromOutputMessage(item.rawItem);
+    if (excludeCommentary && item.rawItem.phase === 'commentary') {
+      if (refusal) {
+        break;
+      }
+      continue;
+    }
+    lastMessageText = getTextFromOutputMessage(item.rawItem);
+    break;
+  }
   const potentialFinalOutput =
     typeof lastMessageText === 'undefined'
       ? undefined
-      : getOutputText(newResponse) || lastMessageText;
+      : getOutputText(newResponse, { excludeCommentary }) || lastMessageText;
 
   // Keep looping if any tool output placeholders still require an approval follow-up.
   const hasPendingToolsOrApprovals =
@@ -1706,11 +1714,11 @@ export async function resolveTurnAfterModelResponse<
       (result) => result.runItem instanceof RunToolApprovalItem,
     ) || additionalInterruptions.length > 0;
 
-  if (!hasPendingToolsOrApprovals && messageItems.length > 0) {
-    const refusal = getRefusalFromOutputMessage(
-      messageItems[messageItems.length - 1].rawItem,
-    );
-    if (refusal && typeof potentialFinalOutput === 'undefined') {
+  if (
+    !hasPendingToolsOrApprovals &&
+    typeof potentialFinalOutput === 'undefined'
+  ) {
+    if (refusal) {
       const refusalError = new ModelRefusalError(refusal, state);
       const handlerResult = await resolveRunErrorHandler({
         error: refusalError,
