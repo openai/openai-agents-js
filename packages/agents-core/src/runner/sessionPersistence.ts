@@ -3,6 +3,13 @@ import {
   matchesFunctionToolRecipient,
 } from '../toolIdentity';
 import { UserError } from '../errors';
+import type { MessageItem } from '../types/protocol';
+import {
+  canCopyMessages,
+  captureTextHistory,
+  matchesOrderedInput,
+  matchesSources,
+} from './orderedInput';
 import {
   isOpenAIResponsesCompactionAwareSession,
   isOpenAIResponsesCompactionOwnershipAwareSession,
@@ -1233,6 +1240,11 @@ type PreparedOwnedSourcePosition = {
 };
 
 export type SessionPersistenceTracker = {
+  orderedInput?: boolean;
+  captureInput: (
+    session: Session | undefined,
+    state: RunState<any, any>,
+  ) => void;
   setPreparedItems: (
     items?: AgentInputItem[],
     preparedInput?: string | AgentInputItem[],
@@ -1259,8 +1271,16 @@ export function createSessionPersistenceTracker(options: {
   persistInput?: typeof saveStreamInputToSession;
   resumingFromState?: boolean;
   resumedSessionInputItems?: AgentInputItem[];
-}): SessionPersistenceTracker | undefined {
+}): SessionPersistenceTracker {
   class SessionPersistenceTrackerImpl implements SessionPersistenceTracker {
+    orderedInput?: boolean;
+    #readOriginal?: () => MessageItem[];
+    #expandPositions?: () => PreparedOwnedSourcePosition[];
+    #firstOwners?: () => MessageItem[];
+    #orderedSources?: {
+      items: AgentInputItem[];
+      expand: () => PreparedOwnedSource[];
+    };
     private readonly session?: Session;
     private readonly runContext?: RunContext<any>;
     private readonly hasCallModelInputFilter: boolean;
@@ -1269,7 +1289,8 @@ export function createSessionPersistenceTracker(options: {
     private filteredSnapshot: AgentInputItem[] | undefined;
     private preparedSources: PreparedOwnedSource[] | undefined;
     private initialPreparedItems: AgentInputItem[] | undefined;
-    private initialSourcePositions: PreparedOwnedSourcePosition[] | undefined;
+    private initialSourcePositions:
+      PreparedOwnedSourcePosition[] | number | undefined;
     private ownedFilteredItems = new Map<number, AgentInputItem>();
     private persistedInputOrder: PersistedInputOccurrence[] = [];
     private persistedInput = false;
@@ -1299,16 +1320,37 @@ export function createSessionPersistenceTracker(options: {
         (this.session === undefined && preparedInput !== undefined
           ? toAgentInputList(preparedInput)
           : []);
-      this.originalSnapshot = cloneItems(
-        deduplicateAgentInputItemsPreferringLatest(sessionItems),
-      );
+      this.orderedInput = undefined;
+      this.#firstOwners = undefined;
+      this.#orderedSources = undefined;
+      const history =
+        !this.hasCallModelInputFilter &&
+        this.session === undefined &&
+        items === undefined &&
+        preparedInput !== undefined &&
+        typeof preparedInput !== 'string'
+          ? captureTextHistory(preparedInput, sessionItems)
+          : undefined;
+      this.#readOriginal = history?.read;
+      this.#expandPositions = undefined;
+      if (history) {
+        const from = Array.from;
+        const range = { __proto__: null, length: history.sources.length };
+        this.#expandPositions = () =>
+          from(range, (_, index) => ({
+            preparedIndex: index,
+            ownerIndex: index,
+          }));
+      }
+      this.originalSnapshot = history
+        ? undefined
+        : cloneItems(deduplicateAgentInputItemsPreferringLatest(sessionItems));
       if (Array.isArray(preparedInput)) {
         this.preparedSources = undefined;
         this.initialPreparedItems = preparedInput;
-        this.initialSourcePositions = findOwnedItemIndexes(
-          preparedInput,
-          sessionItems,
-        );
+        this.initialSourcePositions = history
+          ? preparedInput.length
+          : findOwnedItemIndexes(preparedInput, sessionItems);
       } else if (typeof preparedInput === 'string') {
         this.preparedSources = undefined;
         this.initialPreparedItems = sessionItems;
@@ -1332,8 +1374,40 @@ export function createSessionPersistenceTracker(options: {
       preparedItems: AgentInputItem[],
       processedItems: AgentInputItem[],
     ) => {
+      this.orderedInput = undefined;
       if (!this.initialPreparedItems || !this.initialSourcePositions) {
         return;
+      }
+      if (
+        this.session === undefined &&
+        !this.hasCallModelInputFilter &&
+        matchesOrderedInput(
+          this.initialPreparedItems,
+          preparedItems,
+          processedItems,
+          this.initialSourcePositions,
+        )
+      ) {
+        const items = [...processedItems],
+          from = Array.from;
+        const range = { __proto__: null, length: items.length };
+        this.#orderedSources = {
+          items,
+          expand: () =>
+            from(range, (_, ownerIndex) => ({
+              item: items[ownerIndex],
+              ownerIndex,
+            })),
+        };
+        this.preparedSources = undefined;
+        if (!this.filteredSnapshot && !this.#firstOwners)
+          this.orderedInput = true;
+        return;
+      }
+      this.#orderedSources = undefined;
+      if (typeof this.initialSourcePositions === 'number') {
+        this.initialSourcePositions = this.#expandPositions!();
+        this.#expandPositions = undefined;
       }
       const preparedSources = mapPreparedSourcesAfterContextProcessing(
         this.initialPreparedItems,
@@ -1352,6 +1426,39 @@ export function createSessionPersistenceTracker(options: {
       sourceItems: (AgentInputItem | undefined)[],
       filteredItems?: AgentInputItem[],
     ) => {
+      const ordered = this.orderedInput;
+      this.orderedInput = undefined;
+      if (
+        ordered &&
+        this.#orderedSources &&
+        filteredItems &&
+        canCopyMessages(filteredItems) &&
+        filteredItems.length === this.#orderedSources.items.length &&
+        matchesSources(this.#orderedSources.items, sourceItems)
+      ) {
+        const history = captureTextHistory(filteredItems);
+        if (history) {
+          this.#readOriginal = undefined;
+          this.#firstOwners = history.read;
+          return;
+        }
+      }
+      // Restore original owners when edits need the regular reconciler. Keep the
+      // initial reader until a saved snapshot replaces it: an early handled error
+      // can acquire a session later. Public recovery needs its own writable copy.
+      if (this.#orderedSources) {
+        this.preparedSources = this.#orderedSources.expand();
+        this.#orderedSources = undefined;
+      }
+      if (this.#firstOwners) {
+        if (filteredItems === undefined) this.getItemsForPersistence();
+        const rows = this.#firstOwners();
+        for (let ownerIndex = 0; ownerIndex < rows.length; ownerIndex++) {
+          this.ownedFilteredItems.set(ownerIndex, rows[ownerIndex]);
+          this.persistedInputOrder.push({ type: 'owned', index: ownerIndex });
+        }
+        this.#firstOwners = undefined;
+      }
       if (filteredItems !== undefined) {
         if (!this.preparedSources) {
           this.filteredSnapshot = cloneItems(filteredItems);
@@ -1382,14 +1489,38 @@ export function createSessionPersistenceTracker(options: {
     };
 
     getItemsForPersistence = () => {
+      if (this.#firstOwners && !this.filteredSnapshot)
+        this.filteredSnapshot = this.#firstOwners();
       if (this.filteredSnapshot !== undefined) {
         return this.filteredSnapshot;
       }
       if (this.hasCallModelInputFilter) {
         return undefined;
       }
+      if (this.#readOriginal) {
+        this.originalSnapshot = this.#readOriginal();
+        this.#readOriginal = undefined;
+      }
       return this.originalSnapshot;
     };
+
+    captureInput(session: Session | undefined, state: RunState<any, any>) {
+      if (
+        session === undefined &&
+        this.#firstOwners &&
+        !this.filteredSnapshot &&
+        canCopyMessages([])
+      ) {
+        state._currentTurnSessionHistoryTransactionInputItems =
+          this.#firstOwners();
+        return;
+      }
+      captureSessionHistoryTransactionInputItems(
+        session,
+        state,
+        this.getItemsForPersistence(),
+      );
+    }
 
     buildPersistInputOnce = (serverManagesConversation: boolean) => {
       if (!this.session || serverManagesConversation) {

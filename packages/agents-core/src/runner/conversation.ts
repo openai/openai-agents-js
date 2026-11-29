@@ -5,6 +5,7 @@ import { ModelResponse } from '../model';
 import { RunContext } from '../runContext';
 import { AgentInputItem } from '../types';
 import { addErrorToCurrentSpan } from '../tracing/context';
+import { captureTextHistory, prepareTextInput } from './orderedInput';
 import {
   buildAgentInputPool,
   deduplicateAgentInputItemsPreferringLatest,
@@ -105,6 +106,7 @@ export async function applyCallModelInputFilter<TContext>(
   context: RunContext<TContext>,
   inputItems: AgentInputItem[],
   systemInstructions: string | undefined,
+  ordered?: boolean,
 ): Promise<FilterApplicationResult> {
   const cloneInputItems = (
     items: AgentInputItem[],
@@ -118,6 +120,18 @@ export async function applyCallModelInputFilter<TContext>(
       return cloned;
     });
 
+  if (ordered && !callModelInputFilter) {
+    const history = captureTextHistory(inputItems, undefined, 'model');
+    if (history) {
+      const prepared = prepareTextInput(
+        history.read(),
+        history.sources,
+        systemInstructions,
+        history.read,
+      );
+      if (prepared) return prepared;
+    }
+  }
   // Record the relationship between the array passed to filters and the original inputs.
   const cloneMap = new WeakMap<object, AgentInputItem>();
 

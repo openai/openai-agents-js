@@ -1,0 +1,298 @@
+import { beforeAll, describe, expect, it } from 'vitest';
+import * as workers from 'node:worker_threads';
+import {
+  Agent,
+  MemorySession,
+  Runner,
+  assistant,
+  system,
+  user,
+  setTracingDisabled,
+  type AgentInputItem,
+  type ModelRequest,
+} from '../src';
+import { assistantMessage, ScriptedModel } from '../src/testing';
+
+beforeAll(() => setTracingDisabled(true));
+
+function assistantRow(text: string) {
+  return {
+    role: 'assistant' as const,
+    content: [{ type: 'output_text' as const, text, annotations: [] }],
+    status: 'completed' as const,
+  };
+}
+
+function history(helpers = false): AgentInputItem[] {
+  return Array.from({ length: 40 }, (_, index) => {
+    const text = `row-${index}`;
+    if (!helpers)
+      return index % 2 ? assistantRow(text) : { role: 'user', content: text };
+    const make = [user, assistant, system][index % 3]!;
+    const row = make(text);
+    if (index % 4 === 0) return JSON.parse(JSON.stringify(row));
+    if (index % 4 !== 1) return row;
+    const reordered = Object.fromEntries(Object.entries(row).reverse());
+    if (Array.isArray(reordered.content))
+      reordered.content = reordered.content.map((part) =>
+        Object.fromEntries(Object.entries(part).reverse()),
+      );
+    return reordered as AgentInputItem;
+  });
+}
+
+type SnapshotRow = ReturnType<typeof assistantRow> & { providerData?: unknown };
+
+function assistantAt(items: ModelRequest['input'] | undefined, index = 1) {
+  expect(Array.isArray(items)).toBe(true);
+  return (items as AgentInputItem[])[index] as SnapshotRow;
+}
+
+// Observe the actual model input, before ScriptedModel freezes its call snapshot.
+class ObservedModel extends ScriptedModel {
+  input: ModelRequest['input'] | undefined;
+  override getResponse(request: ModelRequest) {
+    this.input = request.input;
+    return super.getResponse(request);
+  }
+  override getStreamedResponse(request: ModelRequest) {
+    this.input = request.input;
+    return super.getStreamedResponse(request);
+  }
+}
+
+async function complete(
+  runner: Runner,
+  agent: Agent,
+  input: AgentInputItem[],
+  stream: boolean,
+) {
+  if (!stream) return runner.run(agent, input);
+  const result = await runner.run(agent, input, { stream: true });
+  const done = result.completed;
+  void done.catch(() => undefined);
+  for await (const event of result) void event;
+  await done;
+  return result;
+}
+
+describe('long text history isolation', () => {
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    'keeps layouts and owners separate (helpers=%s, stream=%s)',
+    async (helpers, stream) => {
+      const input = history(helpers);
+      const model = new ObservedModel([[assistantMessage('done')]]);
+      const result = await complete(
+        new Runner({ tracingDisabled: true }),
+        new Agent({ name: 'History', model }),
+        input,
+        stream,
+      );
+      const recovery =
+        result.state._currentTurnSessionHistoryTransactionInputItems;
+      expect(result.finalOutput).toBe('done');
+      expect(result.history).toHaveLength(41);
+      expect(recovery).toHaveLength(40);
+      for (const items of [result.input, model.input, recovery]) {
+        expect(items).toEqual(input);
+        for (let index = 0; index < input.length; index++) {
+          const expected = input[index] as { content: string | object[] };
+          const copy = (items as typeof input)[index] as typeof expected;
+          expect(Object.keys(copy)).toEqual(Object.keys(expected));
+          if (Array.isArray(copy.content) && Array.isArray(expected.content)) {
+            expect(Object.keys(copy.content[0])).toEqual(
+              Object.keys(expected.content[0]),
+            );
+            expect(copy.content).not.toBe(expected.content);
+            expect(copy.content[0]).not.toBe(expected.content[0]);
+          }
+        }
+      }
+      const index = helpers ? 7 : 1;
+      const text = `row-${index}`;
+      const caller = assistantAt(input, index);
+      const state = assistantAt(result.input, index);
+      const sent = assistantAt(model.input, index);
+      const saved = assistantAt(recovery, index);
+      expect(sent.content[0].text).toBe(text);
+      if (helpers) {
+        caller.providerData = { caller: true };
+        for (const row of [state, sent, saved])
+          expect(row.providerData).toBeUndefined();
+      }
+      caller.content[0].text = 'caller edit';
+      expect(sent.content[0].text).toBe(text);
+      expect(saved.content[0].text).toBe(text);
+      sent.content[0].text = 'model edit';
+      expect(caller.content[0].text).toBe('caller edit');
+      expect(saved.content[0].text).toBe(text);
+      saved.content[0].text = 'recovery edit';
+      expect(state.content[0].text).toBe(text);
+      expect(sent.content[0].text).toBe('model edit');
+      expect(saved.content[0].text).toBe('recovery edit');
+      if (helpers) {
+        saved.providerData = { recovery: true };
+        expect(sent.providerData).toBeUndefined();
+        expect(state.providerData).toBeUndefined();
+      } else {
+        expect(state.content[0].annotations).not.toBe(
+          sent.content[0].annotations,
+        );
+        expect(sent.content[0].annotations).not.toBe(
+          saved.content[0].annotations,
+        );
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'preserves state aliases and captures application edits independently (stream=%s)',
+    async (stream) => {
+      const input = history();
+      input[3] = input[1];
+      const model = new ObservedModel([[assistantMessage('done')]]);
+      const runner = new Runner({ tracingDisabled: true });
+      runner.on('agent_start', (_context, _agent, items) => {
+        expect(items).toBeDefined();
+        expect(items?.[1]).toBe(items?.[3]);
+        assistantAt(items).content[0].text = 'application edit';
+      });
+      const result = await complete(
+        runner,
+        new Agent({ name: 'Aliases', model }),
+        input,
+        stream,
+      );
+      expect(assistantAt(input).content[0].text).toBe('row-1');
+      expect(assistantAt(result.input)).toBe(assistantAt(result.input, 3));
+      const sent = assistantAt(model.input);
+      const repeated = assistantAt(model.input, 3);
+      expect(sent.content[0].text).toBe('application edit');
+      expect(repeated.content[0].text).toBe('application edit');
+      expect(sent).not.toBe(repeated);
+      expect(sent.content[0]).not.toBe(repeated.content[0]);
+    },
+  );
+
+  it
+    .skipIf(typeof workers.markAsUncloneable !== 'function')
+    .each([false, true])(
+    'rejects a clone mark applied after turn preparation (stream=%s)',
+    async (stream) => {
+      const model = new ObservedModel([[assistantMessage('unused')]]);
+      const runner = new Runner({ tracingDisabled: true });
+      let part: object | undefined;
+      runner.on('agent_start', (_context, _agent, items) => {
+        part = assistantAt(items).content[0];
+      });
+      const agent = new Agent({
+        name: 'Late clone mark',
+        model,
+        instructions() {
+          workers.markAsUncloneable(part!);
+          return 'Reply';
+        },
+      });
+      await expect(
+        complete(runner, agent, history(), stream),
+      ).rejects.toMatchObject({ name: 'DataCloneError' });
+      expect(model.calls).toHaveLength(0);
+    },
+  );
+
+  it.each([false, true])(
+    'uses one current session value for handled stream persistence (first truthy=%s)',
+    async (firstTruthy) => {
+      const previous = Object.getOwnPropertyDescriptor(
+        Object.prototype,
+        'session',
+      );
+      const session = new MemorySession();
+      let armed = false,
+        reads = 0;
+      Object.defineProperty(Object.prototype, 'session', {
+        configurable: true,
+        get(this: Record<string, unknown>) {
+          if (
+            !armed ||
+            this.stream !== true ||
+            !Object.prototype.hasOwnProperty.call(this, 'callModelInputFilter')
+          )
+            return undefined;
+          return (++reads === 1) === firstTruthy ? session : undefined;
+        },
+        set(value: unknown) {
+          Object.defineProperty(this, 'session', {
+            value,
+            configurable: true,
+            enumerable: true,
+            writable: true,
+          });
+        },
+      });
+      try {
+        const model = new ObservedModel([[assistantMessage('unused')]]);
+        const result = await new Runner({ tracingDisabled: true }).run(
+          new Agent({ name: 'Handled limit', model }),
+          history(),
+          {
+            stream: true,
+            maxTurns: 0,
+            errorHandlers: {
+              maxTurns() {
+                armed = true;
+                return { finalOutput: 'handled' };
+              },
+            },
+          },
+        );
+        const done = result.completed;
+        void done.catch(() => undefined);
+        for await (const event of result) void event;
+        await done;
+        expect(result.finalOutput).toBe('handled');
+        expect(model.calls).toHaveLength(0);
+        expect(reads).toBe(1);
+        const saved = await session.getItems();
+        expect(saved).toHaveLength(firstTruthy ? 41 : 0);
+        if (firstTruthy)
+          expect(saved[0]).toMatchObject({ role: 'user', content: 'row-0' });
+      } finally {
+        if (previous)
+          Object.defineProperty(Object.prototype, 'session', previous);
+        else Reflect.deleteProperty(Object.prototype, 'session');
+      }
+    },
+  );
+  it('captures edited helper fields after an earlier layout has been used', async () => {
+    const priorModel = new ScriptedModel([[assistantMessage('prior')]]);
+    const prior = await new Runner({ tracingDisabled: true }).run(
+      new Agent({ name: 'Prior helpers', model: priorModel }),
+      history(true),
+    );
+    const input = history(true);
+    const model = new ObservedModel([[assistantMessage('done')]]);
+    const runner = new Runner({ tracingDisabled: true });
+    runner.on('agent_start', (_context, _agent, items) => {
+      const edited = assistantAt(items, 7);
+      edited.providerData = { edited: true };
+      edited.content[0].text = 'current text';
+    });
+    const result = await runner.run(
+      new Agent({ name: 'Edited helpers', model }),
+      input,
+    );
+    const state = assistantAt(result.input, 7);
+    const sent = assistantAt(model.input, 7);
+    expect(sent.providerData).toEqual({ edited: true });
+    expect(sent.providerData).not.toBe(state.providerData);
+    expect(sent.content[0].text).toBe('current text');
+    expect(assistantAt(input, 7).content[0].text).toBe('row-7');
+    expect(assistantAt(prior.input, 7).content[0].text).toBe('row-7');
+  });
+});
