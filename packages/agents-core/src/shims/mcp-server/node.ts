@@ -927,6 +927,8 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   protected _cacheDirty = true;
   protected _toolsList: any[] = [];
   protected _toolsCacheGeneration = 0;
+  private toolsListingSequence = 0;
+  private publishedToolsListing = 0;
   protected serverInitializeResult: InitializeResult | null = null;
   protected clientSessionTimeoutSeconds?: number;
   protected timeout: number;
@@ -1638,6 +1640,8 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
       return this._toolsList;
     }
 
+    const sessionless = this.sessionId === undefined;
+    const listing = ++this.toolsListingSequence;
     const requestOptions = buildRequestOptions(
       this.clientSessionTimeoutSeconds,
     );
@@ -1656,8 +1660,13 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
       currentGeneration: this._toolsCacheGeneration,
     });
     const tools = response.tools as MCPTool[];
-    this._toolsList = tools;
-    this._cacheDirty = false;
+    // A pending or failed request has no definitions for callTool. Keep the
+    // newest successful sessionless listing, even if an older one finishes last.
+    if (!sessionless || listing > this.publishedToolsListing) {
+      this.publishedToolsListing = listing;
+      this._toolsList = tools;
+      this._cacheDirty = false;
+    }
     return tools;
   }
 

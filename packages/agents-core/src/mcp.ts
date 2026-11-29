@@ -87,6 +87,10 @@ export interface MCPCallToolOptions {
 
 const MCP_FUNCTION_TOOL_NAME_MAX_LENGTH = 64;
 const MCP_FUNCTION_TOOL_HASH_LENGTH = 8;
+// Discovery and the server can load separate CJS and ESM copies of core.
+const TOOLS_CACHE_SESSION_ID = Symbol.for(
+  'openai.agents.core.toolsCacheSessionId',
+);
 
 function snapshotMcpTools(tools: MCPTool[]): MCPTool[] {
   return structuredClone(tools);
@@ -399,6 +403,11 @@ export class MCPServerStreamableHttp
   constructor(options: MCPServerStreamableHttpOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerStreamableHttp(options);
+    // The wrapper owns session-scoped caching. Its transport must fetch on a miss.
+    this.underlying.cacheToolsList = false;
+  }
+  private get [TOOLS_CACHE_SESSION_ID](): string | undefined {
+    return this.sessionId;
   }
   private clearLocalToolsCache(): void {
     this._cachedTools = undefined;
@@ -428,16 +437,10 @@ export class MCPServerStreamableHttp
   }
   async listTools(): Promise<MCPTool[]> {
     const listingGeneration = this.toolsLifecycle.beginListing();
-    const sessionId = this.sessionId;
-    if (sessionId === undefined) {
-      this.toolsLifecycle.invalidate();
-      await this.invalidateToolsCaches();
-      const tools = await this.underlying.listTools();
-      return snapshotMcpTools(tools);
-    }
-
+    const sessionId = this[TOOLS_CACHE_SESSION_ID];
     if (
       this.cacheToolsList &&
+      sessionId !== undefined &&
       this._cachedTools &&
       this._cachedToolsSessionId === sessionId
     ) {
@@ -445,7 +448,7 @@ export class MCPServerStreamableHttp
     }
     const tools = await this.underlying.listTools();
     this.toolsLifecycle.assertListingIsCurrent(listingGeneration);
-    if (this.cacheToolsList) {
+    if (this.cacheToolsList && sessionId !== undefined) {
       this._cachedTools = snapshotMcpTools(tools);
       this._cachedToolsSessionId = sessionId;
       return snapshotMcpTools(this._cachedTools);
@@ -636,10 +639,14 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
     runContext,
   });
   const serverName = server.name;
+  const skipSharedCache =
+    TOOLS_CACHE_SESSION_ID in server &&
+    server[TOOLS_CACHE_SESSION_ID] === undefined;
   // Use cache key generator injected from the outside, or the default if absent.
-  const cachedMcpTools = server.cacheToolsList
-    ? _cachedTools[cacheKey]
-    : undefined;
+  const cachedMcpTools =
+    server.cacheToolsList && !skipSharedCache
+      ? _cachedTools[cacheKey]
+      : undefined;
   const cacheListing = beginServerToolsCacheListing(serverName);
 
   const listToolsForServer = async (
@@ -708,7 +715,12 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
       span.spanData.result = mcpTools.map((t) => t.name);
     }
     // Cache discovery only; filter decisions belong to the current lookup.
-    if (!cachedMcpTools && server.cacheToolsList && cacheListing.isCurrent()) {
+    if (
+      !cachedMcpTools &&
+      server.cacheToolsList &&
+      !skipSharedCache &&
+      cacheListing.isCurrent()
+    ) {
       _cachedTools[cacheKey] = snapshotMcpTools(fetchedMcpTools);
       if (!_cachedToolKeysByServer[serverName]) {
         _cachedToolKeysByServer[serverName] = new Set();
