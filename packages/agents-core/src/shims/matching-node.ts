@@ -324,6 +324,8 @@ function ordinaryTraversal(runtime: Runtime) {
     'status',
     'text',
     'annotations',
+    'logprobs',
+    'id',
     'mediaType',
     'providerData',
     'validateReplacements',

@@ -89,6 +89,8 @@ function isTextList(
   );
 }
 
+type CopyProof = { textBudget: number; replies: Set<object> | undefined };
+
 type WriteText = (text: string) => MessageItem;
 function annotatedPart(text: string) {
   return { type: 'output_text' as const, text, annotations: [] };
@@ -202,12 +204,84 @@ type HeaderTemplate = {
   row: Readonly<Record<string, unknown>>;
   restore: WriteText;
 };
+const returnedKeys = [
+  'providerData',
+  'id',
+  'type',
+  'role',
+  'status',
+  'content',
+];
+const returnedPartKeys = ['providerData', 'type', 'text'];
+const returnedDataKeys = ['annotations', 'logprobs'];
+const returnedAnnotations = ['annotations'];
+
+function returnedReply(
+  item: Record<string, unknown>,
+  runtime: Runtime,
+  proof: CopyProof,
+): WriteText | undefined {
+  if (
+    item.role !== 'assistant' ||
+    item.type !== 'message' ||
+    item.status !== 'completed' ||
+    typeof item.id !== 'string' ||
+    !isTextRecord(item.providerData, runtime) ||
+    !hasTextFields(item.providerData, runtime, []) ||
+    !isTextList(item.content, runtime, 1)
+  )
+    return;
+  const part = item.content[0];
+  if (
+    !isTextRecord(part, runtime) ||
+    !hasTextFields(part, runtime, returnedPartKeys) ||
+    'annotations' in part ||
+    part.type !== 'output_text' ||
+    typeof part.text !== 'string' ||
+    !isTextRecord(part.providerData, runtime)
+  )
+    return;
+  const payload = part.providerData;
+  const both = 'logprobs' in payload;
+  if (
+    !hasTextFields(
+      payload,
+      runtime,
+      both ? returnedDataKeys : returnedAnnotations,
+    ) ||
+    !isTextList(payload.annotations, runtime, 0) ||
+    (both &&
+      (!isTextList(payload.logprobs, runtime, 0) ||
+        payload.logprobs === payload.annotations))
+  )
+    return;
+  const id = item.id;
+  proof.textBudget -= id.length;
+  (proof.replies ??= new Set()).add(item);
+  return (text): AssistantMessageItem => ({
+    providerData: {},
+    id,
+    type: 'message',
+    role: 'assistant',
+    status: 'completed',
+    content: [
+      {
+        providerData: both
+          ? { annotations: [], logprobs: [] }
+          : { annotations: [] },
+        type: 'output_text',
+        text,
+      },
+    ],
+  });
+}
+
 let recent: Map<number, HeaderTemplate> | undefined;
 
 function textFormat(
   item: unknown,
   runtime: Runtime,
-  proof: { textBudget: number },
+  proof: CopyProof,
 ): WriteText | undefined {
   if (!isTextRecord(item, runtime)) return;
   const helper = 'type' in item;
@@ -216,6 +290,13 @@ function textFormat(
   const keys = reply ? layout.replyKeys : layout.keys;
   if (hasTextFields(item, runtime, keys))
     return selectWriter(item, layout, reply, runtime);
+  if (
+    helper &&
+    reply &&
+    hasTextFields(item, runtime, returnedKeys) &&
+    item.providerData !== undefined
+  )
+    return returnedReply(item, runtime, proof);
   const slot =
     (helper ? 1 : 0) +
     (reply ? 2 : 0) +
@@ -356,7 +437,7 @@ export function captureTextHistory(
   const formats: WriteText[] = [];
   const texts: string[] = [];
   // Bound the temporary native graph. Oversized histories use individual copies.
-  const proof = { textBudget: 8 * 1024 * 1024 };
+  const proof: CopyProof = { textBudget: 8 * 1024 * 1024, replies: undefined };
   for (let index = 0; index < sources.length; index++) {
     const item = sources[index];
     if (item !== items[index]) return;
@@ -390,6 +471,11 @@ export function captureTextHistory(
   for (let i = 0; i < copies.length; i++) {
     const item = individual ? structuredClone(copies[i]) : copies[i];
     if (
+      proof.replies?.has(sources[i]) &&
+      !sameText(sources[i], item, runtime, 0)
+    )
+      return;
+    if (
       !item ||
       Object.getPrototypeOf(item) !== Object.prototype ||
       !('role' in item)
@@ -421,7 +507,6 @@ function sameText(
 ): boolean {
   if (typeof a === 'string') return a.length <= 65536 && a === b;
   if (
-    depth > 3 ||
     !a ||
     !b ||
     typeof a !== 'object' ||
@@ -430,6 +515,7 @@ function sameText(
     runtime.isProxy(b)
   )
     return false;
+  if (depth > 3 && (depth !== 4 || !Array.isArray(a) || a.length)) return false;
   const list = Array.isArray(a);
   const prototype = list ? Array.prototype : Object.prototype;
   if (
