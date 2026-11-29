@@ -89,6 +89,7 @@ function isTextList(
 }
 
 type CopyProof = {
+  terminals?: Set<unknown>;
   remainingParts: number;
   textBudget: number;
   extended: Set<object> | undefined;
@@ -103,10 +104,19 @@ const returnedPartKeys = ['providerData', 'type', 'text'];
 const returnedDataKeys = ['annotations', 'logprobs'];
 const returnedAnnotations = ['annotations'];
 
+// Shared terminals need the native graph copy to preserve their aliases.
+function keepLeaf(proof: CopyProof, value: unknown) {
+  if (!proof.terminals) return true;
+  if (proof.terminals.has(value)) return false;
+  proof.terminals.add(value);
+  return true;
+}
+
 function returnedReply(
   item: Record<string, unknown>,
   runtime: Runtime,
   proof: CopyProof,
+  part?: unknown,
 ): WriteText | undefined {
   const phase = item.phase;
   const tagged = phase === 'commentary' || phase === 'final_answer';
@@ -118,11 +128,16 @@ function returnedReply(
     !isTextRecord(item.providerData, runtime) ||
     ('phase' in item && !tagged) ||
     !hasTextFields(item.providerData, runtime, tagged ? ['phase'] : []) ||
-    (tagged && item.providerData.phase !== phase) ||
-    !isTextList(item.content, runtime, 1)
+    (tagged && item.providerData.phase !== phase)
   )
     return;
-  const part = item.content[0];
+  const id = item.id;
+  if (part === undefined) {
+    proof.textBudget -= id.length + (tagged ? phase.length * 2 : 0);
+    if (!isTextList(item.content, runtime, 1))
+      return sequenceWriter(item, runtime, proof);
+    part = item.content[0];
+  }
   if (
     !isTextRecord(part, runtime) ||
     !hasTextFields(part, runtime, returnedPartKeys) ||
@@ -146,8 +161,11 @@ function returnedReply(
         payload.logprobs === payload.annotations))
   )
     return;
-  const id = item.id;
-  proof.textBudget -= id.length + (tagged ? phase.length * 2 : 0);
+  if (
+    !keepLeaf(proof, payload.annotations) ||
+    (both && !keepLeaf(proof, payload.logprobs))
+  )
+    return;
   (proof.extended ??= new Set()).add(item);
   return (text): AssistantMessageItem => ({
     providerData: tagged ? { phase } : {},
@@ -252,7 +270,7 @@ function textFormat(
       hasTextFields(item, runtime, fields) &&
       item.providerData !== undefined
     )
-      return returnedReply(item, runtime, proof);
+      return returnedReply(item, runtime, proof, singlePart);
     keys = Object.keys(item);
     if (
       !keys.includes('role') ||
@@ -313,6 +331,7 @@ function textFormat(
       if (!annotated) write = writeOutput;
       else if (isTextList(part.annotations, runtime, 0)) write = writeAnnotated;
     }
+    if (write && !keepLeaf(proof, annotated ? part.annotations : part)) return;
   }
   if (!write) return;
   if (
@@ -367,18 +386,17 @@ function sequenceWriter(
   if (proof.remainingParts < 0) return;
   const formats: WriteText[] = [];
   const texts: string[] = [];
-  const leaves = new Set<unknown>();
+  const previous = proof.terminals;
+  proof.terminals ??= new Set();
   for (const part of content) {
     const write = textFormat(item, runtime, proof, part);
     if (!write) return;
-    const field = part as { text: string; annotations?: unknown };
-    const leaf = 'annotations' in field ? field.annotations : part;
-    if (leaves.has(leaf)) return;
-    leaves.add(leaf);
+    const field = part as { text: string };
     formats.push(write);
     if (texts.length) proof.textBudget -= field.text.length;
     texts.push(field.text);
   }
+  proof.terminals = previous;
   (proof.extended ??= new Set()).add(item);
   const from = Array.from;
   const range = { __proto__: null, length: texts.length };

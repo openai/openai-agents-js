@@ -1,3 +1,4 @@
+import { markAsUncloneable } from 'node:worker_threads';
 import { expect, it } from 'vitest';
 import { Agent, Runner } from '../../src';
 import { assistantMessage, ScriptedModel } from '../../src/testing';
@@ -145,5 +146,156 @@ it.each(['within reply', 'between replies'] as const)(
     expect(
       result.state._currentTurnSessionHistoryTransactionInputItems,
     ).toEqual(input);
+  },
+);
+
+// Seed through a public run, then replay the actual returned history record.
+async function returnedMultipartReply() {
+  const output = reply('first', 'two-parts', 'commentary');
+  output.content.push(reply('second', 'unused').content[0]);
+  const result = await new Runner({ tracingDisabled: true }).run(
+    new Agent({
+      name: 'Returned multipart seed',
+      model: new ScriptedModel([[output]]),
+    }),
+    'seed',
+  );
+  const row = result.history.at(-1) as ReturnType<typeof reply>;
+  expect(row.content).toHaveLength(2);
+  expect(row).toStrictEqual(output);
+  return row;
+}
+
+it.each([false, true])(
+  'keeps returned multipart owner graphs writable and separate (stream %s)',
+  async (stream) => {
+    const input = history();
+    input[35] = await returnedMultipartReply();
+    const expected = structuredClone(input);
+    let editable: AgentInputItem | undefined;
+    let requested: AgentInputItem | undefined;
+    const model = new ScriptedModel([
+      [assistantMessage('done')],
+      [assistantMessage('done')],
+    ]);
+    // Observe the actual SDK-to-model boundary, before ScriptedModel snapshots it.
+    const inspect = (value: AgentInputItem) => {
+      if (requested) return;
+      requested = value;
+      const row = value as ReturnType<typeof reply>;
+      row.content[1].text = 'model only';
+      row.content[1].providerData.logprobs.push('model score');
+      expect(input).toStrictEqual(expected);
+      expect(editable).toStrictEqual(expected[35]);
+    };
+    const response = model.getResponse;
+    model.getResponse = function (request) {
+      if (typeof request.input === 'string')
+        throw new Error('Expected history');
+      inspect(request.input[35]);
+      return response.call(this, request);
+    };
+    const streamedResponse = model.getStreamedResponse;
+    model.getStreamedResponse = async function* (request) {
+      if (typeof request.input === 'string')
+        throw new Error('Expected history');
+      inspect(request.input[35]);
+      yield* streamedResponse.call(this, request);
+    };
+    const runner = new Runner({ tracingDisabled: true });
+    runner.on('agent_start', (_context, _agent, items) => {
+      editable ??= items?.[35];
+    });
+    const agent = new Agent({ name: 'Returned multipart owners', model });
+    const first = stream
+      ? await runner.run(agent, input, { stream: true })
+      : await runner.run(agent, input);
+    if ('completed' in first) {
+      for await (const event of first) void event;
+      await first.completed;
+    }
+    const saved = first.state._currentTurnSessionHistoryTransactionInputItems;
+    if (!saved || !editable || !requested)
+      throw new Error('Missing owner graph');
+    const firstHistory = first.history;
+    const second = await runner.run(agent, input);
+    const nextSaved =
+      second.state._currentTurnSessionHistoryTransactionInputItems;
+    if (!nextSaved) throw new Error('Missing next recovery');
+    expect(first.input).toStrictEqual(expected);
+    expect(saved).toStrictEqual(expected);
+    expect(nextSaved).toStrictEqual(expected);
+    expect(firstHistory.slice(0, input.length)).toStrictEqual(expected);
+    expect(editable).toBe(first.input[35]);
+    expect(firstHistory[35]).toBe(first.input[35]);
+    const graphs = [
+      input[35],
+      requested,
+      first.input[35],
+      saved[35],
+      second.input[35],
+      nextSaved[35],
+    ].map((value) => objects(value));
+    for (let index = 0; index < graphs.length; index++) {
+      expect(graphs[index].size).toBe(11);
+      for (const other of graphs.slice(index + 1))
+        for (const object of graphs[index])
+          expect(other.has(object)).toBe(false);
+    }
+    const held = structuredClone(firstHistory);
+    const caller = input[35] as ReturnType<typeof reply>;
+    caller.content[1].providerData.annotations.push('caller only');
+    Object.assign(caller.providerData, { callerOnly: true });
+    const recovery = saved[35] as ReturnType<typeof reply>;
+    recovery.content[1].providerData.logprobs.push('recovery only');
+    Object.assign(recovery.providerData, { recoveryOnly: true });
+    expect(firstHistory).toStrictEqual(held);
+    expect(nextSaved).toStrictEqual(expected);
+  },
+);
+
+it.each(['symbol', 'late mark'] as const)(
+  'keeps native returned multipart behavior for %s',
+  async (mode) => {
+    const input = history();
+    input[35] = await returnedMultipartReply();
+    let editable: AgentInputItem | undefined;
+    let reads = 0;
+    const runner = new Runner({ tracingDisabled: true });
+    runner.on('agent_start', (_context, _agent, items) => {
+      editable = items?.[35];
+    });
+    const model = new ScriptedModel([[assistantMessage('done')]]);
+    const agent = new Agent({
+      name: 'Returned multipart boundaries',
+      model,
+      instructions() {
+        if (!editable) throw new Error('Missing editable reply');
+        const row = editable as ReturnType<typeof reply>;
+        if (mode === 'symbol')
+          Object.defineProperty(row, Symbol('returned observer'), {
+            enumerable: true,
+            get() {
+              reads++;
+              throw new Error('Symbol getter has been running');
+            },
+          });
+        else markAsUncloneable(row.content[1]);
+        return 'Reply';
+      },
+    });
+    if (mode === 'late mark') {
+      await expect(runner.run(agent, input)).rejects.toMatchObject({
+        name: 'DataCloneError',
+      });
+      expect(model.calls).toHaveLength(0);
+    } else {
+      const result = await runner.run(agent, input);
+      expect(reads).toBe(0);
+      expect(model.calls).toHaveLength(1);
+      expect(
+        result.state._currentTurnSessionHistoryTransactionInputItems,
+      ).toStrictEqual(input);
+    }
   },
 );
