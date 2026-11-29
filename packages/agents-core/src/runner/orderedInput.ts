@@ -579,63 +579,22 @@ function matchEditedOwners(
   return indexes;
 }
 
-export type OrderedInput = {
-  eager?: true;
-  restore?: () => MessageItem[];
-  unobserved?: (result: FilterApplicationResult) => MessageItem[] | undefined;
-};
-
 export function prepareTextInput(
-  ordered: OrderedInput,
   input: AgentInputItem[],
   originals: AgentInputItem[],
   instructions: string | undefined,
   restore = captureTextHistory(input)?.read,
 ): FilterApplicationResult | undefined {
   if (!restore || !canCopyMessages(input)) return;
-  const eager = Object.getOwnPropertyDescriptor(ordered, 'eager');
-  if (eager) {
-    if (Object.getOwnPropertyDescriptor(eager, 'value')?.value !== true) return;
-    return {
-      modelInput: { input, instructions },
-      sourceItems: originals,
-      persistedItems: restore(),
-      sourceMatchKinds: input.map(() => 'identity'),
-      filterApplied: false,
-      preserveInputIdentity: false,
-    };
-  }
   const saved = restore();
-  let visible: AgentInputItem[] = saved;
-  let unobserved: MessageItem[] | undefined = saved;
-  // Promise observers can edit or mark these items before the runner resumes.
-  // Any such read restores the regular per-item native capture.
-  const result: FilterApplicationResult = {
+  return {
     modelInput: { input, instructions },
     sourceItems: originals,
-    get persistedItems() {
-      unobserved = undefined;
-      return visible;
-    },
-    set persistedItems(items) {
-      unobserved = undefined;
-      visible = items;
-    },
+    persistedItems: saved,
     sourceMatchKinds: input.map(() => 'identity'),
     filterApplied: false,
     preserveInputIdentity: false,
   };
-  const getter = Object.getOwnPropertyDescriptor(result, 'persistedItems')!.get;
-  ordered.unobserved = (received) => {
-    if (
-      unobserved &&
-      received === result &&
-      Object.getOwnPropertyDescriptor(result, 'persistedItems')?.get === getter
-    )
-      return unobserved;
-  };
-  ordered.restore = restore;
-  return result;
 }
 
 export function matchesSources(

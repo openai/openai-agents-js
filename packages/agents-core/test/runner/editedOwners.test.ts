@@ -4,11 +4,7 @@ import { expect, it } from 'vitest';
 import { z } from 'zod';
 import { Agent, Runner, tool } from '../../src';
 import type { AgentInputItem } from '../../src/types';
-import {
-  matchesOrderedInput,
-  prepareTextInput,
-  type OrderedInput,
-} from '../../src/runner/orderedInput';
+import { matchesOrderedInput } from '../../src/runner/orderedInput';
 import {
   assistantMessage,
   functionCall,
@@ -185,24 +181,19 @@ it('keeps late native rejection after sparse matching', async () => {
   expect(() => structuredClone(input)).not.toThrow();
 });
 
-it('does not inherit eager preparation mode', () => {
-  const input = history();
-  const ordered = Object.create({ eager: true }) as OrderedInput;
-  const result = prepareTextInput(ordered, input, input, undefined);
-  expect(result).toBeDefined();
-  expect(
-    Object.getOwnPropertyDescriptor(result!, 'persistedItems')?.get,
-  ).toBeTypeOf('function');
-});
-
-it.each(['edit', 'mark'] as const)(
-  'preserves pre-capture data-descriptor observers: %s',
-  async (action) => {
+it.each([
+  ['aligned', 'edit'],
+  ['aligned', 'mark'],
+  ['edited', 'edit'],
+  ['edited', 'mark'],
+] as const)(
+  'preserves %s pre-capture data-descriptor observers: %s',
+  async (mode, action) => {
     const input = history();
     const expected = structuredClone(input);
     const runner = new Runner({ tracingDisabled: true });
     runner.on('agent_start', () => {
-      input[35].content = 'temporary caller edit';
+      if (mode === 'edited') input[35].content = 'temporary caller edit';
     });
     const model = new ScriptedModel([[assistantMessage('done')]]);
     const agent = new Agent({
@@ -311,7 +302,9 @@ it.each(['edit', 'mark'] as const)(
       expect(finalOutput).toBe('done');
       expect(model.calls).toHaveLength(1);
       expect(model.calls[0].request.input).toEqual(expected);
-      const recovery = expected.filter((_, index) => index !== 35);
+      const recovery = expected.filter(
+        (_, index) => mode === 'aligned' || index !== 35,
+      );
       recovery[0] = { ...recovery[0], content: 'descriptor saved edit' };
       expect(saved).toEqual(recovery);
     }

@@ -5,11 +5,7 @@ import { ModelResponse } from '../model';
 import { RunContext } from '../runContext';
 import { AgentInputItem } from '../types';
 import { addErrorToCurrentSpan } from '../tracing/context';
-import {
-  captureTextHistory,
-  prepareTextInput,
-  type OrderedInput,
-} from './orderedInput';
+import { captureTextHistory, prepareTextInput } from './orderedInput';
 import {
   buildAgentInputPool,
   deduplicateAgentInputItemsPreferringLatest,
@@ -110,7 +106,7 @@ export async function applyCallModelInputFilter<TContext>(
   context: RunContext<TContext>,
   inputItems: AgentInputItem[],
   systemInstructions: string | undefined,
-  ordered?: OrderedInput,
+  ordered?: boolean,
 ): Promise<FilterApplicationResult> {
   const cloneInputItems = (
     items: AgentInputItem[],
@@ -135,7 +131,6 @@ export async function applyCallModelInputFilter<TContext>(
       prefix = history.read();
     } else if (history) {
       const result = prepareTextInput(
-        ordered,
         history.read(),
         history.sources,
         systemInstructions,
@@ -173,7 +168,6 @@ export async function applyCallModelInputFilter<TContext>(
     );
     if (ordered) {
       const result = prepareTextInput(
-        ordered,
         normalizedInput,
         sourceItems,
         systemInstructions,

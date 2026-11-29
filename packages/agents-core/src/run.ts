@@ -3786,18 +3786,17 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       systemInstructions,
       ordered,
     );
-    const { modelInput, sourceItems } = applied;
-    const persistedItems =
-      ordered?.unobserved?.(applied) ?? applied.persistedItems;
-    const { sourceMatchKinds, filterApplied, preserveInputIdentity } = applied;
-
-    // Persist normalized clones so session history mirrors the exact model payload. An empty array
-    // is intentional when a filter removes everything.
-    sessionPersistence.recordTurnItems(
+    const {
+      modelInput,
       sourceItems,
       persistedItems,
-      ordered?.unobserved?.(applied),
-    );
+      sourceMatchKinds,
+      filterApplied,
+      preserveInputIdentity,
+    } = applied;
+
+    // Capture the current writable saved array after Promise observers resume.
+    sessionPersistence.recordTurnItems(sourceItems, persistedItems);
 
     const previousResponseId =
       serverConversationTracker?.previousResponseId ??

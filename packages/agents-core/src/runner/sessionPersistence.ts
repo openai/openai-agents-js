@@ -9,7 +9,6 @@ import {
   captureTextHistory,
   matchesOrderedInput,
   matchesSources,
-  type OrderedInput,
 } from './orderedInput';
 import {
   isOpenAIResponsesCompactionAwareSession,
@@ -1241,7 +1240,7 @@ type PreparedOwnedSourcePosition = {
 };
 
 export type SessionPersistenceTracker = {
-  orderedInput?: OrderedInput;
+  orderedInput?: boolean;
   setPreparedItems: (
     items?: AgentInputItem[],
     preparedInput?: string | AgentInputItem[],
@@ -1253,7 +1252,6 @@ export type SessionPersistenceTracker = {
   recordTurnItems: (
     sourceItems: (AgentInputItem | undefined)[],
     filteredItems?: AgentInputItem[],
-    unobserved?: MessageItem[],
   ) => void;
   captureInput: (
     session: Session | undefined,
@@ -1275,7 +1273,7 @@ export function createSessionPersistenceTracker(options: {
   resumedSessionInputItems?: AgentInputItem[];
 }): SessionPersistenceTracker {
   class SessionPersistenceTrackerImpl implements SessionPersistenceTracker {
-    orderedInput?: OrderedInput;
+    orderedInput?: boolean;
     #readOriginal?: () => MessageItem[];
     #expandPositions?: () => PreparedOwnedSourcePosition[];
     #firstOwners?: () => MessageItem[];
@@ -1395,8 +1393,7 @@ export function createSessionPersistenceTracker(options: {
           const ownerIndex = matched[index];
           return { item: processedItems[ownerIndex], ownerIndex };
         });
-        const ordered = { __proto__: null, eager: true as const };
-        this.orderedInput = ordered;
+        this.orderedInput = true;
         return;
       }
       if (matched) {
@@ -1405,7 +1402,7 @@ export function createSessionPersistenceTracker(options: {
           ownerIndex,
         }));
         if (!this.filteredSnapshot && !this.#firstOwners) {
-          this.orderedInput = { unobserved: undefined, restore: undefined };
+          this.orderedInput = true;
         }
         return;
       }
@@ -1429,23 +1426,23 @@ export function createSessionPersistenceTracker(options: {
     recordTurnItems = (
       sourceItems: (AgentInputItem | undefined)[],
       filteredItems?: AgentInputItem[],
-      unobserved?: MessageItem[],
     ) => {
       const ordered = this.orderedInput;
       this.orderedInput = undefined;
       if (
         ordered &&
-        ordered.restore &&
-        unobserved &&
-        unobserved === filteredItems &&
         this.preparedSources &&
-        unobserved.length === this.preparedSources.length &&
+        filteredItems &&
+        canCopyMessages(filteredItems) &&
+        filteredItems.length === this.preparedSources.length &&
         matchesSources(this.preparedSources, sourceItems)
       ) {
-        // Defer the writable tracker snapshot under the current copy policy.
-        this.#readOriginal = undefined;
-        this.#firstOwners = ordered.restore;
-        return;
+        const history = captureTextHistory(filteredItems);
+        if (history) {
+          this.#readOriginal = undefined;
+          this.#firstOwners = history.read;
+          return;
+        }
       }
 
       // Position uniquely identifies each owner on the first turn. Build
