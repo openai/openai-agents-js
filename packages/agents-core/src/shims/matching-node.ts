@@ -1,4 +1,5 @@
 import process from 'node:process';
+import nodeModule from 'node:module';
 
 type Runtime = {
   isProxy: (value: unknown) => boolean;
@@ -9,22 +10,24 @@ type Runtime = {
   isNativeError: (value: unknown) => boolean;
 };
 
-const descriptor = Reflect.getOwnPropertyDescriptor;
-const parent = Reflect.getPrototypeOf;
-const apply = Reflect.apply;
-const format = Function.prototype.toString;
 const object = Object.prototype;
 const array = Array.prototype;
 const functions = Function.prototype;
 const realm = globalThis;
-const bufferBinding = descriptor(realm, 'Buffer');
+let descriptor: typeof Reflect.getOwnPropertyDescriptor;
+let parent: typeof Reflect.getPrototypeOf;
+let apply: typeof Reflect.apply;
+let format: (() => string) | undefined;
+let bufferBinding: PropertyDescriptor | undefined;
 
 function value(owner: object, key: PropertyKey) {
   return descriptor(owner, key)?.value;
 }
 
 function source(fn: unknown): string {
-  return typeof fn === 'function' ? apply(format, fn, []) : '';
+  return typeof fn === 'function' && typeof format === 'function'
+    ? apply(format, fn, [])
+    : '';
 }
 
 function native(fn: unknown, name: string): boolean {
@@ -43,8 +46,99 @@ function methods(owner: object, names: string[]): boolean {
   return true;
 }
 
+const predicateNames = [
+  'isProxy',
+  'isBoxedPrimitive',
+  'isMap',
+  'isSet',
+  'isNativeError',
+] as const;
+
+type Predicates = Omit<Runtime, 'lookupGetter'>;
+
 function initialBinaryBindings() {
+  let certify: (types: object) => Predicates | undefined;
   if ('value' in object || 'get' in object) return;
+  // Standard data-valued Node module/VM exports bootstrap this one-time check.
+  // No host formatter or reflection function is called before independent validation.
+  try {
+    const makeRequire = nodeModule.createRequire;
+    if (typeof makeRequire !== 'function') return;
+    const vm = makeRequire('/')('node:vm');
+    const create = vm.createContext;
+    const plain = vm.constants?.DONT_CONTEXTIFY;
+    if (typeof create !== 'function' || typeof plain !== 'symbol') return;
+    const clean = create(plain);
+    const get = clean.Reflect.getOwnPropertyDescriptor;
+    const inspect = (fn: unknown) =>
+      typeof fn === 'function'
+        ? clean.Reflect.apply(clean.Function.prototype.toString, fn, [])
+        : '';
+    const read = (owner: object, key: PropertyKey) => get(owner, key)?.value;
+    const reflect = read(realm, 'Reflect');
+    const candidate = read(functions, 'toString');
+    const getOwn = read(reflect, 'getOwnPropertyDescriptor');
+    const getParent = read(reflect, 'getPrototypeOf');
+    const invoke = read(reflect, 'apply');
+    if (
+      inspect(candidate) !== 'function toString() { [native code] }' ||
+      inspect(invoke) !== 'function apply() { [native code] }' ||
+      inspect(getParent) !== 'function getPrototypeOf() { [native code] }' ||
+      inspect(getOwn) !==
+        'function getOwnPropertyDescriptor() { [native code] }'
+    )
+      return;
+    // V8 distinguishes ordinary native functions from Proxy and bound callables.
+    // Keep stack formatting entirely in this temporary realm and fail closed.
+    clean.Error.stackTraceLimit = 1;
+    clean.Error.prepareStackTrace = (_error: unknown, frames: unknown[]) =>
+      frames.length;
+    const ordinary = (fn: unknown) => {
+      const record = new clean.Object();
+      clean.Error.captureStackTrace(record, fn);
+      return record.stack === 0;
+    };
+    const fn = clean.Array.isArray;
+    if (
+      !ordinary(fn) ||
+      ordinary(new clean.Proxy(fn, new clean.Object())) ||
+      ordinary(clean.Reflect.apply(clean.Function.prototype.bind, fn, [null]))
+    )
+      return;
+    certify = (types) => {
+      const predicates: { [K in keyof Predicates]: Predicates[K] | undefined } =
+        {
+          isProxy: undefined,
+          isBoxedPrimitive: undefined,
+          isMap: undefined,
+          isSet: undefined,
+          isNativeError: undefined,
+        };
+      for (let i = 0; i < predicateNames.length; i++) {
+        const name = predicateNames[i];
+        const predicate = value(types, name);
+        if (
+          inspect(predicate) !== 'function () { [native code] }' ||
+          !ordinary(predicate) ||
+          parent(predicate) !== functions ||
+          value(predicate, 'name') !== '' ||
+          value(predicate, 'length') !== 0 ||
+          descriptor(predicate, Symbol.toStringTag)
+        )
+          return;
+        predicates[name] = predicate;
+      }
+      return predicates as Predicates;
+    };
+    // Retain only verified host intrinsics, never a rejected wrapper or clean realm.
+    format = candidate;
+    apply = invoke;
+    parent = getParent;
+    descriptor = getOwn;
+    bufferBinding = descriptor(realm, 'Buffer');
+  } catch {
+    return;
+  }
   const load = value(process, 'getBuiltinModule');
   if (
     !source(load).endsWith(
@@ -76,45 +170,33 @@ function initialBinaryBindings() {
     parent(isBuffer) !== functions
   )
     return;
-  return { load, cloneFunction, buffer, isBuffer };
+  // The direct builtin owns a stable object even if util.types is replaced.
+  try {
+    const types = load('node:util/types');
+    const predicates = types && certify(types);
+    if (!predicates) return;
+    return { load, cloneFunction, buffer, isBuffer, types, predicates };
+  } catch {
+    return;
+  }
 }
 
 const binaryBindings = initialBinaryBindings();
 
-let proxyDetector: Runtime['isProxy'] | undefined;
-
-// A forwarding proxy for Node's anonymous detector has the same function
-// spelling and name. Check the detector independently before the first call.
 function classifiers(util: typeof import('node:util')): Runtime | undefined {
   const types = value(util, 'types');
-  if (!types || typeof types !== 'object') return;
-  const isProxy = value(types, 'isProxy');
-  const isBoxedPrimitive = value(types, 'isBoxedPrimitive');
-  if (!proxyDetector) {
-    const inspect = value(util, 'inspect');
+  if (!binaryBindings || types !== binaryBindings.types) return;
+  const predicates = binaryBindings.predicates;
+  for (let i = 0; i < predicateNames.length; i++) {
+    const predicate = predicates[predicateNames[i]];
     if (
-      !native(isProxy, '') ||
-      Symbol.toStringTag in isProxy ||
-      !source(inspect).startsWith('function inspect(value, opts) {') ||
-      inspect(isProxy, {
-        showProxy: true,
-        customInspect: false,
-        getters: false,
-        colors: false,
-        depth: -1,
-      }) !== '[Function (anonymous)]'
+      value(types, predicateNames[i]) !== predicate ||
+      parent(predicate) !== functions ||
+      value(predicate, 'name') !== '' ||
+      value(predicate, 'length') !== 0 ||
+      descriptor(predicate, Symbol.toStringTag)
     )
       return;
-    proxyDetector = isProxy;
-  }
-  if (proxyDetector !== isProxy || isProxy(types)) return;
-  const isMap = value(types, 'isMap');
-  const isSet = value(types, 'isSet');
-  const isNativeError = value(types, 'isNativeError');
-  const predicates = [isBoxedPrimitive, isMap, isSet, isNativeError];
-  for (let index = 0; index < predicates.length; index++) {
-    const predicate = predicates[index];
-    if (isProxy(predicate) || !native(predicate, '')) return;
   }
   const lookupGetter = value(object, '__lookupGetter__');
   if (
@@ -122,14 +204,7 @@ function classifiers(util: typeof import('node:util')): Runtime | undefined {
     descriptor(lookupGetter, 'call')
   )
     return;
-  return {
-    lookupGetter,
-    isProxy,
-    isBoxedPrimitive,
-    isMap,
-    isSet,
-    isNativeError,
-  };
+  return { lookupGetter, ...predicates };
 }
 
 // The binary-aware serializer reads the global binding on each visit.
@@ -190,8 +265,7 @@ function ordinaryIterator(iterator: object, runtime: Runtime) {
     !owner ||
     runtime.isProxy(owner) ||
     !native(value(owner, 'next'), 'next') ||
-    descriptor(owner, Symbol.iterator) ||
-    'return' in owner
+    descriptor(owner, Symbol.iterator)
   )
     return false;
   const shared = parent(owner);
@@ -199,7 +273,8 @@ function ordinaryIterator(iterator: object, runtime: Runtime) {
     !!shared &&
     !runtime.isProxy(shared) &&
     parent(shared) === object &&
-    native(value(shared, Symbol.iterator), '[Symbol.iterator]')
+    native(value(shared, Symbol.iterator), '[Symbol.iterator]') &&
+    !('return' in owner)
   );
 }
 
@@ -342,10 +417,10 @@ function ordinaryTraversal(runtime: Runtime) {
 // These Node wrappers are written in JavaScript. Unknown implementations,
 // including changes in Node itself, take the regular matching and copy paths.
 export function matchingRuntime(): Runtime | undefined {
+  if (!binaryBindings) return;
   if ('value' in object || 'get' in object) return;
   const load = value(process, 'getBuiltinModule');
   if (
-    !binaryBindings ||
     load !== binaryBindings.load ||
     value(realm, 'structuredClone') !== binaryBindings.cloneFunction
   )

@@ -1,4 +1,5 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import util from 'node:util';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import * as workers from 'node:worker_threads';
 import {
   Agent,
@@ -296,3 +297,150 @@ describe('long text history isolation', () => {
     expect(assistantAt(prior.input, 7).content[0].text).toBe('row-7');
   });
 });
+
+it.each(['function', 'method', 'accessor'] as const)(
+  'declines a pre-import %s formatter without invoking it',
+  async (style) => {
+    const before = Object.getOwnPropertyDescriptor(
+      Function.prototype,
+      'toString',
+    )!;
+    const original = Function.prototype.toString;
+    const invoke = Reflect.apply;
+    let selfCalls = 0;
+    let bindingReads = 0;
+    const observe = (receiver: unknown) => {
+      if (receiver === formatter) selfCalls++;
+    };
+    const formatter =
+      style === 'method'
+        ? {
+            toString(this: unknown) {
+              observe(this);
+              return invoke(original, this, []);
+            },
+          }.toString
+        : function toString(this: unknown) {
+            observe(this);
+            return invoke(original, this, []);
+          };
+    vi.resetModules();
+    Object.defineProperty(
+      Function.prototype,
+      'toString',
+      style === 'accessor'
+        ? {
+            configurable: true,
+            get() {
+              if (this === Function.prototype) bindingReads++;
+              return original;
+            },
+          }
+        : { ...before, value: formatter },
+    );
+    try {
+      const { matchingRuntime } = await import('../src/shims/matching-node');
+      expect(matchingRuntime()).toBeUndefined();
+      expect(selfCalls).toBe(0);
+      expect(bindingReads).toBe(0);
+    } finally {
+      Object.defineProperty(Function.prototype, 'toString', before);
+      vi.resetModules();
+    }
+  },
+);
+
+it('does not read an executable path accessor during matching admission', async () => {
+  const before = Object.getOwnPropertyDescriptor(process, 'execPath')!;
+  let reads = 0;
+  vi.resetModules();
+  Object.defineProperty(process, 'execPath', {
+    configurable: true,
+    get() {
+      reads++;
+      return before.value;
+    },
+  });
+  try {
+    const { matchingRuntime } = await import('../src/shims/matching-node');
+    expect(matchingRuntime()).toBeDefined();
+    expect(reads).toBe(0);
+  } finally {
+    Object.defineProperty(process, 'execPath', before);
+    vi.resetModules();
+  }
+});
+
+describe.each([
+  'isProxy',
+  'isBoxedPrimitive',
+  'isMap',
+  'isSet',
+  'isNativeError',
+] as const)('anonymous %s predicate admission', (name) => {
+  it.each(['before import', 'after import'] as const)(
+    'declines a bound JavaScript forwarder %s without invoking it',
+    async (when) => {
+      const before = Object.getOwnPropertyDescriptor(util.types, name)!;
+      const original = before.value;
+      let calls = 0;
+      const forward = function (this: unknown, ...args: unknown[]) {
+        calls++;
+        return Reflect.apply(original, this, args);
+      }.bind(null);
+      Object.defineProperty(forward, 'name', { configurable: true, value: '' });
+      vi.resetModules();
+      try {
+        if (when === 'before import')
+          Object.defineProperty(util.types, name, {
+            ...before,
+            value: forward,
+          });
+        const { matchingRuntime } = await import('../src/shims/matching-node');
+        if (when === 'after import') {
+          expect(matchingRuntime()).toBeDefined();
+          Object.defineProperty(util.types, name, {
+            ...before,
+            value: forward,
+          });
+        }
+        expect(matchingRuntime()).toBeUndefined();
+        expect(calls).toBe(0);
+      } finally {
+        Object.defineProperty(util.types, name, before);
+        vi.resetModules();
+      }
+    },
+  );
+});
+
+it.each([false, true])(
+  'declines a detector Proxy before traps (revoked=%s)',
+  async (revoked) => {
+    const before = Object.getOwnPropertyDescriptor(util.types, 'isProxy')!;
+    let calls = 0;
+    const trap = () => {
+      calls++;
+      throw new Error('Unexpected detector trap');
+    };
+    const pair = Proxy.revocable(before.value, {
+      getPrototypeOf: trap,
+      getOwnPropertyDescriptor: trap,
+      has: trap,
+    });
+    if (revoked) pair.revoke();
+    vi.resetModules();
+    try {
+      Object.defineProperty(util.types, 'isProxy', {
+        ...before,
+        value: pair.proxy,
+      });
+      const { matchingRuntime } = await import('../src/shims/matching-node');
+      expect(matchingRuntime()).toBeUndefined();
+      expect(calls).toBe(0);
+    } finally {
+      Object.defineProperty(util.types, 'isProxy', before);
+      vi.resetModules();
+    }
+  },
+);
