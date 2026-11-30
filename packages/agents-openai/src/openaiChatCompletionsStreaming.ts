@@ -44,6 +44,27 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// Tool-call extra_content groups fields by provider. Later chunks can add fields
+// to the same provider without repeating its thought signature.
+function mergeToolCallExtraContent(
+  previous: unknown,
+  delta: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!isRecord(previous)) return delta;
+  return {
+    ...previous,
+    ...Object.fromEntries(
+      Object.entries(delta).map(([key, value]) => {
+        const prior = Object.getOwnPropertyDescriptor(previous, key)?.value;
+        return [
+          key,
+          isRecord(prior) && isRecord(value) ? { ...prior, ...value } : value,
+        ];
+      }),
+    ),
+  };
+}
+
 function appendAudioDelta(
   snapshot: ChatCompletionAudioSnapshot | null,
   rawAudio: unknown,
@@ -202,6 +223,15 @@ export async function* convertChatCompletionsStreamToResponses(
       }
     }
 
+    // Capture the metadata before exposing the raw chunk. A consumer can
+    // replace a call with a redacted copy while keeping its wire identity.
+    const toolCallExtras = primaryChoice?.delta?.tool_calls?.map((call) => {
+      const extra = (call as { extra_content?: unknown }).extra_content;
+      return isRecord(extra) && Object.keys(extra).length > 0
+        ? { index: call.index, id: call.id, extra: structuredClone(extra) }
+        : undefined;
+    });
+
     if (!state.started) {
       state.started = true;
       yield {
@@ -299,7 +329,7 @@ export async function* convertChatCompletionsStreamToResponses(
 
     // Handle tool calls
     if (delta.tool_calls) {
-      for (const tc_delta of delta.tool_calls) {
+      for (const [position, tc_delta] of delta.tool_calls.entries()) {
         if (state.ignored_tool_call_indexes.has(tc_delta.index)) {
           continue;
         }
@@ -329,6 +359,25 @@ export async function* convertChatCompletionsStreamToResponses(
         state.function_calls[tc_delta.index].name += tc_function?.name || '';
         if (tc_delta.id && !state.function_calls[tc_delta.index].callId) {
           state.function_calls[tc_delta.index].callId = tc_delta.id;
+        }
+        const snapshot = toolCallExtras?.[position];
+        if (
+          snapshot &&
+          snapshot.index === tc_delta.index &&
+          snapshot.id === tc_delta.id &&
+          Object.prototype.hasOwnProperty.call(
+            state.function_calls,
+            tc_delta.index,
+          )
+        ) {
+          const call = state.function_calls[tc_delta.index];
+          call.providerData = {
+            ...call.providerData,
+            extra_content: mergeToolCallExtraContent(
+              call.providerData?.extra_content,
+              snapshot.extra,
+            ),
+          };
         }
       }
     }
