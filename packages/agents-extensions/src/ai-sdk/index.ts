@@ -613,6 +613,55 @@ function shouldEmitReasoning(
   return text.length > 0 || providerMetadata !== undefined;
 }
 
+// AI SDK v2 reports a string. v3 and v4 report { unified, raw }.
+function isContentFilterFinish(finishReason: unknown): boolean {
+  const reason = isRecord(finishReason) ? finishReason.unified : finishReason;
+  return reason === 'content-filter';
+}
+
+/**
+ * Some providers report a safety block only through the finish reason. If the
+ * finalized output has no usable text or tools, surface the block to the runner.
+ */
+function addContentFilterRefusal(
+  output: ModelResponse['output'],
+  providerData: Record<string, any> | undefined,
+): void {
+  let message: protocol.AssistantMessageItem | undefined;
+  for (const item of output) {
+    if (item.type === 'reasoning') {
+      continue;
+    }
+    if (
+      item.type !== 'message' ||
+      item.role !== 'assistant' ||
+      item.content.some(
+        (part) => part.type !== 'output_text' || part.text !== '',
+      )
+    ) {
+      return;
+    }
+    message = item;
+  }
+  // Reuse the last empty message so its ID and provider metadata survive.
+  if (!message) {
+    message = {
+      type: 'message',
+      role: 'assistant',
+      status: 'completed',
+      content: [],
+      providerData,
+    };
+    output.push(message);
+  }
+  message.content = [
+    {
+      type: 'refusal',
+      refusal: "Response withheld by the provider's content filter.",
+    },
+  ];
+}
+
 function getHostedToolArgs(providerData: unknown): Record<string, any> {
   if (!isRecord(providerData)) {
     return {};
@@ -996,6 +1045,7 @@ export class AiSdkModel implements Model {
         }
 
         const result = await this.#model.doGenerate(aiSdkRequest);
+        const contentFiltered = isContentFilterFinish(result.finishReason);
         const rawUsage =
           request.modelSettings.preserveRawUsage === true
             ? snapshotRawUsage((result as any).usage)
@@ -1138,6 +1188,12 @@ export class AiSdkModel implements Model {
         }
         flushPendingText();
         await this.#transformOutputTextItems(output, request, false);
+        if (contentFiltered) {
+          addContentFilterRefusal(
+            output,
+            mergeProviderData(baseProviderData, result.providerMetadata),
+          );
+        }
         const usage = preservedUsage ?? extractUsage((result as any).usage);
 
         if (span && request.tracing === true) {
@@ -1291,6 +1347,7 @@ export class AiSdkModel implements Model {
 
       let started = false;
       let responseId: string | undefined;
+      let contentFiltered = false;
       let usagePromptTokens = 0;
       let usageCompletionTokens = 0;
       let usageInputTokensDetails: Record<string, number> | undefined;
@@ -1392,6 +1449,7 @@ export class AiSdkModel implements Model {
             ? snapshotRawUsage((part as any).usage)
             : undefined;
         if (part.type === 'finish') {
+          contentFiltered = isContentFilterFinish(part.finishReason);
           rawUsage = preservedFinishUsage;
           if (preservedFinishUsage !== undefined) {
             recordUsage(extractUsage(preservedFinishUsage));
@@ -1617,6 +1675,15 @@ export class AiSdkModel implements Model {
         });
       }
       await this.#transformOutputTextItems(outputs, request, true);
+      if (contentFiltered) {
+        addContentFilterRefusal(
+          outputs,
+          mergeProviderData(
+            baseProviderData,
+            responseId ? { responseId } : undefined,
+          ),
+        );
+      }
 
       const finalEvent: protocol.StreamEventResponseCompleted = {
         type: 'response_done',
