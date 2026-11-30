@@ -19,6 +19,21 @@ function makeSession(): Session {
 }
 
 describe('sessionPersistence tracker (extended)', () => {
+  it('ignores filtered snapshot when callModelInputFilter was applied', () => {
+    const session = makeSession();
+    const tracker = createSessionPersistenceTracker({
+      session,
+      hasCallModelInputFilter: true,
+    })!;
+
+    tracker.setPreparedItems(toAgentInputList('hi'));
+    tracker.recordTurnItems([], toAgentInputList('filtered'));
+
+    expect(tracker.getItemsForPersistence()).toEqual(
+      toAgentInputList('filtered'),
+    );
+  });
+
   it.each(['filtered', 'reconciled', 'unfiltered'] as const)(
     'keeps the prepared fallback until recording %s items succeeds',
     (mode) => {
@@ -68,21 +83,6 @@ describe('sessionPersistence tracker (extended)', () => {
       ]);
     },
   );
-
-  it('ignores filtered snapshot when callModelInputFilter was applied', () => {
-    const session = makeSession();
-    const tracker = createSessionPersistenceTracker({
-      session,
-      hasCallModelInputFilter: true,
-    })!;
-
-    tracker.setPreparedItems(toAgentInputList('hi'));
-    tracker.recordTurnItems([], toAgentInputList('filtered'));
-
-    expect(tracker.getItemsForPersistence()).toEqual(
-      toAgentInputList('filtered'),
-    );
-  });
 
   it('persists filtered items when pending counts are satisfied', () => {
     const session = makeSession();
