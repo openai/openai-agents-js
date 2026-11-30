@@ -130,8 +130,10 @@ import {
 } from './usageTracking';
 import { getRunStateTurnSpanParent } from './invocationContext';
 import {
+  buildApplyPatchAbortResult,
   buildComputerAbortResult,
   buildFunctionAbortResult,
+  buildShellAbortResult,
   COMPUTER_FALLBACK_SCREENSHOT_DATA_URL,
 } from './streamReconciliation';
 import { runWithSiblingCancellation } from './siblingCancellation';
@@ -1861,6 +1863,7 @@ async function resolveToolApproval(options: {
       ) => Promise<LocalApprovalDecision>)
     | undefined;
   isCancelled?: () => boolean;
+  cancelOnNeedsApprovalError?: boolean;
 }): Promise<ApprovalResolution> {
   const {
     runContext,
@@ -1888,7 +1891,8 @@ async function resolveToolApproval(options: {
   try {
     approvalRequired = await needsApproval();
   } catch (error) {
-    if (isCancelled?.()) {
+    // Only sibling cancellation takes precedence over a failing policy.
+    if (options.cancelOnNeedsApprovalError && isCancelled?.()) {
       return 'cancelled';
     }
     throw error;
@@ -1951,6 +1955,7 @@ async function handleToolApprovalDecision(options: {
     | undefined;
   buildRejectionItem: () => Promise<RunItem> | RunItem;
   isCancelled?: () => boolean;
+  cancelOnNeedsApprovalError?: boolean;
   buildCancellationItem?: () => RunItem;
 }): Promise<ApprovalDecisionResult> {
   const {
@@ -1971,6 +1976,7 @@ async function handleToolApprovalDecision(options: {
     needsApproval,
     onApproval,
     isCancelled,
+    cancelOnNeedsApprovalError: options.cancelOnNeedsApprovalError,
   });
 
   if (isCancelled?.()) {
@@ -2005,6 +2011,30 @@ function emitToolStart(
   if (typeof agent.emit === 'function') {
     agent.emit('agent_tool_start', runContext, tool, { toolCall });
   }
+}
+
+function startLocalAction(
+  runner: Runner,
+  runContext: RunContext,
+  agent: Agent<any, any>,
+  tool: Tool<any>,
+  toolCall: protocol.ToolCallItem,
+  signal?: AbortSignal,
+  span?: Span<FunctionSpanData>,
+): boolean {
+  if (signal?.aborted) {
+    return false;
+  }
+  emitToolStart(runner, runContext, agent, tool, toolCall);
+  // A synchronous start hook can cancel the run before the host action starts.
+  if (signal?.aborted) {
+    if (span && runner.config.traceIncludeSensitiveData) {
+      span.spanData.output = 'aborted';
+    }
+    emitToolEnd(runner, runContext, agent, tool, 'aborted', toolCall);
+    return false;
+  }
+  return true;
 }
 
 function emitToolEnd(
@@ -2094,6 +2124,7 @@ export async function executeShellActions(
   runContext: RunContext,
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
+  signal?: AbortSignal,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2101,6 +2132,16 @@ export async function executeShellActions(
   for (const action of actions) {
     const shellTool = action.shell;
     const toolCall = action.toolCall;
+    const buildCancellationItem = () =>
+      new RunToolCallOutputItem(
+        buildShellAbortResult(toolCall),
+        agent,
+        'aborted',
+      );
+    if (signal?.aborted) {
+      results.push(buildCancellationItem());
+      continue;
+    }
     const toolCallKey = getToolCallKey(toolCall) ?? toolCall.callId;
     if (!shellTool.shell) {
       _logger.warn(
@@ -2120,6 +2161,8 @@ export async function executeShellActions(
       needsApproval: () =>
         shellTool.needsApproval(runContext, toolCall.action, toolCallKey),
       onApproval: shellTool.onApproval,
+      isCancelled: () => signal?.aborted ?? false,
+      buildCancellationItem,
       buildRejectionItem: async () => {
         const response = await resolveApprovalRejectionMessage({
           runContext,
@@ -2159,7 +2202,19 @@ export async function executeShellActions(
           span.spanData.input = JSON.stringify(toolCall.action);
         }
 
-        emitToolStart(runner, runContext, agent, shellTool, toolCall);
+        if (
+          !startLocalAction(
+            runner,
+            runContext,
+            agent,
+            shellTool,
+            toolCall,
+            signal,
+            span,
+          )
+        ) {
+          return buildCancellationItem();
+        }
 
         let shellOutputs: ShellResult['output'] | undefined;
         const providerMeta: Record<string, unknown> = {};
@@ -2245,6 +2300,7 @@ export async function executeApplyPatchOperations(
   runContext: RunContext,
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
+  signal?: AbortSignal,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2252,6 +2308,16 @@ export async function executeApplyPatchOperations(
   for (const action of actions) {
     const applyPatchTool = action.applyPatch;
     const toolCall = action.toolCall;
+    const buildCancellationItem = () =>
+      new RunToolCallOutputItem(
+        buildApplyPatchAbortResult(toolCall),
+        agent,
+        'aborted',
+      );
+    if (signal?.aborted) {
+      results.push(buildCancellationItem());
+      continue;
+    }
     const toolCallKey = getToolCallKey(toolCall) ?? toolCall.callId;
     const editorContext = { runContext };
     const approvalItem = new RunToolApprovalItem(
@@ -2270,6 +2336,8 @@ export async function executeApplyPatchOperations(
           toolCallKey,
         ),
       onApproval: applyPatchTool.onApproval,
+      isCancelled: () => signal?.aborted ?? false,
+      buildCancellationItem,
       buildRejectionItem: async () => {
         const response = await resolveApprovalRejectionMessage({
           runContext,
@@ -2305,7 +2373,19 @@ export async function executeApplyPatchOperations(
           span.spanData.input = JSON.stringify(toolCall.operation);
         }
 
-        emitToolStart(runner, runContext, agent, applyPatchTool, toolCall);
+        if (
+          !startLocalAction(
+            runner,
+            runContext,
+            agent,
+            applyPatchTool,
+            toolCall,
+            signal,
+            span,
+          )
+        ) {
+          return buildCancellationItem();
+        }
 
         let status: 'completed' | 'failed' = 'completed';
         let output = '';
@@ -2522,6 +2602,7 @@ export async function executeComputerActions(
       buildRejectionItem: async () =>
         buildRejectionItem(await getRejectionMessage()),
       isCancelled: () => isSiblingCancellationSignal(signal),
+      cancelOnNeedsApprovalError: true,
       buildCancellationItem: () =>
         buildComputerCancellationItem(agent, toolCall),
     });

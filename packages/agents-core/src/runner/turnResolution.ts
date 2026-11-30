@@ -79,11 +79,7 @@ import {
   validateRunErrorHandlerFinalOutput,
 } from './errorHandlers';
 import { getRunOutput, getTurnInput } from './items';
-import {
-  buildApplyPatchAbortResult,
-  buildFunctionAbortResult,
-  buildShellAbortResult,
-} from './streamReconciliation';
+import { buildFunctionAbortResult } from './streamReconciliation';
 import { runWithSiblingCancellation } from './siblingCancellation';
 import {
   getHandoffToolInvocationName,
@@ -880,14 +876,6 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
     args.shellActions,
     args.applyPatchActions,
   )) {
-    if (args.signal?.aborted) {
-      const rawItem =
-        action.type === 'shell'
-          ? buildShellAbortResult(action.action.toolCall)
-          : buildApplyPatchAbortResult(action.action.toolCall);
-      results.push(new RunToolCallOutputItem(rawItem, args.agent, 'aborted'));
-      continue;
-    }
     const items =
       action.type === 'shell'
         ? await executeShellActions(
@@ -897,6 +885,7 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
             args.state._context,
             undefined,
             args.toolErrorFormatter,
+            args.signal,
           )
         : await executeApplyPatchOperations(
             args.agent,
@@ -905,6 +894,7 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
             args.state._context,
             undefined,
             args.toolErrorFormatter,
+            args.signal,
           );
     results.push(...items);
   }
