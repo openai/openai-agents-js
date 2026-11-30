@@ -1,3 +1,4 @@
+import { getLocalCompactionPairKey } from './toolResultCorrelation';
 import {
   getMcpToolBinding,
   matchesFunctionToolRecipient,
@@ -475,20 +476,51 @@ function checkpointPreparedResumedSessionWrite(options: {
   return pending;
 }
 
+function getComparablePendingWriteItems(
+  session: Session,
+  items: AgentInputItem[],
+): AgentInputItem[] {
+  if (
+    isOpenAIResponsesCompactionOwnershipAwareSession(session) &&
+    session.preparePendingWriteForComparison
+  ) {
+    return structuredClone(
+      session.preparePendingWriteForComparison(structuredClone(items)),
+    );
+  }
+  return getComparableSessionItems(session, items);
+}
+
+function getPendingStorageAppend(
+  session: Session,
+  state: RunState<any, any>,
+  pending: PendingSessionWrite,
+): AgentInputItem[] {
+  return prepareCompactionApprovalsForStorage(
+    session,
+    state,
+    getPendingSessionWriteAppendItems(state, pending),
+    pending,
+  );
+}
+
 function promotePreparedSessionWrite(
   session: Session,
   state: RunState<any, any>,
   storedItems: AgentInputItem[],
-): Extract<PendingSessionWrite, { phase: 'append_ready' }> {
+) {
   const pending = state._pendingSessionWrite;
   if (pending?.phase !== 'prepared') {
     throw new UserError('Prepared Session write state is missing.');
   }
   assertPendingSessionWriteOwnership(state, pending);
-  const appendItems = getPendingSessionWriteAppendItems(state, pending);
-  const beforeItems = getComparableSessionItems(session, storedItems);
-  const comparableAppendItems = getComparableSessionItems(session, appendItems);
-  const combinedItems = getComparableSessionItems(session, [
+  const appendItems = getPendingStorageAppend(session, state, pending);
+  const beforeItems = getComparablePendingWriteItems(session, storedItems);
+  const comparableAppendItems = getComparablePendingWriteItems(
+    session,
+    appendItems,
+  );
+  const combinedItems = getComparablePendingWriteItems(session, [
     ...storedItems,
     ...appendItems,
   ]);
@@ -515,7 +547,7 @@ function promotePreparedSessionWrite(
   };
   state._pendingSessionWrite = structuredClone(appendReady);
   assertPendingSessionWriteOwnership(state, appendReady);
-  return appendReady;
+  return { appendReady, appendItems };
 }
 
 async function appendPreparedResumedSessionWrite(options: {
@@ -531,10 +563,14 @@ async function appendPreparedResumedSessionWrite(options: {
     );
   }
   const storedItems = await getSessionItems(session, state._context);
-  const pending = promotePreparedSessionWrite(session, state, storedItems);
+  const { appendItems } = promotePreparedSessionWrite(
+    session,
+    state,
+    storedItems,
+  );
   await addSessionItems(
     session,
-    getPendingSessionWriteAppendItems(state, pending),
+    appendItems,
     state._context,
     getSessionCompactionState(session, state),
   );
@@ -706,9 +742,10 @@ export async function reconcilePendingSessionWriteBeforeRun(
         'A pending transaction-aware Session write requires the same transaction-aware local Session to resume safely.',
       );
     }
-    const appendItems = getPendingSessionWriteAppendItems(state, pending);
+    let prepared: ReturnType<typeof promotePreparedSessionWrite> | undefined;
     if (pending.phase === 'append_ready') {
-      const comparableAppendItems = getComparableSessionItems(
+      const appendItems = getPendingStorageAppend(session, state, pending);
+      const comparableAppendItems = getComparablePendingWriteItems(
         session,
         appendItems,
       );
@@ -724,6 +761,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
           'RunState pending Session write comparison evidence does not match the runtime Session.',
         );
       }
+      prepared = { appendReady: pending, appendItems };
     }
     const sessionId = await session.getSessionId();
     if (sessionId !== pending.sessionId) {
@@ -733,16 +771,14 @@ export async function reconcilePendingSessionWriteBeforeRun(
     }
 
     const storedItems = await getSessionItems(session, state._context);
-    const currentItems = getComparableSessionItems(session, storedItems);
+    const currentItems = getComparablePendingWriteItems(session, storedItems);
     if (currentItems.length !== storedItems.length) {
       throw new UserError(
         'Session persistence comparison must preserve stored item boundaries.',
       );
     }
-    const appendReady =
-      pending.phase === 'prepared'
-        ? promotePreparedSessionWrite(session, state, storedItems)
-        : pending;
+    const { appendReady, appendItems } =
+      prepared ?? promotePreparedSessionWrite(session, state, storedItems);
     const expectedAfterItems = [
       ...appendReady.beforeItems,
       ...appendReady.comparableAppendItems,
@@ -2241,6 +2277,44 @@ function getHistoryItemModelInputKey(
   );
 }
 
+// Keep the canonical RunState append marker-free. Project local approval evidence
+// only onto the items handed to the compaction session for storage.
+function prepareCompactionApprovalsForStorage(
+  session: Session,
+  state: RunState<any, any>,
+  items: AgentInputItem[],
+  source: RunItem[] | PendingSessionWrite,
+): AgentInputItem[] {
+  if (
+    !isOpenAIResponsesCompactionOwnershipAwareSession(session) ||
+    !session.prepareCompactionApprovalForPersistence
+  )
+    return items;
+  const runItems = Array.isArray(source)
+    ? source
+    : state._generatedItems.slice(
+        source.alreadyPersistedCount,
+        source.persistedItemCount,
+      );
+  const ids = new Map<string, string>();
+  for (const item of runItems) {
+    if (item.type !== 'tool_call_item' && item.type !== 'tool_call_output_item')
+      continue;
+    const key = getLocalCompactionPairKey(item.rawItem);
+    if (!key) continue;
+    if (item._compactionApprovalId)
+      ids.set(item.rawItem.type + key, item._compactionApprovalId);
+  }
+  if (!ids.size) return items;
+  return items.map((item) => {
+    const key = getLocalCompactionPairKey(item);
+    const id = key && ids.get(item.type + key);
+    return id
+      ? session.prepareCompactionApprovalForPersistence!(item, id)
+      : item;
+  });
+}
+
 async function persistRunItemsToSession(options: {
   session?: Session;
   state: RunState<any, any>;
@@ -2461,7 +2535,12 @@ async function persistRunItemsToSession(options: {
     await replaceSessionItemsWithRecovery(
       session,
       previousItems,
-      compactedItems,
+      prepareCompactionApprovalsForStorage(
+        session,
+        state,
+        compactedItems,
+        newRunItems,
+      ),
       state._context,
     );
   } else {
@@ -2474,7 +2553,12 @@ async function persistRunItemsToSession(options: {
     } else {
       await addSessionItems(
         session,
-        sanitizedItems,
+        prepareCompactionApprovalsForStorage(
+          session,
+          state,
+          sanitizedItems,
+          newRunItems,
+        ),
         state._context,
         getSessionCompactionState(session, state),
       );

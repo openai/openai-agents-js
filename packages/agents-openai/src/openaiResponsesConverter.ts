@@ -5,6 +5,7 @@ import logger from './logger';
 import {
   camelOrSnakeToSnakeCase,
   getSnakeCasedProviderDataWithoutReservedKeys,
+  compactionApprovalMarker,
 } from './utils/providerData';
 import type { ProviderData } from '@openai/agents-core/types';
 import {
@@ -1165,6 +1166,7 @@ function getInputItems(
           'actions',
           'status',
           'pending_safety_checks',
+          compactionApprovalMarker,
         ]),
       };
 
@@ -1195,6 +1197,7 @@ function getInputItems(
           'output',
           'status',
           'acknowledged_safety_checks',
+          compactionApprovalMarker,
         ]),
       };
       return entry;

@@ -1,3 +1,4 @@
+import { getLocalCompactionPairKey } from './toolResultCorrelation';
 import { z } from 'zod';
 import { Agent } from '../agent';
 import { getAgentToolSourceAgent } from '../agentToolSourceRegistry';
@@ -1281,11 +1282,25 @@ export async function resolveInterruptedTurn<TContext>(
     appendIfNew(result);
   }
 
-  for (const result of computerResults) {
-    appendIfNew(result);
+  // Only propagate an ID from the original call. Pauses saved before this
+  // storage protocol have no ID, so both halves keep their prior behavior.
+  const approvals = new Map<string, string>();
+  for (const item of originalPreStepItems) {
+    if (
+      item.type !== 'tool_call_item' ||
+      item.agent !== agent ||
+      !item._compactionApprovalId
+    )
+      continue;
+    const key = getLocalCompactionPairKey(item.rawItem);
+    if (key) approvals.set(key, item._compactionApprovalId);
   }
-
-  for (const result of shellAndApplyPatchResults) {
+  for (const result of [...computerResults, ...shellAndApplyPatchResults]) {
+    if (result.type === 'tool_call_output_item') {
+      const key = getLocalCompactionPairKey(result.rawItem);
+      const id = key && approvals.get(key);
+      if (id) result._compactionApprovalId = id;
+    }
     appendIfNew(result);
   }
 

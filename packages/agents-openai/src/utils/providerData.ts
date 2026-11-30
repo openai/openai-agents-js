@@ -1,3 +1,4 @@
+import type { AgentInputItem } from '@openai/agents-core';
 type UnknownRecord = Record<string, unknown>;
 
 type SnakeCaseKey<S extends string> = S extends `${infer Head}${infer Tail}`
@@ -121,4 +122,45 @@ export function getSnakeCasedProviderDataWithoutReservedKeys(
     camelOrSnakeToSnakeCase(value),
     new Set(reservedKeys.map((key) => toSnakeCase(key))),
   );
+}
+
+// A private storage marker pairs the actual pause and its result even when
+// another agent reuses the provider call ID. Preserve the original metadata shape.
+export const compactionApprovalMarker = '__openaiAgentsCompactionApproval';
+
+export function getCompactionApprovalMarker(
+  item: AgentInputItem,
+): { id: string; hadProviderData: boolean } | undefined {
+  if (
+    item.type !== 'shell_call' &&
+    item.type !== 'shell_call_output' &&
+    item.type !== 'apply_patch_call' &&
+    item.type !== 'apply_patch_call_output' &&
+    item.type !== 'computer_call' &&
+    item.type !== 'computer_call_result'
+  )
+    return;
+  const marker = item.providerData?.[compactionApprovalMarker];
+  if (
+    !marker ||
+    typeof marker !== 'object' ||
+    !('id' in marker) ||
+    typeof marker.id !== 'string' ||
+    !('hadProviderData' in marker) ||
+    typeof marker.hadProviderData !== 'boolean'
+  )
+    return;
+  return { id: marker.id, hadProviderData: marker.hadProviderData };
+}
+
+export function stripCompactionApprovalMarker(
+  item: AgentInputItem,
+): AgentInputItem {
+  const marker = getCompactionApprovalMarker(item);
+  if (!marker) return item;
+  const { providerData, ...rest } = item;
+  const { [compactionApprovalMarker]: _marker, ...original } = providerData!;
+  return marker.hadProviderData || Object.keys(original).length
+    ? { ...rest, providerData: original }
+    : rest;
 }
