@@ -28,6 +28,7 @@ import type { ProcessedResponse } from './types';
 type GuardrailHandlers = {
   onParallelPromise?: (promise: Promise<InputGuardrailResult[]>) => void;
   onParallelError?: (error: unknown) => void;
+  onParallelTripwire?: () => void;
 };
 
 type PreparedTurn = {
@@ -350,6 +351,7 @@ async function runInputGuardrailsForTurn<
       {
         input: guardrailInput,
         onErrorObserved: handlers.onParallelError,
+        onTripwireObserved: handlers.onParallelTripwire,
       },
     )
       .then((results) => {

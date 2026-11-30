@@ -32,6 +32,8 @@ export type GuardrailTracker = {
   readonly failed: boolean;
   readonly error: unknown;
   markPending: () => void;
+  markTripwireTriggered: () => void;
+  canRetry: () => boolean;
   setPromise: (promise?: Promise<InputGuardrailResult[]>) => void;
   setError: (err: unknown) => void;
   throwIfError: () => Promise<void>;
@@ -41,6 +43,7 @@ export type GuardrailTracker = {
 export const createGuardrailTracker = (): GuardrailTracker => {
   let pending = false;
   let failed = false;
+  let tripwireTriggered = false;
   let error: unknown = undefined;
   let promise: Promise<InputGuardrailResult[]> | undefined;
 
@@ -97,6 +100,10 @@ export const createGuardrailTracker = (): GuardrailTracker => {
     markPending: () => {
       pending = true;
     },
+    markTripwireTriggered: () => {
+      tripwireTriggered = true;
+    },
+    canRetry: () => !failed && !tripwireTriggered,
     setPromise,
     setError,
     throwIfError,
@@ -182,6 +189,7 @@ async function runGuardrailsWithTripwire<
   isTripwireError: (error: unknown) => boolean;
   onError: (error: unknown) => unknown;
   onErrorObserved?: (error: unknown) => void;
+  onTripwireObserved?: () => void;
   onResultObserved?: (result: TResult, tripwireTriggered: boolean) => void;
 }): Promise<TResult[]> {
   const {
@@ -201,6 +209,11 @@ async function runGuardrailsWithTripwire<
       async (span) => {
         const result = await guardrail.run(guardrailArgs);
         const tripwireTriggered = result.output.tripwireTriggered;
+        // A sibling may still be running. Stop retries now, but leave error
+        // selection and result publication to the batch below.
+        if (tripwireTriggered) {
+          options.onTripwireObserved?.();
+        }
         span.spanData.triggered = tripwireTriggered;
         return {
           result,
@@ -287,6 +300,7 @@ export async function runInputGuardrails<
   guardrails: InputGuardrailDefinition[],
   options: {
     onErrorObserved?: (error: unknown) => void;
+    onTripwireObserved?: () => void;
     input?: string | AgentInputItem[];
   } = {},
 ): Promise<InputGuardrailResult[]> {
@@ -320,6 +334,7 @@ export async function runInputGuardrails<
       );
     },
     onErrorObserved: options.onErrorObserved,
+    onTripwireObserved: options.onTripwireObserved,
   });
 }
 
