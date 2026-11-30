@@ -81,6 +81,13 @@ function shouldSuppressSensitiveData(flagName: string): boolean {
 }
 
 /**
+ * Whether `OPENAI_AGENTS_DISABLE_TRACING` turns tracing off, without the browser and test defaults.
+ */
+export function isTracingDisabledByEnvironment(): boolean {
+  return isEnabled('OPENAI_AGENTS_DISABLE_TRACING');
+}
+
+/**
  * Global configuration for tracing.
  */
 export const tracing = {
@@ -91,7 +98,7 @@ export const tracing = {
       // disabling by default in tests
       return true;
     }
-    return isEnabled('OPENAI_AGENTS_DISABLE_TRACING');
+    return isTracingDisabledByEnvironment();
   },
 };
 
