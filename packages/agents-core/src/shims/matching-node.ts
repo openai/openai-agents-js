@@ -128,6 +128,23 @@ function initialBinaryBindings() {
           return;
         predicates[name] = predicate;
       }
+      // Anonymous native functions can occupy the wrong util.types slot.
+      // Only invoke candidates after every non-invocation check has passed,
+      // and keep their first inputs outside the application's object graph.
+      const samples = [
+        new clean.Proxy(new clean.Object(), new clean.Object()),
+        new clean.Boolean(false),
+        new clean.Map(),
+        new clean.Set(),
+        new clean.Error(),
+      ];
+      for (let i = 0; i < predicateNames.length; i++) {
+        const predicate = predicates[predicateNames[i]]!;
+        if (predicate(new clean.Object()) !== false) return;
+        for (let j = 0; j < samples.length; j++) {
+          if (predicate(samples[j]) !== (i === j)) return;
+        }
+      }
       return predicates as Predicates;
     };
     // Retain only verified host intrinsics, never a rejected wrapper or clean realm.
