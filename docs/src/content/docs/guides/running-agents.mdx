@@ -88,7 +88,7 @@ If you are creating your own `Runner` instance, you can pass in a `RunConfig` ob
 
 | Field | Type | Purpose |
 | --- | --- | --- |
-| `model` | `string \| Model` | Force a specific model for **all** agents in the run. |
+| `model` | `string \| Model` | Default model for agents that omit `model`. An agent's own model name or `Model` instance takes precedence. After a handoff, the same rule applies to the receiving agent. |
 | `modelProvider` | `ModelProvider` | Resolves model names – defaults to the OpenAI provider. |
 | `modelSettings` | `ModelSettings` | Global tuning parameters that override per‑agent settings. See the [models guide](/openai-agents-js/guides/models#modelsettings) for details, including opt-in retry configuration. |
 | `handoffInputFilter` | `HandoffInputFilter` | Mutates input items when performing handoffs (if the handoff itself doesn’t already define one). |

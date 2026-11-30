@@ -363,10 +363,8 @@ export interface AgentConfiguration<
   handoffOutputTypeWarningEnabled?: boolean;
 
   /**
-   * The model implementation to use when invoking the LLM.
-   *
-   * By default, if not set, the agent will use the default model returned by
-   * getDefaultModel (currently "gpt-5.6-luna").
+   * The model name or `Model` instance for this agent. If omitted, the runner falls back
+   * to `RunConfig.model`. If both are unset, the runner passes an empty name to the provider.
    */
   model: string | Model;
 
