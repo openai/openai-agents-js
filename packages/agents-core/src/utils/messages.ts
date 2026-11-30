@@ -92,22 +92,28 @@ export function getRefusalFromOutputMessage(
 
 /**
  * Get the final text from the model response.
- * @param output
- * @returns
  */
-export function getOutputText(output: ModelResponse) {
-  if (output.output.length === 0) {
+export function getOutputText(
+  response: ModelResponse,
+  options?: { excludeCommentary?: boolean },
+) {
+  const items = options?.excludeCommentary
+    ? response.output.filter(
+        (item) => getAssistantMessage(item)?.phase !== 'commentary',
+      )
+    : response.output;
+  if (items.length === 0) {
     return '';
   }
 
   const isSegmentedAssistantResponse =
-    output.output.some(
+    items.some(
       (item) =>
         item.type === 'reasoning' ||
         item.type === 'tool_search_call' ||
         item.type === 'tool_search_output',
     ) &&
-    output.output.every(
+    items.every(
       (item) =>
         item.type === 'message' ||
         item.type === 'reasoning' ||
@@ -115,12 +121,8 @@ export function getOutputText(output: ModelResponse) {
         item.type === 'tool_search_output',
     );
   if (!isSegmentedAssistantResponse) {
-    return (
-      getTextFromOutputMessage(output.output[output.output.length - 1]) ?? ''
-    );
+    return getTextFromOutputMessage(items[items.length - 1]) ?? '';
   }
 
-  return output.output
-    .map((item) => getTextFromOutputMessage(item) ?? '')
-    .join('');
+  return items.map((item) => getTextFromOutputMessage(item) ?? '').join('');
 }
