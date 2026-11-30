@@ -43,3 +43,4 @@ export {
   validateToolInvocationName,
 } from '../toolInvocation';
 export { getAgentToolParentRunConfigFromDetails } from '../agentToolRunConfig';
+export { isTracingDisabledByEnvironment } from '../config';

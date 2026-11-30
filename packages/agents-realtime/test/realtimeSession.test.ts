@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
 import type { RealtimeItem } from '../src/items';
@@ -62,10 +62,15 @@ describe('RealtimeSession', () => {
   let session: RealtimeSession;
 
   beforeEach(async () => {
+    vi.stubEnv('OPENAI_AGENTS_DISABLE_TRACING', undefined);
     transport = new FakeTransport();
     const agent = new RealtimeAgent({ name: 'A', handoffs: [] });
     session = new RealtimeSession(agent, { transport });
     await session.connect({ apiKey: 'test' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('rejects programmatic function tools before connecting', async () => {
@@ -420,6 +425,23 @@ describe('RealtimeSession', () => {
     expect(warnSpy).not.toHaveBeenCalled();
     warnSpy.mockRestore();
   });
+
+  it.each([
+    ['1', null],
+    ['true', null],
+    ['0', { workflow_name: 'test' }],
+  ])(
+    'applies OPENAI_AGENTS_DISABLE_TRACING=%s to Realtime tracing',
+    async (flag, expected) => {
+      vi.stubEnv('OPENAI_AGENTS_DISABLE_TRACING', flag);
+      transport.connectCalls = [];
+      session.options.workflowName = 'test';
+      await session.connect({ apiKey: 'test' });
+      expect(transport.connectCalls[0]?.initialSessionConfig?.tracing).toEqual(
+        expected,
+      );
+    },
+  );
 
   it('connects with MCP tools when tracing is disabled', async () => {
     const mcpServer = new FakeMCPServer();
