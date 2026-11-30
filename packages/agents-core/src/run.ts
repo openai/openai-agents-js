@@ -1904,15 +1904,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               preparedSandboxAgent.executionAgent,
               options.toolNameCollisionPolicy,
             );
-            const preparedCall = await this.#prepareModelCall(
-              state,
-              preparedSandboxAgent.executionAgent,
-              options,
-              artifacts,
-              preparedSandboxAgent.turnInput,
-              serverConversationTracker,
-              sessionInputUpdate,
-            );
+            let preparedCall: PreparedModelCall<TContext> | undefined =
+              await this.#prepareModelCall(
+                state,
+                preparedSandboxAgent.executionAgent,
+                options,
+                artifacts,
+                preparedSandboxAgent.turnInput,
+                serverConversationTracker,
+                sessionInputUpdate,
+              );
             captureSessionHistoryTransactionInputItems(
               options.session,
               state,
@@ -1990,7 +1991,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             turnPendingModelRequest = undefined;
             let serverInputMarked = false;
             const markServerInputAccepted = (responseAvailable = true) => {
-              if (serverInputMarked || !serverConversationTracker) {
+              if (
+                serverInputMarked ||
+                !serverConversationTracker ||
+                !preparedCall
+              ) {
                 return;
               }
               serverConversationTracker.markInputAsSent(
@@ -2027,13 +2032,20 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               }
               serverInputMarked = true;
             };
+            const session = options.session;
             const completeCompactionExchange = prepareSessionCompactionExchange(
-              options.session,
+              session,
               state,
               preparedCall.modelInput.input,
             );
+            // Local response callbacks only need these values after input selection.
+            const { model, tools, handoffs, allowPromptSuppliedTools } =
+              preparedCall;
+            if (session && !serverConversationTracker) {
+              preparedCall = undefined;
+            }
             const pendingModelResponse = getResponseWithRetry(
-              preparedCall.model,
+              model,
               modelRequest,
               {
                 onModelFailureUsage: (usage) =>
@@ -2095,8 +2107,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             const processedResponse = await processModelResponseAsync(
               state._lastTurnResponse,
               state._currentAgent,
-              preparedCall.tools,
-              preparedCall.handoffs,
+              tools,
+              handoffs,
               state,
               // Loading authority retains the agent ownership lost in model input.
               [
@@ -2107,14 +2119,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ],
               options.toolNotFoundBehavior,
               {
-                allowPromptSuppliedTools: preparedCall.allowPromptSuppliedTools,
+                allowPromptSuppliedTools,
                 beforeClientToolSearch: () =>
                   preflightModelResponseToolInvocations(
                     state._currentAgent,
                     state,
                     state._lastTurnResponse!,
-                    preparedCall.tools,
-                    preparedCall.handoffs,
+                    tools,
+                    handoffs,
                     this,
                     options.signal,
                   ),
@@ -2962,15 +2974,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             options.toolNameCollisionPolicy,
           );
 
-          const preparedCall = await this.#prepareModelCall(
-            result.state,
-            preparedSandboxAgent.executionAgent,
-            options,
-            artifacts,
-            preparedSandboxAgent.turnInput,
-            serverConversationTracker,
-            sessionInputUpdate,
-          );
+          let preparedCall: PreparedModelCall<TContext> | undefined =
+            await this.#prepareModelCall(
+              result.state,
+              preparedSandboxAgent.executionAgent,
+              options,
+              artifacts,
+              preparedSandboxAgent.turnInput,
+              serverConversationTracker,
+              sessionInputUpdate,
+            );
           captureSessionHistoryTransactionInputItems(
             options.session,
             result.state,
@@ -3036,7 +3049,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           let lastStreamEventType: StreamEvent['type'] | undefined;
           let timedOutModelCallFailed = false;
           const markServerInputAccepted = (responseAvailable = true) => {
-            if (!serverConversationTracker) {
+            if (!serverConversationTracker || !preparedCall) {
               return;
             }
             if (!inputMarked) {
@@ -3086,6 +3099,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           const reconcileStreamAbortIfNeeded = async () => {
             if (
               !serverConversationTracker ||
+              !preparedCall ||
               !shouldReconcileStreamAbort(abortReconciliationState)
             ) {
               return;
@@ -3179,14 +3193,21 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           turnPendingModelRequest = undefined;
           result.currentTurn = result.state._currentTurn;
           sentInputToModel = true;
+          const session = options.session;
           const completeCompactionExchange = prepareSessionCompactionExchange(
-            options.session,
+            session,
             result.state,
             preparedCall.modelInput.input,
           );
+          // Local response callbacks only need these values after input selection.
+          const { model, tools, handoffs, allowPromptSuppliedTools } =
+            preparedCall;
+          if (session && !serverConversationTracker) {
+            preparedCall = undefined;
+          }
           try {
             for await (const event of getStreamedResponseWithRetry(
-              preparedCall.model,
+              model,
               modelRequest,
               {
                 onModelFailureUsage: (usage) =>
@@ -3320,8 +3341,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           const processedResponse = await processModelResponseAsync(
             result.state._lastTurnResponse,
             currentAgent,
-            preparedCall.tools,
-            preparedCall.handoffs,
+            tools,
+            handoffs,
             result.state,
             // Loading authority retains the agent ownership lost in model input.
             [
@@ -3332,14 +3353,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             ],
             options.toolNotFoundBehavior,
             {
-              allowPromptSuppliedTools: preparedCall.allowPromptSuppliedTools,
+              allowPromptSuppliedTools,
               beforeClientToolSearch: () =>
                 preflightModelResponseToolInvocations(
                   currentAgent,
                   result.state,
                   result.state._lastTurnResponse!,
-                  preparedCall.tools,
-                  preparedCall.handoffs,
+                  tools,
+                  handoffs,
                   this,
                   options.signal,
                 ),
