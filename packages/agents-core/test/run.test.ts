@@ -2126,6 +2126,158 @@ describe('Runner.run', () => {
       ).toHaveLength(1);
     });
 
+    it.each([
+      { kind: 'shell', cancelAt: 'needsApproval', stream: false },
+      { kind: 'apply_patch', cancelAt: 'onApproval', stream: true },
+      { kind: 'shell', cancelAt: 'agent_tool_start', stream: true },
+      { kind: 'apply_patch', cancelAt: 'agent_tool_start', stream: false },
+    ])(
+      'skips $kind execution when cancelled during $cancelAt',
+      async ({ kind, cancelAt, stream }) => {
+        const controller = new AbortController();
+        const reason = new Error('cancel before execution');
+        let entered!: () => void;
+        let release!: () => void;
+        const approving = new Promise<void>((resolve) => (entered = resolve));
+        const released = new Promise<void>((resolve) => (release = resolve));
+        const approval = {
+          needsApproval: async () => {
+            if (cancelAt === 'needsApproval') {
+              entered();
+              await released;
+            }
+            return cancelAt === 'onApproval';
+          },
+          onApproval: async () => {
+            entered();
+            await released;
+            return { approve: true };
+          },
+        };
+        const shell = new FakeShell();
+        const editor = new FakeEditor();
+        const call: protocol.ToolCallItem =
+          kind === 'shell'
+            ? {
+                type: 'shell_call',
+                callId: 'call',
+                status: 'completed',
+                action: { commands: ['write marker'] },
+              }
+            : {
+                type: 'apply_patch_call',
+                callId: 'call',
+                status: 'completed',
+                operation: {
+                  type: 'create_file',
+                  path: 'marker',
+                  diff: '+value',
+                },
+              };
+        const agent = new Agent({
+          name: 'CancelBeforeExecution',
+          model: new ScriptedModel([[call]]),
+          tools: [
+            shellTool({ shell, ...approval }),
+            applyPatchTool({ editor, ...approval }),
+          ],
+        });
+        const runner = new Runner();
+        const events: string[] = [];
+        runner.on('agent_tool_start', () => {
+          events.push('start');
+          if (cancelAt === 'agent_tool_start') {
+            controller.abort(reason);
+          }
+        });
+        runner.on('agent_tool_end', (_context, _agent, _tool, output) => {
+          events.push(output);
+        });
+        const state = new RunState(new RunContext(), 'start', agent, 10);
+        const outcome = stream
+          ? runner
+              .run(agent, state, { stream: true, signal: controller.signal })
+              .then(async (result) => {
+                await result.completed;
+                expect(result.cancelled).toBe(true);
+              })
+          : expect(
+              runner.run(agent, state, { signal: controller.signal }),
+            ).rejects.toBe(reason);
+        if (cancelAt !== 'agent_tool_start') {
+          await approving;
+          controller.abort(reason);
+          release();
+        }
+        await outcome;
+        expect(shell.calls).toEqual([]);
+        expect(editor.operations).toEqual([]);
+        expect(events).toEqual(
+          cancelAt === 'agent_tool_start' ? ['start', 'aborted'] : [],
+        );
+        expect(
+          state.history.filter((item) => item.type === kind + '_call_output'),
+        ).toMatchObject([
+          kind === 'shell'
+            ? {
+                callId: 'call',
+                status: 'incomplete',
+                output: [{ stderr: 'aborted' }],
+              }
+            : { callId: 'call', status: 'failed', output: 'aborted' },
+        ]);
+      },
+    );
+
+    it.each([false, true])(
+      'preserves a failing approval policy after caller cancellation (stream: %s)',
+      async (stream) => {
+        const controller = new AbortController();
+        const policyError = new Error('approval policy failed');
+        let entered!: () => void;
+        let fail!: (error: Error) => void;
+        const approving = new Promise<void>((resolve) => (entered = resolve));
+        const decision = new Promise<boolean>(
+          (_resolve, reject) => (fail = reject),
+        );
+        const shell = new FakeShell();
+        const agent = new Agent({
+          name: 'FailingApproval',
+          model: new ScriptedModel([
+            [
+              {
+                type: 'shell_call',
+                callId: 'call',
+                status: 'completed',
+                action: { commands: ['write marker'] },
+              },
+            ],
+          ]),
+          tools: [
+            shellTool({
+              shell,
+              needsApproval: async () => {
+                entered();
+                return decision;
+              },
+            }),
+          ],
+        });
+        const runner = new Runner();
+        const outcome = stream
+          ? runner
+              .run(agent, 'start', { stream: true, signal: controller.signal })
+              .then((result) => result.completed)
+          : runner.run(agent, 'start', { signal: controller.signal });
+        const rejection = expect(outcome).rejects.toBe(policyError);
+        await approving;
+        controller.abort(new Error('stop requested'));
+        fail(policyError);
+        await rejection;
+        expect(shell.calls).toEqual([]);
+      },
+    );
+
     it('does not start queued function tools after cancellation', async () => {
       const controller = new AbortController();
       const abortReason = new Error('stop queued tools');
