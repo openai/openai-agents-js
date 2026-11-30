@@ -413,6 +413,7 @@ export function captureTextHistory(
       return;
   }
   let size = 0;
+  let rare: number[] | undefined;
   const leaves = state ? new Set<unknown>() : undefined;
   let shared = false;
   const formats: WriteText[] = [],
@@ -420,12 +421,20 @@ export function captureTextHistory(
   for (let i = 0; i < items.length; i++) {
     const row = sources[i];
     if (row !== items[i]) return;
-    const format = readLayout(row, proof, runtime, false);
-    if (!format) return;
+    let format = readLayout(row, proof, runtime, false);
     const message = row as Record<string, unknown>;
-    const text = visibleText(message);
+    let text: string;
+    if (format) text = visibleText(message);
+    else {
+      if ((rare?.length ?? 0) === 4) return;
+      const captured = readRare(row, runtime);
+      if (captured === undefined) return;
+      text = captured;
+      format = writeRare!;
+      (rare ??= []).push(i);
+    }
     if ((size += text.length) > 8 * 1024 * 1024) return;
-    if (leaves) {
+    if (leaves && format !== writeRare) {
       const part =
         typeof message.content === 'string'
           ? undefined
@@ -442,12 +451,15 @@ export function captureTextHistory(
     texts.push(text);
     formats.push(format);
   }
-  if (shared) {
-    // State keeps shared identities; later readers copy each occurrence.
+  if (shared || (state && rare)) {
     const native = structuredClone(sources);
-    rememberCaller(native[0], native);
+    // State keeps its native aliases; only matching copies receive kind proof.
+    if (!rare || rare.every((i) => readRare(native[i], runtime) === texts[i]))
+      rememberCaller(native[0], native);
     return { sources, read: messageReader(formats, texts), native };
   }
+  // Public non-state sources are private spreads; admitted fields cannot
+  // run callbacks between the ordered walk and rare-row decoding.
   // Native cloning visits sources before the final getter, rejecting hidden clone
   // marks at this handoff. Admitted fields cannot invoke getters, so our token
   // stops only reconstruction after the full walk. Ignore only that token, and
@@ -463,6 +475,13 @@ export function captureTextHistory(
       });
     } catch (error) {
       if (error !== token) throw error;
+      if (
+        rare &&
+        rare.some(
+          (i) => readRare(structuredClone(sources[i]), runtime) !== texts[i],
+        )
+      )
+        return;
       return { sources, read: messageReader(formats, texts) };
     }
     return;
@@ -471,6 +490,10 @@ export function captureTextHistory(
   if (!Array.isArray(copies)) return;
   for (let i = 0; i < copies.length; i++) {
     const row = copies[i] as Record<string, unknown>;
+    if (formats[i] === writeRare) {
+      if (readRare(row, runtime) !== texts[i]) return;
+      continue;
+    }
     if (
       !row ||
       Object.getPrototypeOf(row) !== Object.prototype ||
@@ -512,11 +535,25 @@ export function matchesOrderedInput(
   const right: Proof = { known: issued(prepared[0]) };
   if (!left.known || !right.known) return false;
   let references: Set<AgentInputItem> | undefined;
+  let rare = 0;
   for (let i = 0; i < positions; i++) {
     if (processed[i] !== prepared[i] || right.known.has(original[i]))
       return false;
     const writer = readLayout(original[i], left, runtime, true);
-    if (!writer || !left.known) return false;
+    if (!writer || !left.known) {
+      if (
+        !left.known ||
+        !right.known ||
+        !left.known.has(original[i]) ||
+        !right.known.has(prepared[i]) ||
+        ++rare > 4
+      )
+        return false;
+      const key = readRare(original[i], runtime);
+      if (key === undefined || key !== readRare(prepared[i], runtime))
+        return false;
+      continue;
+    }
     const owner = right.known.has(prepared[i]) ? right : undefined;
     if (!owner && (references ??= new Set(original)).has(prepared[i]))
       return false;
@@ -563,4 +600,106 @@ export function matchesSources(
     prepared.length === sources.length &&
     prepared.every((item, index) => sources[index] === item)
   );
+}
+
+// Rare writers retain only JSON text and a checked native parser.
+let writeRare: WriteText | undefined;
+
+function rareTree(
+  value: unknown,
+  runtime: Runtime,
+  seen: Set<unknown>,
+  depth = 0,
+  budget = { nodes: 256 },
+): boolean {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string')
+    return typeof value !== 'string' || value.length <= 65536;
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    depth > 8 ||
+    --budget.nodes < 0 ||
+    seen.has(value) ||
+    runtime.isProxy(value) ||
+    runtime.isMap(value) ||
+    runtime.isSet(value) ||
+    runtime.isNativeError(value) ||
+    runtime.isBoxedPrimitive(value) ||
+    ArrayBuffer.isView(value)
+  )
+    return false;
+  const array = Array.isArray(value);
+  if (
+    Object.getPrototypeOf(value) !==
+      (array ? Array.prototype : Object.prototype) ||
+    'toJSON' in value ||
+    'then' in value ||
+    'Infinity' in value
+  )
+    return false;
+  seen.add(value);
+  const keys = Reflect.ownKeys(value);
+  if (keys.length > 64) return false;
+  let count = 0;
+  for (const key of keys) {
+    if (array && key === 'length') continue;
+    if (
+      typeof key !== 'string' ||
+      (array
+        ? key !== '' + count
+        : key in Object.prototype || (key[0] >= '0' && key[0] <= '9'))
+    )
+      return false;
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (
+      !field ||
+      !('value' in field) ||
+      !field.enumerable ||
+      !rareTree(field.value, runtime, seen, depth + 1, budget)
+    )
+      return false;
+    count++;
+  }
+  if (array && count !== value.length) return false;
+  return Object.getOwnPropertyDescriptor(value, 'type')?.value !== 'Buffer';
+}
+
+function readRare(row: unknown, runtime: Runtime): string | undefined {
+  if (!row || typeof row !== 'object' || !rareTree(row, runtime, new Set()))
+    return;
+  const item = row as Record<string, unknown>;
+  const content = item.content;
+  if (
+    item.type !== 'message' ||
+    item.role !== 'assistant' ||
+    typeof item.id !== 'string' ||
+    !item.id ||
+    !Array.isArray(content) ||
+    content.length < 1 ||
+    content.length > 4 ||
+    !content[0] ||
+    Array.isArray(content[0]) ||
+    typeof content[0] !== 'object'
+  )
+    return;
+  if (!writeRare) {
+    const parse = Object.getOwnPropertyDescriptor(JSON, 'parse')?.value;
+    if (
+      typeof parse !== 'function' ||
+      runtime.isProxy(parse) ||
+      Object.getPrototypeOf(parse) !== Function.prototype ||
+      Reflect.apply(Function.prototype.toString, parse, []) !==
+        'function parse() { [native code] }'
+    )
+      return;
+    const probe = parse('{"ok":[]}');
+    if (
+      Object.getPrototypeOf(probe) !== Object.prototype ||
+      Object.getPrototypeOf(probe.ok) !== Array.prototype
+    )
+      return;
+    writeRare = (text) => parse(text) as MessageItem;
+  }
+  const text = JSON.stringify(row);
+  return text.length <= 65536 ? text : undefined;
 }

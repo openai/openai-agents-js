@@ -79,14 +79,44 @@ async function complete(
 
 describe('long text history isolation', () => {
   it.each([
-    [false, false],
-    [false, true],
-    [true, false],
-    [true, true],
-  ])(
-    'keeps layouts and owners separate (helpers=%s, stream=%s)',
-    async (helpers, stream) => {
+    ['literal', false],
+    ['literal', true],
+    ['helpers', false],
+    ['helpers', true],
+    ['returned', false],
+    ['returned', true],
+  ] as const)(
+    'keeps layouts and owners separate (%s, stream=%s)',
+    async (kind, stream) => {
+      const helpers = kind === 'helpers';
       const input = history(helpers);
+      if (kind === 'returned') {
+        const output = assistantMessage('first', {
+          id: 'returned-reply',
+          phase: 'final_answer',
+          providerData: { phase: 'final_answer' },
+        });
+        output.content.push({ type: 'output_text', text: 'second' });
+        for (const part of output.content)
+          part.providerData = { annotations: [], logprobs: [] };
+        const tagged = assistantMessage('single', {
+          id: 'tagged-reply',
+          phase: 'commentary',
+          providerData: { phase: 'commentary' },
+        });
+        const prior = await complete(
+          new Runner({ tracingDisabled: true }),
+          new Agent({
+            name: 'Returned reply',
+            model: new ScriptedModel([[tagged, output]]),
+          }),
+          [user('seed')],
+          stream,
+        );
+        input[7] = structuredClone(prior.history[prior.history.length - 2]!);
+        input[39] = structuredClone(prior.history[prior.history.length - 1]!);
+        input.push(user('follow up'));
+      }
       const model = new ObservedModel([[assistantMessage('done')]]);
       const result = await complete(
         new Runner({ tracingDisabled: true }),
@@ -97,8 +127,8 @@ describe('long text history isolation', () => {
       const recovery =
         result.state._currentTurnSessionHistoryTransactionInputItems;
       expect(result.finalOutput).toBe('done');
-      expect(result.history).toHaveLength(41);
-      expect(recovery).toHaveLength(40);
+      expect(result.history).toHaveLength(input.length + 1);
+      expect(recovery).toHaveLength(input.length);
       for (const items of [result.input, model.input, recovery]) {
         expect(items).toEqual(input);
         for (let index = 0; index < input.length; index++) {
@@ -106,13 +136,48 @@ describe('long text history isolation', () => {
           const copy = (items as typeof input)[index] as typeof expected;
           expect(Object.keys(copy)).toEqual(Object.keys(expected));
           if (Array.isArray(copy.content) && Array.isArray(expected.content)) {
-            expect(Object.keys(copy.content[0])).toEqual(
-              Object.keys(expected.content[0]),
-            );
             expect(copy.content).not.toBe(expected.content);
-            expect(copy.content[0]).not.toBe(expected.content[0]);
+            for (let part = 0; part < copy.content.length; part++) {
+              expect(Object.keys(copy.content[part])).toEqual(
+                Object.keys(expected.content[part]),
+              );
+              expect(copy.content[part]).not.toBe(expected.content[part]);
+            }
           }
         }
+      }
+      if (kind === 'returned') {
+        type Returned = {
+          providerData: { phase: string };
+          content: {
+            text: string;
+            providerData: { annotations: unknown[] };
+          }[];
+        };
+        const [caller, state, sent, saved] = [
+          input,
+          result.input,
+          model.input,
+          recovery,
+        ].map(
+          (items) => (items as AgentInputItem[])[39] as unknown as Returned,
+        );
+        const owners = [caller, state, sent, saved];
+        expect(new Set(owners.map((row) => row.providerData)).size).toBe(4);
+        for (let part = 0; part < 2; part++)
+          expect(
+            new Set(owners.map((row) => row.content[part].providerData)).size,
+          ).toBe(4);
+        caller.content[1].text = 'caller edit';
+        sent.providerData.phase = 'model edit';
+        saved.content[1].text = 'saved edit';
+        sent.content[1].providerData.annotations.push('model annotation');
+        expect(state.content[1].text).toBe('second');
+        expect(sent.content[1].text).toBe('second');
+        expect(saved.providerData.phase).toBe('final_answer');
+        expect(caller.providerData.phase).toBe('final_answer');
+        for (const copy of [caller, state, saved])
+          expect(copy.content[1].providerData.annotations).toEqual([]);
       }
       const index = helpers ? 7 : 1;
       const text = `row-${index}`;
