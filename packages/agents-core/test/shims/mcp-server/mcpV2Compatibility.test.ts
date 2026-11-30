@@ -1,5 +1,20 @@
-import { describe, expect, it, vi } from 'vitest';
+import { once } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { getLogger } from '../../../src/logger';
+import { MCPServerSSE, MCPServerStreamableHttp } from '../../../src/mcp';
 import { NodeMCPServerStreamableHttp } from '../../../src/shims/mcp-server/node';
+
+async function listen(server: Server) {
+  server.listen(0, '127.0.0.1');
+  onTestFinished(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  await once(server, 'listening');
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
 
 function createTool(name: string) {
   return {
@@ -15,6 +30,42 @@ function createTool(name: string) {
 }
 
 describe('MCP SDK v2 compatibility', () => {
+  it.each([
+    ['SSE', MCPServerSSE],
+    ['Streamable HTTP', MCPServerStreamableHttp],
+  ] as const)(
+    '%s follows a same-origin redirect and rejects a change of port',
+    async (_, Server) => {
+      let otherOriginHits = 0;
+      const otherOrigin = await listen(
+        createServer((_req, res) => {
+          otherOriginHits++;
+          res.writeHead(404).end();
+        }),
+      );
+      let followedSameOrigin = false;
+      const origin = await listen(
+        createServer((req, res) => {
+          if (req.url === '/start') {
+            res.writeHead(307, { location: '/next' }).end();
+          } else {
+            followedSameOrigin = true;
+            res.writeHead(307, { location: otherOrigin }).end();
+          }
+        }),
+      );
+      const server = new Server({
+        url: `${origin}/start`,
+        logger: { ...getLogger(), error: vi.fn() },
+      });
+      onTestFinished(() => server.close());
+
+      await expect(server.connect()).rejects.toThrow();
+      expect(followedSameOrigin).toBe(true);
+      expect(otherOriginHits).toBe(0);
+    },
+  );
+
   it('uses a pinned session without initialize and preserves one-page resource lists', async () => {
     const requests: Array<{ method: string; params?: { cursor?: string } }> =
       [];

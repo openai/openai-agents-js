@@ -1,3 +1,5 @@
+/// <reference lib="es2022.error" preserve="true" />
+
 import {
   DEFAULT_REQUEST_TIMEOUT_MSEC,
   ProtocolError,

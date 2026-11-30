@@ -213,23 +213,34 @@ describe.each(['modern', 'legacy'] as const)(
     });
 
     it.each([undefined, 2])(
-      'preserves existing repeated-cursor behavior with limit %s',
+      'handles a repeated cursor followed by an identical page with limit %s',
       async (limit) => {
         const fixture = paginatedServer(era, limit);
         fixture.repeatCursor();
         await fixture.server.connect();
         try {
-          if (era === 'modern') {
+          if (era === 'legacy') {
+            await expect(fixture.server.listTools()).rejects.toThrow(
+              'repeated cursor',
+            );
+            expect(fixture.cursors).toEqual([undefined, '2']);
+          } else if (limit === 2) {
+            await expect(fixture.server.listTools()).rejects.toThrow(
+              'exceeded maxListPages',
+            );
+            expect(fixture.cursors).toEqual([undefined, '2']);
+            fixture.terminalAt(1);
+            await expect(fixture.server.listTools()).resolves.toMatchObject([
+              { name: 'tool-1' },
+            ]);
+            expect(fixture.cursors).toEqual([undefined, '2', undefined]);
+          } else {
             await expect(fixture.server.listTools()).resolves.toMatchObject([
               { name: 'tool-1' },
               { name: 'tool-2' },
             ]);
-          } else {
-            await expect(fixture.server.listTools()).rejects.toThrow(
-              'repeated cursor',
-            );
+            expect(fixture.cursors).toEqual([undefined, '2', '2']);
           }
-          expect(fixture.cursors).toEqual([undefined, '2']);
         } finally {
           await fixture.server.close();
         }
