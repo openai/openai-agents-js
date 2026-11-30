@@ -24,6 +24,11 @@ export type EditorInvocationContext = {
    * Current run context.
    */
   runContext: RunContext;
+  /**
+   * ID of the tool call that requested this operation, when available.
+   * Use it for correlation. The ID alone does not indicate approval.
+   */
+  toolCallId?: string;
 };
 
 /**
