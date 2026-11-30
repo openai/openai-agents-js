@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  ProtocolError,
+  SdkErrorCode,
+  SdkHttpError,
+} from '@modelcontextprotocol/client';
 import { z } from 'zod';
 import {
   Agent,
   FunctionTool,
   Handoff,
+  MCPServerSSE,
+  type MCPServerStreamableHttp,
   ModelRequest,
   Runner,
   RunContext,
@@ -14,6 +21,7 @@ import {
   handoff,
   protocol,
   run,
+  shellTool,
   setDefaultModelProvider,
   setTraceProcessors,
   setTracingDisabled,
@@ -92,6 +100,550 @@ async function expectRejectedBeforeModelRequest(args: {
   });
   expect(model.requests).toHaveLength(0);
 }
+
+describe('MCP redirect errors in discovery and parent spans', () => {
+  const body = 'synthetic redirect response body';
+  const statusText = 'synthetic redirect status text';
+  const url = 'https://example.test/mcp';
+  const destination = 'https://other.invalid/mcp';
+
+  async function streamableServer(
+    endpoint = url,
+    continuation = false,
+    status = 307,
+  ) {
+    // The server and runner can come from different SDK copies (require and import).
+    vi.resetModules();
+    const { MCPServerStreamableHttp } = await import('../../src/mcp');
+    let firstPage = true;
+    return new MCPServerStreamableHttp({
+      url: endpoint,
+      sessionId: 'test-session',
+      fetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === 'DELETE')
+          return new Response(null, { status: 200 });
+        if (continuation && firstPage) {
+          firstPage = false;
+          const request = JSON.parse(String(init?.body));
+          return Response.json({
+            jsonrpc: '2.0',
+            id: request.id,
+            result: { tools: [], nextCursor: 'private-cursor' },
+          });
+        }
+        return new Response(body, {
+          status,
+          statusText,
+          headers: { location: destination },
+        });
+      },
+    });
+  }
+
+  async function withDiscovery<T>(
+    server: MCPServerStreamableHttp | MCPServerSSE,
+    check: (agent: Agent, processor: RecordingTracingProcessor) => Promise<T>,
+  ) {
+    const processor = new RecordingTracingProcessor();
+    setTracingDisabled(false);
+    setTraceProcessors([processor]);
+    try {
+      await server.connect();
+      const agent = new Agent({
+        name: 'Discovery',
+        model: new RecordingModel([]),
+        mcpServers: [server],
+      });
+      const result = await check(agent, processor);
+      const discovery = processor.spansEnded.find(
+        (span) => span.spanData.type === 'mcp_tools',
+      );
+      const parent = processor.spansEnded.find(
+        (span) => span.spanId === discovery?.parentId,
+      );
+      expect(parent?.spanData.type).toBe('agent');
+      const serialized = JSON.stringify(processor.spansEnded);
+      expect(serialized).not.toContain(body);
+      expect(serialized).not.toContain(statusText);
+      expect(serialized).not.toContain(destination);
+      expect(discovery?.error?.data).toEqual({ status: 307 });
+      expect(parent?.error?.data?.error).toContain('307');
+      return result;
+    } finally {
+      await server.close();
+      setTraceProcessors([]);
+      setTracingDisabled(true);
+    }
+  }
+
+  function checkDiscovery(
+    server: MCPServerStreamableHttp | MCPServerSSE,
+    stream: boolean,
+  ) {
+    return withDiscovery(server, async (agent) => {
+      const completion = stream
+        ? (await run(agent, 'hello', { stream: true })).completed
+        : run(agent, 'hello');
+      return completion.catch((error: unknown) => error);
+    });
+  }
+
+  it.each([false, true])(
+    'preserves the HTTP error class, code and status (stream: %s)',
+    async (stream) => {
+      const server = await streamableServer();
+      const error = await checkDiscovery(server, stream);
+      expect(error).toBeInstanceOf(SdkHttpError);
+      expect(error).toMatchObject({
+        status: 307,
+        code: SdkErrorCode.ClientHttpNotImplemented,
+      });
+      expect((error as SdkHttpError).data).toEqual({ status: 307 });
+      expect(String(error)).toContain('list tools');
+      expect(String(error)).toContain('307');
+      expect(String(error)).not.toContain(destination);
+      expect(error).not.toHaveProperty('cause');
+    },
+  );
+
+  it.each([false, true])(
+    'keeps nested discovery details out of enclosing tool and runner spans (handled: %s)',
+    async (handled) => {
+      await withDiscovery(
+        await streamableServer(),
+        async (child, processor) => {
+          let callbackError: unknown;
+          const onError = (_context: unknown, error: unknown) => {
+            callbackError = error;
+            return 'handled';
+          };
+          const outer = new Agent({
+            name: 'Outer',
+            model: new RecordingModel([
+              modelResponse({
+                output: [{ ...TEST_MODEL_FUNCTION_CALL, arguments: '{}' }],
+                usage: new Usage(),
+              }),
+              modelResponse(TEST_MODEL_RESPONSE_BASIC),
+            ]),
+            tools: [
+              tool({
+                name: TEST_MODEL_FUNCTION_CALL.name,
+                description: 'Run discovery',
+                parameters: z.object({}),
+                execute: async () => (await run(child, 'hello')).finalOutput,
+                errorFunction: handled ? onError : null,
+              }),
+            ],
+          });
+          const result = run(outer, 'hello');
+          const expected = { status: 307, data: { status: 307 } };
+          if (handled) {
+            await result;
+            expect(callbackError).toMatchObject(expected);
+          } else {
+            await expect(result).rejects.toMatchObject({ error: expected });
+          }
+          const enclosing = processor.spansEnded.find(
+            (span) => span.spanData.type === 'function',
+          );
+          expect(enclosing?.error?.data?.error).toContain('307');
+        },
+      );
+    },
+  );
+
+  it.each(['input guardrail', 'output guardrail'])(
+    'keeps nested discovery details out of %s spans',
+    async (path) => {
+      await withDiscovery(await streamableServer(), async (child) => {
+        const discover = async (): Promise<never> => {
+          await run(child, 'hello');
+          throw new Error('Expected discovery to fail');
+        };
+        const guardrail = {
+          name: 'nested',
+          execute: discover,
+          runInParallel: false,
+        };
+        const outer = new Agent({
+          name: 'Outer',
+          model: new RecordingModel([modelResponse(TEST_MODEL_RESPONSE_BASIC)]),
+          inputGuardrails: path === 'input guardrail' ? [guardrail] : [],
+          outputGuardrails: path === 'output guardrail' ? [guardrail] : [],
+        });
+        await expect(run(outer, 'hello')).rejects.toThrow();
+      });
+    },
+  );
+
+  it('keeps nested discovery details out of SDK-generated shell output', async () => {
+    await withDiscovery(await streamableServer(), async (child, processor) => {
+      const log = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const outer = new Agent({
+        name: 'Outer',
+        model: new RecordingModel([
+          modelResponse({
+            output: [
+              {
+                type: 'shell_call',
+                callId: 'nested',
+                status: 'completed',
+                action: { commands: ['inert'] },
+              },
+            ],
+            usage: new Usage(),
+          }),
+          modelResponse(TEST_MODEL_RESPONSE_BASIC),
+        ]),
+        tools: [
+          shellTool({
+            shell: {
+              run: async () => {
+                await run(child, 'hello');
+                throw new Error('Expected discovery to fail');
+              },
+            },
+          }),
+        ],
+      });
+      const result = await run(outer, 'hello').finally(() => log.mockRestore());
+      const output = result.newItems.find(
+        (item) => item.type === 'tool_call_output_item',
+      );
+      expect(JSON.stringify(output?.rawItem)).toContain('307');
+      expect(JSON.stringify(output?.rawItem)).not.toContain(body);
+      const enclosing = processor.spansEnded.find(
+        (span) => span.spanData.type === 'function',
+      );
+      expect(enclosing?.error?.data?.error).toContain('307');
+      expect(JSON.stringify(enclosing)).not.toContain(body);
+    });
+  });
+
+  it.each([false, true])(
+    'retains status on a refused continuation page (sensitive: %s)',
+    async (sensitive) => {
+      const server = await streamableServer(
+        sensitive ? url + '?token=private' : url,
+        true,
+      );
+      const error = await checkDiscovery(server, false);
+      expect(String(error)).toContain(
+        sensitive ? 'redacted' : 'continuation page',
+      );
+      expect(String(error)).not.toContain('private');
+      expect(String(error)).not.toContain(body);
+    },
+  );
+
+  it('recognizes a refused redirect when the fetch adapter consumes its options', async () => {
+    const { MCPServerStreamableHttp } = await import('../../src/mcp');
+    const server = new MCPServerStreamableHttp({
+      url,
+      sessionId: 'test-session',
+      fetch: async (input: string | URL | Request, init: RequestInit) => {
+        if (init.method === 'DELETE') return new Response(null);
+        const request = new Request(input, init);
+        delete init.body;
+        const message = await request.json();
+        expect(message.method).toBe('tools/list');
+        return new Response(body, {
+          status: 307,
+          statusText,
+          headers: { location: destination },
+        });
+      },
+    });
+    const error = await checkDiscovery(server, false);
+    expect(error).toMatchObject({ status: 307, data: { status: 307 } });
+    expect(String(error)).not.toContain(body);
+  });
+
+  it('leaves non-redirect HTTP failures unchanged', async () => {
+    const server = await streamableServer(url, false, 400);
+    try {
+      await server.connect();
+      await expect(server.listTools()).rejects.toMatchObject({
+        status: 400,
+        data: { text: body, statusText },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('retains the HTTP status when the configured endpoint needs redaction', async () => {
+    const error = await checkDiscovery(
+      await streamableServer(url + '?token=private'),
+      false,
+    );
+    expect(error).toMatchObject({ name: 'MCPTransportError' });
+    expect(String(error)).not.toContain('private');
+    expect(String(error)).not.toContain(body);
+  });
+
+  function sseServer(
+    sensitive: boolean,
+    listResponse:
+      | Response
+      | { code: number; message: string; data: unknown }
+      | (() => Promise<Response>),
+  ) {
+    const encoder = new TextEncoder();
+    let events: ReadableStreamDefaultController<Uint8Array>;
+    return new MCPServerSSE({
+      url: sensitive ? url + '?token=private' : url,
+      fetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method !== 'POST') {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              events = controller;
+              events.enqueue(
+                encoder.encode('event: endpoint\ndata: /messages\n\n'),
+              );
+            },
+          });
+          return new Response(stream, {
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        const message = JSON.parse(String(init.body));
+        const send = (reply: unknown) => {
+          events.enqueue(encoder.encode(`data: ${JSON.stringify(reply)}\n\n`));
+        };
+        if (message.method === 'tools/list') {
+          if (typeof listResponse === 'function') return listResponse();
+          if (listResponse instanceof Response) return listResponse;
+          send({ jsonrpc: '2.0', id: message.id, error: listResponse });
+        }
+        if (message.method === 'resources/list') {
+          send({ jsonrpc: '2.0', id: message.id, result: { resources: [] } });
+        }
+        if (message.method === 'initialize') {
+          const reply = {
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              protocolVersion: '2025-06-18',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'test', version: '1' },
+            },
+          };
+          send(reply);
+        }
+        return new Response(null, { status: 202 });
+      },
+    });
+  }
+
+  it.each(['Error', 'AbortError'])(
+    'preserves a custom SSE fetch rejection (%s) that quotes a redirect',
+    async (name) => {
+      const failure = Object.assign(
+        new Error('Error POSTing to endpoint (HTTP 307): upstream failed'),
+        { name, code: name === 'AbortError' ? 'ABORT_ERR' : 'APP_FAILURE' },
+      );
+      const server = sseServer(false, async () => {
+        throw failure;
+      });
+      try {
+        await server.connect();
+        await expect(server.listTools()).rejects.toBe(failure);
+      } finally {
+        await server.close();
+      }
+    },
+  );
+
+  it('keeps a refused SSE response separate from an overlapping fetch rejection', async () => {
+    let reading!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      reading = resolve;
+    });
+    const resume = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          reading();
+          await resume;
+          controller.enqueue(new TextEncoder().encode(body));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const failure = new Error(
+      'Error POSTing to endpoint (HTTP 307): upstream failed',
+    );
+    let first = true;
+    const server = sseServer(false, async () => {
+      if (!first) throw failure;
+      first = false;
+      return new Response(stream, { status: 307 });
+    });
+    try {
+      await server.connect();
+      const refused = server.listTools().catch((error: unknown) => error);
+      await started;
+      await expect(server.listTools()).rejects.toBe(failure);
+      release();
+      const error = await refused;
+      expect(error).toMatchObject({ data: { status: 307 } });
+      expect(String(error)).not.toContain(body);
+    } finally {
+      release();
+      await server.close();
+    }
+  });
+
+  it('keeps the listing status when reading the response starts another MCP operation', async () => {
+    let resourcesRead = false;
+    const server = sseServer(false, async () => {
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          async pull(controller) {
+            await server.listResources();
+            resourcesRead = true;
+            controller.enqueue(new TextEncoder().encode(body));
+            controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return new Response(stream, { status: 307 });
+    });
+    const error = await checkDiscovery(server, false);
+    expect(resourcesRead).toBe(true);
+    expect(error).toMatchObject({ data: { status: 307 } });
+    expect(String(error)).not.toContain(body);
+  });
+
+  it('keeps the redirect status when a nested tool call refreshes its tool list', async () => {
+    const { MCPServerStreamableHttp } = await import('../../src/mcp');
+    let firstList = true;
+    let firstCall = true;
+    let nestedResult: unknown;
+    const server: MCPServerStreamableHttp = new MCPServerStreamableHttp({
+      url,
+      fetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === 'DELETE') return new Response(null);
+        const { id, method } = JSON.parse(String(init?.body));
+        const reply = { jsonrpc: '2.0', id };
+        const complete = {
+          resultType: 'complete',
+          ttlMs: 0,
+          cacheScope: 'private',
+        };
+        if (method === 'server/discover') {
+          return Response.json({
+            ...reply,
+            result: {
+              ...complete,
+              supportedVersions: ['2026-07-28'],
+              capabilities: { tools: {} },
+            },
+          });
+        }
+        if (method === 'tools/list' && firstList) {
+          firstList = false;
+          const stream = new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                nestedResult = await server.callTool('nested', {});
+                controller.enqueue(new TextEncoder().encode(body));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          return new Response(stream, { status: 307 });
+        }
+        if (method === 'tools/call' && firstCall) {
+          firstCall = false;
+          // A header mismatch makes the MCP client refresh tools/list and retry.
+          return Response.json(
+            { ...reply, error: { code: -32020, message: 'Header mismatch' } },
+            { status: 400 },
+          );
+        }
+        if (method === 'tools/list') {
+          return Response.json({
+            ...reply,
+            result: {
+              ...complete,
+              tools: [{ name: 'nested', inputSchema: { type: 'object' } }],
+            },
+          });
+        }
+        if (method === 'tools/call') {
+          return Response.json({
+            ...reply,
+            result: { ...complete, content: [{ type: 'text', text: 'ok' }] },
+          });
+        }
+        throw new Error(`Unexpected MCP method ${method}`);
+      },
+    });
+    const error = await checkDiscovery(server, false);
+    expect(nestedResult).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(error).toMatchObject({ data: { status: 307 } });
+    expect(String(error)).not.toContain(body);
+  });
+
+  it('preserves an SSE protocol error that quotes a redirect failure', async () => {
+    const failure = {
+      code: -32603,
+      message: 'Error POSTing to endpoint (HTTP 307): upstream failed',
+      data: { detail: 'application error' },
+    };
+    const server = sseServer(false, failure);
+    try {
+      await server.connect();
+      const listing = server.listTools();
+      await expect(listing).rejects.toBeInstanceOf(ProtocolError);
+      await expect(listing).rejects.toMatchObject(failure);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it.each([
+    [undefined, false],
+    ['http://[', false],
+    [undefined, true],
+  ] as const)(
+    'preserves SSE caller diagnostics (Location: %s, sensitive endpoint: %s)',
+    async (location, sensitive) => {
+      const server = sseServer(
+        sensitive,
+        new Response(body, {
+          status: 307,
+          statusText,
+          headers: location ? { location } : {},
+        }),
+      );
+      const error = await checkDiscovery(server, false);
+      expect(error).toBeInstanceOf(Error);
+      if (sensitive) {
+        expect(error).toMatchObject({ name: 'MCPTransportError' });
+        expect(String(error)).not.toContain('private');
+        expect(String(error)).not.toContain(body);
+      } else {
+        expect(error).toMatchObject({
+          message: expect.stringContaining('307'),
+          data: { status: 307 },
+        });
+        expect(String(error)).toContain('list tools');
+        expect(String(error)).not.toContain(body);
+        expect(error).not.toHaveProperty('cause');
+      }
+    },
+  );
+});
 
 describe('model-visible tool name validation', () => {
   setTracingDisabled(true);

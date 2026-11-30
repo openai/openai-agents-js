@@ -4,11 +4,13 @@ import {
   ProtocolErrorCode,
   SdkError,
   SdkErrorCode,
+  SdkHttpError,
   type CacheableRequestOptions,
   type Client,
   type RequestOptions,
   type Transport,
 } from '@modelcontextprotocol/client';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 import {
   BaseMCPServerStdio,
@@ -120,6 +122,7 @@ async function listAllMcpTools(
   client: Client,
   requestOptions: RequestOptions | undefined,
   maxListPages: number | undefined,
+  onContinuationError?: (error: unknown) => void,
 ): Promise<{ tools: MCPTool[] }> {
   const tools: MCPTool[] = [];
   const seenCursors = new Set<string>();
@@ -140,6 +143,7 @@ async function listAllMcpTools(
       if (cursor === undefined) {
         throw error;
       }
+      onContinuationError?.(error);
       throw new Error(
         'MCP tool listing failed while fetching a continuation page.',
       );
@@ -168,6 +172,7 @@ async function listMcpTools(
   client: Client,
   requestOptions: RequestOptions | undefined,
   maxListPages: number | undefined,
+  onContinuationError?: (error: unknown) => void,
 ): Promise<{ tools: MCPTool[] }> {
   if (getNegotiatedModernCapabilities(client) !== undefined) {
     try {
@@ -186,7 +191,12 @@ async function listMcpTools(
       throw error;
     }
   }
-  return listAllMcpTools(client, requestOptions, maxListPages);
+  return listAllMcpTools(
+    client,
+    requestOptions,
+    maxListPages,
+    onContinuationError,
+  );
 }
 
 function getNegotiatedModernCapabilities(client: Client) {
@@ -253,7 +263,9 @@ async function callWithMCPRequestSignal<T>(
 ): Promise<T> {
   const { signal: requestSignal, cleanup } = combineAbortSignals(sourceSignal);
   try {
-    return await call(requestSignal);
+    // A tool call can refresh tools/list internally after a header mismatch.
+    // That refresh must not change the redirect status of an enclosing listing.
+    return await toolListRequest.exit(call, requestSignal);
   } catch (error) {
     sourceSignal?.throwIfAborted();
     throw error;
@@ -371,6 +383,106 @@ function withTimeout<T>(
       },
     );
   });
+}
+
+// The client can throw a plain Error for a refused SSE POST. Its text alone
+// cannot distinguish that response from a rejected custom fetch or cancellation.
+// Keep only the last response status for this listing, isolated from other calls.
+type ToolListRequest = { redirectStatus?: number };
+const toolListRequest = new AsyncLocalStorage<ToolListRequest>();
+
+function isToolsListPost(init: RequestInit | undefined): boolean {
+  if (init?.method !== 'POST' || typeof init.body !== 'string') return false;
+  try {
+    return JSON.parse(init.body)?.method === 'tools/list';
+  } catch {
+    return false;
+  }
+}
+
+function observeToolListFetch(
+  fetchImpl: typeof fetch | undefined,
+): typeof fetch {
+  return function (this: unknown, ...args: Parameters<typeof fetch>) {
+    const request = toolListRequest.getStore();
+    const send = fetchImpl ?? fetch;
+    // An adapter may consume its options or start another MCP request while
+    // reading this response. Only a tools/list hop can change the listing status.
+    if (!request || !isToolsListPost(args[1])) return send.apply(this, args);
+    request.redirectStatus = undefined;
+    return Promise.resolve(send.apply(this, args)).then((response) => {
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        request.redirectStatus = response.status;
+      }
+      return response;
+    });
+  };
+}
+
+function getListToolsRedirectStatus(
+  error: unknown,
+  request: ToolListRequest,
+): number | undefined {
+  const status = request.redirectStatus;
+  if (status === undefined) return undefined;
+  try {
+    if (error instanceof SdkHttpError) {
+      const data = Object.getOwnPropertyDescriptor(error, 'data')?.value;
+      if (Object.getOwnPropertyDescriptor(data, 'status')?.value === status)
+        return status;
+    } else if (
+      error instanceof Error &&
+      Object.getPrototypeOf(error) === Error.prototype
+    ) {
+      const message = Object.getOwnPropertyDescriptor(error, 'message')?.value;
+      if (
+        typeof message === 'string' &&
+        message.startsWith(`Error POSTing to endpoint (HTTP ${status}):`)
+      )
+        return status;
+    }
+  } catch {
+    // Opaque rejections must not replace the existing transport failure.
+  }
+  return undefined;
+}
+
+// Replace a refused redirect before its response text can be copied into
+// spans, SDK error wrappers or model-visible tool output.
+async function listHttpMcpTools(
+  client: Client,
+  requestOptions: RequestOptions | undefined,
+  maxListPages: number | undefined,
+  endpoint: string,
+  operation: 'SSE list tools' | 'streamable HTTP list tools',
+) {
+  const request: ToolListRequest = {};
+  let continuationStatus: number | undefined;
+  try {
+    return await toolListRequest.run(request, () =>
+      listMcpTools(client, requestOptions, maxListPages, (error) => {
+        // Pagination replaces the error to hide the cursor. Keep only its status.
+        continuationStatus = getListToolsRedirectStatus(error, request);
+      }),
+    );
+  } catch (error) {
+    if (error instanceof ToolListPageLimitError) throw error;
+    const sanitized = sanitizeMcpTransportError(error, endpoint, operation);
+    const status =
+      continuationStatus ?? getListToolsRedirectStatus(error, request);
+    if (status === undefined) throw sanitized;
+    if (
+      (sanitized !== error || continuationStatus !== undefined) &&
+      sanitized instanceof Error
+    ) {
+      sanitized.message += ` HTTP ${status} redirect.`;
+      throw Object.assign(sanitized, { data: { status } });
+    }
+    const message = `MCP ${operation} failed (HTTP ${status} redirect).`;
+    throw error instanceof SdkHttpError
+      ? new SdkHttpError(error.code, message, { status })
+      : Object.assign(new Error(message), { data: { status } });
+  }
 }
 
 async function runMcpTransportOperation<T>(
@@ -861,7 +973,7 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
         authProvider: this.params.authProvider,
         requestInit: this.params.requestInit,
         eventSourceInit: this.params.eventSourceInit,
-        fetch: this.params.fetch,
+        fetch: observeToolListFetch(this.params.fetch),
       });
       session = new Client(
         {
@@ -948,10 +1060,12 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
     );
     const session = this.session;
     const cacheGeneration = this._toolsCacheGeneration;
-    const response = await runMcpTransportOperation(
+    const response = await listHttpMcpTools(
+      session,
+      requestOptions,
+      this.maxListPages,
       this.params.url,
       'SSE list tools',
-      () => listMcpTools(session, requestOptions, this.maxListPages),
     );
     this.debugLog(() => `Listed tools: ${JSON.stringify(response)}`);
     assertMcpToolListingIsCurrent({
@@ -1180,7 +1294,7 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     const transportOptions = {
       authProvider: this.params.authProvider,
       requestInit: this.params.requestInit,
-      fetch: this.params.fetch,
+      fetch: observeToolListFetch(this.params.fetch),
       reconnectionOptions: this.params.reconnectionOptions,
       sessionId: options.sessionId,
     };
@@ -1906,10 +2020,12 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     );
     const session = this.session;
     const cacheGeneration = this._toolsCacheGeneration;
-    const response = await runMcpTransportOperation(
+    const response = await listHttpMcpTools(
+      session,
+      requestOptions,
+      this.maxListPages,
       this.params.url,
       'streamable HTTP list tools',
-      () => listMcpTools(session, requestOptions, this.maxListPages),
     );
     this.debugLog(() => `Listed tools: ${JSON.stringify(response)}`);
     const tools = response.tools as MCPTool[];
