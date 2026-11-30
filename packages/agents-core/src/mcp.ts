@@ -1474,10 +1474,10 @@ export interface BaseMCPServerStdioOptions {
   /**
    * Maximum successful pages per automatic `listTools()` call. Must be a positive
    * integer; defaults to 64. Set a higher limit for larger listings.
-   * A terminal page at the limit succeeds; a fresh continuation at the limit
-   * rejects without returning or
-   * caching partial tools. Existing cursor-cycle handling is unchanged: modern
-   * clients end listing on a repeated cursor; legacy clients reject it.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
    * Request retries do not reset this budget. Does not limit page size or explicit
    * resource pagination. Configure this option when constructing the server.
    */
@@ -1528,10 +1528,10 @@ export interface MCPServerStreamableHttpOptions {
   /**
    * Maximum successful pages per automatic `listTools()` call. Must be a positive
    * integer; defaults to 64. Set a higher limit for larger listings.
-   * A terminal page at the limit succeeds; a fresh continuation at the limit
-   * rejects without returning or
-   * caching partial tools. Existing cursor-cycle handling is unchanged: modern
-   * clients end listing on a repeated cursor; legacy clients reject it.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
    * Request retries do not reset this budget. Does not limit page size or explicit
    * resource pagination. Configure this option when constructing the server.
    */
@@ -1585,10 +1585,10 @@ export interface MCPServerSSEOptions {
   /**
    * Maximum successful pages per automatic `listTools()` call. Must be a positive
    * integer; defaults to 64. Set a higher limit for larger listings.
-   * A terminal page at the limit succeeds; a fresh continuation at the limit
-   * rejects without returning or
-   * caching partial tools. Existing cursor-cycle handling is unchanged: modern
-   * clients end listing on a repeated cursor; legacy clients reject it.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
    * Request retries do not reset this budget. Does not limit page size or explicit
    * resource pagination. Configure this option when constructing the server.
    */
