@@ -1,5 +1,45 @@
 # @openai/agents-extensions
 
+## 0.23.0
+
+### Minor Changes
+
+- ccceb64: fix(sandbox): require current trusted manifests when restoring environment values and reject unbound persisted secret references
+
+### Patch Changes
+
+- 4b9a1fd: feat(tracing): Record function and handoff definitions on AI SDK generation spans when sensitive data capture is enabled. Custom processors and custom exports can inspect names, descriptions, strictness, and input schema structure. The snapshot omits provider-specific tools and options, defaults, examples, and unknown schema keywords. Hosted OpenAI trace exports omit the definitions. (#2185)
+- efe1bde: Update compatible dependencies and preserve nested response usage details with the existing bounded schema.
+- c3bb9a9: fix(extensions): assign distinct IDs to streamed AI SDK reasoning items so each turn replays with its own signature (#2128)
+- f05a899: fix(extensions): group parallel function results for Gemini without changing other providers' message-level options (#2048)
+- f096f03: fix: Stream function-tool input to AI SDK UI as arguments arrive (#2317).
+- 7e73b67: fix: preserve rejected tool results on session resume and cancel pending AI SDK UI stream reads
+- Updated dependencies [5bd88d8]
+- Updated dependencies [31ca2f0]
+- Updated dependencies [efe1bde]
+- Updated dependencies [57d891f]
+- Updated dependencies [78b7d5d]
+- Updated dependencies [32e078b]
+- Updated dependencies [90a6b52]
+- Updated dependencies [3262619]
+- Updated dependencies [049dbb3]
+- Updated dependencies [d8ae689]
+- Updated dependencies [ad5567d]
+- Updated dependencies [63db723]
+- Updated dependencies [f096f03]
+- Updated dependencies [624e535]
+- Updated dependencies [a5dc41f]
+- Updated dependencies [fbc3175]
+- Updated dependencies [704b121]
+- Updated dependencies [7e73b67]
+- Updated dependencies [28b6f80]
+- Updated dependencies [b9d6542]
+- Updated dependencies [7e17ce6]
+- Updated dependencies [4abbb83]
+- Updated dependencies [ebcef75]
+- Updated dependencies [ccceb64]
+  - @openai/agents-core@0.23.0
+
 ## 0.22.0
 
 ### Patch Changes

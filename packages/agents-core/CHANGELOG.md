@@ -1,5 +1,37 @@
 # @openai/agents-core
 
+## 0.23.0
+
+### Minor Changes
+
+- ccceb64: fix(sandbox): require current trusted manifests when restoring environment values and reject unbound persisted secret references
+
+### Patch Changes
+
+- 5bd88d8: fix: keep nested approvals from `Agent.asTool()` when a `customOutputExtractor` is set by skipping the extractor until the nested run completes (#2099).
+- 31ca2f0: fix(tracing): keep logging valid spans when the console exporter skips an unserializable span (#2383)
+- efe1bde: Update compatible dependencies and preserve nested response usage details with the existing bounded schema.
+- 57d891f: fix(session): defer automatic compaction for pending shell, apply_patch, and computer approvals (#2784)
+- 78b7d5d: fix(core): end owned traces when the traced operation throws
+- 32e078b: fix(core): Respect `maxBatchSize` when flushing traces or shutting down the batch trace processor.
+- 90a6b52: fix: preserve sandbox permission checks in macOS test fixtures.
+- 3262619: fix(core): Allow MCP server names and custom tool cache keys such as `constructor` and `__proto__` during discovery and invalidation.
+- 049dbb3: fix(core): retain redacted tool results in session history after out-of-order approvals
+- d8ae689: fix: require replay-safety evidence before retrying hosted MCP requests
+- ad5567d: fix(core): preserve completed sibling results and callback values on approval resume (#2267)
+- 63db723: fix(core): do not emit agent_tool_end when an input guardrail stops a function tool before agent_tool_start (#2101)
+- f096f03: fix: Stream function-tool input to AI SDK UI as arguments arrive (#2317).
+- 624e535: Preserve permission checks in macOS test fixtures.
+- a5dc41f: fix(core): refresh cached MCP tools after invalidation by server name
+- fbc3175: fix(core): release pending and replaced stdio and SSE MCP connections without closing a newer client
+- 704b121: fix(core): Block retries of timed-out streams when the provider explicitly marks replay as unsafe.
+- 7e73b67: fix: preserve rejected tool results on session resume and cancel pending AI SDK UI stream reads
+- 28b6f80: fix(core): close SDK-owned sandbox sessions when startup fails
+- b9d6542: fix(core): allow overlapping tool listings on sessionless Streamable HTTP MCP servers (#2047)
+- 7e17ce6: fix(core): skip shell and apply_patch actions cancelled before execution
+- 4abbb83: fix(openai): snapshot appended messages before queuing compaction session writes
+- ebcef75: fix(core): exclude assistant commentary from structured final output (#2095)
+
 ## 0.22.0
 
 ### Minor Changes

@@ -1,5 +1,46 @@
 # @openai/agents
 
+## 0.23.0
+
+### Patch Changes
+
+- efe1bde: Update compatible dependencies and preserve nested response usage details with the existing bounded schema.
+- Updated dependencies [5bd88d8]
+- Updated dependencies [31ca2f0]
+- Updated dependencies [5bad329]
+- Updated dependencies [efe1bde]
+- Updated dependencies [24033a3]
+- Updated dependencies [57d891f]
+- Updated dependencies [78b7d5d]
+- Updated dependencies [68679a1]
+- Updated dependencies [32e078b]
+- Updated dependencies [90a6b52]
+- Updated dependencies [3262619]
+- Updated dependencies [5c18e71]
+- Updated dependencies [049dbb3]
+- Updated dependencies [d8ae689]
+- Updated dependencies [0b8522e]
+- Updated dependencies [ad5567d]
+- Updated dependencies [63db723]
+- Updated dependencies [f096f03]
+- Updated dependencies [624e535]
+- Updated dependencies [4ba85d2]
+- Updated dependencies [a5dc41f]
+- Updated dependencies [fbc3175]
+- Updated dependencies [704b121]
+- Updated dependencies [7e73b67]
+- Updated dependencies [28b6f80]
+- Updated dependencies [b9d6542]
+- Updated dependencies [7e17ce6]
+- Updated dependencies [4abbb83]
+- Updated dependencies [95cef3b]
+- Updated dependencies [ebcef75]
+- Updated dependencies [f53216e]
+- Updated dependencies [ccceb64]
+  - @openai/agents-core@0.23.0
+  - @openai/agents-openai@0.23.0
+  - @openai/agents-realtime@0.23.0
+
 ## 0.22.0
 
 ### Patch Changes
