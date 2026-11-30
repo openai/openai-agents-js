@@ -1292,6 +1292,41 @@ describe('convertChatCompletionsStreamToResponses', () => {
     });
   });
 
+  it('keeps the provider signature when a raw event consumer edits the chunk', async () => {
+    const extra = { google: { thought_signature: 'original' } };
+    const chunk = makeChunk({
+      tool_calls: [
+        {
+          index: 0,
+          id: 'call_1',
+          type: 'function',
+          function: { name: 'lookup', arguments: '{}' },
+          extra_content: extra,
+        },
+      ],
+    });
+    async function* stream() {
+      yield chunk;
+    }
+    const response = { id: 'r', choices: [] } as unknown as ChatCompletion;
+    let output: unknown;
+    for await (const event of convertChatCompletionsStreamToResponses(
+      response,
+      stream() as any,
+    )) {
+      if (event.type === 'response_started')
+        extra.google.thought_signature = 'changed';
+      if (event.type === 'response_done') output = event.response.output;
+    }
+    expect(output).toMatchObject([
+      {
+        providerData: {
+          extra_content: { google: { thought_signature: 'original' } },
+        },
+      },
+    ]);
+  });
+
   it('strips leading {} from tool call arguments when followed by real args', async () => {
     const resp = { id: 'r' } as any;
 
