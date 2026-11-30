@@ -317,9 +317,9 @@ export type ToolNotFoundBehavior = 'raise_error' | 'return_error_to_model';
  */
 export type RunConfig = {
   /**
-   * The model to use for the entire agent run. If set, will override the model set on every
-   * agent. String model names are resolved with the configured modelProvider, or the default
-   * model provider if no explicit provider is configured.
+   * The default model for agents that omit `model`. Each agent's own model name or `Model`
+   * instance takes precedence, including after a handoff. The configured `modelProvider`
+   * (or the default provider) resolves model names. The runner uses instances directly.
    */
   model?: string | Model;
 
