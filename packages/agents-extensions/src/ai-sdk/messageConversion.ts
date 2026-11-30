@@ -261,6 +261,16 @@ function toAiSdkFilePart(
   throw new UserError(AI_SDK_FILE_INPUT_ERROR);
 }
 
+// Google and Vertex read tool-result options from each part, even when the
+// provider is renamed. Other options can apply to the message as a whole.
+function hasOnlyToolPartOptions(
+  options: LanguageModelV2Message['providerOptions'],
+): boolean {
+  return Object.keys(options ?? {}).every(
+    (key) => key === 'google' || key === 'googleVertex' || key === 'vertex',
+  );
+}
+
 /**
  * @internal
  * Converts a list of model items to a list of language model V2 messages.
@@ -358,7 +368,7 @@ export function itemsToLanguageV2Messages(
     }
   };
 
-  for (const item of collapsedItems) {
+  for (const [index, item] of collapsedItems.entries()) {
     if ('caller' in item && item.caller?.type === 'program') {
       throw new UserError(
         'The AI SDK adapter does not support Programmatic Tool Calling history. Use a Responses API model directly.',
@@ -535,6 +545,17 @@ export function itemsToLanguageV2Messages(
         output: convertToAiSdkOutput(item.output, model),
         providerOptions: toProviderOptions(item.providerData, model),
       };
+      const previousMessage = messages[messages.length - 1];
+      // Gemini needs all function responses from one turn in one tool message.
+      if (
+        collapsedItems[index - 1]?.type === 'function_call_result' &&
+        previousMessage?.role === 'tool' &&
+        hasOnlyToolPartOptions(previousMessage.providerOptions) &&
+        hasOnlyToolPartOptions(toolResult.providerOptions)
+      ) {
+        previousMessage.content.push(toolResult);
+        continue;
+      }
       messages.push({
         role: 'tool',
         content: [toolResult],
