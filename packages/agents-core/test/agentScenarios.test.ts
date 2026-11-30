@@ -2673,13 +2673,12 @@ describe('Agent scenarios (examples and docs patterns)', () => {
   });
 
   it('runs apply_patch tool calls and exposes editor output to the model', async () => {
-    const operations: protocol.ApplyPatchOperation[] = [];
     const editor = {
       createFile: async () => {},
-      updateFile: async (operation: protocol.ApplyPatchOperation) => {
-        operations.push(operation);
-        return { status: 'completed' as const, output: 'updated' };
-      },
+      updateFile: vi.fn(async () => ({
+        status: 'completed' as const,
+        output: 'updated',
+      })),
       deleteFile: async () => {},
     };
     const applyPatch = applyPatchTool({ name: 'apply_patch', editor });
@@ -2710,7 +2709,14 @@ describe('Agent scenarios (examples and docs patterns)', () => {
 
     const result = await run(agent, 'apply patch');
     expect(result.finalOutput).toBe('patched');
-    expect(operations).toHaveLength(1);
+    expect(editor.updateFile).toHaveBeenCalledTimes(1);
+    expect(editor.updateFile).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'update_file', path: 'README.md' }),
+      expect.objectContaining({
+        runContext: expect.any(RunContext),
+        toolCallId: callId,
+      }),
+    );
 
     const secondInput = model.calls[1]?.request.input;
     expect(Array.isArray(secondInput)).toBe(true);
@@ -2723,6 +2729,58 @@ describe('Agent scenarios (examples and docs patterns)', () => {
       expect(patchOutputs[0].callId).toBe(callId);
       expect(patchOutputs[0].output).toBe('updated');
     }
+  });
+
+  it('passes the approved apply_patch call ID to the editor after serialized resume', async () => {
+    const editor = {
+      createFile: async () => {},
+      updateFile: async () => {},
+      deleteFile: vi.fn(async () => {}),
+    };
+    const approvalCallIds: (string | undefined)[] = [];
+    const model = new RecordingModel();
+    model.addMultipleTurnOutputs([
+      [
+        applyPatchCall(
+          { type: 'delete_file', path: 'notes.txt' },
+          'call_patch',
+        ),
+      ],
+      [textMessage('Done.')],
+    ]);
+    const agent = new Agent({
+      name: 'patcher',
+      model,
+      tools: [
+        applyPatchTool({
+          editor,
+          needsApproval: async (_runContext, _operation, callId) => {
+            approvalCallIds.push(callId);
+            return true;
+          },
+        }),
+      ],
+    });
+
+    const first = await run(agent, 'Clean up.');
+    expect(approvalCallIds).toEqual(['call_patch']);
+    expect(editor.deleteFile).not.toHaveBeenCalled();
+
+    const state = await RunState.fromString(agent, first.state.toString());
+    const interruptions = state.getInterruptions();
+    expect(interruptions).toHaveLength(1);
+    state.approve(interruptions[0]);
+    const resumed = await run(agent, state);
+
+    expect(resumed.finalOutput).toBe('Done.');
+    expect(editor.deleteFile).toHaveBeenCalledTimes(1);
+    expect(editor.deleteFile).toHaveBeenCalledWith(
+      { type: 'delete_file', path: 'notes.txt' },
+      expect.objectContaining({
+        runContext: expect.any(RunContext),
+        toolCallId: 'call_patch',
+      }),
+    );
   });
 
   it('cancels streaming mid-output when consumer aborts', async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOperation, ApplyPatchResult, Editor } from '../src';
-import { RunContext } from '../src';
+import { Agent, RunContext, run } from '../src';
 import {
   filesystem,
   Manifest,
@@ -11,9 +11,12 @@ import {
 } from '../src/sandbox';
 import {
   ScriptedModel,
+  assistantMessage,
+  functionCall,
   scriptedSandboxSession,
   type ScriptedSandboxInput,
 } from '../src/testing';
+import { FakeEditor as RecordingEditor } from './stubs';
 
 class FakeEditor implements Editor {
   readonly calls: ApplyPatchOperation[] = [];
@@ -505,6 +508,44 @@ describe('sandbox filesystem tools', () => {
 
     expect(capability.tools().map((candidate) => candidate.name)).toEqual([
       'view_image',
+    ]);
+    session.assertComplete();
+  });
+
+  it('passes the fallback function call ID to every scoped patch operation', async () => {
+    const editor = new RecordingEditor();
+    const session = scriptedSandboxSession([
+      { method: 'createEditor', result: editor },
+    ]);
+    const model = new FakeChatCompletionsModel([
+      [
+        functionCall(
+          'apply_patch',
+          {
+            operations: [
+              { type: 'create_file', path: 'a.txt', diff: '+a' },
+              { type: 'update_file', path: 'a.txt', diff: '-a\n+b' },
+              { type: 'delete_file', path: 'a.txt' },
+            ],
+          },
+          { callId: 'patch_call', id: 'patch_item' },
+        ),
+      ],
+      [assistantMessage('Done.')],
+    ]);
+    const tools = filesystem()
+      .bind(session)
+      .bindWorkspaceScope(SandboxWorkspaceScope.fromCwd('tasks/a'))
+      .bindModel('gpt-4o', model)
+      .tools();
+    const agent = new Agent({ name: 'Editor', model, tools });
+
+    await run(agent, 'Edit the file.');
+
+    expect(editor.contexts.map((context) => context?.toolCallId)).toEqual([
+      'patch_call',
+      'patch_call',
+      'patch_call',
     ]);
     session.assertComplete();
   });

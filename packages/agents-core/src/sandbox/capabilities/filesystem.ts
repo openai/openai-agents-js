@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import type { ApplyPatchResult, Editor } from '../../editor';
+import type {
+  ApplyPatchResult,
+  Editor,
+  EditorInvocationContext,
+} from '../../editor';
 import { UserError } from '../../errors';
 import {
   applyPatchTool,
@@ -451,19 +455,19 @@ function joinDiff(lines: string[]): string {
 async function applyPatchOperation(
   editor: Editor,
   operation: ApplyPatchOperation,
-  runContext: Parameters<FunctionTool['invoke']>[0],
+  context: EditorInvocationContext,
 ): Promise<string> {
   let result: ApplyPatchResult | void;
   try {
     switch (operation.type) {
       case 'create_file':
-        result = await editor.createFile(operation, { runContext });
+        result = await editor.createFile(operation, context);
         break;
       case 'update_file':
-        result = await editor.updateFile(operation, { runContext });
+        result = await editor.updateFile(operation, context);
         break;
       case 'delete_file':
-        result = await editor.deleteFile(operation, { runContext });
+        result = await editor.deleteFile(operation, context);
         break;
       default:
         return 'Unsupported apply_patch operation.';
@@ -481,11 +485,11 @@ async function applyPatchOperation(
 async function applyPatchOperations(
   editor: Editor,
   operations: ApplyPatchOperation[],
-  runContext: Parameters<FunctionTool['invoke']>[0],
+  context: EditorInvocationContext,
 ): Promise<string> {
   const outputs: string[] = [];
   for (const operation of operations) {
-    const output = await applyPatchOperation(editor, operation, runContext);
+    const output = await applyPatchOperation(editor, operation, { ...context });
     if (output) {
       outputs.push(output);
     }
@@ -504,13 +508,17 @@ function applyPatchFunctionTool(editor: Editor): FunctionTool {
     deferLoading: false,
     needsApproval: async () => false,
     isEnabled: async () => true,
-    invoke: async (runContext, input) => {
+    invoke: async (runContext, input, details) => {
       const parsed = parseApplyPatchInput(input);
       if (!parsed.ok) {
         return parsed.error;
       }
 
-      return await applyPatchOperations(editor, parsed.operations, runContext);
+      const toolCallId = details?.toolCall?.callId;
+      return await applyPatchOperations(editor, parsed.operations, {
+        runContext,
+        ...(toolCallId !== undefined ? { toolCallId } : {}),
+      });
     },
   };
 

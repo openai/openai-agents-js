@@ -2319,7 +2319,7 @@ export async function executeApplyPatchOperations(
       continue;
     }
     const toolCallKey = getToolCallKey(toolCall) ?? toolCall.callId;
-    const editorContext = { runContext };
+    const editorContext = { runContext, toolCallId: toolCallKey };
     const approvalItem = new RunToolApprovalItem(
       toolCall,
       agent,
