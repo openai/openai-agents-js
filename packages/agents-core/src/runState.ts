@@ -1609,6 +1609,7 @@ const itemSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('tool_call_item'),
     rawItem: protocol.ToolCallItem.or(protocol.HostedToolCallItem),
+    compactionApprovalId: z.string().optional(),
     agent: serializedAgentSchema,
     functionToolStateKey: z.string().optional(),
   }),
@@ -1623,6 +1624,7 @@ const itemSchema = z.discriminatedUnion('type', [
     callbackOutputFormat: z.enum(['json', 'display']).optional(),
     customData: z.record(z.string(), z.any()).optional(),
     executionStatus: z.literal('executed').optional(),
+    compactionApprovalId: z.string().optional(),
   }),
   z.object({
     type: z.literal('reasoning_item'),
@@ -6701,6 +6703,12 @@ function serializeRunItem(
   forCallback = false,
 ): z.infer<typeof itemSchema> {
   const serialized = item.toJSON() as any;
+  if (
+    (item.type === 'tool_call_item' || item.type === 'tool_call_output_item') &&
+    item._compactionApprovalId
+  ) {
+    serialized.compactionApprovalId = item._compactionApprovalId;
+  }
   if (item instanceof RunToolCallOutputItem) {
     const output = normalizeJsonCompatibleValue(item.output, forCallback);
     if (output !== INVALID_JSON_COMPATIBLE_VALUE) serialized.output = output;
@@ -6893,12 +6901,16 @@ export function deserializeItem(
         serializedItem.rawItem,
         resolveSerializedAgent(serializedItem.agent, agentMap),
       );
-    case 'tool_call_item':
-      return new RunToolCallItem(
+    case 'tool_call_item': {
+      const item = new RunToolCallItem(
         serializedItem.rawItem,
         resolveSerializedAgent(serializedItem.agent, agentMap),
         serializedItem.functionToolStateKey,
       );
+      if (serializedItem.compactionApprovalId)
+        item._compactionApprovalId = serializedItem.compactionApprovalId;
+      return item;
+    }
     case 'tool_call_output_item': {
       const item = new RunToolCallOutputItem(
         serializedItem.rawItem,
@@ -6907,6 +6919,8 @@ export function deserializeItem(
         serializedItem.customData,
         serializedItem.executionStatus,
       );
+      if (serializedItem.compactionApprovalId)
+        item._compactionApprovalId = serializedItem.compactionApprovalId;
       if (
         serializedItem.callbackOutputFormat === 'display' ||
         (serializedItem.callbackOutputFormat === undefined &&

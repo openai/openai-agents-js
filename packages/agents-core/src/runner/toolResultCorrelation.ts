@@ -153,6 +153,23 @@ export function getToolResultCorrelationKey(
   return JSON.stringify([correlation.resultType, correlation.id]);
 }
 
+/** The local tool families whose approval pauses have a separate compaction identity. */
+export function getLocalCompactionPairKey(
+  item: AgentInputItem,
+): string | undefined {
+  const correlation =
+    getToolResultCorrelationForCall(item) ??
+    getToolResultCorrelationForResult(item);
+  switch (correlation?.resultType) {
+    case 'computer_call_result':
+    case 'shell_call_output':
+    case 'apply_patch_call_output':
+      return getToolResultCorrelationKey(correlation);
+    default:
+      return undefined;
+  }
+}
+
 function removePendingCorrelation(
   pending: ToolResultCorrelation[],
   correlation: ToolResultCorrelation,
