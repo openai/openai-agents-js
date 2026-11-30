@@ -20,6 +20,7 @@ import {
   getModelVisibleSessionItems,
   hasCompleteApprovalGroups,
   logModelAndToolActionWarning,
+  snapshotTestingValue,
 } from '@openai/agents-core/utils/internal';
 import { DEFAULT_OPENAI_MODEL, getDefaultOpenAIClient } from '../defaults';
 import { getInputItems } from '../openaiResponsesModel';
@@ -28,6 +29,11 @@ import {
   type OpenAISessionApiTagged,
 } from './openaiSessionApi';
 import type { OpenAIClient } from '../openaiClient';
+import {
+  compactionApprovalMarker,
+  getCompactionApprovalMarker,
+  stripCompactionApprovalMarker,
+} from '../utils/providerData';
 
 const DEFAULT_COMPACTION_THRESHOLD = 10;
 const logger = getLogger('openai-agents:openai:compaction');
@@ -126,8 +132,11 @@ export type OpenAIResponsesCompactionSessionOptions = {
  * This session is intended to be passed to `run()` so the runner can automatically supply the
  * latest `responseId` and invoke compaction after each completed turn is persisted.
  * Automatic compaction skips history that is not fully covered by the latest successful model
- * input and response. It also waits for function call results and hosted MCP approval responses
- * before compacting those groups. Explicit manual compaction remains caller-controlled.
+ * input and response. It waits for function, apply_patch and computer results, local shell
+ * approvals and hosted MCP approval responses. When shell, apply_patch or computer pauses,
+ * the session stores a private pairing ID in the call and result's providerData. Replay strips
+ * it before passing history to the model. Unmarked shell calls keep their previous behavior.
+ * Explicit manual compaction remains caller-controlled.
  *
  * To debug compaction decisions, enable the `debug` logger for
  * `openai-agents:openai:compaction` (for example, `DEBUG=openai-agents:openai:compaction`).
@@ -204,6 +213,7 @@ export class OpenAIResponsesCompactionSession
         return null;
       }
       let automaticInput: AgentInputItem[] | undefined;
+      let completeApprovalGroups = true;
       if (ownership !== undefined) {
         if (!modelExchange) return null;
         if (
@@ -227,13 +237,22 @@ export class OpenAIResponsesCompactionSession
           );
           return null;
         }
+        // Read the approval marker from storage. The corresponding model input omits it.
+        completeApprovalGroups = hasCompleteApprovalGroups(
+          automaticInput,
+          (index) => getCompactionApprovalMarker(history[index])?.id,
+        );
         // Keep decisions tied to the actual complete snapshot, not a stale candidate cache.
         this.sessionItems = history;
         this.compactionCandidateItems = selectCompactionCandidateItems(history);
         this.responseId = modelExchange.responseId;
         args = { ...args, responseId: modelExchange.responseId };
       }
-      const result = await this.runCompactionOperation(args, automaticInput);
+      const result = await this.runCompactionOperation(
+        args,
+        automaticInput,
+        completeApprovalGroups,
+      );
       if (result && ownership) {
         this.compactionOwnership.set(ownership, this.mutationGeneration);
       }
@@ -244,13 +263,14 @@ export class OpenAIResponsesCompactionSession
   private async runCompactionOperation(
     args: OpenAIResponsesCompactionArgs,
     automaticInput?: AgentInputItem[],
+    completeApprovalGroups = true,
   ): Promise<OpenAIResponsesCompactionResult | null> {
     this.responseId = args.responseId ?? this.responseId ?? undefined;
     if (args.store !== undefined) {
       this.lastStore = args.store;
     }
     // Manual compaction still needs the response ID and store setting of a paused turn.
-    if (automaticInput && !hasCompleteApprovalGroups(automaticInput)) {
+    if (!completeApprovalGroups) {
       logger.debug('skip: stored history has an incomplete approval group');
       return null;
     }
@@ -316,9 +336,18 @@ export class OpenAIResponsesCompactionSession
     const outputCompactionCandidateItems =
       selectCompactionCandidateItems(outputItems);
     // Refresh after the request so rollback does not revive items that expired during the await.
-    let previousItems: AgentInputItem[];
     try {
-      previousItems = await this.getAllUnderlyingSessionItems();
+      const previousItems = await this.getAllUnderlyingSessionItems();
+      try {
+        await this.replaceUnderlyingSessionItems({
+          outputItems,
+          previousItems,
+        });
+      } finally {
+        this.compactionCandidateItems = undefined;
+        this.sessionItems = undefined;
+        this.mutationGeneration = {};
+      }
     } catch (error) {
       const usage = toRequestUsage(compacted.usage);
       attachModelFailureUsage(
@@ -326,15 +355,6 @@ export class OpenAIResponsesCompactionSession
         new Usage({ ...usage, requests: 1, requestUsageEntries: [usage] }),
       );
       throw error;
-    }
-    try {
-      await this.replaceUnderlyingSessionItems({ outputItems, previousItems });
-    } catch (error) {
-      this.compactionCandidateItems = undefined;
-      this.sessionItems = undefined;
-      throw error;
-    } finally {
-      this.mutationGeneration = {};
     }
     this.compactionCandidateItems = outputCompactionCandidateItems;
     this.sessionItems = outputItems;
@@ -369,8 +389,44 @@ export class OpenAIResponsesCompactionSession
       const items = await this.underlyingSession.getItems();
       const ownership = {};
       this.compactionOwnership.set(ownership, this.mutationGeneration);
-      return { items, ownership };
+      return { items: items.map(stripCompactionApprovalMarker), ownership };
     });
+  }
+
+  /** @internal */
+  prepareCompactionApprovalForPersistence(
+    item: AgentInputItem,
+    approvalId: string,
+  ): AgentInputItem {
+    return {
+      ...item,
+      providerData: {
+        ...item.providerData,
+        [compactionApprovalMarker]: {
+          id: approvalId,
+          hadProviderData: item.providerData !== undefined,
+        },
+      },
+    };
+  }
+
+  /** @internal */
+  preparePendingWriteForComparison(items: AgentInputItem[]): AgentInputItem[] {
+    // Honor the store's payload normalization, but never let a different pause
+    // stand in for the original call or result in an unacknowledged append.
+    const ids = items.map((item) => getCompactionApprovalMarker(item)?.id);
+    return this.prepareHistoryItemsForPersistenceComparison(items).map(
+      (item, index) => {
+        const id = ids[index];
+        return id
+          ? this.prepareCompactionApprovalForPersistence(item, id)
+          : item;
+      },
+    );
+  }
+
+  prepareHistoryItemForModelInput(item: AgentInputItem): AgentInputItem {
+    return stripCompactionApprovalMarker(item);
   }
 
   prepareHistoryItemsForPersistenceComparison(
@@ -378,7 +434,8 @@ export class OpenAIResponsesCompactionSession
   ): AgentInputItem[] {
     const prepare =
       this.underlyingSession.prepareHistoryItemsForPersistenceComparison;
-    return prepare ? prepare.call(this.underlyingSession, items) : items;
+    const stripped = items.map(stripCompactionApprovalMarker);
+    return prepare ? prepare.call(this.underlyingSession, stripped) : stripped;
   }
 
   async addItems(items: AgentInputItem[]) {
@@ -394,10 +451,13 @@ export class OpenAIResponsesCompactionSession
       return;
     }
 
+    // Detach caller-owned input before queuing the write so storage and both
+    // compaction views see the same values, preserving opaque provider metadata.
+    const snapshot = snapshotTestingValue(items);
     await this.runMutationOperation(async () => {
       const ownsGeneration = this.ownsCompaction(ownership);
       try {
-        await this.underlyingSession.addItems(items);
+        await this.underlyingSession.addItems(snapshot);
       } catch (error) {
         // The backend may have committed before its acknowledgement was lost. Cached history
         // cannot distinguish that outcome, so force the next compaction decision to reload it.
@@ -411,7 +471,7 @@ export class OpenAIResponsesCompactionSession
         this.compactionOwnership.set(ownership, this.mutationGeneration);
       }
       if (this.compactionCandidateItems) {
-        const candidates = selectCompactionCandidateItems(items);
+        const candidates = selectCompactionCandidateItems(snapshot);
         if (candidates.length > 0) {
           this.compactionCandidateItems = [
             ...this.compactionCandidateItems,
@@ -420,7 +480,7 @@ export class OpenAIResponsesCompactionSession
         }
       }
       if (this.sessionItems) {
-        this.sessionItems = [...this.sessionItems, ...items];
+        this.sessionItems = [...this.sessionItems, ...snapshot];
       }
     });
   }
@@ -490,7 +550,9 @@ export class OpenAIResponsesCompactionSession
 
   private async getAllUnderlyingSessionItems(): Promise<AgentInputItem[]> {
     if (this.maxRollbackItems === undefined) {
-      return this.underlyingSession.getItems();
+      // An omitted limit can select a backend's default window. Rollback
+      // needs every item that clearSession() is about to remove.
+      return this.underlyingSession.getItems(Number.MAX_SAFE_INTEGER);
     }
     const items = await this.underlyingSession.getItems(
       this.maxRollbackItems + 1,

@@ -2167,6 +2167,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               state,
               turnResult,
               agent: state._currentAgent,
+              session: serverManagesConversation ? undefined : options.session,
               toolsUsed: state._lastProcessedResponse?.toolsUsed ?? [],
               resetTurnPersistence: !isResumedState,
             });
@@ -3399,6 +3400,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             state: result.state,
             turnResult,
             agent: currentAgent,
+            session: serverManagesConversation ? undefined : options.session,
             toolsUsed: processedResponse.toolsUsed,
             resetTurnPersistence: !isResumedState,
             onStepItems: (step) => {

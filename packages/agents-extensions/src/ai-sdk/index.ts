@@ -7,6 +7,8 @@ import type {
 } from '@ai-sdk/provider';
 import {
   createGenerationSpan,
+  type GenerationSpanData,
+  type Span,
   Model,
   ModelRetryAdvice,
   ModelRetryAdviceRequest,
@@ -27,6 +29,7 @@ import {
   ModelSettingsToolChoice,
   HostedTool,
 } from '@openai/agents';
+import { randomUUID } from '@openai/agents-core/_shims';
 import { snapshotRawUsage } from '@openai/agents-core/utils/internal';
 import { isZodObject } from '@openai/agents/utils';
 import { extractUsage, toTracingUsage } from './usage';
@@ -500,6 +503,33 @@ function isPlainRecord(value: unknown): value is Record<string, any> {
 
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * Records the tool definitions offered to the model on the generation span.
+ * Only runs when sensitive data capture is enabled, and snapshots the final
+ * request tools (after `providerData` overrides) before dispatch so a provider
+ * that rewrites schemas in place cannot change what the trace recorded.
+ */
+function recordOfferedTools(
+  span: Span<GenerationSpanData> | undefined,
+  tracing: ModelRequest['tracing'],
+  tools: LanguageModelV2CallOptionsCompat['tools'],
+): void {
+  if (
+    // Both paths have started the span. No-op spans stay unstarted across SDK copies.
+    !span?.startedAt ||
+    tracing !== true ||
+    !Array.isArray(tools) ||
+    tools.length === 0
+  ) {
+    return;
+  }
+  try {
+    span.spanData.tools = structuredClone(tools);
+  } catch {
+    // A provider-specific value that cannot be copied must not prevent dispatch.
+  }
 }
 
 function getAiSdkProviderData(
@@ -985,6 +1015,8 @@ export class AiSdkModel implements Model {
           ...getAiSdkProviderData(this.#model, request.modelSettings),
         };
 
+        recordOfferedTools(span, request.tracing, aiSdkRequest.tools);
+
         if (this.#logger.dontLogModelData) {
           this.#logger.debug('Request sent');
         } else {
@@ -1270,6 +1302,8 @@ export class AiSdkModel implements Model {
         ...getAiSdkProviderData(this.#model, request.modelSettings),
       };
       const requestedToolsByName = resolvedRequestedTools.toolsByName;
+
+      recordOfferedTools(span, request.tracing, aiSdkRequest.tools);
 
       if (this.#logger.dontLogModelData) {
         this.#logger.debug('Request received (streamed)');
@@ -1569,9 +1603,11 @@ export class AiSdkModel implements Model {
           ) {
             continue;
           }
+          // Block IDs only group stream parts within a response. Give each
+          // completed block its own ID so replay can deduplicate copies across turns.
           outputs.push({
             type: 'reasoning',
-            id: entry.reasoningId !== 'default' ? entry.reasoningId : undefined,
+            id: entry.reasoningId !== 'default' ? randomUUID() : undefined,
             content: [{ type: 'input_text', text: reasoningBlock.text }],
             rawContent: [{ type: 'reasoning_text', text: reasoningBlock.text }],
             // Preserve provider-specific metadata (including signature for Anthropic extended thinking)

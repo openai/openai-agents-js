@@ -20,7 +20,7 @@ import {
 import { Runner, RunConfig } from '../src/run';
 import { RunState } from '../src/runState';
 import logger from '../src/logger';
-import { ScriptedModel, modelResponse } from '../src/testing';
+import { ScriptedModel, assistantMessage, modelResponse } from '../src/testing';
 import { Usage } from '../src/usage';
 
 describe('Agent', () => {
@@ -2013,6 +2013,28 @@ describe('Agent', () => {
 
     expect(output).toBe('{"answer":"structured"}');
     expect(runSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps commentary out of a structured agent tool result', async () => {
+    const agent = new Agent({
+      name: 'Structured tool',
+      model: new ScriptedModel([
+        [
+          { type: 'reasoning', content: [] },
+          assistantMessage('Checking...', { phase: 'commentary' }),
+          assistantMessage('{"answer": "done"}', { phase: 'final_answer' }),
+        ],
+      ]),
+      outputType: z.object({ answer: z.string() }),
+    });
+    const tool = agent.asTool({ toolDescription: 'Get the answer' });
+
+    const output = await tool.invoke(
+      new RunContext(),
+      JSON.stringify({ input: 'hi' }),
+    );
+
+    expect(output).toBe('{"answer": "done"}');
   });
 
   it('streams nested agent events when onStream is provided and still returns final text', async () => {

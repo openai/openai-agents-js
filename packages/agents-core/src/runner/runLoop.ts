@@ -1,3 +1,9 @@
+import { randomUUID } from '@openai/agents-core/_shims';
+import {
+  isOpenAIResponsesCompactionOwnershipAwareSession,
+  type Session,
+} from '../memory/session';
+import { getLocalCompactionPairKey } from './toolResultCorrelation';
 import type { Agent, AgentOutputType } from '../agent';
 import { UserError } from '../errors';
 import { resetCurrentSpan } from '../tracing/context';
@@ -202,6 +208,7 @@ type ApplyTurnResultOptions<
   state: RunState<TContext, TAgent>;
   turnResult: SingleStepResult;
   agent: Agent<TContext, AgentOutputType>;
+  session?: Session;
   toolsUsed: string[];
   resetTurnPersistence: boolean;
   onStepItems?: (turnResult: SingleStepResult) => void;
@@ -242,6 +249,25 @@ export function applyTurnResult<
     turnResult.nextStep.type === 'next_step_final_output'
       ? (turnResult.finalOutputSource ?? 'turn_resolution')
       : undefined;
+  // A guardrail can defer the first session write until after approval. Assign
+  // the ID when the new call pauses, before either run loop decides to persist.
+  if (
+    turnResult.nextStep.type === 'next_step_interruption' &&
+    isOpenAIResponsesCompactionOwnershipAwareSession(options.session) &&
+    options.session.prepareCompactionApprovalForPersistence
+  ) {
+    const pending = new Set<string>();
+    for (const interruption of state.getInterruptions()) {
+      if (interruption.agent !== agent) continue;
+      const key = getLocalCompactionPairKey(interruption.rawItem);
+      if (key) pending.add(key);
+    }
+    for (const item of turnResult.newStepItems) {
+      if (item.type !== 'tool_call_item' || item.agent !== agent) continue;
+      const key = getLocalCompactionPairKey(item.rawItem);
+      if (key && pending.has(key)) item._compactionApprovalId ??= randomUUID();
+    }
+  }
 }
 
 export async function resumeInterruptedTurn<
@@ -277,7 +303,8 @@ export async function resumeInterruptedTurn<
     state,
     state._lastProcessedResponse!,
   );
-  const approvedToolWillResume = state.getInterruptions().some((item) => {
+  // A rejection also produces a tool result that must survive the next pause or failure.
+  const hasLocalToolDecision = state.getInterruptions().some((item) => {
     const rawItem = item.rawItem;
     if (rawItem.type === 'hosted_tool_call') {
       return false;
@@ -300,12 +327,12 @@ export async function resumeInterruptedTurn<
         item.agent,
         toolName,
         rawItem,
-      ) === true
+      ) !== undefined
     );
   });
   const pendingHandoffs = state._lastProcessedResponse?.handoffs ?? [];
   const preparation =
-    approvedToolWillResume || pendingHandoffs.length > 0
+    hasLocalToolDecision || pendingHandoffs.length > 0
       ? await beforeResumedSideEffects?.()
       : undefined;
   let unfilteredHandoffInput: ResumedSessionWritePreparation['handoffInput'];
@@ -348,7 +375,7 @@ export async function resumeInterruptedTurn<
         )
       );
     }) ||
-    (approvedToolWillResume &&
+    (hasLocalToolDecision &&
       turnResult.generatedItems.length > state._currentTurnPersistedItemCount);
 
   if (preparation && unfilteredHandoffInput) {

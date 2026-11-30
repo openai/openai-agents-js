@@ -81,21 +81,33 @@ export function getModelVisibleSessionItems(
 }
 
 /** Check the covered history before automatically compacting an approval group. */
-export function hasCompleteApprovalGroups(items: AgentInputItem[]): boolean {
+export function hasCompleteApprovalGroups(
+  items: AgentInputItem[],
+  getCompactionApprovalId?: (index: number) => string | undefined,
+): boolean {
   const pending = new Map<string, number>();
-  for (const item of items) {
-    if (
-      item.type !== 'function_call' &&
-      item.type !== 'function_call_result' &&
-      item.type !== 'hosted_tool_call'
-    ) {
-      continue;
-    }
+  for (const [index, item] of items.entries()) {
     const call = getToolResultCorrelationForCall(item);
     const correlation = call ?? getToolResultCorrelationForResult(item);
     if (!correlation) continue;
+    let key = getToolResultCorrelationKey(correlation);
+    switch (correlation.resultType) {
+      case 'function_call_result':
+      case 'mcp_approval_response':
+        break;
+      case 'computer_call_result':
+      case 'apply_patch_call_output':
+      case 'shell_call_output': {
+        const approvalId = getCompactionApprovalId?.(index);
+        if (!approvalId && correlation.resultType === 'shell_call_output')
+          continue;
+        if (approvalId) key = JSON.stringify([key, approvalId]);
+        break;
+      }
+      default:
+        continue;
+    }
 
-    const key = getToolResultCorrelationKey(correlation);
     const count = pending.get(key) ?? 0;
     if (call) {
       pending.set(key, count + 1);

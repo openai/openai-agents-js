@@ -4327,11 +4327,18 @@ describe('Extended thinking / Reasoning support', () => {
       const final = events.at(-1);
       expect(final.type).toBe('response_done');
 
+      expect(events).toContainEqual({
+        type: 'model',
+        event: expect.objectContaining({
+          type: 'reasoning-start',
+          id: 'reasoning-1',
+        }),
+      });
       // Reasoning should come FIRST in output
       expect(final.response.output).toHaveLength(2);
       expect(final.response.output[0]).toMatchObject({
         type: 'reasoning',
-        id: 'reasoning-1',
+        id: expect.any(String),
         content: [
           { type: 'input_text', text: 'Let me think... step by step.' },
         ],
@@ -4370,7 +4377,7 @@ describe('Extended thinking / Reasoning support', () => {
       expect(response.output).toEqual([
         {
           type: 'reasoning',
-          id: '0',
+          id: expect.any(String),
           content: [{ type: 'input_text', text: 'Hidden thought.' }],
           rawContent: [{ type: 'reasoning_text', text: 'Hidden thought.' }],
           providerData: {
@@ -4396,7 +4403,7 @@ describe('Extended thinking / Reasoning support', () => {
 
       expect(response.output[0]).toMatchObject({
         type: 'reasoning',
-        id: '0',
+        id: expect.any(String),
         content: [{ type: 'input_text', text: '' }],
         providerData: {
           model: 'stub:m',
@@ -4518,7 +4525,7 @@ describe('Extended thinking / Reasoning support', () => {
       expect(response.output).toMatchObject([
         {
           type: 'reasoning',
-          id: '10',
+          id: expect.any(String),
           content: [{ type: 'input_text', text: '' }],
           providerData: {
             anthropic: { redactedData: 'redacted_block' },
@@ -4526,7 +4533,7 @@ describe('Extended thinking / Reasoning support', () => {
         },
         {
           type: 'reasoning',
-          id: '2',
+          id: expect.any(String),
           content: [{ type: 'input_text', text: 'Visible thought.' }],
           providerData: {
             anthropic: { signature: 'signed_block' },

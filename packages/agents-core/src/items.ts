@@ -74,6 +74,9 @@ export class RunMessageOutputItem extends RunItemBase {
 export class RunToolCallItem extends RunItemBase {
   public readonly type = 'tool_call_item' as const;
 
+  /** @internal Pairs a paused local call with its result during automatic compaction. */
+  declare _compactionApprovalId?: string;
+
   constructor(
     public rawItem: protocol.ToolCallItem,
     public agent: Agent,
@@ -146,6 +149,9 @@ export class RunToolSearchOutputItem extends RunItemBase {
 
 export class RunToolCallOutputItem extends RunItemBase {
   public readonly type = 'tool_call_output_item' as const;
+
+  /** @internal Copied only from the local call whose approval this result resolves. */
+  declare _compactionApprovalId?: string;
 
   constructor(
     public rawItem:

@@ -18,7 +18,16 @@ import {
   attachCallToolResultMetadata,
 } from '../../mcpShared';
 import { UserError } from '../../errors';
-import { invalidateServerToolsCache } from '../../mcpToolCache';
+import {
+  LISTED_TOOL_KEY,
+  PREPARE_TOOLS_LIST,
+  snapshotMcpTools,
+  type PreparedToolsList,
+  type WithListedToolKey,
+  clearServerToolsCache,
+  localToolsCache,
+  beginServerToolsCacheListing,
+} from '../../mcpToolCache';
 import type {
   CallToolResult,
   CallToolResultContent,
@@ -404,6 +413,111 @@ function logMcpTransportWarning(
   targetLogger.warn(message, logError);
 }
 
+type MCPConnectionCleanup = {
+  transport: MaybeSessionTransport | null;
+  session: Client | null;
+  retry: boolean;
+};
+
+class MCPConnectionCleanupRegistry {
+  #connections = new Map<
+    MaybeSessionTransport | Client,
+    MCPConnectionCleanup
+  >();
+  #closing = new WeakMap<MaybeSessionTransport | Client, Promise<void>>();
+
+  constructor(
+    private readonly disposeTransport: (
+      transport: MaybeSessionTransport | null,
+      closeLocal: () => Promise<void>,
+    ) => Promise<void>,
+  ) {}
+
+  track(transport: MaybeSessionTransport, session: Client): void {
+    this.#connections.set(transport, { transport, session, retry: false });
+  }
+
+  finishConnect(transport: MaybeSessionTransport | null): void {
+    if (
+      transport &&
+      !this.#closing.has(transport) &&
+      !this.#connections.get(transport)?.retry
+    ) {
+      this.#connections.delete(transport);
+    }
+  }
+
+  async close(
+    transport: MaybeSessionTransport | null,
+    session: Client | null,
+  ): Promise<void> {
+    const results = await Promise.allSettled([
+      ...Array.from(this.#connections, ([key, connection]) => {
+        if (connection.retry) {
+          connection.retry = false;
+          this.#closing.delete(key);
+        }
+        return this.dispose(connection.transport, connection.session);
+      }),
+      this.dispose(transport, session),
+    ]);
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+    }
+  }
+
+  dispose(
+    transport: MaybeSessionTransport | null,
+    session: Client | null,
+  ): Promise<void> {
+    const key = transport ?? session;
+    if (!key) return Promise.resolve();
+    const existing = this.#closing.get(key);
+    if (existing) return existing;
+    // Keep active cleanup enumerable so overlapping close calls join it.
+    this.#connections.set(key, { transport, session, retry: false });
+    let remainingTransport = transport;
+    let remainingSession = session;
+    const sessionOwnsTransport =
+      transport !== null && session?.transport === transport;
+    const closing = Promise.resolve()
+      .then(() =>
+        this.disposeTransport(transport, async () => {
+          try {
+            await transport?.close();
+            remainingTransport = null;
+          } finally {
+            try {
+              await session?.close();
+              remainingSession = null;
+              if (sessionOwnsTransport) remainingTransport = null;
+            } finally {
+              if (session && !session.transport) {
+                remainingSession = null;
+                if (sessionOwnsTransport) remainingTransport = null;
+              }
+            }
+          }
+        }),
+      )
+      .finally(() => {
+        // A protected Client can reconnect with a fresh transport after close.
+        if (!transport) this.#closing.delete(key);
+        this.#connections.delete(key);
+        const retryKey = remainingTransport ?? remainingSession;
+        if (retryKey) {
+          this.#connections.set(retryKey, {
+            transport: remainingTransport,
+            session: remainingSession,
+            retry: true,
+          });
+        }
+      });
+    this.#closing.set(key, closing);
+    return closing;
+  }
+}
+
 export class NodeMCPServerStdio extends BaseMCPServerStdio {
   protected session: Client | null = null;
   protected _cacheDirty = true;
@@ -416,7 +530,11 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
 
   params: DefaultMCPServerStdioOptions;
   private _name: string;
-  private transport: any = null;
+  private transport: MaybeSessionTransport | null = null;
+  #connectionVersion = 0;
+  #connections = new MCPConnectionCleanupRegistry((transport, closeLocal) =>
+    this.#disposeTransport(transport, closeLocal),
+  );
 
   constructor(params: MCPServerStdioOptions) {
     super(params);
@@ -443,9 +561,9 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
   }
 
   async connect(): Promise<void> {
-    this._toolsCacheGeneration += 1;
-    this._cacheDirty = true;
-    this._toolsList = [];
+    const version = this.#connectionVersion;
+    let transport: MaybeSessionTransport | null = null;
+    let session: Client | null = null;
     try {
       const { StdioClientTransport } =
         await import('@modelcontextprotocol/client/stdio').catch(
@@ -454,13 +572,13 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
       const { Client } = await import('@modelcontextprotocol/client').catch(
         failedToImport,
       );
-      this.transport = new StdioClientTransport({
+      transport = new StdioClientTransport({
         command: this.params.command,
         args: this.params.args,
         env: this.params.env,
         cwd: this.params.cwd,
       });
-      this.session = new Client(
+      session = new Client(
         {
           name: this._name,
           version: '1.0.0', // You may want to make this configurable
@@ -473,15 +591,50 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
       const requestOptions = buildRequestOptions(
         this.clientSessionTimeoutSeconds,
       );
-      await this.session.connect(this.transport, requestOptions);
-      this.serverInitializeResult = {
-        serverInfo: { name: this._name, version: '1.0.0' },
-      } as InitializeResult;
+      // Imports and the handshake can both outlive a close or another connect.
+      if (version !== this.#connectionVersion) {
+        throw new Error('MCP server changed during connect.');
+      }
+      this.#connections.track(transport, session);
+      await session.connect(transport, requestOptions);
+      if (version !== this.#connectionVersion) {
+        throw new Error('MCP server changed during connect.');
+      }
     } catch (e) {
       logToolActionError(this.logger, 'Error initializing MCP server:', e);
-      await this.close();
+      await this.#connections
+        .dispose(transport, session)
+        .catch((error) =>
+          logToolActionWarning(
+            this.logger,
+            'Failed to close discarded MCP client:',
+            error,
+          ),
+        );
       throw e;
+    } finally {
+      this.#connections.finishConnect(transport);
     }
+    const previousTransport = this.transport;
+    const previousSession = this.session;
+    this.#connectionVersion += 1;
+    this.transport = transport;
+    this.session = session;
+    this._toolsCacheGeneration += 1;
+    this._cacheDirty = true;
+    this._toolsList = [];
+    this.serverInitializeResult = {
+      serverInfo: { name: this._name, version: '1.0.0' },
+    } as InitializeResult;
+    await this.#connections
+      .dispose(previousTransport, previousSession)
+      .catch((error) =>
+        logToolActionWarning(
+          this.logger,
+          'Failed to close replaced MCP client:',
+          error,
+        ),
+      );
     this.debugLog(() => `Connected to MCP server: ${this._name}`);
   }
 
@@ -489,7 +642,7 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
-    await invalidateServerToolsCache(this.name);
+    await clearServerToolsCache(this.name);
   }
 
   async listTools(): Promise<MCPTool[]> {
@@ -498,7 +651,8 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
         'Server not initialized. Make sure you call connect() first.',
       );
     }
-    if (this.cacheToolsList && !this._cacheDirty && this._toolsList) {
+    const cache = localToolsCache(this);
+    if (!this._cacheDirty && cache?.has(this._toolsList)) {
       return this._toolsList;
     }
 
@@ -520,6 +674,7 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
       currentGeneration: this._toolsCacheGeneration,
     });
     const tools = response.tools as MCPTool[];
+    cache?.store(tools);
     this._toolsList = tools;
     this._cacheDirty = false;
     return tools;
@@ -633,11 +788,21 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
   }
 
   async close(): Promise<void> {
+    this.#connectionVersion += 1;
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
-    const transport: any = this.transport;
+    const transport = this.transport;
+    const session = this.session;
+    this.transport = null;
+    this.session = null;
+    await this.#connections.close(transport, session);
+  }
 
+  async #disposeTransport(
+    transport: MaybeSessionTransport | null,
+    closeLocal: () => Promise<void>,
+  ): Promise<void> {
     if (transport && typeof transport.terminateSession === 'function') {
       try {
         // Best-effort cleanup: we do not actively manage session lifecycles,
@@ -651,14 +816,7 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
         );
       }
     }
-    if (transport) {
-      await transport.close();
-      this.transport = null;
-    }
-    if (this.session) {
-      await this.session.close();
-      this.session = null;
-    }
+    await closeLocal();
   }
 }
 
@@ -674,7 +832,11 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
 
   params: MCPServerSSEOptions;
   private _name: string;
-  private transport: any = null;
+  private transport: MaybeSessionTransport | null = null;
+  #connectionVersion = 0;
+  #connections = new MCPConnectionCleanupRegistry((transport, closeLocal) =>
+    this.#disposeTransport(transport, closeLocal),
+  );
 
   constructor(params: MCPServerSSEOptions) {
     super(params);
@@ -686,22 +848,22 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
   }
 
   async connect(): Promise<void> {
-    this._toolsCacheGeneration += 1;
-    this._cacheDirty = true;
-    this._toolsList = [];
+    const version = this.#connectionVersion;
+    let transport: MaybeSessionTransport | null = null;
+    let session: Client | null = null;
     try {
       const { SSEClientTransport } =
         await import('@modelcontextprotocol/client').catch(failedToImport);
       const { Client } = await import('@modelcontextprotocol/client').catch(
         failedToImport,
       );
-      this.transport = new SSEClientTransport(new URL(this.params.url), {
+      transport = new SSEClientTransport(new URL(this.params.url), {
         authProvider: this.params.authProvider,
         requestInit: this.params.requestInit,
         eventSourceInit: this.params.eventSourceInit,
         fetch: this.params.fetch,
       });
-      this.session = new Client(
+      session = new Client(
         {
           name: this._name,
           version: '1.0.0', // You may want to make this configurable
@@ -711,10 +873,15 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
       const requestOptions = buildRequestOptions(
         this.clientSessionTimeoutSeconds,
       );
-      await this.session.connect(this.transport, requestOptions);
-      this.serverInitializeResult = {
-        serverInfo: { name: this._name, version: '1.0.0' },
-      } as InitializeResult;
+      // Imports and the handshake can both outlive a close or another connect.
+      if (version !== this.#connectionVersion) {
+        throw new Error('MCP server changed during connect.');
+      }
+      this.#connections.track(transport, session);
+      await session.connect(transport, requestOptions);
+      if (version !== this.#connectionVersion) {
+        throw new Error('MCP server changed during connect.');
+      }
     } catch (e) {
       const error = sanitizeMcpTransportError(
         e,
@@ -722,9 +889,39 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
         'SSE connect',
       );
       logToolActionError(this.logger, 'Error initializing MCP server:', error);
-      await this.close();
+      await this.#connections
+        .dispose(transport, session)
+        .catch((error) =>
+          logToolActionWarning(
+            this.logger,
+            'Failed to close discarded MCP client:',
+            error,
+          ),
+        );
       throw error;
+    } finally {
+      this.#connections.finishConnect(transport);
     }
+    const previousTransport = this.transport;
+    const previousSession = this.session;
+    this.#connectionVersion += 1;
+    this.transport = transport;
+    this.session = session;
+    this._toolsCacheGeneration += 1;
+    this._cacheDirty = true;
+    this._toolsList = [];
+    this.serverInitializeResult = {
+      serverInfo: { name: this._name, version: '1.0.0' },
+    } as InitializeResult;
+    await this.#connections
+      .dispose(previousTransport, previousSession)
+      .catch((error) =>
+        logToolActionWarning(
+          this.logger,
+          'Failed to close replaced MCP client:',
+          error,
+        ),
+      );
     this.debugLog(() => `Connected to MCP server: ${this._name}`);
   }
 
@@ -732,7 +929,7 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
-    await invalidateServerToolsCache(this.name);
+    await clearServerToolsCache(this.name);
   }
 
   async listTools(): Promise<MCPTool[]> {
@@ -741,7 +938,8 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
         'Server not initialized. Make sure you call connect() first.',
       );
     }
-    if (this.cacheToolsList && !this._cacheDirty && this._toolsList) {
+    const cache = localToolsCache(this);
+    if (!this._cacheDirty && cache?.has(this._toolsList)) {
       return this._toolsList;
     }
 
@@ -763,6 +961,7 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
       currentGeneration: this._toolsCacheGeneration,
     });
     const tools = response.tools as MCPTool[];
+    cache?.store(tools);
     this._toolsList = tools;
     this._cacheDirty = false;
     return tools;
@@ -884,16 +1083,29 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
   }
 
   async close(): Promise<void> {
+    this.#connectionVersion += 1;
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
-    await runMcpTransportOperation(this.params.url, 'SSE cleanup', async () => {
-      const transport = this.transport;
+    const transport = this.transport;
+    const session = this.session;
+    this.transport = null;
+    this.session = null;
+    await this.#connections.close(transport, session);
+  }
 
+  async #disposeTransport(
+    transport: MaybeSessionTransport | null,
+    closeLocal: () => Promise<void>,
+  ): Promise<void> {
+    await runMcpTransportOperation(this.params.url, 'SSE cleanup', async () => {
       if (hasSessionTransport(transport)) {
         const sessionId = transport.sessionId;
-
-        if (sessionId && typeof transport.terminateSession === 'function') {
+        if (
+          sessionId &&
+          shouldTerminateTransportSession(transport, this.transport) &&
+          typeof transport.terminateSession === 'function'
+        ) {
           try {
             // Best-effort cleanup: we do not actively manage session lifecycles,
             // but if the server supports sessions we terminate to avoid leaks.
@@ -909,15 +1121,7 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
           }
         }
       }
-
-      if (transport) {
-        await transport.close();
-        this.transport = null;
-      }
-      if (this.session) {
-        await this.session.close();
-        this.session = null;
-      }
+      await closeLocal();
     });
   }
 }
@@ -927,8 +1131,12 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   protected _cacheDirty = true;
   protected _toolsList: any[] = [];
   protected _toolsCacheGeneration = 0;
-  private toolsListingSequence = 0;
-  private publishedToolsListing = 0;
+  #toolsListingSequence = 0;
+  #publishedToolsListing = 0;
+  #bindings?: {
+    lifetime: ReturnType<typeof beginServerToolsCacheListing>;
+    tools: WeakMap<object, MCPTool>;
+  };
   protected serverInitializeResult: InitializeResult | null = null;
   protected clientSessionTimeoutSeconds?: number;
   protected timeout: number;
@@ -1061,13 +1269,14 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     this.transport = args.transport;
     this.session = args.client;
     this.connectionStateVersion += 1;
+    this.#releaseBindings();
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     if (!args.preserveTools) {
       this._toolsList = [];
     }
 
-    await invalidateServerToolsCache(this.name);
+    await clearServerToolsCache(this.name);
   }
 
   private async clearPublishedStreamableHttpClientIfCurrent(args: {
@@ -1087,7 +1296,8 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     this.transport = null;
     this._cacheDirty = true;
     this._toolsList = [];
-    await invalidateServerToolsCache(this.name);
+    this.#releaseBindings();
+    await clearServerToolsCache(this.name);
   }
 
   private async reopenSharedStreamableHttpSession(
@@ -1230,10 +1440,41 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
             timeout: this.timeout,
             signal: requestSignal,
           }),
-          toolDefinition: getListedToolForCall(this._toolsList, toolName),
+          toolDefinition: this.#toolForCall(toolName, options),
         }),
     );
     return attachParsedCallToolResultMetadata(response as CallToolResult);
+  }
+
+  #toolForCall(toolName: string, options?: MCPCallToolOptions) {
+    // A current task-only tool must still reject before sending a normal call.
+    const current = getListedToolForCall(this._toolsList, toolName);
+    const key = (options as WithListedToolKey | undefined)?.[LISTED_TOOL_KEY];
+    const bindings = this.#bindings;
+    const bound = key && bindings?.tools.get(key);
+    if (bound && bound.name === toolName && bindings?.lifetime.isCurrent()) {
+      return getListedToolForCall([bound], toolName);
+    }
+    return current;
+  }
+
+  #releaseBindings() {
+    this.#bindings?.lifetime.release();
+    this.#bindings = undefined;
+  }
+
+  #currentBindings() {
+    if (!this.#bindings?.lifetime.isCurrent()) {
+      // A different module may have retired this name without clearing this
+      // module's cached arrays. Do not reuse the old list while refilling it.
+      this._cacheDirty = true;
+      this.#releaseBindings();
+      this.#bindings = {
+        lifetime: beginServerToolsCacheListing(this.name, 'binding'),
+        tools: new WeakMap(),
+      };
+    }
+    return this.#bindings;
   }
 
   private async closeStreamableHttpClient(
@@ -1624,24 +1865,42 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   }
 
   async invalidateToolsCache(): Promise<void> {
+    this.#releaseBindings();
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
-    await invalidateServerToolsCache(this.name);
+    await clearServerToolsCache(this.name);
   }
 
   async listTools(): Promise<MCPTool[]> {
+    const sessionless = this.sessionId === undefined;
+    const listing = await this[PREPARE_TOOLS_LIST](true);
+    listing.publish?.(listing.tools);
+    return sessionless ? snapshotMcpTools(listing.tools) : listing.tools;
+  }
+
+  private async [PREPARE_TOOLS_LIST](
+    allowCachedTools: boolean,
+  ): Promise<PreparedToolsList> {
     if (!this.session) {
       throw new Error(
         'Server not initialized. Make sure you call connect() first.',
       );
     }
-    if (this.cacheToolsList && !this._cacheDirty && this._toolsList) {
-      return this._toolsList;
+    const cache = localToolsCache(this);
+    if (
+      allowCachedTools &&
+      !this._cacheDirty &&
+      cache?.has(this._toolsList) &&
+      (!this.#bindings || this.#bindings.lifetime.isCurrent())
+    ) {
+      return { tools: this._toolsList };
     }
-
     const sessionless = this.sessionId === undefined;
-    const listing = ++this.toolsListingSequence;
+    // Capture the name before the request. Even an uncached read must not
+    // acquire a binding for a newer lifetime if invalidation races its reply.
+    const bindings = sessionless ? this.#currentBindings() : undefined;
+    const listing = ++this.#toolsListingSequence;
     const requestOptions = buildRequestOptions(
       this.clientSessionTimeoutSeconds,
     );
@@ -1653,21 +1912,43 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
       () => listMcpTools(session, requestOptions, this.maxListPages),
     );
     this.debugLog(() => `Listed tools: ${JSON.stringify(response)}`);
-    assertMcpToolListingIsCurrent({
-      listedClient: session,
-      currentClient: this.session,
-      listedGeneration: cacheGeneration,
-      currentGeneration: this._toolsCacheGeneration,
-    });
     const tools = response.tools as MCPTool[];
-    // A pending or failed request has no definitions for callTool. Keep the
-    // newest successful sessionless listing, even if an older one finishes last.
-    if (!sessionless || listing > this.publishedToolsListing) {
-      this.publishedToolsListing = listing;
-      this._toolsList = tools;
-      this._cacheDirty = false;
-    }
-    return tools;
+    return {
+      tools,
+      publish: (listedTools, wrapperCachesTools) => {
+        assertMcpToolListingIsCurrent({
+          listedClient: session,
+          currentClient: this.session,
+          listedGeneration: cacheGeneration,
+          currentGeneration: this._toolsCacheGeneration,
+        });
+        if (
+          bindings &&
+          (cache || wrapperCachesTools) &&
+          !bindings.lifetime.isCurrent()
+        ) {
+          throw new Error('MCP tool listing became stale before it completed.');
+        }
+        cache?.store(tools);
+        if (bindings?.lifetime.isCurrent()) {
+          listedTools.forEach((tool, index) => {
+            const key = {};
+            bindings.tools.set(key, tools[index]);
+            Object.defineProperty(tool, LISTED_TOOL_KEY, {
+              value: key,
+              configurable: true,
+            });
+          });
+        }
+        // A pending or failed request has no definitions for callTool. Keep the
+        // newest successful sessionless listing, even if an older one finishes last.
+        if (!sessionless || listing > this.#publishedToolsListing) {
+          this.#publishedToolsListing = listing;
+          this._toolsList = tools;
+          this._cacheDirty = false;
+        }
+      },
+    };
   }
 
   async callTool(
@@ -1842,6 +2123,7 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   async close(): Promise<void> {
     this.isClosed = true;
     this.connectionStateVersion += 1;
+    this.#releaseBindings();
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
