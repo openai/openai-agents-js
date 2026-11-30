@@ -460,6 +460,13 @@ export async function* convertChatCompletionsStreamToResponses(
         totalTokens: usage?.total_tokens ?? 0,
         inputTokensDetails: {
           cached_tokens: usage?.prompt_tokens_details?.cached_tokens ?? 0,
+          ...(typeof usage?.prompt_tokens_details?.cache_write_tokens ===
+          'number'
+            ? {
+                cache_write_tokens:
+                  usage.prompt_tokens_details.cache_write_tokens,
+              }
+            : {}),
         },
         outputTokensDetails: {
           reasoning_tokens:
