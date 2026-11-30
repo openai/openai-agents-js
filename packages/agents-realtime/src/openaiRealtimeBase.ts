@@ -1099,6 +1099,15 @@ export abstract class OpenAIRealtimeBase
       );
     }
 
+    const functionCallUpdate = updates.find(
+      (item) => item.type === 'function_call',
+    );
+    if (functionCallUpdate) {
+      throw new UserError(
+        `updateHistory() cannot replace item ${functionCallUpdate.itemId} with a function_call. Leave the original item unchanged, remove it, or replace it with a message.`,
+      );
+    }
+
     const removalIds = new Set(removals.map((item) => item.itemId));
     // we don't have an update event for items so we will remove and re-add what's there
     for (const update of updates) {
