@@ -414,6 +414,52 @@ describe.each([
   );
 });
 
+it.each([
+  'isProxy',
+  'isBoxedPrimitive',
+  'isMap',
+  'isSet',
+  'isNativeError',
+] as const)(
+  'declines a swapped native %s predicate before reading caller data',
+  async (name) => {
+    const before = Object.getOwnPropertyDescriptor(util.types, name)!;
+    vi.resetModules();
+    Object.defineProperty(util.types, name, {
+      ...before,
+      value: util.types[name === 'isMap' ? 'isProxy' : 'isMap'],
+    });
+    try {
+      const { Runner } = await import('../src/run');
+      const { Agent } = await import('../src/agent');
+      const { ScriptedModel, assistantMessage } =
+        await import('../src/testing');
+      const input = history();
+      let reads = 0;
+      assistantAt(input).content[0] = new Proxy(assistantAt(input).content[0], {
+        getPrototypeOf(value) {
+          reads++;
+          (input[0] as { content: string }).content = 'caller edit';
+          return Reflect.getPrototypeOf(value);
+        },
+      });
+      const model = new ScriptedModel([[assistantMessage('unused')]]);
+      await expect(
+        new Runner({ tracingDisabled: true }).run(
+          new Agent({ name: 'Native predicate', model }),
+          input,
+        ),
+      ).rejects.toMatchObject({ name: 'DataCloneError' });
+      expect(reads).toBe(0);
+      expect((input[0] as { content: string }).content).toBe('row-0');
+      expect(model.calls).toHaveLength(0);
+    } finally {
+      Object.defineProperty(util.types, name, before);
+      vi.resetModules();
+    }
+  },
+);
+
 it.each([false, true])(
   'declines a detector Proxy before traps (revoked=%s)',
   async (revoked) => {
