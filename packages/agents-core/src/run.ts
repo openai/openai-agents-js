@@ -1854,6 +1854,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 guardrailHandlers: {
                   onParallelPromise: guardrailTracker.setPromise,
                   onParallelError: guardrailTracker.setError,
+                  onParallelTripwire: guardrailTracker.markTripwireTriggered,
                 },
                 emitAgentStart: (context, agent, inputItems) => {
                   this.emit('agent_start', context, agent, inputItems);
@@ -2038,6 +2039,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, state, recordUsage),
+                canRetry: guardrailTracker.canRetry,
                 ...(serverConversationTracker
                   ? {
                       onPossiblyAcceptedRequestFailure: () =>
@@ -2904,6 +2906,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             inputGuardrailDefs: this.inputGuardrailDefs,
             guardrailHandlers: {
               onParallelPromise: guardrailTracker.setPromise,
+              onParallelTripwire: guardrailTracker.markTripwireTriggered,
               onParallelError: (err) => {
                 guardrailTracker.setError(err);
               },
@@ -3191,6 +3194,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, result.state, recordUsage),
+                canRetry: guardrailTracker.canRetry,
                 onModelTimeout: () => {
                   timedOutModelCallFailed = true;
                 },

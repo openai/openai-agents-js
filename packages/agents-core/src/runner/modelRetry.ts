@@ -73,6 +73,8 @@ type EvaluateRetryParams = {
 };
 
 type ModelRetryHandlers = {
+  /** Synchronous so a guardrail cannot trip between the check and the next call. */
+  canRetry?: () => boolean;
   onModelFailureUsage?: (usage: Usage) => void;
   onModelTimeout?: () => void;
   onPossiblyAcceptedRequestFailure?: () => void;
@@ -1287,6 +1289,9 @@ export async function getResponseWithRetry(
 
         try {
           await waitForRetryDelay(request.signal, decision.delayMs ?? 0);
+          if (handlers.canRetry?.() === false) {
+            throw error;
+          }
         } catch (retryDelayError) {
           markPossiblyAcceptedFailure();
           throw retryDelayError;
@@ -1469,6 +1474,9 @@ export async function* getStreamedResponseWithRetry(
 
         try {
           await waitForRetryDelay(request.signal, decision.delayMs ?? 0);
+          if (handlers.canRetry?.() === false) {
+            throw error;
+          }
         } catch (retryDelayError) {
           markTimedOutFailure();
           markPossiblyAcceptedFailure();
