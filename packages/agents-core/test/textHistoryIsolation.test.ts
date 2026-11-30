@@ -16,6 +16,66 @@ import { assistantMessage, ScriptedModel } from '../src/testing';
 
 beforeAll(() => setTracingDisabled(true));
 
+it.each(
+  ['function_call', 'tool_search_call', 'message'].flatMap((type) =>
+    [false, true].map((stream) => [type, stream] as const),
+  ),
+)(
+  'normalizes nested %s IDs without sharing requests or recoveries (stream=%s)',
+  async (type, stream) => {
+    const input = history();
+    input[3] = {
+      type: 'message',
+      role: 'assistant',
+      id: 'outer-message',
+      status: 'completed',
+      content: [{ type: 'output_text', text: 'Earlier' }],
+      providerData: { nested: { type, id: 'inner', callId: 'call-123' } },
+    };
+    const runner = new Runner({ tracingDisabled: true });
+    const firstModel = new ObservedModel([[assistantMessage('first')]]);
+    const first = await complete(
+      runner,
+      new Agent({ name: 'First history', model: firstModel }),
+      input,
+      stream,
+    );
+    const secondModel = new ObservedModel([[assistantMessage('second')]]);
+    const second = await complete(
+      runner,
+      new Agent({ name: 'Second history', model: secondModel }),
+      input,
+      stream,
+    );
+    const nested = (items: ModelRequest['input'] | undefined) =>
+      (
+        (items as AgentInputItem[])[3] as unknown as {
+          providerData: {
+            nested: { type: string; id?: string; callId: string };
+          };
+        }
+      ).providerData.nested;
+    const recoveries = [
+      first.state._currentTurnSessionHistoryTransactionInputItems,
+      second.state._currentTurnSessionHistoryTransactionInputItems,
+    ];
+    const requests = [firstModel.input, secondModel.input];
+    for (const items of [input, ...requests])
+      expect(nested(items).id).toBe('inner');
+    for (const items of recoveries) {
+      expect((items![3] as { id?: string }).id).toBe('outer-message');
+      expect(nested(items).id).toBe(type === 'message' ? 'inner' : undefined);
+    }
+    expect(new Set([input, ...requests, ...recoveries].map(nested)).size).toBe(
+      5,
+    );
+    nested(requests[0]).callId = 'model edit';
+    nested(recoveries[0]).callId = 'recovery edit';
+    for (const items of [input, requests[1], recoveries[1]])
+      expect(nested(items).callId).toBe('call-123');
+  },
+);
+
 function assistantRow(text: string) {
   return {
     role: 'assistant' as const,
@@ -513,6 +573,52 @@ describe.each([
     },
   );
 });
+
+it.each([
+  'isProxy',
+  'isBoxedPrimitive',
+  'isMap',
+  'isSet',
+  'isNativeError',
+] as const)(
+  'declines a swapped native %s predicate before reading caller data',
+  async (name) => {
+    const before = Object.getOwnPropertyDescriptor(util.types, name)!;
+    vi.resetModules();
+    Object.defineProperty(util.types, name, {
+      ...before,
+      value: util.types[name === 'isMap' ? 'isProxy' : 'isMap'],
+    });
+    try {
+      const { Runner } = await import('../src/run');
+      const { Agent } = await import('../src/agent');
+      const { ScriptedModel, assistantMessage } =
+        await import('../src/testing');
+      const input = history();
+      let reads = 0;
+      assistantAt(input).content[0] = new Proxy(assistantAt(input).content[0], {
+        getPrototypeOf(value) {
+          reads++;
+          (input[0] as { content: string }).content = 'caller edit';
+          return Reflect.getPrototypeOf(value);
+        },
+      });
+      const model = new ScriptedModel([[assistantMessage('unused')]]);
+      await expect(
+        new Runner({ tracingDisabled: true }).run(
+          new Agent({ name: 'Native predicate', model }),
+          input,
+        ),
+      ).rejects.toMatchObject({ name: 'DataCloneError' });
+      expect(reads).toBe(0);
+      expect((input[0] as { content: string }).content).toBe('row-0');
+      expect(model.calls).toHaveLength(0);
+    } finally {
+      Object.defineProperty(util.types, name, before);
+      vi.resetModules();
+    }
+  },
+);
 
 it.each([false, true])(
   'declines a detector Proxy before traps (revoked=%s)',

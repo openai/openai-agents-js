@@ -637,6 +637,8 @@ function rareTree(
     'Infinity' in value
   )
     return false;
+  // Session recovery strips transient call IDs even inside provider metadata.
+  if (depth > 0 && 'type' in value && 'id' in value) return false;
   seen.add(value);
   const keys = Reflect.ownKeys(value);
   if (keys.length > 64) return false;
