@@ -11,6 +11,8 @@ import type { FilterApplicationResult } from './conversation';
 
 type Runtime = NonNullable<ReturnType<typeof matchingRuntime>>;
 
+const maxRareMessages = 128;
+
 function ordinaryArray(items: unknown[], runtime: Runtime): boolean {
   return (
     !runtime.isProxy(items) &&
@@ -122,10 +124,15 @@ function isTextList(
 type Proof = { known: WeakSet<object> | undefined };
 type WriteText = (text: string) => MessageItem;
 type Reader = (tracked?: boolean) => MessageItem[];
+type CallerGroup = {
+  known: WeakSet<object>;
+  formats: WriteText[];
+  texts: string[];
+};
 // This table proves only ordinary record kind, not current fields or clone policy.
 // WeakSet entries do not retain rows, and WeakRef lets their group be collected.
 // A missing group declines the known-kind shortcut; fields are checked again.
-let callerGroups: WeakMap<object, WeakRef<WeakSet<object>>> | undefined;
+let callerGroups: WeakMap<object, WeakRef<CallerGroup>> | undefined;
 let hasCallerGroup: ((key: object) => boolean) | undefined;
 
 const plain = {
@@ -337,7 +344,12 @@ function readLayout(
     : writer;
 }
 
-function rememberCaller(key: object, items: AgentInputItem[]) {
+function rememberCaller(
+  key: object,
+  items: AgentInputItem[],
+  formats: WriteText[],
+  texts: string[],
+) {
   const group = new WeakSet<object>();
   for (const row of items) {
     group.add(row);
@@ -345,7 +357,7 @@ function rememberCaller(key: object, items: AgentInputItem[]) {
       group.add(row.content[0]);
   }
   const groups = (callerGroups ??= new WeakMap());
-  groups.set(key, new WeakRef(group));
+  groups.set(key, new WeakRef({ known: group, formats, texts }));
   if (!hasCallerGroup) {
     const get = WeakMap.prototype.get;
     const apply = Reflect.apply;
@@ -353,8 +365,24 @@ function rememberCaller(key: object, items: AgentInputItem[]) {
       apply(get, groups, [candidate]) !== undefined;
   }
 }
-function issued(first: object): WeakSet<object> | undefined {
+function issued(first: object): CallerGroup | undefined {
   return callerGroups?.get(first)?.deref();
+}
+
+// Compare every live value before reuse. The first change copies the prefix,
+// so this capture never appends to a saved list used by an earlier reader.
+function updateColumn<T>(
+  values: T[],
+  saved: T[] | undefined,
+  index: number,
+  value: T,
+): T[] {
+  if (values === saved) {
+    if (values[index] === value) return values;
+    values = values.slice(0, index);
+  }
+  values.push(value);
+  return values;
 }
 
 function messageReader(formats: WriteText[], texts: string[]): Reader {
@@ -362,7 +390,7 @@ function messageReader(formats: WriteText[], texts: string[]): Reader {
   const range = { __proto__: null, length: texts.length };
   return (tracked = false) => {
     const rows = from(range, (_, i) => formats[i](texts[i]));
-    if (tracked) rememberCaller(rows[0], rows);
+    if (tracked) rememberCaller(rows[0], rows, formats, texts);
     return rows;
   };
 }
@@ -400,9 +428,8 @@ export function captureTextHistory(
     return;
   const sources = original ?? [...items];
   if (sources.length !== items.length) return;
-  const proof: Proof = {
-    known: original ? callerGroups?.get(items)?.deref() : issued(sources[0]),
-  };
+  const previous = issued(original ? items : sources[0]);
+  const proof: Proof = { known: previous?.known };
   if (state) {
     if (!proof.known) return;
     const keys = Object.keys(items);
@@ -416,25 +443,27 @@ export function captureTextHistory(
   let rare: number[] | undefined;
   const leaves = state ? new Set<unknown>() : undefined;
   let shared = false;
-  const formats: WriteText[] = [],
-    texts: string[] = [];
+  const old = previous?.formats.length === items.length ? previous : undefined;
+  let formats = old?.formats ?? [];
+  let texts = old?.texts ?? [];
   for (let i = 0; i < items.length; i++) {
     const row = sources[i];
     if (row !== items[i]) return;
-    let format = readLayout(row, proof, runtime, false);
-    const message = row as Record<string, unknown>;
-    let text: string;
-    if (format) text = visibleText(message);
-    else {
-      if ((rare?.length ?? 0) === 4) return;
-      const captured = readRare(row, runtime);
-      if (captured === undefined) return;
-      text = captured;
-      format = writeRare!;
+    const format = readLayout(row, proof, runtime, false);
+    if (!format) {
+      if ((rare?.length ?? 0) === maxRareMessages) return;
+      const encoded = readRare(row, runtime);
+      if (encoded === undefined || (size += encoded.length) > 8 * 1024 * 1024)
+        return;
       (rare ??= []).push(i);
+      formats = updateColumn(formats, old?.formats, i, writeRare!);
+      texts = updateColumn(texts, old?.texts, i, encoded);
+      continue;
     }
+    const message = row as Record<string, unknown>;
+    const text = visibleText(message);
     if ((size += text.length) > 8 * 1024 * 1024) return;
-    if (leaves && format !== writeRare) {
+    if (leaves) {
       const part =
         typeof message.content === 'string'
           ? undefined
@@ -448,14 +477,14 @@ export function captureTextHistory(
       if (leaves.has(terminal)) shared = true;
       leaves.add(terminal);
     }
-    texts.push(text);
-    formats.push(format);
+    formats = updateColumn(formats, old?.formats, i, format);
+    texts = updateColumn(texts, old?.texts, i, text);
   }
   if (shared || (state && rare)) {
     const native = structuredClone(sources);
     // State keeps its native aliases; only matching copies receive kind proof.
-    if (!rare || rare.every((i) => readRare(native[i], runtime) === texts[i]))
-      rememberCaller(native[0], native);
+    if (!rare || verifyMessages(rare, native, texts, runtime, false))
+      rememberCaller(native[0], native, formats, texts);
     return { sources, read: messageReader(formats, texts), native };
   }
   // Public non-state sources are private spreads; admitted fields cannot
@@ -475,13 +504,7 @@ export function captureTextHistory(
       });
     } catch (error) {
       if (error !== token) throw error;
-      if (
-        rare &&
-        rare.some(
-          (i) => readRare(structuredClone(sources[i]), runtime) !== texts[i],
-        )
-      )
-        return;
+      if (rare && !verifyMessages(rare, sources, texts, runtime, true)) return;
       return { sources, read: messageReader(formats, texts) };
     }
     return;
@@ -490,7 +513,7 @@ export function captureTextHistory(
   if (!Array.isArray(copies)) return;
   for (let i = 0; i < copies.length; i++) {
     const row = copies[i] as Record<string, unknown>;
-    if (formats[i] === writeRare) {
+    if (rare && formats[i] === writeRare) {
       if (readRare(row, runtime) !== texts[i]) return;
       continue;
     }
@@ -508,7 +531,7 @@ export function captureTextHistory(
       return;
     if (visibleText(row) !== texts[i]) return;
   }
-  if (original) rememberCaller(items, sources);
+  if (original) rememberCaller(items, sources, formats, texts);
   return { sources, read: messageReader(formats, texts) };
 }
 
@@ -531,8 +554,8 @@ export function matchesOrderedInput(
     processed.length !== positions
   )
     return false;
-  const left: Proof = { known: callerGroups?.get(original)?.deref() };
-  const right: Proof = { known: issued(prepared[0]) };
+  const left: Proof = { known: issued(original)?.known };
+  const right: Proof = { known: issued(prepared[0])?.known };
   if (!left.known || !right.known) return false;
   let references: Set<AgentInputItem> | undefined;
   let rare = 0;
@@ -546,7 +569,7 @@ export function matchesOrderedInput(
         !right.known ||
         !left.known.has(original[i]) ||
         !right.known.has(prepared[i]) ||
-        ++rare > 4
+        ++rare > maxRareMessages
       )
         return false;
       const key = readRare(original[i], runtime);
@@ -605,6 +628,20 @@ export function matchesSources(
 // Rare writers retain only JSON text and a checked native parser.
 let writeRare: WriteText | undefined;
 
+function verifyMessages(
+  indexes: number[],
+  rows: AgentInputItem[],
+  texts: string[],
+  runtime: Runtime,
+  clone: boolean,
+): boolean {
+  for (const i of indexes) {
+    const row = clone ? structuredClone(rows[i]) : rows[i];
+    if (readRare(row, runtime) !== texts[i]) return false;
+  }
+  return true;
+}
+
 function rareTree(
   value: unknown,
   runtime: Runtime,
@@ -612,6 +649,11 @@ function rareTree(
   depth = 0,
   budget = { nodes: 256 },
 ): boolean {
+  // JSON has been changing non-finite numbers to null and negative zero to zero.
+  if (typeof value === 'number')
+    return (
+      value > -Infinity && value < Infinity && (value !== 0 || 1 / value > 0)
+    );
   if (value === null || typeof value === 'boolean' || typeof value === 'string')
     return typeof value !== 'string' || value.length <= 65536;
   if (
@@ -671,11 +713,16 @@ function readRare(row: unknown, runtime: Runtime): string | undefined {
     return;
   const item = row as Record<string, unknown>;
   const content = item.content;
+  // Preserve the original short-circuit reads when fields are inherited.
+  const allowMissingFields = ['type', 'role', 'id', 'content'].every(
+    (key) => !(key in item) || Object.getOwnPropertyDescriptor(item, key),
+  );
   if (
-    item.type !== 'message' ||
-    item.role !== 'assistant' ||
-    typeof item.id !== 'string' ||
-    !item.id ||
+    (item.type !== 'message' && (!allowMissingFields || 'type' in item)) ||
+    (item.role !== 'assistant' &&
+      (!allowMissingFields || item.role !== 'user')) ||
+    ((typeof item.id !== 'string' || !item.id) &&
+      (!allowMissingFields || 'id' in item)) ||
     !Array.isArray(content) ||
     content.length < 1 ||
     content.length > 4 ||

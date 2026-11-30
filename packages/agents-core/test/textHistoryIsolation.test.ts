@@ -276,6 +276,75 @@ describe('long text history isolation', () => {
     },
   );
 
+  it.each(['ordinary', 'layout', 'multipart'] as const)(
+    'keeps earlier results isolated after a later %s text edit',
+    async (kind) => {
+      const input = history();
+      const part = kind === 'multipart' ? 1 : 0;
+      const originalText = kind === 'multipart' ? 'second' : 'row-1';
+      if (kind === 'multipart') {
+        const output = assistantMessage('first');
+        output.content.push({ type: 'output_text', text: 'second' });
+        const seed = await new Runner({ tracingDisabled: true }).run(
+          new Agent({
+            name: 'Seed reply',
+            model: new ScriptedModel([[output]]),
+          }),
+          [user('seed')],
+        );
+        input[1] = seed.history[seed.history.length - 1]!;
+      }
+      const firstModel = new ObservedModel([[assistantMessage('first run')]]);
+      const runner = new Runner({ tracingDisabled: true });
+      const first = await runner.run(
+        new Agent({ name: 'First history', model: firstModel }),
+        input,
+      );
+      const nextText = kind === 'layout' ? originalText : 'next text';
+      if (kind === 'layout') {
+        const row = assistantAt(input);
+        input[1] = { status: row.status, content: row.content, role: row.role };
+      } else assistantAt(input).content[part].text = nextText;
+      const secondModel = new ObservedModel([[assistantMessage('second run')]]);
+      const second = await runner.run(
+        new Agent({ name: 'Second history', model: secondModel }),
+        input,
+      );
+      const firstSaved =
+        first.state._currentTurnSessionHistoryTransactionInputItems;
+      const secondSaved =
+        second.state._currentTurnSessionHistoryTransactionInputItems;
+      const held = first.history;
+      if (kind === 'layout') {
+        expect(Object.keys(assistantAt(held))).toEqual([
+          'role',
+          'content',
+          'status',
+        ]);
+        expect(Object.keys(assistantAt(second.input))).toEqual([
+          'status',
+          'content',
+          'role',
+        ]);
+      }
+      for (const items of [first.input, firstModel.input, firstSaved, held])
+        expect(assistantAt(items).content[part].text).toBe(originalText);
+      for (const items of [second.input, secondModel.input, secondSaved])
+        expect(assistantAt(items).content[part].text).toBe(nextText);
+
+      assistantAt(held).content[part].text = 'held history edit';
+      assistantAt(firstModel.input).content[part].text = 'first model edit';
+      expect(assistantAt(firstSaved).content[part].text).toBe(originalText);
+      for (const items of [
+        input,
+        second.history,
+        secondModel.input,
+        secondSaved,
+      ])
+        expect(assistantAt(items).content[part].text).toBe(nextText);
+    },
+  );
+
   it.each(
     ['root', 'part', 'annotations'].flatMap((kind) =>
       [false, true].map((stream) => [kind, stream] as const),
@@ -650,3 +719,81 @@ it.each([false, true])(
     }
   },
 );
+
+describe('mixed multipart text histories', () => {
+  it.each([false, true])(
+    'keeps returned messages and shared metadata isolated (stream=%s)',
+    async (stream) => {
+      const returned = Array.from({ length: 5 }, (_, index) => {
+        const row = assistantMessage(`first-${index}`, {
+          id: `reply-${index}`,
+          providerData: { score: 0.5 },
+        });
+        row.content.push({ type: 'output_text', text: `second-${index}` });
+        return row;
+      });
+      const prior = await complete(
+        new Runner({ tracingDisabled: true }),
+        new Agent({ name: 'Prior', model: new ScriptedModel([returned]) }),
+        [user('seed')],
+        stream,
+      );
+      const input = history();
+      for (let index = 0; index < returned.length; index++)
+        input[31 + index * 2] = structuredClone(prior.history[index + 1]!);
+      const left = input[37] as SnapshotRow;
+      const right = input[39] as SnapshotRow;
+      right.providerData = left.providerData;
+      input.push({
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'follow' },
+          { type: 'input_text', text: 'up' },
+        ],
+      });
+      const model = new ObservedModel([[assistantMessage('done')]]);
+      const result = await complete(
+        new Runner({ tracingDisabled: true }),
+        new Agent({ name: 'Follow up', model }),
+        input,
+        stream,
+      );
+      const recovery =
+        result.state._currentTurnSessionHistoryTransactionInputItems;
+      expect(result.finalOutput).toBe('done');
+      for (const copy of [result.input, model.input, recovery]) {
+        expect(copy).toEqual(input);
+        expect(copy).not.toBe(input);
+        expect((copy as AgentInputItem[])[39]).not.toBe(right);
+      }
+      const state = result.input as AgentInputItem[];
+      expect((state[37] as SnapshotRow).providerData).toBe(
+        (state[39] as SnapshotRow).providerData,
+      );
+      (right.providerData as { score: number }).score = 1;
+      expect((state[39] as SnapshotRow).providerData).toEqual({ score: 0.5 });
+      expect(assistantAt(model.input, 39).providerData).toEqual({ score: 0.5 });
+    },
+  );
+
+  it.skipIf(typeof workers.markAsUncloneable !== 'function')(
+    'preserves native refusal in a mixed multipart history',
+    async () => {
+      const input = history();
+      for (let index = 0; index < 5; index++)
+        input[31 + index * 2] = assistantMessage('reply', {
+          id: `reply-${index}`,
+          providerData: { score: 0.5 },
+        });
+      workers.markAsUncloneable(input[39] as object);
+      const runner = new Runner({ tracingDisabled: true });
+      const agent = new Agent({
+        name: 'Refusal',
+        model: new ScriptedModel([[assistantMessage('unreachable')]]),
+      });
+      await expect(runner.run(agent, input)).rejects.toMatchObject({
+        name: 'DataCloneError',
+      });
+    },
+  );
+});
