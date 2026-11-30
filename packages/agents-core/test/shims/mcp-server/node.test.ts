@@ -853,9 +853,8 @@ describe('NodeMCPServerSSE', () => {
   });
 
   test('should forward custom fetch to SSEClientTransport', async () => {
-    const customFetch = vi.fn(async (_input, _init) => {
-      return new Response('{}', { status: 200 });
-    });
+    const response = new Response('{}', { status: 200 });
+    const customFetch = vi.fn(async (_input, _init) => response);
 
     const server = new NodeMCPServerSSE({
       url: 'https://example.com/sse',
@@ -868,7 +867,14 @@ describe('NodeMCPServerSSE', () => {
 
     await server.connect();
 
-    expect(capturedFetch).toBe(customFetch);
+    const receiver = {};
+    const input = new URL('https://example.com/sse');
+    const init = { signal: new AbortController().signal };
+    expect(await capturedFetch.call(receiver, input, init)).toBe(response);
+    expect(customFetch).toHaveBeenCalledExactlyOnceWith(input, init);
+    expect(customFetch.mock.calls[0][0]).toBe(input);
+    expect(customFetch.mock.calls[0][1]).toBe(init);
+    expect(customFetch.mock.contexts[0]).toBe(receiver);
     expect(lastConnectOptions?.timeout).toBe(5000);
 
     await server.close();
