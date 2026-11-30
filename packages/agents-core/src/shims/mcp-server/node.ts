@@ -19,8 +19,14 @@ import {
 } from '../../mcpShared';
 import { UserError } from '../../errors';
 import {
-  invalidateServerToolsCache,
+  LISTED_TOOL_KEY,
+  PREPARE_TOOLS_LIST,
+  snapshotMcpTools,
+  type PreparedToolsList,
+  type WithListedToolKey,
+  clearServerToolsCache,
   localToolsCache,
+  beginServerToolsCacheListing,
 } from '../../mcpToolCache';
 import type {
   CallToolResult,
@@ -636,7 +642,7 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
-    await invalidateServerToolsCache(this.name);
+    await clearServerToolsCache(this.name);
   }
 
   async listTools(): Promise<MCPTool[]> {
@@ -923,7 +929,7 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
-    await invalidateServerToolsCache(this.name);
+    await clearServerToolsCache(this.name);
   }
 
   async listTools(): Promise<MCPTool[]> {
@@ -1125,6 +1131,12 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   protected _cacheDirty = true;
   protected _toolsList: any[] = [];
   protected _toolsCacheGeneration = 0;
+  #toolsListingSequence = 0;
+  #publishedToolsListing = 0;
+  #bindings?: {
+    lifetime: ReturnType<typeof beginServerToolsCacheListing>;
+    tools: WeakMap<object, MCPTool>;
+  };
   protected serverInitializeResult: InitializeResult | null = null;
   protected clientSessionTimeoutSeconds?: number;
   protected timeout: number;
@@ -1257,13 +1269,14 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     this.transport = args.transport;
     this.session = args.client;
     this.connectionStateVersion += 1;
+    this.#releaseBindings();
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     if (!args.preserveTools) {
       this._toolsList = [];
     }
 
-    await invalidateServerToolsCache(this.name);
+    await clearServerToolsCache(this.name);
   }
 
   private async clearPublishedStreamableHttpClientIfCurrent(args: {
@@ -1283,7 +1296,8 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     this.transport = null;
     this._cacheDirty = true;
     this._toolsList = [];
-    await invalidateServerToolsCache(this.name);
+    this.#releaseBindings();
+    await clearServerToolsCache(this.name);
   }
 
   private async reopenSharedStreamableHttpSession(
@@ -1426,10 +1440,41 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
             timeout: this.timeout,
             signal: requestSignal,
           }),
-          toolDefinition: getListedToolForCall(this._toolsList, toolName),
+          toolDefinition: this.#toolForCall(toolName, options),
         }),
     );
     return attachParsedCallToolResultMetadata(response as CallToolResult);
+  }
+
+  #toolForCall(toolName: string, options?: MCPCallToolOptions) {
+    // A current task-only tool must still reject before sending a normal call.
+    const current = getListedToolForCall(this._toolsList, toolName);
+    const key = (options as WithListedToolKey | undefined)?.[LISTED_TOOL_KEY];
+    const bindings = this.#bindings;
+    const bound = key && bindings?.tools.get(key);
+    if (bound && bound.name === toolName && bindings?.lifetime.isCurrent()) {
+      return getListedToolForCall([bound], toolName);
+    }
+    return current;
+  }
+
+  #releaseBindings() {
+    this.#bindings?.lifetime.release();
+    this.#bindings = undefined;
+  }
+
+  #currentBindings() {
+    if (!this.#bindings?.lifetime.isCurrent()) {
+      // A different module may have retired this name without clearing this
+      // module's cached arrays. Do not reuse the old list while refilling it.
+      this._cacheDirty = true;
+      this.#releaseBindings();
+      this.#bindings = {
+        lifetime: beginServerToolsCacheListing(this.name, 'binding'),
+        tools: new WeakMap(),
+      };
+    }
+    return this.#bindings;
   }
 
   private async closeStreamableHttpClient(
@@ -1820,23 +1865,42 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   }
 
   async invalidateToolsCache(): Promise<void> {
+    this.#releaseBindings();
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];
-    await invalidateServerToolsCache(this.name);
+    await clearServerToolsCache(this.name);
   }
 
   async listTools(): Promise<MCPTool[]> {
+    const sessionless = this.sessionId === undefined;
+    const listing = await this[PREPARE_TOOLS_LIST](true);
+    listing.publish?.(listing.tools);
+    return sessionless ? snapshotMcpTools(listing.tools) : listing.tools;
+  }
+
+  private async [PREPARE_TOOLS_LIST](
+    allowCachedTools: boolean,
+  ): Promise<PreparedToolsList> {
     if (!this.session) {
       throw new Error(
         'Server not initialized. Make sure you call connect() first.',
       );
     }
     const cache = localToolsCache(this);
-    if (!this._cacheDirty && cache?.has(this._toolsList)) {
-      return this._toolsList;
+    if (
+      allowCachedTools &&
+      !this._cacheDirty &&
+      cache?.has(this._toolsList) &&
+      (!this.#bindings || this.#bindings.lifetime.isCurrent())
+    ) {
+      return { tools: this._toolsList };
     }
-
+    const sessionless = this.sessionId === undefined;
+    // Capture the name before the request. Even an uncached read must not
+    // acquire a binding for a newer lifetime if invalidation races its reply.
+    const bindings = sessionless ? this.#currentBindings() : undefined;
+    const listing = ++this.#toolsListingSequence;
     const requestOptions = buildRequestOptions(
       this.clientSessionTimeoutSeconds,
     );
@@ -1848,17 +1912,43 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
       () => listMcpTools(session, requestOptions, this.maxListPages),
     );
     this.debugLog(() => `Listed tools: ${JSON.stringify(response)}`);
-    assertMcpToolListingIsCurrent({
-      listedClient: session,
-      currentClient: this.session,
-      listedGeneration: cacheGeneration,
-      currentGeneration: this._toolsCacheGeneration,
-    });
     const tools = response.tools as MCPTool[];
-    cache?.store(tools);
-    this._toolsList = tools;
-    this._cacheDirty = false;
-    return tools;
+    return {
+      tools,
+      publish: (listedTools, wrapperCachesTools) => {
+        assertMcpToolListingIsCurrent({
+          listedClient: session,
+          currentClient: this.session,
+          listedGeneration: cacheGeneration,
+          currentGeneration: this._toolsCacheGeneration,
+        });
+        if (
+          bindings &&
+          (cache || wrapperCachesTools) &&
+          !bindings.lifetime.isCurrent()
+        ) {
+          throw new Error('MCP tool listing became stale before it completed.');
+        }
+        cache?.store(tools);
+        if (bindings?.lifetime.isCurrent()) {
+          listedTools.forEach((tool, index) => {
+            const key = {};
+            bindings.tools.set(key, tools[index]);
+            Object.defineProperty(tool, LISTED_TOOL_KEY, {
+              value: key,
+              configurable: true,
+            });
+          });
+        }
+        // A pending or failed request has no definitions for callTool. Keep the
+        // newest successful sessionless listing, even if an older one finishes last.
+        if (!sessionless || listing > this.#publishedToolsListing) {
+          this.#publishedToolsListing = listing;
+          this._toolsList = tools;
+          this._cacheDirty = false;
+        }
+      },
+    };
   }
 
   async callTool(
@@ -2033,6 +2123,7 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   async close(): Promise<void> {
     this.isClosed = true;
     this.connectionStateVersion += 1;
+    this.#releaseBindings();
     this._toolsCacheGeneration += 1;
     this._cacheDirty = true;
     this._toolsList = [];

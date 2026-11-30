@@ -1,10 +1,13 @@
 import { beforeEach, describe, it, expect, vi } from 'vitest';
+import debug from 'debug';
+import { MCPServerStreamableHttp as ExportedStreamableHttp } from '@openai/agents-core/_shims';
 import {
   getAllMcpTools,
   invalidateServerToolsCache,
   MCPServerStdio,
   MCPServerStreamableHttp,
   MCPServerSSE,
+  mcpToFunctionTool,
 } from '../src/mcp';
 import { UserError } from '../src/errors';
 import { run } from '../src';
@@ -2019,6 +2022,568 @@ it('snapshots sessionless streamable HTTP tool listings', async () => {
   ]);
 });
 
+function sessionlessHttpOptions(
+  listTools: () => Promise<MCPTool[]>,
+  onCall?: (headers: Headers) => void,
+) {
+  return {
+    name: 'sessionless-listings',
+    url: 'https://example.test/mcp',
+    cacheToolsList: true,
+    fetch: async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method !== 'POST') {
+        return new Response(null, { status: 405 });
+      }
+      const { id, method } = JSON.parse(String(init.body));
+      const reply = (result: object) =>
+        Response.json({ jsonrpc: '2.0', id, result });
+      const complete = {
+        resultType: 'complete',
+        ttlMs: 0,
+        cacheScope: 'private',
+      };
+      switch (method) {
+        case 'server/discover':
+          return reply({
+            ...complete,
+            supportedVersions: ['2026-07-28'],
+            capabilities: { tools: {} },
+          });
+        case 'tools/list':
+          return reply({ ...complete, tools: await listTools() });
+        case 'tools/call':
+          onCall?.(new Headers(init.headers));
+          return reply({
+            ...complete,
+            content: [
+              {
+                type: 'text',
+                text:
+                  new Headers(init.headers).get('Mcp-Param-X-Test-Token') ??
+                  'missing',
+              },
+            ],
+          });
+        default:
+          throw new Error(`Unexpected MCP request: ${method}`);
+      }
+    },
+  };
+}
+
+function sessionlessHttpServer(
+  listTools: () => Promise<MCPTool[]>,
+  cacheToolsList = true,
+) {
+  return new MCPServerStreamableHttp({
+    ...sessionlessHttpOptions(listTools),
+    cacheToolsList,
+  });
+}
+
+function toolWithHeader(name: string, header = 'X-Test-Token'): MCPTool {
+  return {
+    ...toolNamed(name),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        token: { type: 'string', 'x-mcp-header': header },
+      },
+      required: ['token'],
+      additionalProperties: false,
+    },
+  };
+}
+
+it('preserves exported Streamable HTTP shim subclass fields and listed call headers', async () => {
+  class ExistingServer extends ExportedStreamableHttp {
+    toolsListingSequence = 15;
+    publishedToolsListing = 100;
+  }
+  const server = new ExistingServer(
+    sessionlessHttpOptions(async () => [toolWithHeader('listed')]),
+  );
+  await server.connect();
+  try {
+    await expect(server.listTools()).resolves.toMatchObject([
+      { name: 'listed' },
+    ]);
+    await expect(
+      server.callTool('listed', { token: 'expected' }),
+    ).resolves.toEqual([{ type: 'text', text: 'expected' }]);
+    expect(server.toolsListingSequence).toBe(15);
+    expect(server.publishedToolsListing).toBe(100);
+  } finally {
+    await server.close();
+  }
+});
+
+it('keeps the header on a converted shim tool when the caller edits the original listing', async () => {
+  const calls: Headers[] = [];
+  let header = 'X-Original';
+  const server = new ExportedStreamableHttp({
+    ...sessionlessHttpOptions(
+      async () => [toolWithHeader('echo', header)],
+      (headers) => calls.push(headers),
+    ),
+    cacheToolsList: false,
+  });
+  await server.connect();
+  try {
+    const [original] = await server.listTools();
+    const converted = mcpToFunctionTool(original, server, false);
+    header = 'X-New';
+    await server.listTools();
+    original.inputSchema.properties.token['x-mcp-header'] = 'X-Edited';
+    await converted.invoke(new RunContext({}), JSON.stringify({ token: 'a' }));
+    expect(
+      calls.map((headers) => {
+        const params: [string, string][] = [];
+        headers.forEach((value, name) => {
+          if (name.startsWith('mcp-param-')) params.push([name, value]);
+        });
+        return params;
+      }),
+    ).toEqual([[['mcp-param-x-original', 'a']]]);
+  } finally {
+    await server.close();
+  }
+});
+
+it.each([
+  ['wrapper', false, 'close'],
+  ['wrapper', true, 'close'],
+  ['wrapper', true, 'reconnect'],
+  ['wrapper', false, 'invalidate instance'],
+  ['shim', false, 'close'],
+  ['shim', true, 'reconnect'],
+  ['shim', false, 'invalidate name'],
+  ['wrapper', true, 'invalidate name'],
+] as const)(
+  'selects headers on a live same-name peer (%s, cacheToolsList=%s, %s)',
+  async (surface, cacheToolsList, action) => {
+    const Server =
+      surface === 'wrapper' ? MCPServerStreamableHttp : ExportedStreamableHttp;
+    const started = createDeferredVoid();
+    const release = createDeferredVoid();
+    const calls: Headers[] = [];
+    let first = true;
+    const options = {
+      ...sessionlessHttpOptions(
+        async () => {
+          if (first) {
+            first = false;
+            started.resolve();
+            await release.promise;
+            return [toolWithHeader('echo', 'X-Old')];
+          }
+          return [toolWithHeader('echo', 'X-New')];
+        },
+        (headers) => calls.push(headers),
+      ),
+      cacheToolsList,
+    };
+    const other = new Server({
+      ...sessionlessHttpOptions(async () => []),
+      cacheToolsList,
+    });
+    const live = new Server(options);
+    try {
+      await other.connect();
+      await live.connect();
+      await other.listTools();
+      const older = getAllMcpTools([live]);
+      await started.promise;
+      const [newTool] = (await getAllMcpTools([live])) as FunctionTool[];
+      release.resolve();
+      const [oldTool] = (await older) as FunctionTool[];
+      if (action === 'close') await other.close();
+      else if (action === 'reconnect') await other.connect();
+      else if (action === 'invalidate instance')
+        await other.invalidateToolsCache();
+      else await invalidateServerToolsCache(other.name);
+      await oldTool.invoke(new RunContext({}), JSON.stringify({ token: 'a' }));
+      await newTool.invoke(new RunContext({}), JSON.stringify({ token: 'b' }));
+      expect(
+        calls.map((headers) => [
+          headers.get('Mcp-Param-X-Old'),
+          headers.get('Mcp-Param-X-New'),
+        ]),
+      ).toEqual([
+        action === 'invalidate name' ? [null, 'a'] : ['a', null],
+        [null, 'b'],
+      ]);
+    } finally {
+      release.resolve();
+      await other.close();
+      await live.close();
+    }
+  },
+);
+
+it('returns overlapping sessionless listings and keeps the newer call metadata', async () => {
+  const started = createDeferredVoid();
+  const resume = createDeferredVoid();
+  let first = true;
+  const server = sessionlessHttpServer(async () => {
+    if (first) {
+      first = false;
+      started.resolve();
+      await resume.promise;
+      return [toolNamed('old')];
+    }
+    return [toolWithHeader('new')];
+  });
+  await server.connect();
+  try {
+    expect(server.sessionId).toBeUndefined();
+    const older = server.listTools();
+    await started.promise;
+    await expect(server.listTools()).resolves.toMatchObject([{ name: 'new' }]);
+    resume.resolve();
+    await expect(older).resolves.toMatchObject([{ name: 'old' }]);
+    await expect(
+      server.callTool('new', { token: 'header-value' }),
+    ).resolves.toEqual([{ type: 'text', text: 'header-value' }]);
+  } finally {
+    resume.resolve();
+    await server.close();
+  }
+});
+
+it.each([
+  ['older', 'wrapper', false],
+  ['newer', 'wrapper', false],
+  ['newer', 'shim', false],
+  ['newer', 'wrapper', true],
+] as const)(
+  'selects headers when the %s sessionless listing finishes first (%s, invalidate between requests=%s)',
+  async (firstToFinish, surface, invalidate) => {
+    const olderStarted = createDeferredVoid();
+    const newerStarted = createDeferredVoid();
+    const releaseLast = createDeferredVoid();
+    const calls: Headers[] = [];
+    let listing = 0;
+    const Server =
+      surface === 'wrapper' ? MCPServerStreamableHttp : ExportedStreamableHttp;
+    const server = new Server({
+      ...sessionlessHttpOptions(
+        async () => {
+          const order = ++listing === 1 ? 'older' : 'newer';
+          if (order === 'older') {
+            olderStarted.resolve();
+            await newerStarted.promise;
+          } else {
+            newerStarted.resolve();
+          }
+          if (order !== firstToFinish) {
+            await releaseLast.promise;
+          }
+          return [toolWithHeader('echo', `X-${order}`)];
+        },
+        (headers) => calls.push(headers),
+      ),
+      cacheToolsList: false,
+    });
+    await server.connect();
+    try {
+      const older = getAllMcpTools([server]);
+      await olderStarted.promise;
+      if (invalidate) await invalidateServerToolsCache(server.name);
+      const newer = getAllMcpTools([server]);
+      await (firstToFinish === 'older' ? older : newer);
+      releaseLast.resolve();
+      const [olderTool] = (await older) as FunctionTool[];
+      const [newerTool] = (await newer) as FunctionTool[];
+      await olderTool.invoke(
+        new RunContext({}),
+        JSON.stringify({ token: 'a' }),
+      );
+      await newerTool.invoke(
+        new RunContext({}),
+        JSON.stringify({ token: 'b' }),
+      );
+      expect(
+        calls.map((headers) => [
+          headers.get('Mcp-Param-X-Older'),
+          headers.get('Mcp-Param-X-Newer'),
+        ]),
+      ).toEqual([invalidate ? [null, 'a'] : ['a', null], [null, 'b']]);
+    } finally {
+      releaseLast.resolve();
+      await server.close();
+    }
+  },
+);
+
+it.each([
+  ['reconnect', false],
+  ['invalidation by name', true],
+  ['invalidation by name', false],
+  ['invalidation from another module', false],
+] as const)(
+  'uses the current headers for a previously discovered tool after %s (cacheToolsList=%s)',
+  async (reset, cacheToolsList) => {
+    const oldHeaders: (string | null)[] = [];
+    let header = 'X-Old';
+    const server = new MCPServerStreamableHttp({
+      ...sessionlessHttpOptions(
+        async () => [toolWithHeader('echo', header)],
+        (headers) => oldHeaders.push(headers.get('Mcp-Param-X-Old')),
+      ),
+      cacheToolsList,
+      useStructuredContent: true,
+    });
+    await server.connect();
+    try {
+      const [original] = (await getAllMcpTools([server])) as FunctionTool[];
+      if (reset === 'reconnect') {
+        await server.connect();
+      } else if (reset === 'invalidation from another module') {
+        vi.resetModules();
+        const other = await import('../src/mcp');
+        await other.invalidateServerToolsCache(server.name);
+      } else {
+        await invalidateServerToolsCache(server.name);
+      }
+      header = 'X-Test-Token';
+      await getAllMcpTools([server]);
+      await expect(
+        original.invoke(new RunContext({}), JSON.stringify({ token: 'fresh' })),
+      ).resolves.toEqual({ type: 'text', text: 'fresh' });
+      expect(oldHeaders).toEqual([null]);
+    } finally {
+      await server.close();
+    }
+  },
+);
+
+it('respects a new task requirement when invoking a previously discovered legacy tool', async () => {
+  let requiresTask = false;
+  let calls = 0;
+  const server = new MCPServerStreamableHttp({
+    url: 'https://example.test/mcp',
+    cacheToolsList: false,
+    errorFunction: null,
+    fetch: async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method !== 'POST') return new Response(null, { status: 405 });
+      const { id, method, params } = JSON.parse(String(init.body));
+      if (id === undefined) return new Response(null, { status: 202 });
+      const reply = (result: object) =>
+        Response.json({ jsonrpc: '2.0', id, result });
+      switch (method) {
+        case 'server/discover':
+          return Response.json({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32601, message: 'Method not found' },
+          });
+        case 'initialize':
+          return reply({
+            protocolVersion: params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: 'legacy', version: '1.0.0' },
+          });
+        case 'tools/list':
+          return reply({
+            tools: [
+              {
+                ...toolNamed('echo'),
+                ...(requiresTask && { execution: { taskSupport: 'required' } }),
+              },
+            ],
+          });
+        case 'tools/call':
+          calls++;
+          return reply({ content: [{ type: 'text', text: 'sent' }] });
+        default:
+          throw new Error(`Unexpected MCP request: ${method}`);
+      }
+    },
+  });
+  await server.connect();
+  try {
+    const [original] = (await getAllMcpTools([server])) as FunctionTool[];
+    requiresTask = true;
+    await getAllMcpTools([server]);
+    await expect(original.invoke(new RunContext({}), '{}')).rejects.toThrow(
+      'requires task-based execution',
+    );
+    expect(calls).toBe(0);
+  } finally {
+    await server.close();
+  }
+});
+
+it('uses a completed sessionless listing while a later listing is pending and after it fails', async () => {
+  const firstStarted = createDeferredVoid();
+  const secondStarted = createDeferredVoid();
+  const failSecond = createDeferredVoid();
+  let listing = 0;
+  const server = sessionlessHttpServer(async () => {
+    switch (++listing) {
+      case 1:
+        firstStarted.resolve();
+        await secondStarted.promise;
+        return [toolWithHeader('first')];
+      case 2:
+        secondStarted.resolve();
+        await failSecond.promise;
+        throw new Error('second listing failed');
+      default:
+        return [toolNamed('retry')];
+    }
+  });
+  await server.connect();
+  try {
+    const first = server.listTools();
+    await firstStarted.promise;
+    const second = expect(server.listTools()).rejects.toThrow(
+      'second listing failed',
+    );
+    try {
+      await expect(first).resolves.toMatchObject([{ name: 'first' }]);
+      await expect(
+        server.callTool('first', { token: 'during' }),
+      ).resolves.toEqual([{ type: 'text', text: 'during' }]);
+    } finally {
+      failSecond.resolve();
+      await second;
+    }
+    const after = await server.callTool('first', { token: 'after' });
+    await expect(server.listTools()).resolves.toMatchObject([
+      { name: 'retry' },
+    ]);
+    expect(after).toEqual([{ type: 'text', text: 'after' }]);
+  } finally {
+    failSecond.resolve();
+    await server.close();
+  }
+});
+
+it('fetches fresh sessionless tools on each agent discovery with caching enabled', async () => {
+  let listing = 0;
+  const server = sessionlessHttpServer(async () => [
+    toolNamed(`tool${++listing}`),
+  ]);
+  await server.connect();
+  try {
+    await expect(getAllMcpTools([server])).resolves.toMatchObject([
+      { name: 'tool1' },
+    ]);
+    await expect(getAllMcpTools([server])).resolves.toMatchObject([
+      { name: 'tool2' },
+    ]);
+  } finally {
+    await server.close();
+  }
+});
+
+it('keeps the named transport cache when the wrapper stops caching', async () => {
+  let listing = 0;
+  const server = new MCPServerStreamableHttp({
+    ...sessionlessHttpOptions(async () => [toolNamed(`tool${++listing}`)]),
+    sessionId: 'persistent',
+  });
+  await server.connect();
+  try {
+    server.cacheToolsList = false;
+    await expect(server.listTools()).resolves.toMatchObject([
+      { name: 'tool1' },
+    ]);
+    await expect(server.listTools()).resolves.toMatchObject([
+      { name: 'tool1' },
+    ]);
+    await invalidateServerToolsCache(server.name);
+    await expect(server.listTools()).resolves.toMatchObject([
+      { name: 'tool2' },
+    ]);
+  } finally {
+    await server.close();
+  }
+});
+
+it.each([
+  ['instance', true, true],
+  ['name', true, true],
+  ['name', false, true],
+  ['name', true, false],
+] as const)(
+  'rejects a sessionless listing after invalidation by %s and lists again (initial cacheToolsList=%s, current=%s)',
+  async (via, initialCacheToolsList, cacheToolsList) => {
+    const started = createDeferredVoid();
+    const resume = createDeferredVoid();
+    let first = true;
+    const server = sessionlessHttpServer(async () => {
+      if (first) {
+        first = false;
+        started.resolve();
+        await resume.promise;
+        return [toolWithHeader('stale')];
+      }
+      return [toolNamed('fresh')];
+    }, initialCacheToolsList);
+    await server.connect();
+    try {
+      server.cacheToolsList = cacheToolsList;
+      const stale = server.listTools();
+      await started.promise;
+      if (via === 'name') {
+        await invalidateServerToolsCache(server.name);
+      } else {
+        await server.invalidateToolsCache();
+      }
+      resume.resolve();
+      await expect(stale).rejects.toThrow(
+        'MCP tool listing became stale before it completed',
+      );
+      await expect(
+        server.callTool('stale', { token: 'stale' }),
+      ).resolves.toEqual([{ type: 'text', text: 'missing' }]);
+      await expect(server.listTools()).resolves.toMatchObject([
+        { name: 'fresh' },
+      ]);
+    } finally {
+      resume.resolve();
+      await server.close();
+    }
+  },
+);
+
+it('does not publish headers when invalidated by name between the transport response and wrapper publication', async () => {
+  const namespace = 'sessionless-publication';
+  const isEnabled = debug.enabled;
+  const enabled = vi
+    .spyOn(debug, 'enabled')
+    .mockImplementation((name) => name === namespace || isEnabled(name));
+  const server = new MCPServerStreamableHttp({
+    ...sessionlessHttpOptions(async () => [toolWithHeader('stale')]),
+    logger: {
+      ...logger,
+      namespace,
+      dontLogToolData: false,
+      debug(message) {
+        if (message.startsWith('Listed tools:')) {
+          // Invalidate after the transport processes the response but before the public listing resumes.
+          queueMicrotask(() => void invalidateServerToolsCache(server.name));
+        }
+      },
+    },
+  });
+  try {
+    await server.connect();
+    await expect(server.listTools()).rejects.toThrow(
+      'MCP tool listing became stale before it completed',
+    );
+    await expect(server.callTool('stale', { token: 'stale' })).resolves.toEqual(
+      [{ type: 'text', text: 'missing' }],
+    );
+  } finally {
+    enabled.mockRestore();
+    await server.close();
+  }
+});
+
 it('starts streamable HTTP close before yielding', async () => {
   const serverName = 'streamable-http-immediate-close';
   await invalidateServerToolsCache(serverName);
@@ -2145,4 +2710,25 @@ it('observes synchronous failures from both lifecycle branches', async () => {
   await expect(server.connect()).rejects.toThrow('invalidation failed');
   expect(invalidateCalls).toBe(1);
   expect(connectCalls).toBe(1);
+});
+
+it('keeps sessionless discovery fresh across separately loaded SDK modules', async () => {
+  let listing = 0;
+  const server = sessionlessHttpServer(async () => [
+    toolNamed(`tool${++listing}`),
+  ]);
+  // A server and its caller can have different constructors, as with require and import.
+  vi.resetModules();
+  const other = await import('../src/mcp');
+  await server.connect();
+  try {
+    await expect(other.getAllMcpTools([server])).resolves.toMatchObject([
+      { name: 'tool1' },
+    ]);
+    await expect(other.getAllMcpTools([server])).resolves.toMatchObject([
+      { name: 'tool2' },
+    ]);
+  } finally {
+    await server.close();
+  }
 });
