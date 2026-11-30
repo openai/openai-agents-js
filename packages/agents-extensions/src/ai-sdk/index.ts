@@ -27,6 +27,7 @@ import {
   ModelSettingsToolChoice,
   HostedTool,
 } from '@openai/agents';
+import { randomUUID } from '@openai/agents-core/_shims';
 import { snapshotRawUsage } from '@openai/agents-core/utils/internal';
 import { isZodObject } from '@openai/agents/utils';
 import { extractUsage, toTracingUsage } from './usage';
@@ -1569,9 +1570,11 @@ export class AiSdkModel implements Model {
           ) {
             continue;
           }
+          // Block IDs only group stream parts within a response. Give each
+          // completed block its own ID so replay can deduplicate copies across turns.
           outputs.push({
             type: 'reasoning',
-            id: entry.reasoningId !== 'default' ? entry.reasoningId : undefined,
+            id: entry.reasoningId !== 'default' ? randomUUID() : undefined,
             content: [{ type: 'input_text', text: reasoningBlock.text }],
             rawContent: [{ type: 'reasoning_text', text: reasoningBlock.text }],
             // Preserve provider-specific metadata (including signature for Anthropic extended thinking)
