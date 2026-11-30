@@ -7,6 +7,7 @@ import type {
   RealtimeMcpCallApprovalRequestItem,
   RealtimeMcpCallItem,
   RealtimeMessageItem,
+  RealtimeToolCallItem,
 } from '../src/items';
 import { OpenAIRealtimeBase } from '../src/openaiRealtimeBase';
 
@@ -201,6 +202,46 @@ describe('OpenAI realtime history replay', () => {
       },
     ]);
     expect(createEvents(base.events)).toEqual([]);
+  });
+
+  const functionCall: RealtimeToolCallItem = {
+    itemId: 'call-1',
+    type: 'function_call',
+    status: 'completed',
+    arguments: '{}',
+    name: 'some_tool',
+    output: 'before',
+  };
+
+  it.each([functionCall, userText('call-1', 'before')])(
+    'rejects replacing a $type with a function call before sending any history mutations',
+    (original) => {
+      const base = new TestBase();
+      const oldHistory = [userText('remove-me', 'old'), original];
+      const newHistory = [{ ...functionCall, output: 'after' }];
+
+      expect(() => base.resetHistory(oldHistory, newHistory)).toThrowError(
+        UserError,
+      );
+      expect(base.events).toEqual([]);
+    },
+  );
+
+  it('still replaces a function call with a message using the same ID', () => {
+    const base = new TestBase();
+    base.resetHistory([functionCall], [userText(functionCall.itemId, 'after')]);
+
+    expect(base.events).toMatchObject([
+      { type: 'conversation.item.delete', item_id: functionCall.itemId },
+      {
+        type: 'conversation.item.create',
+        item: {
+          id: functionCall.itemId,
+          type: 'message',
+          content: [{ text: 'after' }],
+        },
+      },
+    ]);
   });
 
   it('treats an unchanged MCP item as a no-op', () => {
