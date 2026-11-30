@@ -7,8 +7,6 @@ import type {
 } from '@ai-sdk/provider';
 import {
   createGenerationSpan,
-  type GenerationSpanData,
-  type Span,
   Model,
   ModelRetryAdvice,
   ModelRetryAdviceRequest,
@@ -32,6 +30,7 @@ import {
 import { randomUUID } from '@openai/agents-core/_shims';
 import { snapshotRawUsage } from '@openai/agents-core/utils/internal';
 import { isZodObject } from '@openai/agents/utils';
+import { recordOfferedTools } from './tracing';
 import { extractUsage, toTracingUsage } from './usage';
 import type {
   LanguageModelV2ProviderToolCompat,
@@ -503,33 +502,6 @@ function isPlainRecord(value: unknown): value is Record<string, any> {
 
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
-}
-
-/**
- * Records the tool definitions offered to the model on the generation span.
- * Only runs when sensitive data capture is enabled, and snapshots the final
- * request tools (after `providerData` overrides) before dispatch so a provider
- * that rewrites schemas in place cannot change what the trace recorded.
- */
-function recordOfferedTools(
-  span: Span<GenerationSpanData> | undefined,
-  tracing: ModelRequest['tracing'],
-  tools: LanguageModelV2CallOptionsCompat['tools'],
-): void {
-  if (
-    // Both paths have started the span. No-op spans stay unstarted across SDK copies.
-    !span?.startedAt ||
-    tracing !== true ||
-    !Array.isArray(tools) ||
-    tools.length === 0
-  ) {
-    return;
-  }
-  try {
-    span.spanData.tools = structuredClone(tools);
-  } catch {
-    // A provider-specific value that cannot be copied must not prevent dispatch.
-  }
 }
 
 function getAiSdkProviderData(
