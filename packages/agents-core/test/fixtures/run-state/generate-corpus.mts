@@ -564,7 +564,7 @@ function functionCall(name, callId, args = '{}') {
 
 const outputs = {};
 const minimalAgent = new sdk.Agent({ name: 'HistoricalAgent' });
-const minimalState = new sdk.RunState(
+let minimalState = new sdk.RunState(
   new sdk.RunContext({ fixture: 'minimal' }),
   'hello',
   minimalAgent,
@@ -573,6 +573,23 @@ const minimalState = new sdk.RunState(
 if (schemaVersion === '1.24') {
   // The released writer uses 1.23 until a value requires the newer format.
   minimalState.usage.inputTokensDetails = [{ provider: 'historical' }];
+}
+if (schemaVersion === '1.25') {
+  // A real paused callback run exercises the released provenance writer.
+  const callbackAgent = new sdk.Agent({
+    name: 'HistoricalAgent',
+    model: new QueueModel([[
+      functionCall('historical_output', 'historical-output'),
+      functionCall('historical_pause', 'historical-pause'),
+    ]]),
+    tools: [
+      sdk.tool({ name: 'historical_output', description: 'Retained callback output', parameters: z.object({}), execute: async () => 'historical output' }),
+      sdk.tool({ name: 'historical_pause', description: 'Pause callback run', parameters: z.object({}), needsApproval: true, execute: async () => 'continued' }),
+    ],
+    toolUseBehavior: () => ({ isFinalOutput: false, isInterrupted: undefined }),
+  });
+  const paused = await new sdk.Runner({ tracingDisabled: true }).run(callbackAgent, 'hello', { context: { fixture: 'minimal' }, maxTurns: 3 });
+  minimalState = paused.state;
 }
 outputs.minimal = JSON.parse(minimalState.toString());
 

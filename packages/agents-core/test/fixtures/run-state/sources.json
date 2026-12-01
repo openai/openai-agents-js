@@ -1,6 +1,6 @@
 {
   "formatVersion": 1,
-  "currentSchemaAtCreation": "1.25",
+  "currentSchemaAtCreation": "1.26",
   "schemas": [
     {
       "schemaVersion": "1.0",
@@ -419,8 +419,24 @@
     },
     {
       "schemaVersion": "1.25",
+      "status": "published_writer",
+      "packageVersion": "0.23.0",
+      "tag": "v0.23.0",
+      "commit": "e93bfd22e068dc5b9950cbc6bce874bf0a908d2a",
+      "npmIntegrity": "sha512-X/CwfVVDYZ4hs2L21nPyTWtF/pBOSBkJBKlCvJ9+gLqwUO8P5UGq4MRvIQeLlhgBWa2EhQF9LQRSQ1OZODw0Ag==",
+      "fixtures": [
+        {
+          "scenario": "minimal",
+          "kind": "minimal",
+          "path": "historical/v1.25-minimal.json",
+          "sha256": "6074a2b9625fed2dbc5b782154664c9e525ba649c08088bf39306a44dc3edabc"
+        }
+      ]
+    },
+    {
+      "schemaVersion": "1.26",
       "status": "current_unreleased",
-      "reason": "Records whether a retained function-tool output string can be passed to a custom callback after approval resume."
+      "reason": "Preserves exact approval decisions independently of tool defaults."
     }
   ],
   "expectedNormalizedFixtures": [

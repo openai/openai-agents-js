@@ -1,0 +1,335 @@
+{
+  "$schemaVersion": "1.25",
+  "currentTurn": 1,
+  "currentAgent": {
+    "name": "HistoricalAgent"
+  },
+  "originalInput": "hello",
+  "modelResponses": [
+    {
+      "usage": {
+        "requests": 0,
+        "inputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 0,
+        "inputTokensDetails": [],
+        "outputTokensDetails": []
+      },
+      "output": [
+        {
+          "providerData": {},
+          "id": "fc_historical-output",
+          "type": "function_call",
+          "callId": "historical-output",
+          "name": "historical_output",
+          "status": "completed",
+          "arguments": "{}"
+        },
+        {
+          "providerData": {},
+          "id": "fc_historical-pause",
+          "type": "function_call",
+          "callId": "historical-pause",
+          "name": "historical_pause",
+          "status": "completed",
+          "arguments": "{}"
+        }
+      ],
+      "responseId": "fixture-response"
+    }
+  ],
+  "context": {
+    "usage": {
+      "requests": 0,
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "inputTokensDetails": [],
+      "outputTokensDetails": []
+    },
+    "approvals": {},
+    "approvalInvocations": [],
+    "context": {
+      "fixture": "minimal"
+    }
+  },
+  "toolUseTracker": {
+    "HistoricalAgent": ["historical_output", "historical_pause"]
+  },
+  "maxTurns": 3,
+  "noActiveAgentRun": false,
+  "inputGuardrailResults": [],
+  "initialInputGuardrailsCompleted": true,
+  "outputGuardrailResults": [],
+  "toolInputGuardrailResults": [],
+  "toolOutputGuardrailResults": [],
+  "currentTurnInProgress": true,
+  "currentStep": {
+    "type": "next_step_interruption",
+    "data": {
+      "interruptions": [
+        {
+          "type": "tool_approval_item",
+          "rawItem": {
+            "id": "fc_historical-pause",
+            "type": "function_call",
+            "name": "historical_pause",
+            "callId": "historical-pause",
+            "status": "completed",
+            "arguments": "{}",
+            "providerData": {}
+          },
+          "agent": {
+            "name": "HistoricalAgent"
+          },
+          "toolName": "historical_pause",
+          "functionToolStateKey": "[\"bare\",\"historical_pause\"]"
+        }
+      ]
+    }
+  },
+  "lastModelResponse": {
+    "usage": {
+      "requests": 0,
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "inputTokensDetails": [],
+      "outputTokensDetails": []
+    },
+    "output": [
+      {
+        "providerData": {},
+        "id": "fc_historical-output",
+        "type": "function_call",
+        "callId": "historical-output",
+        "name": "historical_output",
+        "status": "completed",
+        "arguments": "{}"
+      },
+      {
+        "providerData": {},
+        "id": "fc_historical-pause",
+        "type": "function_call",
+        "callId": "historical-pause",
+        "name": "historical_pause",
+        "status": "completed",
+        "arguments": "{}"
+      }
+    ],
+    "responseId": "fixture-response"
+  },
+  "generatedItems": [
+    {
+      "type": "tool_call_item",
+      "rawItem": {
+        "providerData": {},
+        "id": "fc_historical-output",
+        "type": "function_call",
+        "callId": "historical-output",
+        "name": "historical_output",
+        "status": "completed",
+        "arguments": "{}"
+      },
+      "agent": {
+        "name": "HistoricalAgent"
+      }
+    },
+    {
+      "type": "tool_call_item",
+      "rawItem": {
+        "providerData": {},
+        "id": "fc_historical-pause",
+        "type": "function_call",
+        "callId": "historical-pause",
+        "name": "historical_pause",
+        "status": "completed",
+        "arguments": "{}"
+      },
+      "agent": {
+        "name": "HistoricalAgent"
+      }
+    },
+    {
+      "type": "tool_call_output_item",
+      "rawItem": {
+        "type": "function_call_result",
+        "name": "historical_output",
+        "callId": "historical-output",
+        "status": "completed",
+        "output": {
+          "type": "text",
+          "text": "historical output"
+        }
+      },
+      "agent": {
+        "name": "HistoricalAgent"
+      },
+      "output": "historical output",
+      "callbackOutputFormat": "json",
+      "executionStatus": "executed"
+    },
+    {
+      "type": "tool_approval_item",
+      "rawItem": {
+        "providerData": {},
+        "id": "fc_historical-pause",
+        "type": "function_call",
+        "callId": "historical-pause",
+        "name": "historical_pause",
+        "status": "completed",
+        "arguments": "{}"
+      },
+      "agent": {
+        "name": "HistoricalAgent"
+      },
+      "toolName": "historical_pause",
+      "functionToolStateKey": "[\"bare\",\"historical_pause\"]"
+    }
+  ],
+  "currentResponseGeneratedItemOwnership": {
+    "generatedItemStartIndex": 0,
+    "generatedItemEndIndexExclusive": 4,
+    "interruptionGeneratedItemIndexes": [3],
+    "toolOutputGuardrailResultStartIndex": 0
+  },
+  "pendingAgentToolRuns": {},
+  "pendingAgentToolRunAliases": {},
+  "lastProcessedResponse": {
+    "newItems": [
+      {
+        "type": "tool_call_item",
+        "rawItem": {
+          "providerData": {},
+          "id": "fc_historical-output",
+          "type": "function_call",
+          "callId": "historical-output",
+          "name": "historical_output",
+          "status": "completed",
+          "arguments": "{}"
+        },
+        "agent": {
+          "name": "HistoricalAgent"
+        }
+      },
+      {
+        "type": "tool_call_item",
+        "rawItem": {
+          "providerData": {},
+          "id": "fc_historical-pause",
+          "type": "function_call",
+          "callId": "historical-pause",
+          "name": "historical_pause",
+          "status": "completed",
+          "arguments": "{}"
+        },
+        "agent": {
+          "name": "HistoricalAgent"
+        }
+      }
+    ],
+    "toolsUsed": ["historical_output", "historical_pause"],
+    "handoffs": [],
+    "functions": [
+      {
+        "toolCall": {
+          "id": "fc_historical-output",
+          "type": "function_call",
+          "name": "historical_output",
+          "callId": "historical-output",
+          "status": "completed",
+          "arguments": "{}",
+          "providerData": {}
+        },
+        "tool": {
+          "type": "function",
+          "name": "historical_output",
+          "description": "Retained callback output",
+          "parameters": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+            "required": []
+          },
+          "strict": true,
+          "deferLoading": false,
+          "timeoutBehavior": "error_as_result",
+          "inputGuardrails": [],
+          "outputGuardrails": []
+        },
+        "mcpToolBinding": null
+      },
+      {
+        "toolCall": {
+          "id": "fc_historical-pause",
+          "type": "function_call",
+          "name": "historical_pause",
+          "callId": "historical-pause",
+          "status": "completed",
+          "arguments": "{}",
+          "providerData": {}
+        },
+        "tool": {
+          "type": "function",
+          "name": "historical_pause",
+          "description": "Pause callback run",
+          "parameters": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+            "required": []
+          },
+          "strict": true,
+          "deferLoading": false,
+          "timeoutBehavior": "error_as_result",
+          "inputGuardrails": [],
+          "outputGuardrails": []
+        },
+        "mcpToolBinding": null
+      }
+    ],
+    "functionToolsNotFound": [],
+    "computerActions": [],
+    "shellActions": [],
+    "applyPatchActions": [],
+    "mcpApprovalRequests": []
+  },
+  "currentTurnPersistedItemCount": 0,
+  "currentTurnSessionInputItems": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": "hello"
+    }
+  ],
+  "completedToolInvocations": [
+    {
+      "agentIdentity": "HistoricalAgent",
+      "invocations": {
+        "historical-output": "{\"caller\":{\"type\":\"direct\"},\"payload\":{\"format\":\"json\",\"value\":{}},\"toolName\":\"[\\\"bare\\\",\\\"historical_output\\\"]\",\"type\":\"function_call\"}"
+      }
+    }
+  ],
+  "completedToolInvocationEvidence": [
+    {
+      "agentIdentity": "HistoricalAgent",
+      "invocations": {
+        "historical-output": {
+          "fingerprint": "{\"caller\":{\"type\":\"direct\"},\"payload\":{\"format\":\"json\",\"value\":{}},\"toolName\":\"[\\\"bare\\\",\\\"historical_output\\\"]\",\"type\":\"function_call\"}",
+          "items": [
+            {
+              "generatedItemIndex": 0
+            },
+            {
+              "generatedItemIndex": 2
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "ambiguousToolInvocationCallIds": [],
+  "trace": null
+}

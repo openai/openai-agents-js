@@ -3536,6 +3536,102 @@ export function registerRunStateMigrationTests(): void {
       }
     });
 
+    it.each([true, false])(
+      'preserves exact exceptions while expanding an ambiguous schema 1.15 default (%s)',
+      async (defaultApproved) => {
+        const guarded = tool({
+          name: 'record',
+          description: 'Legacy approval test',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'executed',
+        });
+        const other = new Agent({
+          name: 'Other legacy owner',
+          tools: [guarded],
+        });
+        const owner = new Agent({
+          name: 'Legacy owner',
+          tools: [guarded],
+          handoffs: [other],
+        });
+        const calls = ['a', 'b'].map((callId) => ({
+          type: 'function_call' as const,
+          name: 'record',
+          callId,
+          arguments: '{}',
+        }));
+        const state = new RunState(new RunContext(), '', owner, 1);
+        state._lastProcessedResponse = {
+          newItems: [],
+          functions: calls.map((toolCall) => ({
+            toolCall,
+            tool: guarded as any,
+          })),
+          handoffs: [],
+          computerActions: [],
+          shellActions: [],
+          applyPatchActions: [],
+          mcpApprovalRequests: [],
+          toolsUsed: ['record'],
+          hasToolsOrApprovalsToRun: () => true,
+        };
+        state._currentStep = {
+          type: 'next_step_interruption',
+          data: {
+            interruptions: calls.map(
+              (call) => new ToolApprovalItem(call, owner),
+            ),
+          },
+        };
+        const json = state.toJSON() as any;
+        json.$schemaVersion = '1.15';
+        json.context.approvals = {
+          record: defaultApproved
+            ? {
+                approved: true,
+                rejected: ['a'],
+                messages: { a: 'Exact legacy denial' },
+              }
+            : {
+                approved: ['a'],
+                rejected: true,
+                stickyRejectMessage: 'Legacy default denial',
+              },
+        };
+        const restored = await RunState.fromString(owner, JSON.stringify(json));
+        const [a, b] = restored.getInterruptions();
+        expect(a.agent).toBe(owner);
+        expect(b.agent).toBe(owner);
+        expect(
+          restored._context.isToolApproved({
+            toolName: a.functionToolStateKey!,
+            callId: 'a',
+            agent: owner,
+          }),
+        ).toBe(!defaultApproved);
+        expect(
+          restored._context.isToolApproved({
+            toolName: b.functionToolStateKey!,
+            callId: 'b',
+            agent: owner,
+          }),
+        ).toBe(defaultApproved);
+        expect(
+          restored._context._getFunctionRejectionMessage(
+            a.functionToolStateKey!,
+            'a',
+            owner,
+          ),
+        ).toBe(defaultApproved ? 'Exact legacy denial' : undefined);
+        expect(
+          restored
+            .toJSON()
+            .context.functionApprovals?.map((entry) => entry.agentIdentity),
+        ).toEqual([owner.name]);
+      },
+    );
+
     it.each([
       ['permanent approval', { approved: true, rejected: [] }, true, undefined],
       [
@@ -3944,7 +4040,9 @@ export function registerRunStateMigrationTests(): void {
       ).toBe(true);
 
       const durable = restored.toJSON() as any;
-      expect(durable.context.approvals['crm.lookup'].approved).toBe(true);
+      expect(durable.context.approvals['crm.lookup'].defaultDecision).toBe(
+        true,
+      );
       expect(
         durable.context.legacyFunctionApprovals['crm.lookup'].rejected,
       ).toBe(true);
@@ -8269,8 +8367,11 @@ export function registerRunStateApprovalTests(): void {
         state._context.isToolApproved({ toolName: 'toolZ', callId: 'cid789' }),
       ).toBe(false);
       const approvals = state._context.toJSON().approvals;
-      expect(approvals.toolZ.approved).toBe(false);
-      expect(approvals.toolZ.rejected).toBe(true);
+      expect(approvals.toolZ).toMatchObject({
+        approved: [],
+        rejected: ['cid789'],
+        defaultDecision: false,
+      });
     });
 
     it('alwaysReject with message stores call-specific and sticky rejection messages', () => {
@@ -8301,7 +8402,8 @@ export function registerRunStateApprovalTests(): void {
         'Blocked by policy',
       );
       const approvals = state._context.toJSON().approvals;
-      expect(approvals.toolAR.rejected).toBe(true);
+      expect(approvals.toolAR.rejected).toEqual(['ar-1']);
+      expect(approvals.toolAR.defaultDecision).toBe(false);
       expect(approvals.toolAR.messages).toEqual({
         'ar-1': 'Blocked by policy',
       });
@@ -8389,9 +8491,13 @@ export function registerRunStateApprovalTests(): void {
         'server-a',
         'lookup_account',
       ]);
-      expect(serialized.$schemaVersion).toBe('1.23');
+      expect(serialized.$schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
       expect(serialized.context.hostedMcpApprovals).toEqual({
-        [approvalKey]: { approved: true, rejected: [] },
+        [approvalKey]: {
+          approved: ['request-a'],
+          rejected: [],
+          defaultDecision: true,
+        },
       });
       expect(serialized.context.approvals).toEqual({});
 
@@ -8673,6 +8779,51 @@ export function registerRunStateApprovalTests(): void {
           'pending-sticky-rejection': 'Denied before serialization.',
         },
       });
+    });
+
+    it('preserves exact denial under sticky approval during schema 1.17 hosted MCP migration', async () => {
+      const agent = new Agent({ name: 'Legacy exact denial' });
+      const pending = new ToolApprovalItem(
+        {
+          type: 'hosted_tool_call',
+          id: 'denied-request',
+          name: 'lookup_account',
+          status: 'in_progress',
+          providerData: {
+            type: 'mcp_approval_request',
+            id: 'denied-request',
+            server_label: 'server-a',
+            name: 'lookup_account',
+            arguments: '{}',
+          },
+        },
+        agent,
+      );
+      const state = new RunState(new RunContext(), 'input', agent, 1);
+      state._currentStep = {
+        type: 'next_step_interruption',
+        data: { interruptions: [pending] },
+      };
+      const serialized = state.toJSON() as any;
+      serialized.$schemaVersion = '1.17';
+      serialized.context.approvals = {
+        lookup_account: {
+          approved: true,
+          rejected: ['denied-request'],
+          messages: { 'denied-request': 'Exact denial' },
+        },
+      };
+      delete serialized.context.hostedMcpApprovals;
+      const restored = await RunState.fromString(
+        agent,
+        JSON.stringify(serialized),
+      );
+      expect(restored._context._getHostedMcpApprovalStatus(pending)).toBe(
+        false,
+      );
+      expect(restored._context._getHostedMcpRejectionMessage(pending)).toBe(
+        'Exact denial',
+      );
     });
 
     it('preserves fail-closed sticky rejection precedence during schema 1.17 hosted MCP migration', async () => {

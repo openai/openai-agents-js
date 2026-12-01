@@ -111,6 +111,57 @@ describe('nested approval restoration', () => {
     },
   );
 
+  it('keeps a current exact denial when a nested pending call also set a saved default', async () => {
+    const executed: string[] = [];
+    const protectedTool = tool({
+      name: 'protected_tool',
+      description: 'Protected nested call',
+      parameters: z.object({ value: z.string() }),
+      needsApproval: true,
+      execute: async ({ value }) => {
+        executed.push(value);
+        return value;
+      },
+    });
+    const protectedCall = (id: string) =>
+      functionCall('protected_tool', { value: id }, { callId: id });
+    const nested = new Agent({
+      name: 'Nested exact authority',
+      tools: [protectedTool],
+      model: new ScriptedModel([
+        [protectedCall('a'), protectedCall('b')],
+        [protectedCall('future')],
+        [message('Nested done')],
+      ]),
+    });
+    const outer = new Agent({
+      name: 'Outer exact authority',
+      tools: [nested.asTool({ toolName: 'nested', toolDescription: 'Nested' })],
+      model: new ScriptedModel([
+        [functionCall('nested', { input: 'start' }, { callId: 'outer' })],
+        [message('Outer done')],
+      ]),
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const paused = await runner.run(outer, 'start');
+    const [a, b] = paused.interruptions;
+    expect(paused.interruptions).toHaveLength(2);
+    paused.state.approve(a);
+    paused.state.approve(b, { alwaysApprove: true });
+    const current = new RunContext();
+    current.rejectTool(b, { message: 'Current exact denial' });
+    const restored = await RunState.fromStringWithContext(
+      outer,
+      paused.state.toString(),
+      current,
+      { contextStrategy: 'merge' },
+    );
+    const resumed = await runner.run(outer, restored);
+    expect(resumed.finalOutput).toBe('Outer done');
+    expect(resumed.interruptions).toEqual([]);
+    expect(executed).toEqual(['a', 'future']);
+  });
+
   it.each(['display-only', 'JSON string'] as const)(
     'handles a %s result before publishing a second nested approval',
     async (representation) => {

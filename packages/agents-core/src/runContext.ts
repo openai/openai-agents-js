@@ -23,10 +23,14 @@ type ApprovalRecord = {
   rejected: boolean | string[];
   messages?: Record<string, string>;
   stickyRejectMessage?: string;
+  defaultDecision?: boolean;
 };
 
 function cloneApprovalRecord(record: ApprovalRecord): ApprovalRecord {
   return {
+    ...(record.defaultDecision !== undefined
+      ? { defaultDecision: record.defaultDecision }
+      : {}),
     approved: Array.isArray(record.approved)
       ? [...record.approved]
       : record.approved,
@@ -103,26 +107,33 @@ function getApprovalToolNameCandidates(
   return [toolName];
 }
 
-function mergeApprovalList(
-  current: ApprovalRecord['approved'],
-  incoming: ApprovalRecord['approved'],
-) {
-  if (current === true || incoming === true) {
-    return true;
-  }
-  const currentList = Array.isArray(current) ? current : [];
-  const incomingList = Array.isArray(incoming) ? incoming : [];
-  return Array.from(new Set([...currentList, ...incomingList]));
+function getApprovalDefault(record: ApprovalRecord): boolean | undefined {
+  return (
+    record.defaultDecision ??
+    (record.approved === true
+      ? true
+      : record.rejected === true
+        ? false
+        : undefined)
+  );
+}
+
+function normalizeApprovalRecord(
+  record: ApprovalRecord,
+): ApprovalRecord & { approved: string[]; rejected: string[] } {
+  const defaultDecision = getApprovalDefault(record);
+  return {
+    ...record,
+    ...(defaultDecision !== undefined ? { defaultDecision } : {}),
+    approved: Array.isArray(record.approved) ? record.approved : [],
+    rejected: Array.isArray(record.rejected) ? record.rejected : [],
+  };
 }
 
 function mergeApprovalMessages(
   current: ApprovalRecord,
   incoming: ApprovalRecord,
 ) {
-  if (current.rejected === true) {
-    return current.messages;
-  }
-
   const merged =
     current.messages || incoming.messages
       ? { ...incoming.messages, ...current.messages }
@@ -149,7 +160,7 @@ function mergeStickyRejectMessage(
   current: ApprovalRecord,
   incoming: ApprovalRecord,
 ) {
-  if (current.rejected === true) {
+  if (getApprovalDefault(current) === false) {
     return current.stickyRejectMessage;
   }
   return current.stickyRejectMessage ?? incoming.stickyRejectMessage;
@@ -158,12 +169,55 @@ function mergeStickyRejectMessage(
 function mergeApprovalRecords(
   current: ApprovalRecord,
   incoming: ApprovalRecord,
+  { aggregate = false, preserveCurrentDefault = false } = {},
 ): ApprovalRecord {
-  const mergedMessages = mergeApprovalMessages(current, incoming);
-  const stickyRejectMessage = mergeStickyRejectMessage(current, incoming);
+  const currentRecord = normalizeApprovalRecord(current);
+  const incomingRecord = normalizeApprovalRecord(incoming);
+  // Runtime merges retain trusted current decisions on the same call ID.
+  // Public aggregate serialization combines owners without choosing authority.
+  if (!aggregate) {
+    const currentIds = new Set([
+      ...currentRecord.approved,
+      ...currentRecord.rejected,
+    ]);
+    incomingRecord.approved = incomingRecord.approved.filter(
+      (id) => !currentIds.has(id),
+    );
+    incomingRecord.rejected = incomingRecord.rejected.filter(
+      (id) => !currentIds.has(id),
+    );
+    if (incomingRecord.messages) {
+      incomingRecord.messages = Object.fromEntries(
+        Object.entries(incomingRecord.messages).filter(
+          ([id]) => !currentIds.has(id),
+        ),
+      );
+    }
+  }
+  if (preserveCurrentDefault && currentRecord.defaultDecision !== undefined) {
+    incomingRecord.defaultDecision = currentRecord.defaultDecision;
+    delete incomingRecord.stickyRejectMessage;
+  }
+  const mergedMessages = mergeApprovalMessages(currentRecord, incomingRecord);
+  const stickyRejectMessage = mergeStickyRejectMessage(
+    currentRecord,
+    incomingRecord,
+  );
   return {
-    approved: mergeApprovalList(current.approved, incoming.approved),
-    rejected: mergeApprovalList(current.rejected, incoming.rejected),
+    ...(currentRecord.defaultDecision !== undefined ||
+    incomingRecord.defaultDecision !== undefined
+      ? {
+          defaultDecision:
+            currentRecord.defaultDecision === true ||
+            incomingRecord.defaultDecision === true,
+        }
+      : {}),
+    approved: Array.from(
+      new Set([...currentRecord.approved, ...incomingRecord.approved]),
+    ),
+    rejected: Array.from(
+      new Set([...currentRecord.rejected, ...incomingRecord.rejected]),
+    ),
     ...(mergedMessages ? { messages: mergedMessages } : {}),
     ...(stickyRejectMessage !== undefined ? { stickyRejectMessage } : {}),
   };
@@ -483,6 +537,15 @@ export class RunContext<TContext = UnknownContext> {
     toolName: string,
     rawItem: ApprovalCapableToolCall,
   ): boolean | undefined {
+    return this.#resolveToolInvocationApprovalEntries(agent, toolName, rawItem)
+      ?.decision;
+  }
+
+  #resolveToolInvocationApprovalEntries(
+    agent: Agent<any, any>,
+    toolName: string,
+    rawItem: ApprovalCapableToolCall,
+  ) {
     const { callId, fingerprint } = this._validateToolInvocation(
       agent,
       toolName,
@@ -494,19 +557,22 @@ export class RunContext<TContext = UnknownContext> {
         toolName,
         callId,
         this.#approvalInvocations.get(agent)?.get(callId) === fingerprint,
-      )?.decision;
+      );
     }
     const entries = this.#getToolApprovalEntries(toolName, agent);
     if (this.#approvalInvocations.get(agent)?.get(callId) === fingerprint) {
       const exactDecision = this.#resolveExactApprovalEntries(entries, callId);
       if (exactDecision !== undefined) {
-        return exactDecision;
+        return { decision: exactDecision, entries, exact: true };
       }
     }
     const stickyEntries = getHostedMcpApprovalRequestIdentity(rawItem)
       ? this.#getHostedMcpApprovalEntries(toolName)
       : this.#getApprovalEntries(toolName, false);
-    return this.#resolveStickyApprovalEntries(stickyEntries);
+    const decision = this.#resolveStickyApprovalEntries(stickyEntries);
+    return decision !== undefined
+      ? { decision, entries: stickyEntries, exact: false }
+      : undefined;
   }
 
   /**
@@ -519,43 +585,20 @@ export class RunContext<TContext = UnknownContext> {
     toolName: string,
     rawItem: ApprovalCapableToolCall,
   ): string | undefined {
-    if (rawItem.type === 'function_call') {
-      const { callId, fingerprint } = this._validateToolInvocation(
-        agent,
-        toolName,
-        rawItem,
-      );
-      const resolution = this.#resolveFunctionApprovalEntryGroups(
-        agent,
-        toolName,
-        callId,
-        this.#approvalInvocations.get(agent)?.get(callId) === fingerprint,
-      );
-      if (resolution?.decision !== false) {
-        return undefined;
-      }
-      return this.#getRejectionMessageForRejectedCall(
-        resolution.entries,
-        callId,
-      );
-    }
-    const decision = this._resolveToolInvocationApproval(
+    const resolution = this.#resolveToolInvocationApprovalEntries(
       agent,
       toolName,
       rawItem,
     );
-    if (decision !== false) {
+    if (resolution?.decision !== false) {
       return undefined;
     }
-    const callId = getToolInvocationCallId(rawItem)!;
-    const entries = this.#getToolApprovalEntries(toolName, agent);
-    const stickyEntries = getHostedMcpApprovalRequestIdentity(rawItem)
-      ? this.#getHostedMcpApprovalEntries(toolName)
-      : this.#getApprovalEntries(toolName, false);
-    return this.#getRejectionMessageForRejectedCall(
-      [...entries, ...stickyEntries],
-      callId,
-    );
+    return resolution.exact
+      ? this.#getRejectionMessageForRejectedCall(
+          resolution.entries,
+          getToolInvocationCallId(rawItem)!,
+        )
+      : this.#getStickyRejectionMessage(resolution.entries);
   }
 
   /**
@@ -677,13 +720,7 @@ export class RunContext<TContext = UnknownContext> {
     for (const { agentIdentity, approvals: approvalsByTool } of approvals) {
       const agent = agentsByIdentity.get(agentIdentity)!;
       for (const [toolName, incoming] of Object.entries(approvalsByTool)) {
-        const current = this.#getFunctionApprovalMap(agent).get(toolName);
-        // A saved decision must not override a current permanent decision,
-        // including its per-call exceptions and rejection messages.
-        if (current?.approved === true || current?.rejected === true) {
-          continue;
-        }
-        this.#setFunctionApprovalRecord(agent, toolName, incoming);
+        this.#setFunctionApprovalRecord(agent, toolName, incoming, true);
       }
     }
   }
@@ -793,7 +830,11 @@ export class RunContext<TContext = UnknownContext> {
       legacy.approved === true
         ? migratePermanentDecision
           ? true
-          : [...callIdSet]
+          : [...callIdSet].filter(
+              (id) =>
+                !Array.isArray(legacy.rejected) ||
+                !legacy.rejected.includes(id),
+            )
         : Array.isArray(legacy.approved)
           ? legacy.approved.filter((callId) => callIdSet.has(callId))
           : [];
@@ -801,7 +842,11 @@ export class RunContext<TContext = UnknownContext> {
       legacy.rejected === true
         ? migratePermanentDecision
           ? true
-          : [...callIdSet]
+          : [...callIdSet].filter(
+              (id) =>
+                !Array.isArray(legacy.approved) ||
+                !legacy.approved.includes(id),
+            )
         : Array.isArray(legacy.rejected)
           ? legacy.rejected.filter((callId) => callIdSet.has(callId))
           : [];
@@ -973,7 +1018,9 @@ export class RunContext<TContext = UnknownContext> {
         const current = approvals.get(identity.toolName);
         approvals.set(
           identity.toolName,
-          current ? mergeApprovalRecords(current, incoming) : incoming,
+          current
+            ? mergeApprovalRecords(current, incoming, { aggregate: true })
+            : incoming,
         );
       }
       for (const [toolName, incoming] of this.#functionApprovalState
@@ -981,7 +1028,9 @@ export class RunContext<TContext = UnknownContext> {
         const current = approvals.get(toolName);
         approvals.set(
           toolName,
-          current ? mergeApprovalRecords(current, incoming) : incoming,
+          current
+            ? mergeApprovalRecords(current, incoming, { aggregate: true })
+            : incoming,
         );
       }
       for (const approvalsByTool of this.#functionApprovalState.approvalsByAgent.values()) {
@@ -991,7 +1040,9 @@ export class RunContext<TContext = UnknownContext> {
           const current = approvals.get(publicToolName);
           approvals.set(
             publicToolName,
-            current ? mergeApprovalRecords(current, incoming) : incoming,
+            current
+              ? mergeApprovalRecords(current, incoming, { aggregate: true })
+              : incoming,
           );
         }
       }
@@ -1195,19 +1246,21 @@ export class RunContext<TContext = UnknownContext> {
     approvalEntryGroups: readonly (readonly ApprovalRecord[])[],
     callId: string,
     includeExactDecisions = true,
-  ): { decision: boolean; entries: readonly ApprovalRecord[] } | undefined {
+  ):
+    | { decision: boolean; entries: readonly ApprovalRecord[]; exact: boolean }
+    | undefined {
     if (includeExactDecisions) {
       for (const entries of approvalEntryGroups) {
         const decision = this.#resolveExactApprovalEntries(entries, callId);
         if (decision !== undefined) {
-          return { decision, entries };
+          return { decision, entries, exact: true };
         }
       }
     }
     for (const entries of approvalEntryGroups) {
       const decision = this.#resolveStickyApprovalEntries(entries);
       if (decision !== undefined) {
-        return { decision, entries };
+        return { decision, entries, exact: false };
       }
     }
     return undefined;
@@ -1238,10 +1291,10 @@ export class RunContext<TContext = UnknownContext> {
     approvalEntries: readonly ApprovalRecord[],
   ): boolean | undefined {
     const hasPermanentApproval = approvalEntries.some(
-      (approvalEntry) => approvalEntry.approved === true,
+      (approvalEntry) => getApprovalDefault(approvalEntry) === true,
     );
     const hasPermanentRejection = approvalEntries.some(
-      (approvalEntry) => approvalEntry.rejected === true,
+      (approvalEntry) => getApprovalDefault(approvalEntry) === false,
     );
 
     if (hasPermanentApproval && hasPermanentRejection) {
@@ -1280,8 +1333,22 @@ export class RunContext<TContext = UnknownContext> {
         return approvalEntry.messages[callId];
       }
     }
+    if (
+      approvalEntries.some(
+        (entry) =>
+          Array.isArray(entry.rejected) && entry.rejected.includes(callId),
+      )
+    ) {
+      return undefined;
+    }
+    return this.#getStickyRejectionMessage(approvalEntries);
+  }
+
+  #getStickyRejectionMessage(
+    approvalEntries: readonly ApprovalRecord[],
+  ): string | undefined {
     for (const approvalEntry of approvalEntries) {
-      if (approvalEntry.rejected === true) {
+      if (getApprovalDefault(approvalEntry) === false) {
         return approvalEntry.stickyRejectMessage;
       }
     }
@@ -1316,11 +1383,12 @@ export class RunContext<TContext = UnknownContext> {
     const callId = this.#getCallId(approvalItem);
     this.#bindApprovalInvocation(toolName, approvalItem);
     if (alwaysApprove) {
-      approvals.set(approvalKey, {
-        approved: true,
-        rejected: [],
-      });
-      return;
+      const entry = normalizeApprovalRecord(
+        approvals.get(approvalKey) ?? { approved: [], rejected: [] },
+      );
+      entry.defaultDecision = true;
+      delete entry.stickyRejectMessage;
+      approvals.set(approvalKey, entry);
     }
 
     this.#recordPerCallApproval(approvals, approvalKey, callId, true);
@@ -1363,19 +1431,32 @@ export class RunContext<TContext = UnknownContext> {
       approvals,
     );
     const callId = this.#getCallId(approvalItem);
+    const hadBoundInvocation = this.#approvalInvocations
+      .get(approvalItem.agent)
+      ?.has(callId);
     this.#bindApprovalInvocation(toolName, approvalItem);
+    if (!alwaysReject && message === undefined && hadBoundInvocation) {
+      const exactEntries = isFunctionCall
+        ? this.#getFunctionApprovalEntries(toolName, false, approvalItem.agent)
+        : this.#getToolApprovalEntries(toolName, approvalItem.agent);
+      if (this.#resolveExactApprovalEntries(exactEntries, callId) === false) {
+        message = this.#getRejectionMessageForRejectedCall(
+          exactEntries,
+          callId,
+        );
+      }
+    }
     if (alwaysReject) {
-      approvals.set(approvalKey, {
-        approved: false,
-        rejected: true,
-        ...(message !== undefined
-          ? {
-              messages: { [callId]: message },
-              stickyRejectMessage: message,
-            }
-          : {}),
-      });
-      return;
+      const entry = normalizeApprovalRecord(
+        approvals.get(approvalKey) ?? { approved: [], rejected: [] },
+      );
+      entry.defaultDecision = false;
+      if (message !== undefined) {
+        entry.stickyRejectMessage = message;
+      } else {
+        delete entry.stickyRejectMessage;
+      }
+      approvals.set(approvalKey, entry);
     }
 
     this.#recordPerCallApproval(approvals, approvalKey, callId, false, message);
@@ -1403,32 +1484,24 @@ export class RunContext<TContext = UnknownContext> {
     approved: boolean,
     message?: string,
   ): void {
-    const approvalEntry = approvals.get(approvalKey) ?? {
-      approved: [] as string[],
-      rejected: [] as string[],
-    };
+    const approvalEntry = normalizeApprovalRecord(
+      approvals.get(approvalKey) ?? {
+        approved: [],
+        rejected: [],
+      },
+    );
     const opposite = approved ? approvalEntry.rejected : approvalEntry.approved;
-    if (Array.isArray(opposite)) {
-      const oppositeIndex = opposite.indexOf(callId);
-      if (oppositeIndex !== -1) {
-        opposite.splice(oppositeIndex, 1);
-      }
+    const oppositeIndex = opposite.indexOf(callId);
+    if (oppositeIndex !== -1) {
+      opposite.splice(oppositeIndex, 1);
     }
-    let decisions = approved ? approvalEntry.approved : approvalEntry.rejected;
-    if (decisions !== true) {
-      if (!Array.isArray(decisions)) {
-        decisions = [];
-        if (approved) {
-          approvalEntry.approved = decisions;
-        } else {
-          approvalEntry.rejected = decisions;
-        }
-      }
-      if (!decisions.includes(callId)) {
-        decisions.push(callId);
-      }
+    const decisions = approved
+      ? approvalEntry.approved
+      : approvalEntry.rejected;
+    if (!decisions.includes(callId)) {
+      decisions.push(callId);
     }
-    if (approved) {
+    if (approved || message === undefined) {
       if (approvalEntry.messages) {
         delete approvalEntry.messages[callId];
         if (Object.keys(approvalEntry.messages).length === 0) {
@@ -1680,12 +1753,15 @@ export class RunContext<TContext = UnknownContext> {
     agent: Agent<any, any>,
     toolName: string,
     incoming: ApprovalRecord,
+    preserveCurrentDefault = false,
   ): void {
     const approvalsByTool = this.#getFunctionApprovalMap(agent);
     const current = approvalsByTool.get(toolName);
     approvalsByTool.set(
       toolName,
-      current ? mergeApprovalRecords(current, incoming) : incoming,
+      current
+        ? mergeApprovalRecords(current, incoming, { preserveCurrentDefault })
+        : incoming,
     );
   }
 

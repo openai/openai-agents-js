@@ -1,5 +1,6 @@
 import logger, { getSafeErrorType } from '../logger';
 import type { Agent } from '../agent';
+import type { RunToolApprovalItem } from '../items';
 import { RunContext } from '../runContext';
 import type { ToolErrorFormatter, ToolErrorFormatterArgs } from '../run';
 
@@ -14,6 +15,7 @@ type ApprovalRejectionMessageOptions<TContext = unknown> = {
   toolName: string;
   approvalToolNames?: readonly string[];
   approvalAgent?: Agent<any, any>;
+  approvalItem?: RunToolApprovalItem;
   callId: string;
   toolErrorFormatter?: ToolErrorFormatter<TContext>;
 };
@@ -28,6 +30,7 @@ export async function resolveApprovalRejectionMessage<TContext>({
   toolName,
   approvalToolNames = [toolName],
   approvalAgent,
+  approvalItem,
   callId,
   toolErrorFormatter,
 }: ApprovalRejectionMessageOptions<TContext>): Promise<string> {
@@ -35,15 +38,21 @@ export async function resolveApprovalRejectionMessage<TContext>({
   // the global toolErrorFormatter callback and the SDK default.
   const perCallMessage = approvalToolNames
     .map((approvalToolName) =>
-      approvalAgent
-        ? runContext._getFunctionRejectionMessage(
+      approvalItem
+        ? runContext._getToolInvocationRejectionMessage(
+            approvalItem.agent,
             approvalToolName,
-            callId,
-            approvalAgent,
+            approvalItem.rawItem,
           )
-        : runContext.getRejectionMessage(approvalToolName, callId, {
-            functionTool: false,
-          }),
+        : approvalAgent
+          ? runContext._getFunctionRejectionMessage(
+              approvalToolName,
+              callId,
+              approvalAgent,
+            )
+          : runContext.getRejectionMessage(approvalToolName, callId, {
+              functionTool: false,
+            }),
     )
     .find((message): message is string => typeof message === 'string');
   if (typeof perCallMessage === 'string') {

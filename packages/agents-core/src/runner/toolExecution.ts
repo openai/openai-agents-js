@@ -2167,6 +2167,7 @@ export async function executeShellActions(
         const response = await resolveApprovalRejectionMessage({
           runContext,
           toolType: 'shell',
+          approvalItem,
           toolName: shellTool.name,
           callId: toolCallKey,
           toolErrorFormatter,
@@ -2342,6 +2343,7 @@ export async function executeApplyPatchOperations(
         const response = await resolveApprovalRejectionMessage({
           runContext,
           toolType: 'apply_patch',
+          approvalItem,
           toolName: applyPatchTool.name,
           callId: toolCallKey,
           toolErrorFormatter,
@@ -2528,6 +2530,7 @@ export async function executeComputerActions(
       cachedRejectionMessage = await resolveApprovalRejectionMessage({
         runContext,
         toolType: 'computer',
+        approvalItem,
         toolName: computerTool.name,
         callId: toolCall.callId,
         toolErrorFormatter,

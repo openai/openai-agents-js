@@ -284,9 +284,7 @@ describe('RunContext', () => {
     expect(
       ctx.isToolApproved({ toolName: 'toolX', callId: 'other-call' }),
     ).toBe(false);
-    expect(ctx.getRejectionMessage('toolX', 'exception-call')).toBe(
-      'Denied by default.',
-    );
+    expect(ctx.getRejectionMessage('toolX', 'exception-call')).toBeUndefined();
   });
 
   it('scopes function approval decisions to the owning agent', () => {

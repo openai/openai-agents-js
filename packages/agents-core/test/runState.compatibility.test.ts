@@ -126,6 +126,7 @@ describe('historical RunState compatibility corpus', () => {
       '1.22',
       '1.23',
       '1.24',
+      '1.25',
     ]);
     expect(
       manifest.schemas
@@ -136,7 +137,7 @@ describe('historical RunState compatibility corpus', () => {
       manifest.schemas
         .filter((entry) => entry.status === 'current_unreleased')
         .map((entry) => entry.schemaVersion),
-    ).toEqual(['1.25']);
+    ).toEqual(['1.26']);
   });
 
   it('pins every fixture to immutable bytes and complete writer provenance', () => {
@@ -180,7 +181,32 @@ describe('historical RunState compatibility corpus', () => {
       expect(fixture).toBeDefined();
       const bytes = readFixture(fixture!.path);
       const historical = JSON.parse(bytes) as Record<string, unknown>;
-      const agent = new Agent({ name: 'HistoricalAgent' });
+      const agent = new Agent({
+        name: 'HistoricalAgent',
+        ...(source.schemaVersion === '1.25'
+          ? {
+              tools: [
+                tool({
+                  name: 'historical_output',
+                  description: 'Retained callback output',
+                  parameters: z.object({}),
+                  execute: async () => 'historical output',
+                }),
+                tool({
+                  name: 'historical_pause',
+                  description: 'Pause callback run',
+                  parameters: z.object({}),
+                  needsApproval: true,
+                  execute: async () => 'continued',
+                }),
+              ],
+              toolUseBehavior: () => ({
+                isFinalOutput: false as const,
+                isInterrupted: undefined,
+              }),
+            }
+          : {}),
+      });
 
       const restored = await RunState.fromString(agent, bytes);
       expect(restored._currentTurn).toBe(historical.currentTurn);
@@ -197,7 +223,17 @@ describe('historical RunState compatibility corpus', () => {
           readJson('expected/v1.0-normalized-current.json'),
         );
       }
-      if (source.schemaVersion === '1.24') {
+      if (source.schemaVersion === '1.25') {
+        expect(firstRewrite.$schemaVersion).toBe('1.25');
+        expect(firstRewrite.generatedItems).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              callbackOutputFormat: 'json',
+              output: 'historical output',
+            }),
+          ]),
+        );
+      } else if (source.schemaVersion === '1.24') {
         expect(restored.usage.inputTokensDetails).toEqual([
           { provider: 'historical' },
         ]);
