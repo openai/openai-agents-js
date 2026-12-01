@@ -7,7 +7,7 @@ import { openai } from '@ai-sdk/openai';
 import { aisdk } from '@openai/agents-extensions/ai-sdk';
 
 // Create a model instance to be used by the agent
-const model = aisdk(openai('gpt-5.4'));
+const model = aisdk(openai.responses('gpt-6.2-sol'));
 
 // Create an agent with the model
 const agent = new Agent({

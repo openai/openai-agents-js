@@ -27,7 +27,7 @@ export type WebSearchPlan = z.infer<typeof webSearchPlan>;
 export const plannerAgent = new Agent({
   name: 'PlannerAgent',
   instructions: plannerPrompt,
-  model: 'gpt-5.4',
+  model: 'gpt-6.2-sol',
   outputType: webSearchPlan,
 });
 
@@ -69,6 +69,6 @@ export type ReportData = z.infer<typeof reportData>;
 export const writerAgent = new Agent({
   name: 'WriterAgent',
   instructions: writerPrompt,
-  model: 'o3-mini',
+  model: 'gpt-6.2-sol',
   outputType: reportData,
 });

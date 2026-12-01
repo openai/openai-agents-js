@@ -20,7 +20,7 @@ import gpt56RequestControlsExample from '../../../../../examples/docs/models/gpt
 Every Agent ultimately calls an LLM. The SDK abstracts models behind two lightweight interfaces:
 
 - [`Model`](/openai-agents-js/openai/agents/interfaces/model) – knows how to make _one_ request against a specific API.
-- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) – resolves human‑readable model **names** (e.g. `'gpt-5.6-sol'`) to `Model` instances.
+- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) – resolves human‑readable model **names** (e.g. `'gpt-6.2-sol'`) to `Model` instances.
 
 In day‑to‑day work you normally only interact with model **names** and occasionally `ModelSettings`.
 
@@ -36,12 +36,12 @@ In day‑to‑day work you normally only interact with model **names** and occas
 
 When neither the `Agent` nor the `Runner` specifies a model, the OpenAI provider uses its default unless a [stored prompt](#prompt) supplies the model. The default is currently [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) with `reasoning.effort: "none"` and `text.verbosity: "low"` for efficient, high-volume agent workloads.
 
-If you want to switch to another model like `gpt-5.6-sol`, there are two ways to configure your agents.
+If you want to switch to another model like `gpt-6.2-sol`, there are two ways to configure your agents.
 
 First, set the OpenAI provider's default model with the `OPENAI_DEFAULT_MODEL` environment variable before running your agents.
 
 ```bash
-export OPENAI_DEFAULT_MODEL=gpt-5.6-sol
+export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
 node my-awesome-agent.js
 ```
 
@@ -368,7 +368,7 @@ Agents can be configured with a `prompt` parameter, indicating a server-stored p
 
 Any additional agent configuration, like tools or instructions, will override the values you may have configured in your stored prompt.
 
-When a stored prompt already defines the model, the SDK does not send the agent's default model unless you explicitly override it. That matters for `computerTool()`: prompt-managed runs keep the legacy preview wire shape by default for compatibility. To opt into the GA Responses computer tool on a prompt-managed run, explicitly set `modelSettings.toolChoice: 'computer'` or send an explicit model such as [`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol). See [Tools](/openai-agents-js/guides/tools#computer-tool-specifics) for the surrounding computer-use details.
+When a stored prompt already defines the model, the SDK does not send the agent's default model unless you explicitly override it. That matters for `computerTool()`: prompt-managed runs keep the legacy preview wire shape by default for compatibility. To opt into the GA Responses computer tool on a prompt-managed run, explicitly set `modelSettings.toolChoice: 'computer'` or send an explicit model such as [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol). See [Tools](/openai-agents-js/guides/tools#computer-tool-specifics) for the surrounding computer-use details.
 
 ---
 

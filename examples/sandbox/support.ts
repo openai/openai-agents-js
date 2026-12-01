@@ -1,8 +1,7 @@
 import { getGlobalTraceProvider } from '@openai/agents';
 import { spawnSync } from 'node:child_process';
 
-export const DEFAULT_MODEL =
-  process.env.SANDBOX_EXAMPLE_MODEL ?? 'gpt-5.4-mini';
+export const DEFAULT_MODEL = process.env.SANDBOX_EXAMPLE_MODEL ?? 'gpt-6.2-sol';
 export const DEFAULT_DOCKER_IMAGE =
   process.env.SANDBOX_EXAMPLE_DOCKER_IMAGE ?? 'node:22-bookworm-slim';
 

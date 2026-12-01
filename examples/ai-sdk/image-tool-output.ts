@@ -36,6 +36,6 @@ export async function runAgents(model: AiSdkModel) {
 import { openai } from '@ai-sdk/openai';
 
 (async function () {
-  const model = aisdk(openai('gpt-5.6-luna'));
+  const model = aisdk(openai.responses('gpt-6.2-sol'));
   await runAgents(model);
 })();

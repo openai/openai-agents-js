@@ -7,7 +7,7 @@ import { findSession, getOwnerId } from '@/app/lib/session';
 
 const textAgent = new Agent({
   name: 'Sky Guide',
-  model: 'gpt-5.4',
+  model: 'gpt-6.2-sol',
   modelSettings: {
     reasoning: { effort: 'high', summary: 'auto' },
     text: { verbosity: 'medium' },

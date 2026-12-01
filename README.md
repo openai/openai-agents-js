@@ -71,7 +71,7 @@ import { UnixLocalSandboxClient } from '@openai/agents/sandbox/local';
 
 const agent = new SandboxAgent({
   name: 'Workspace Assistant',
-  model: 'gpt-5.5',
+  model: 'gpt-6.2-sol',
   instructions: 'Inspect the repo before changing files.',
   defaultManifest: {
     entries: { repo: gitRepo({ repo: 'openai/openai-agents-js' }) },

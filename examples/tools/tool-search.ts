@@ -121,7 +121,7 @@ const getShippingCreditBalance = tool({
 async function main() {
   const namespacedAgent = new Agent({
     name: 'CRM assistant',
-    model: 'gpt-5.4',
+    model: 'gpt-6.2-sol',
     instructions:
       'For customer questions in this example, load the full crm namespace with no query filter before calling tools. Do not search billing unless the user explicitly asks about invoices.',
     modelSettings: {
@@ -131,7 +131,7 @@ async function main() {
   });
   const topLevelAgent = new Agent({
     name: 'Shipping assistant',
-    model: 'gpt-5.4',
+    model: 'gpt-6.2-sol',
     instructions:
       'Use shipping tools to answer shipping questions. For tracking-number ETA questions, search only get_shipping_eta. Do not search get_shipping_credit_balance unless the user asks about credits or balances.',
     modelSettings: {

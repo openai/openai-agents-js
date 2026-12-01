@@ -49,7 +49,7 @@ export type FinancialSearchPlan = z.infer<typeof FinancialSearchPlan>;
 export const plannerAgent = new Agent({
   name: 'FinancialPlannerAgent',
   instructions: plannerPrompt,
-  model: 'gpt-5.4',
+  model: 'gpt-6.2-sol',
   outputType: FinancialSearchPlan,
 });
 
@@ -73,7 +73,7 @@ Prefer primary sources and include source names and URLs for the facts you summa
 export const searchAgent = new Agent({
   name: 'FinancialSearchAgent',
   instructions: searchAgentPrompt,
-  model: 'gpt-5.4',
+  model: 'gpt-6.2-sol',
   tools: [webSearchTool()],
 });
 
@@ -99,7 +99,7 @@ export type VerificationResult = z.infer<typeof VerificationResult>;
 export const verifierAgent = new Agent({
   name: 'VerificationAgent',
   instructions: verifierPrompt,
-  model: 'gpt-5.4',
+  model: 'gpt-6.2-sol',
   outputType: VerificationResult,
 });
 
@@ -124,6 +124,6 @@ export type FinancialReportData = z.infer<typeof FinancialReportData>;
 export const writerAgent = new Agent({
   name: 'FinancialWriterAgent',
   instructions: writerPrompt,
-  model: 'gpt-5.4',
+  model: 'gpt-6.2-sol',
   outputType: FinancialReportData,
 });

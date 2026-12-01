@@ -141,7 +141,7 @@ export async function singletonComputer() {
   try {
     const agent = new Agent({
       name: 'Browser user',
-      model: 'gpt-5.4',
+      model: 'gpt-6.2-sol',
       instructions: AGENT_INSTRUCTIONS,
       modelSettings: { toolChoice: 'required' },
       tools: [
@@ -168,7 +168,7 @@ export async function computerPerRequest() {
   // you can create a computer per request.
   const agent = new Agent({
     name: 'Browser user',
-    model: 'gpt-5.4',
+    model: 'gpt-6.2-sol',
     instructions: AGENT_INSTRUCTIONS,
     modelSettings: { toolChoice: 'required' },
     tools: [

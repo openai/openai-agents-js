@@ -22,7 +22,7 @@ async function main() {
   await withTrace('container-shell-tool-example', async () => {
     const agent1 = new Agent({
       name: 'Container Shell Agent',
-      model: 'gpt-5.4',
+      model: 'gpt-6.2-sol',
       modelSettings: { reasoning: { effort: 'low' } },
       instructions: 'Use the available container to answer user requests.',
       tools: [
@@ -52,7 +52,7 @@ async function main() {
 
     const agent2 = new Agent({
       name: 'Container Reference Shell Agent',
-      model: 'gpt-5.4',
+      model: 'gpt-6.2-sol',
       modelSettings: { reasoning: { effort: 'low' } },
       instructions: 'Reuse the existing shell container and answer concisely.',
       tools: [
@@ -196,10 +196,10 @@ async function assertSkillUsableInResponses(
   reference: ShellToolSkillReference,
 ): Promise<void> {
   await client.responses.create({
-    model: 'gpt-5.4',
-    reasoning: { effort: 'none' },
+    model: 'gpt-6.2-sol',
+    reasoning: { effort: 'low' },
     input: 'Reply with exactly "ready".',
-    max_output_tokens: 16,
+    max_output_tokens: 1024,
     store: false,
     tool_choice: 'none',
     tools: [
