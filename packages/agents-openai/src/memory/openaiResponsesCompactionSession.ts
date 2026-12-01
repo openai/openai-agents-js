@@ -287,9 +287,10 @@ export class OpenAIResponsesCompactionSession
       );
     }
 
+    let storedItemCount: number | undefined;
     if (args.force === true && this.maxRollbackItems !== undefined) {
       // Forced calls do not need a decision hook or potentially unlimited candidates first.
-      await this.getAllUnderlyingSessionItems();
+      storedItemCount = (await this.getAllUnderlyingSessionItems()).length;
     }
 
     const { compactionCandidateItems, sessionItems } =
@@ -312,7 +313,21 @@ export class OpenAIResponsesCompactionSession
     }
 
     if (args.force !== true && this.maxRollbackItems !== undefined) {
-      await this.getAllUnderlyingSessionItems();
+      storedItemCount = (await this.getAllUnderlyingSessionItems()).length;
+    }
+
+    if (resolvedMode === 'input' && automaticInput === undefined) {
+      // Check for omitted history without widening the input sent to the model.
+      storedItemCount ??= (
+        await this.underlyingSession.getItems(sessionItems.length + 1)
+      ).length;
+      if (storedItemCount > sessionItems.length) {
+        this.compactionCandidateItems = undefined;
+        this.sessionItems = undefined;
+        throw new UserError(
+          'Manual compaction input may be incomplete. Retry compaction. If this persists, check whether getItems() without a limit returns only part of the stored history.',
+        );
+      }
     }
 
     logger.debug('compact: start %o', {
