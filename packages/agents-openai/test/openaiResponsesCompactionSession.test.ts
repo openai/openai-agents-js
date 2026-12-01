@@ -2062,6 +2062,15 @@ describe('OpenAIResponsesCompactionSession', () => {
 });
 
 describe('OpenAIResponsesCompactionSession rollback item budget', () => {
+  // An omitted limit models an ordinary backend retrieval default, not complete history.
+  class WindowedSession extends MemorySession {
+    window = 1;
+
+    override getItems(limit = this.window) {
+      return super.getItems(limit);
+    }
+  }
+
   const history: AgentInputItem[] = [
     { type: 'message', role: 'user', content: 'first' },
     { type: 'message', role: 'user', content: 'second' },
@@ -2103,7 +2112,7 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
       expect(compact).toHaveBeenCalledTimes(1);
       expect(reads.mock.calls.map(([limit]) => limit)).toEqual(
         maxRollbackItems === undefined
-          ? [undefined, Number.MAX_SAFE_INTEGER]
+          ? [undefined, items.length + 1, Number.MAX_SAFE_INTEGER]
           : [maxRollbackItems + 1, undefined, maxRollbackItems + 1],
       );
       await expect(underlyingSession.getItems()).resolves.toEqual([]);
@@ -2113,12 +2122,6 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
   it.each(['input', 'previous_response_id'] as const)(
     'rejects overflow before candidate reads, API calls, or writes in %s mode',
     async (compactionMode) => {
-      // An omitted limit models an ordinary backend retrieval default, not complete history.
-      class WindowedSession extends MemorySession {
-        override getItems(limit = 1) {
-          return super.getItems(limit);
-        }
-      }
       const underlyingSession = new WindowedSession({ initialItems: history });
       const reads = vi.spyOn(underlyingSession, 'getItems');
       const clear = vi.spyOn(underlyingSession, 'clearSession');
@@ -2145,6 +2148,60 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
       await expect(session.popItem()).resolves.toEqual(history[1]);
     },
   );
+
+  it.each([undefined, 2])(
+    'refuses forced input compaction with a partial history window (budget %s)',
+    async (maxRollbackItems) => {
+      const underlyingSession = new WindowedSession({ initialItems: history });
+      const compact = vi.fn().mockResolvedValue({ output });
+      const clear = vi.spyOn(underlyingSession, 'clearSession');
+      const session = new OpenAIResponsesCompactionSession({
+        underlyingSession,
+        maxRollbackItems,
+        compactionMode: 'input',
+        client: { responses: { compact } } as any,
+      });
+
+      await expect(session.runCompaction({ force: true })).rejects.toThrow(
+        UserError,
+      );
+      expect(compact).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      await expect(underlyingSession.getItems(3)).resolves.toEqual(history);
+
+      // The caller can retry after configuring the store to return complete history.
+      underlyingSession.window = history.length;
+      await session.runCompaction({ force: true });
+      expect(compact.mock.calls[0][0].input).toMatchObject([
+        { role: 'user', content: 'first' },
+        { role: 'user', content: 'second' },
+      ]);
+      await expect(underlyingSession.getItems(3)).resolves.toEqual(output);
+    },
+  );
+
+  it('checks cached manual input only after the decision hook opts in', async () => {
+    const underlyingSession = new WindowedSession({ initialItems: history });
+    const reads = vi.spyOn(underlyingSession, 'getItems');
+    const compact = vi.fn().mockResolvedValue({ output });
+    const decision = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const session = new OpenAIResponsesCompactionSession({
+      underlyingSession,
+      maxRollbackItems: 2,
+      shouldTriggerCompaction: decision,
+      client: { responses: { compact } } as any,
+    });
+
+    await expect(session.runCompaction()).resolves.toBeNull();
+    expect(reads.mock.calls).toEqual([[]]);
+    await expect(session.runCompaction()).rejects.toThrow('incomplete');
+    expect(
+      decision.mock.calls.map(([context]) => context.sessionItems),
+    ).toEqual([history.slice(-1), history.slice(-1)]);
+    expect(reads.mock.calls).toEqual([[], [3]]);
+    expect(compact).not.toHaveBeenCalled();
+    await expect(underlyingSession.getItems(3)).resolves.toEqual(history);
+  });
 
   it('skips over-budget history when the decision hook declines compaction', async () => {
     const underlyingSession = new MemorySession({ initialItems: history });
@@ -2272,10 +2329,13 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
       });
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       try {
-        await expect(session.runCompaction({ force: true })).rejects.toThrow(
-          'replacement failed',
-        );
-        expect(compact.mock.calls[0][0].input).toHaveLength(1);
+        // A server-managed chain can compact even when the ordinary read is windowed.
+        await expect(
+          session.runCompaction({ force: true, responseId: 'resp_rollback' }),
+        ).rejects.toThrow('replacement failed');
+        expect(compact.mock.calls[0][0]).toMatchObject({
+          previous_response_id: 'resp_rollback',
+        });
         await expect(underlyingSession.getItems(3)).resolves.toEqual(history);
       } finally {
         warn.mockRestore();
