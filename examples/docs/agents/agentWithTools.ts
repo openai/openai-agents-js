@@ -13,6 +13,6 @@ const getWeather = tool({
 const agent = new Agent({
   name: 'Weather bot',
   instructions: 'You are a helpful weather bot.',
-  model: 'gpt-4.1',
+  model: 'gpt-6.2-sol',
   tools: [getWeather],
 });

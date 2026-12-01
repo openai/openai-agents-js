@@ -4,7 +4,7 @@ import { createAiSdkTextStreamResponse } from '@openai/agents-extensions/ai-sdk-
 
 async function main() {
   const result = streamText({
-    model: openai('gpt-4.1'),
+    model: openai.responses('gpt-6.2-sol'),
     instructions: 'Respond with three short sentences.',
     prompt: 'Tell me about stars.',
   });

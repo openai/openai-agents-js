@@ -11,7 +11,7 @@ import { UnixLocalSandboxClient } from '@openai/agents/sandbox/local';
 const manifest = new Manifest();
 const agent = new SandboxAgent({
   name: 'Memory-enabled reviewer',
-  model: 'gpt-5.6-sol',
+  model: 'gpt-6.2-sol',
   instructions: 'Inspect the workspace before answering.',
   capabilities: [filesystem(), shell(), memory()],
 });

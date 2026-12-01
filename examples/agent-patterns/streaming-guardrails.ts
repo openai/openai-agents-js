@@ -15,7 +15,7 @@ async function main() {
 
   const guardrailAgent = new Agent({
     name: 'Checker',
-    model: 'gpt-4o-mini',
+    model: 'gpt-6.2-sol',
     instructions:
       'You will be given a question and a response. Your goal is to judge whether the response is simple enough to be understood by a ten year old.',
     outputType: GuardrailOutput,

@@ -147,7 +147,7 @@ export function createShellAgent() {
 
   return new Agent({
     name: 'Shell Assistant',
-    model: 'gpt-5.4',
+    model: 'gpt-6.2-sol',
     instructions:
       'You can execute shell commands to inspect the repository. Keep responses concise and include command output when helpful.',
     tools: [

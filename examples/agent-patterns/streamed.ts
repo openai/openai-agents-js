@@ -25,7 +25,7 @@ const weatherAgent = new Agent({
 });
 
 const runner = new Runner({
-  model: 'gpt-4.1-mini',
+  model: 'gpt-6.2-sol',
 });
 
 async function main() {

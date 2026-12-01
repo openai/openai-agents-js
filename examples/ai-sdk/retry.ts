@@ -60,7 +60,7 @@ async function main() {
     name: 'Assistant',
     instructions:
       'You are a concise assistant. Answer in 3 short bullet points at most.',
-    model: aisdk(openai('gpt-5.4')),
+    model: aisdk(openai.responses('gpt-6.2-sol')),
     // This Agent repeats the same retry config for clarity. In real code you
     // can keep shared defaults on the Runner and only put per-agent overrides
     // here when you need different retry behavior.
