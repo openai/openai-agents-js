@@ -67,7 +67,7 @@ If latency and cost matter, start with the default `gpt-5.6-luna` configuration 
 
 #### Non-GPT-5 models
 
-If you pass a non–GPT-5 model name without custom `modelSettings`, the SDK reverts to generic `modelSettings` compatible with any model.
+For GPT-6.2 Sol, the SDK defaults to low text verbosity and lets the API choose the reasoning effort. Use `modelSettings: { reasoning: { effort: 'low' } }` to set the effort explicitly. The SDK uses generic `modelSettings` for models outside the GPT-5-and-newer reasoning family.
 
 ---
 

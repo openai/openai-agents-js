@@ -10,7 +10,7 @@ export const orderRequest = z.strictObject({
     ),
 });
 
-export function createOrderAgent(model: Agent['model'] = 'gpt-5.6-luna') {
+export function createOrderAgent(model: Agent['model'] = 'gpt-6.2-sol') {
   return new Agent({
     name: 'Order specialist',
     model,
