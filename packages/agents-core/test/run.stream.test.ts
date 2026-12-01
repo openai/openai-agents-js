@@ -4465,6 +4465,44 @@ describe('Runner.run (streaming)', () => {
   });
 
   it.each([
+    ['present', { providerData: { marker: 'response' } }],
+    ['absent', {}],
+  ] as const)(
+    'preserves raw response metadata when response providerData is %s',
+    async (_, metadata) => {
+      const response = {
+        usage: new Usage(),
+        output: [fakeModelMessage('done')],
+        ...metadata,
+      };
+      const agent = new Agent({
+        name: 'StreamProviderData',
+        model: new ScriptedModel([
+          modelResponse(response),
+          modelStream([
+            {
+              type: 'response_done',
+              providerData: { marker: 'event' },
+              response: { id: 'resp_123', ...response },
+            },
+          ]),
+        ]),
+      });
+
+      const plain = await run(agent, 'hello');
+      const streamed = await run(agent, 'hello', { stream: true });
+      await streamed.completed;
+
+      expect(streamed.rawResponses[0].providerData).toEqual(
+        plain.rawResponses[0].providerData,
+      );
+      expect('providerData' in streamed.rawResponses[0]).toBe(
+        'providerData' in metadata,
+      );
+    },
+  );
+
+  it.each([
     ['omitted', undefined, undefined],
     ['disabled', false, undefined],
     ['enabled', true, { input_tokens_details: { cached_tokens: 0 } }],

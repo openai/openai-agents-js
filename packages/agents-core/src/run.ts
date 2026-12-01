@@ -3245,6 +3245,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   output: parsed.response.output,
                   responseId: parsed.response.id,
                   requestId: parsed.response.requestId,
+                  ...(parsed.response.providerData !== undefined
+                    ? { providerData: parsed.response.providerData }
+                    : {}),
                   ...(rawUsage !== undefined ? { rawUsage } : {}),
                 };
                 result.state._lastTurnResponse = finalResponse;
