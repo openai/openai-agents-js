@@ -138,7 +138,7 @@ jobs:
           docker tag "$DOCKER_TEST_IMAGE" python:3.14-slim
       - name: Install pnpm
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           run_install: false
       - name: Setup Node.js
@@ -225,7 +225,7 @@ jobs:
           persist-credentials: false
       - name: Install pnpm
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           run_install: false
       - name: Setup Node.js
@@ -275,7 +275,7 @@ jobs:
           docker tag "$DOCKER_TEST_IMAGE" python:3.14-slim
       - name: Install pnpm
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           run_install: false
       - name: Setup Node.js
