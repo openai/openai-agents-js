@@ -19,7 +19,6 @@ import type {
   Editor,
 } from '../src/editor';
 import {
-  resolveModelWithSettings,
   type Model,
   type ModelRequest,
   type ModelResponse,
@@ -4496,45 +4495,6 @@ describe('sandbox runner integration', () => {
       context_management: [{ type: 'compaction', compact_threshold: 123 }],
     });
   });
-
-  it.each([false, true])(
-    'keeps sandbox capability sampling and requests on getModel (stream=%s)',
-    async (stream) => {
-      const sampling = new SamplingRecorderCapability();
-      const response = {
-        output: [fakeModelMessage('sandbox done')],
-        usage: new Usage(),
-      };
-      const model = stream
-        ? new RecordingStreamingModel([response])
-        : new RecordingModel([modelResponse(response)]);
-      const agent = new SandboxAgent({
-        name: 'SandboxWorker',
-        capabilities: [sampling],
-      });
-      const runner = new Runner({
-        sandbox: { client: new FakeSandboxClient() },
-        modelProvider: {
-          getModel: () => model,
-          [resolveModelWithSettings]() {
-            throw new Error('Sandbox agents must use getModel');
-          },
-        },
-      });
-
-      const result = stream
-        ? await runner.run(agent, 'Hello', { stream: true })
-        : await runner.run(agent, 'Hello');
-      if ('completed' in result) await result.completed;
-
-      expect(result.finalOutput).toBe('sandbox done');
-      expect(sampling.calls[0].modelInstance).toBe(model);
-      expect(model.requests[0].modelSettings).toEqual({
-        ...agent.modelSettings,
-        providerData: {},
-      });
-    },
-  );
 
   it('passes object RunConfig model overrides into sandbox capability sampling', async () => {
     const client = new FakeSandboxClient();

@@ -1,8 +1,6 @@
-import { adjustProviderModelSettings } from '@openai/agents-core/utils/internal';
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
-  ModelSettings,
   Usage,
   withResponseSpan,
   createResponseSpan,
@@ -1508,26 +1506,6 @@ export class OpenAIResponsesModel implements Model {
   constructor(client: OpenAIClient, model: string) {
     this._client = client as OpenAI;
     this._model = model;
-  }
-
-  /** @internal */
-  [adjustProviderModelSettings](
-    defaults: ModelSettings,
-    raw?: ModelSettings['providerData'],
-  ) {
-    const { providerData, overrides } = splitResponsesTransportOverrides(raw);
-    if (
-      'model' in providerData ||
-      (overrides.extraBody && 'model' in overrides.extraBody)
-    ) {
-      return undefined;
-    }
-    // An explicit null must not become a settings object when the adapter spreads the raw group.
-    const result = { ...defaults };
-    for (const key of ['reasoning', 'text'] as const) {
-      if (providerData[key] === null) delete result[key];
-    }
-    return result;
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {

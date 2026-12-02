@@ -1,8 +1,6 @@
-import { adjustProviderModelSettings } from '@openai/agents-core/utils/internal';
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
-  ModelSettings,
   NoopSpan,
   Usage,
   UserError,
@@ -139,22 +137,6 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#client = client as OpenAI;
     this.#model = model;
     this.#strictFeatureValidation = options.strictFeatureValidation ?? false;
-  }
-
-  /** @internal */
-  [adjustProviderModelSettings](
-    defaults: ModelSettings,
-    raw?: ModelSettings['providerData'],
-  ) {
-    const providerData = { ...raw };
-    if ('model' in providerData) return undefined;
-    // Chat writes typed verbosity after raw fields. Only an explicit typed value should win.
-    if (defaults.text && providerData.verbosity !== undefined) {
-      const copy = { ...defaults };
-      delete copy.text;
-      return copy;
-    }
-    return defaults;
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {

@@ -716,20 +716,6 @@ export interface Model {
 }
 
 /**
- * Implement this symbol on a model provider to select a model and its defaults
- * together for a non-sandbox agent when neither the agent nor the runner
- * specifies a model.
- */
-export const resolveModelWithSettings = Symbol.for(
-  'openai.agents.core.resolveModelWithSettings',
-);
-
-type ResolvedModelWithSettings = {
-  model: Model;
-  defaultModelSettings?: Pick<ModelSettings, 'reasoning' | 'text'>;
-};
-
-/**
  * The base interface for a model provider.
  *
  * The model provider is responsible for looking up `Model` instances by name.
@@ -741,32 +727,6 @@ export interface ModelProvider {
    * @param modelName - The name of the model to get.
    */
   getModel(modelName?: string): Promise<Model> | Model;
-
-  /**
-   * Optional alternative to getModel for provider-selected models. Return the
-   * model and its implicit defaults from the same selection on each call.
-   * Only reasoning and text are used from defaultModelSettings. Return {} to
-   * suppress SDK defaults, or omit defaultModelSettings to keep the SDK fallback.
-   * Runner settings override these defaults. Explicit agent settings and a
-   * prompt that selects its own model still suppress implicit defaults.
-   * Named models and sandbox agents use getModel. Sandbox agents prepare and
-   * cache model-specific capabilities separately. For a fixed model, set model
-   * on the agent.
-   *
-   * @example
-   * ```ts
-   * const provider: ModelProvider = {
-   *   getModel: (name) => lookup(name),
-   *   [resolveModelWithSettings]: () => ({
-   *     model: lookup(),
-   *     defaultModelSettings: {},
-   *   }),
-   * };
-   * ```
-   */
-  [resolveModelWithSettings]?(
-    modelName: string,
-  ): Promise<ResolvedModelWithSettings> | ResolvedModelWithSettings;
 }
 
 /**

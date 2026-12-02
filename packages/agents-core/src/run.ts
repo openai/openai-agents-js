@@ -24,7 +24,6 @@ import logger, { logModelAndToolActionDebug } from './logger';
 import {
   Model,
   ModelProvider,
-  resolveModelWithSettings,
   ModelResponse,
   ModelSettings,
   type ModelRequest,
@@ -70,7 +69,6 @@ import {
 } from './runner/guardrails';
 import {
   adjustModelSettingsForLegacyModel,
-  getProviderModelSettings,
   mergeModelSettings,
   maybeResetToolChoice,
   selectModel,
@@ -530,17 +528,10 @@ type RunnerConfig = RunConfig & {
 class LazyDefaultModelProvider implements ModelProvider {
   #modelProvider: ModelProvider | undefined;
 
-  #getProvider(): ModelProvider {
-    return (this.#modelProvider ??= getDefaultModelProvider());
-  }
-
   getModel(modelName?: string): Promise<Model> | Model {
-    return this.#getProvider().getModel(modelName);
-  }
-
-  get [resolveModelWithSettings]() {
-    const provider = this.#getProvider();
-    return provider[resolveModelWithSettings]?.bind(provider);
+    const modelProvider = this.#modelProvider ?? getDefaultModelProvider();
+    this.#modelProvider = modelProvider;
+    return modelProvider.getModel(modelName);
   }
 }
 
@@ -1182,7 +1173,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     model: Model;
     explicitlyModelSet: boolean;
     resolvedModelName?: string;
-    defaultModelSettings?: ModelSettings;
   }> {
     const explicitlyModelSet =
       (agent.model !== undefined &&
@@ -1192,30 +1182,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const selectedModel = selectModel(agent.model, this.config.model);
     const resolvedModelName =
       typeof selectedModel === 'string' ? selectedModel : undefined;
-    const provider = this.config.modelProvider;
-    // Sandbox agents bind and cache model-specific capabilities separately.
-    if (
-      !explicitlyModelSet &&
-      typeof selectedModel === 'string' &&
-      !isSandboxRuntimeAgent(agent)
-    ) {
-      const resolve = provider[resolveModelWithSettings];
-      if (resolve) {
-        const { model, defaultModelSettings } = await resolve.call(
-          provider,
-          selectedModel,
-        );
-        return {
-          model,
-          defaultModelSettings,
-          explicitlyModelSet,
-          resolvedModelName,
-        };
-      }
-    }
     const resolvedModel =
       typeof selectedModel === 'string'
-        ? await provider.getModel(selectedModel)
+        ? await this.config.modelProvider.getModel(selectedModel)
         : selectedModel;
     return { model: resolvedModel, explicitlyModelSet, resolvedModelName };
   }
@@ -3788,12 +3757,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       filteredItems?: AgentInputItem[],
     ) => void,
   ): Promise<PreparedModelCall<TContext>> {
-    const {
-      model,
-      explicitlyModelSet,
-      resolvedModelName,
-      defaultModelSettings,
-    } = await this.#resolveModelForAgent(executionAgent);
+    const { model, explicitlyModelSet, resolvedModelName } =
+      await this.#resolveModelForAgent(executionAgent);
 
     const hasExplicitAgentModelSettings =
       executionAgent.hasExplicitModelSettings();
@@ -3814,15 +3779,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const implicitModelSettings =
       hasExplicitAgentModelSettings || promptOwnsModel
         ? undefined
-        : (getProviderModelSettings(
-            model,
-            defaultModelSettings,
-            this.config.modelSettings,
-          ) ??
-          getImplicitModelSettingsForResolvedModel(
+        : getImplicitModelSettingsForResolvedModel(
             explicitlyModelSet,
             resolvedModelName,
-          ));
+          );
     let modelSettings = mergeModelSettings(
       implicitModelSettings,
       this.config.modelSettings,

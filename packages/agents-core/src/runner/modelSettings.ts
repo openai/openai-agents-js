@@ -7,38 +7,6 @@ import { Model, ModelSettings } from '../model';
 import { AgentToolUseTracker } from './toolUseTracker';
 export { mergeModelSettings } from './modelSettingsMerge';
 
-// Only adapters interpret their raw request overrides. This hook never opts a
-// provider in by itself and is shared across CJS and ESM package instances.
-export const adjustProviderModelSettings = Symbol.for(
-  'openai.agents.core.adjustProviderModelSettings',
-);
-
-export function getProviderModelSettings(
-  model: Model & {
-    [adjustProviderModelSettings]?: (
-      defaults: ModelSettings,
-      providerData?: ModelSettings['providerData'],
-    ) => ModelSettings | undefined;
-  },
-  defaults: ModelSettings | undefined,
-  overrides: ModelSettings | undefined,
-): ModelSettings | undefined {
-  if (!defaults) return undefined;
-  // A provider may return a wider ModelSettings object. Raw provider data and
-  // other request options must never override the caller's explicit settings.
-  const selected: ModelSettings = {};
-  if (defaults.reasoning !== undefined) selected.reasoning = defaults.reasoning;
-  if (defaults.text !== undefined) selected.text = defaults.text;
-  if (!model[adjustProviderModelSettings]) return selected;
-  // The settings merge only copies own enumerable providerData.
-  const providerData =
-    overrides &&
-    Object.prototype.propertyIsEnumerable.call(overrides, 'providerData')
-      ? overrides.providerData
-      : undefined;
-  return model[adjustProviderModelSettings](selected, providerData);
-}
-
 const hasReasoningModelSettings = (settings?: ModelSettings): boolean => {
   const providerData = settings?.providerData as
     | {

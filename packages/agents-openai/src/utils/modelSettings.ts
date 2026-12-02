@@ -1,5 +1,9 @@
 type PromptCacheRetention =
-  'in-memory' | 'in_memory' | '24h' | null | undefined;
+  | 'in-memory'
+  | 'in_memory'
+  | '24h'
+  | null
+  | undefined;
 
 export function normalizePromptCacheRetention(
   value: PromptCacheRetention,
