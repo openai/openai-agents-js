@@ -39,6 +39,19 @@ const driveMountMock = vi.fn();
 const driveUnmountMock = vi.fn();
 const deleteMock = vi.fn();
 const originalWebSocket = globalThis.WebSocket;
+const wsTransport = vi.hoisted(() => ({ unavailable: false }));
+
+vi.mock('ws', () => ({
+  WebSocket: function (
+    url: string,
+    options?: { headers?: Record<string, string> },
+  ) {
+    if (wsTransport.unavailable) {
+      throw new Error('custom headers unavailable');
+    }
+    return new TestWebSocket(url, options);
+  },
+}));
 
 function makeSandbox(overrides: Record<string, unknown> = {}) {
   return {
@@ -82,6 +95,7 @@ vi.mock('@blaxel/core', () => ({
 
 describe('BlaxelSandboxClient', () => {
   beforeEach(() => {
+    wsTransport.unavailable = false;
     createSandboxMock.mockReset();
     getMock.mockReset();
     processExecMock.mockReset();
@@ -607,6 +621,26 @@ describe('BlaxelSandboxClient', () => {
     ).rejects.toBeInstanceOf(SandboxUnsupportedFeatureError);
   });
 
+  test('rejects PTY transports without headers before opening a native socket', async () => {
+    wsTransport.unavailable = true;
+    const nativeWebSocket = vi.fn();
+    globalThis.WebSocket =
+      nativeWebSocket as unknown as typeof globalThis.WebSocket;
+    const session = await new BlaxelSandboxClient({
+      apiKey: 'blaxel-token',
+    }).create(new Manifest());
+    processExecMock.mockClear();
+
+    await expect(
+      session.execCommand({ cmd: 'echo ready', tty: true }),
+    ).rejects.toThrow(
+      'requires the optional `ws` package when headers are needed',
+    );
+    expect(nativeWebSocket).not.toHaveBeenCalled();
+    expect(TestWebSocket.instances).toHaveLength(0);
+    expect(processExecMock).not.toHaveBeenCalled();
+  });
+
   test('supports PTY execution and stdin through the Blaxel terminal websocket', async () => {
     globalThis.WebSocket =
       TestWebSocket as unknown as typeof globalThis.WebSocket;
@@ -652,7 +686,11 @@ describe('BlaxelSandboxClient', () => {
     const next = await writePromise;
 
     expect(socket.url).toContain('wss://sandbox.blaxel.test/terminal/ws?');
-    expect(socket.url).toContain('token=blaxel-token');
+    expect(socket.url).not.toContain('blaxel-token');
+    expect(new URL(socket.url).searchParams.has('token')).toBe(false);
+    expect(socket.options?.headers).toEqual({
+      'X-Blaxel-Authorization': 'Bearer blaxel-token',
+    });
     expect(socket.url).toContain('workingDir=%2Fworkspace');
     expect(JSON.parse(String(socket.sent[0]))).toEqual({
       type: 'input',
@@ -2934,7 +2972,10 @@ class TestWebSocket {
     (data: string | Uint8Array | ArrayBuffer) => void
   > = [];
 
-  constructor(readonly url: string) {
+  constructor(
+    readonly url: string,
+    readonly options?: { headers?: Record<string, string> },
+  ) {
     TestWebSocket.instances.push(this);
     const waiter = TestWebSocket.instanceWaiters.shift();
     waiter?.(this);
