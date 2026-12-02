@@ -13,7 +13,8 @@ function setOpenAIWebSocket(socket: any) {
   openAIWebSocket = socket;
 }
 
-vi.mock('ws', () => ({
+vi.mock('@openai/agents-realtime/_shims', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   WebSocket: class {
     listeners: Record<string, ((event: any) => void)[]> = {};
     sent: string[] = [];

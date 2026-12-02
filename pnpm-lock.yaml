@@ -906,6 +906,9 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+      ws:
+        specifier: ^8.23.0
+        version: 8.23.0
     devDependencies:
       '@ai-sdk/provider':
         specifier: ^4.0.36
@@ -940,9 +943,6 @@ importers:
       undici-types:
         specifier: 8.12.3
         version: 8.12.3
-      ws:
-        specifier: ^8.22.1
-        version: 8.22.1
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -10152,6 +10152,18 @@ packages:
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
+
+  ws@8.23.0:
+    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
 
 snapshots:
 
@@ -21078,3 +21090,5 @@ snapshots:
       cross-spawn: 7.0.6
       pkce-challenge: 5.0.1
       zod: 4.6.7
+
+  ws@8.23.0: {}
