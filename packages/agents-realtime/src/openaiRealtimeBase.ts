@@ -459,13 +459,19 @@ export abstract class OpenAIRealtimeBase
         ) {
           return;
         }
+        let args: unknown;
+        try {
+          args = JSON.parse(item.arguments || '{}');
+        } catch {
+          return;
+        }
         const mcpApprovalRequest = realtimeMcpCallApprovalRequestItem.safeParse(
           {
             itemId: item.id,
             type: item.type,
             serverLabel: item.server_label,
             name: item.name,
-            arguments: JSON.parse(item.arguments || '{}'),
+            arguments: args,
             approved: item.approved,
           },
         );

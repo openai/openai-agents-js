@@ -1391,6 +1391,60 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(approvals[0]?.serverLabel).toBe('s1');
   });
 
+  it('ignores malformed MCP approval arguments and preserves subsequent approvals', () => {
+    const base = new TestBase();
+    const updates = vi.fn();
+    const approvals = vi.fn();
+    const rawEvents = vi.fn();
+    base.on('item_update', updates);
+    base.on('mcp_approval_request', approvals);
+    base.on('*', rawEvents);
+
+    const receive = (id: string, args: string | undefined) =>
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.done',
+          event_id: `event-${id}`,
+          item: {
+            id,
+            type: 'mcp_approval_request',
+            server_label: 'synthetic-server',
+            name: 'synthetic-tool',
+            arguments: args,
+            approved: null,
+          },
+        }),
+      });
+
+    expect(() => receive('malformed', '{')).not.toThrow();
+    expect(updates).not.toHaveBeenCalled();
+    expect(approvals).not.toHaveBeenCalled();
+    expect(rawEvents).toHaveBeenCalledTimes(1);
+
+    // Valid JSON that is not an argument object remains rejected by the schema.
+    receive('non-object', 'null');
+    expect(updates).not.toHaveBeenCalled();
+    expect(approvals).not.toHaveBeenCalled();
+
+    receive('valid', '{"city":"Example"}');
+    receive('empty', '');
+    receive('omitted', undefined);
+    const expected = [
+      { itemId: 'valid', arguments: { city: 'Example' } },
+      { itemId: 'empty', arguments: {} },
+      { itemId: 'omitted', arguments: {} },
+    ].map((item) => ({
+      ...item,
+      type: 'mcp_approval_request',
+      serverLabel: 'synthetic-server',
+      name: 'synthetic-tool',
+      approved: null,
+    }));
+    expect(approvals.mock.calls.map(([item]) => item)).toEqual(expected);
+    expect(updates.mock.calls.map(([item]) => item)).toEqual(expected);
+    expect(rawEvents).toHaveBeenCalledTimes(5);
+  });
+
   it('reaches session history when the server omits status', async () => {
     const { RealtimeSession } = await import('../src/realtimeSession');
     const { RealtimeAgent } = await import('../src/realtimeAgent');
