@@ -1545,41 +1545,6 @@ describe('ModalSandboxClient', () => {
     expect(sandboxTerminateMock).not.toHaveBeenCalled();
   });
 
-  test.each(['default', 'constructor', 'resume'] as const)(
-    'uses the trusted %s endpoint for serialized resume',
-    async (configuration) => {
-      const source = new ModalSandboxClient();
-      const session = await source.create(new Manifest(), {
-        appName: 'sandbox-tests',
-        endpoint: 'https://saved.example.test',
-      });
-      const trustedOptions =
-        configuration === 'default'
-          ? {}
-          : {
-              endpoint: 'https://current.example.test',
-            };
-      const client = new ModalSandboxClient(
-        configuration === 'constructor' ? trustedOptions : {},
-      );
-      const state = await client.deserializeSessionState({
-        ...(await source.serializeSessionState(session.state)),
-        ownsSandbox: false,
-      });
-      modalClientParams.length = 0;
-
-      await client.resume(state, {
-        clientOptions:
-          configuration === 'resume'
-            ? { appName: 'sandbox-tests', ...trustedOptions }
-            : undefined,
-      });
-
-      expect(modalClientParams).toEqual([trustedOptions]);
-      expect(sandboxesFromIdMock).toHaveBeenCalledWith('sbx_test');
-    },
-  );
-
   test('supports editor operations and selected live resume', async () => {
     const client = new ModalSandboxClient();
     const session = await client.create(

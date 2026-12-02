@@ -1697,10 +1697,7 @@ export class ModalSandboxClient implements SandboxClient<
     const modalModule = await loadModalModule();
     const modal = createModalClientFromModule(
       modalModule,
-      modalClientOptionsForPersistedState(
-        resolveOptions(this.options, options.clientOptions),
-        state,
-      ),
+      modalClientOptionsForPersistedState(this.options, state),
     );
     const sandbox = await withProviderError(
       'ModalSandboxClient',
@@ -1835,6 +1832,7 @@ function modalClientOptionsForPersistedState(
     gpu: state.gpu,
     exposedPorts: state.configuredExposedPorts,
     environment: state.modalEnvironment ?? options.environment,
+    endpoint: state.endpoint ?? options.endpoint,
     imageBuilderVersion:
       state.imageBuilderVersion ?? options.imageBuilderVersion,
     useSleepCmd: state.useSleepCmd,
