@@ -134,3 +134,127 @@ test.each(['close', 'throw'] as const)(
     expect(StartupWebSocket.instances[0]!.eventNames()).toEqual([]);
   },
 );
+
+class WorkerStartupWebSocket extends StartupWebSocket {
+  accepted = false;
+
+  accept() {
+    this.accepted = true;
+    this.readyState = 1;
+    this.emit('message', 'buffered frame');
+  }
+}
+
+test.each<Record<string, string>>([
+  { Authorization: 'Bearer fixture-key' },
+  { 'X-Blaxel-Authorization': 'Bearer fixture-key' },
+])(
+  'opens a Workers upgrade with headers %j after configuring listeners',
+  async (headers) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', WorkerStartupWebSocket);
+    const socket = new WorkerStartupWebSocket('wss://pty.example.test');
+    const received: unknown[] = [];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ status: 101, webSocket: socket });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const opened = await openPtyWebSocket({
+      url: 'wss://pty.example.test/pty?cols=80',
+      providerName: 'Test',
+      headers,
+      configure: (pending) => {
+        pending.on?.('message', (value) => received.push(value));
+      },
+    });
+
+    expect(opened).toBe(socket);
+    expect(received).toEqual(['buffered frame']);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://pty.example.test/pty?cols=80',
+      expect.objectContaining({
+        headers: { ...headers, Upgrade: 'websocket' },
+        redirect: 'manual',
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(vi.getTimerCount()).toBe(0);
+    expect(socket.close).not.toHaveBeenCalled();
+  },
+);
+
+test('closes an unaccepted Workers upgrade when configuration fails', async () => {
+  vi.stubGlobal('WebSocket', WorkerStartupWebSocket);
+  const socket = new WorkerStartupWebSocket('wss://pty.example.test');
+  socket.close.mockImplementation(() => {
+    if (!socket.accepted) throw new Error('Unaccepted upgrade');
+    socket.finishClose();
+  });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue({ status: 101, webSocket: socket }),
+  );
+  const failure = new Error('Configuration failed');
+
+  await expect(
+    openPtyWebSocket({
+      url: 'wss://pty.example.test',
+      providerName: 'Test',
+      headers: { Authorization: 'Bearer fixture-key' },
+      configure: () => {
+        throw failure;
+      },
+    }),
+  ).rejects.toBe(failure);
+  expect(socket.accepted).toBe(true);
+  expect(socket.close).toHaveBeenCalledOnce();
+  expect(socket.eventNames()).toEqual([]);
+});
+
+test('rejects a Workers redirect without following it or returning its body', async () => {
+  vi.stubGlobal('WebSocket', WorkerStartupWebSocket);
+  const cancel = vi.fn().mockResolvedValue(undefined);
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValue({ status: 302, body: { cancel } });
+  vi.stubGlobal('fetch', fetchMock);
+
+  await expect(
+    openPtyWebSocket({
+      url: 'wss://pty.example.test',
+      providerName: 'Test',
+      headers: { Authorization: 'Bearer fixture-key' },
+    }),
+  ).rejects.toThrow('Test PTY WebSocket upgrade failed (status 302).');
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(fetchMock.mock.calls[0]?.[1].redirect).toBe('manual');
+  expect(StartupWebSocket.instances).toEqual([]);
+});
+
+test('bounds the Workers upgrade request with the existing startup timeout', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('WebSocket', WorkerStartupWebSocket);
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      (_url: unknown, init: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () =>
+            reject(new Error('Upgrade aborted')),
+          );
+        }),
+    ),
+  );
+  const result = openPtyWebSocket({
+    url: 'wss://pty.example.test',
+    providerName: 'Test',
+    headers: { Authorization: 'Bearer fixture-key' },
+    timeoutMs: 25,
+  }).catch((error) => error);
+  await vi.advanceTimersByTimeAsync(25);
+  expect((await result).message).toBe('Upgrade aborted');
+  expect(vi.getTimerCount()).toBe(0);
+  expect(StartupWebSocket.instances).toEqual([]);
+});

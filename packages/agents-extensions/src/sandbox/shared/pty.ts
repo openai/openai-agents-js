@@ -36,6 +36,8 @@ type PtyTextDecoder = {
 };
 
 export type PtyWebSocket = {
+  /** Workers upgrades start delivering frames after accept(). */
+  accept?: () => void;
   readyState?: number;
   binaryType?: string;
   send(data: string | Uint8Array | ArrayBuffer): void;
@@ -126,10 +128,13 @@ export async function openPtyWebSocket(args: {
   timeoutMs?: number;
   configure?: (socket: PtyWebSocket) => void | Promise<void>;
 }): Promise<PtyWebSocket> {
-  const socket = await createWebSocket(args);
+  const { socket, accept } = await createWebSocket(args);
+  let accepted = false;
   try {
     socket.binaryType = 'arraybuffer';
     await args.configure?.(socket);
+    accept?.();
+    accepted = true;
     await waitForPtyWebSocketOpen(
       socket,
       args.timeoutMs ?? 30_000,
@@ -137,6 +142,14 @@ export async function openPtyWebSocket(args: {
     );
     return socket;
   } catch (error) {
+    if (!accepted) {
+      // Workers cannot close an upgrade until it has been accepted.
+      try {
+        accept?.();
+      } catch {
+        // Preserve the configuration failure if acceptance also fails.
+      }
+    }
     await closePtyWebSocket(socket).catch(() => {});
     throw error;
   }
@@ -277,9 +290,42 @@ async function createWebSocket(args: {
   providerName: string;
   headers?: Record<string, string>;
   headersUnsupportedUrl?: string;
-}): Promise<PtyWebSocket> {
+  timeoutMs?: number;
+}): Promise<{ socket: PtyWebSocket; accept?: () => void }> {
+  if (
+    args.headers &&
+    typeof globalThis.WebSocket === 'function' &&
+    typeof (globalThis.WebSocket.prototype as PtyWebSocket).accept ===
+      'function'
+  ) {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      args.timeoutMs ?? 30_000,
+    );
+    try {
+      const response = (await fetch(args.url.replace(/^ws/u, 'http'), {
+        headers: { ...args.headers, Upgrade: 'websocket' },
+        redirect: 'manual',
+        signal: controller.signal,
+      })) as Response & { webSocket?: PtyWebSocket };
+      if (response.status !== 101 || !response.webSocket) {
+        await response.body?.cancel().catch(() => {});
+        throw new UserError(
+          `${args.providerName} PTY WebSocket upgrade failed (status ${response.status}).`,
+        );
+      }
+      const socket = response.webSocket;
+      return { socket, accept: () => socket.accept?.() };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   if (!args.headers && typeof globalThis.WebSocket === 'function') {
-    return new globalThis.WebSocket(args.url) as unknown as PtyWebSocket;
+    return {
+      socket: new globalThis.WebSocket(args.url) as unknown as PtyWebSocket,
+    };
   }
 
   let wsImportError: unknown;
@@ -296,10 +342,12 @@ async function createWebSocket(args: {
     };
     const WebSocketImpl = mod.WebSocket ?? mod.default;
     if (WebSocketImpl) {
-      return new WebSocketImpl(
-        args.url,
-        args.headers ? { headers: args.headers } : undefined,
-      );
+      return {
+        socket: new WebSocketImpl(
+          args.url,
+          args.headers ? { headers: args.headers } : undefined,
+        ),
+      };
     }
   } catch (error) {
     wsImportError = error;
@@ -307,9 +355,11 @@ async function createWebSocket(args: {
 
   if (typeof globalThis.WebSocket === 'function') {
     if (!args.headers || args.headersUnsupportedUrl) {
-      return new globalThis.WebSocket(
-        args.headersUnsupportedUrl ?? args.url,
-      ) as unknown as PtyWebSocket;
+      return {
+        socket: new globalThis.WebSocket(
+          args.headersUnsupportedUrl ?? args.url,
+        ) as unknown as PtyWebSocket,
+      };
     }
   }
 
