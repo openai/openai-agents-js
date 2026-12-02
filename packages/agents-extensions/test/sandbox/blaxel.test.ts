@@ -967,6 +967,31 @@ describe('BlaxelSandboxClient', () => {
     );
   });
 
+  test.each([undefined, 'https://current.blaxel.test'])(
+    'uses the current provider SDK URL on serialized resume (%s)',
+    async (metadataUrl) => {
+      const client = new BlaxelSandboxClient({ apiKey: 'synthetic-key' });
+      const created = await client.create(new Manifest());
+      const restored = await client.deserializeSessionState(
+        JSON.parse(
+          JSON.stringify(await client.serializeSessionState(created.state)),
+        ),
+      );
+      const sdkUrl = metadataUrl ?? 'https://current-sdk.blaxel.test';
+      getMock.mockResolvedValueOnce(
+        makeSandbox({
+          url: metadataUrl,
+          process: { exec: processExecMock, url: sdkUrl },
+        }),
+      );
+
+      const resumed = await client.resume(restored);
+
+      expect(resumed.state.sandboxUrl).toBe(sdkUrl);
+      expect(resumed.supportsPty()).toBe(true);
+    },
+  );
+
   test('resumes by sandbox name and respects pauseOnExit', async () => {
     const client = new BlaxelSandboxClient({
       pauseOnExit: true,

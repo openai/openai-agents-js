@@ -1099,10 +1099,7 @@ export class BlaxelSandboxClient implements SandboxClient<
       assertBlaxelSandboxIdentityMatchesState(sandbox, state);
     }
 
-    const sandboxUrl = extractBlaxelSandboxUrl(sandbox);
-    if (sandboxUrl) {
-      state.sandboxUrl = sandboxUrl;
-    }
+    state.sandboxUrl = extractBlaxelSandboxUrl(sandbox);
     const session = new BlaxelSandboxSession({
       state,
       sandbox,
@@ -1396,7 +1393,7 @@ function adaptBlaxelSandboxClass(
 function adaptBlaxelSandbox(
   sandbox: import('@blaxel/core').SandboxInstance,
 ): BlaxelSandboxLike {
-  const sandboxUrl = extractBlaxelSandboxUrl(sandbox);
+  const sandboxUrl = extractBlaxelSandboxUrl(sandbox) ?? sandbox.process.url;
   const previews = adaptBlaxelPreviewApi(
     (sandbox as { previews?: unknown }).previews,
   );
