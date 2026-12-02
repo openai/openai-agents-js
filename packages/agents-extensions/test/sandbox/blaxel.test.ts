@@ -929,6 +929,25 @@ describe('BlaxelSandboxClient', () => {
     );
   });
 
+  test.each([undefined, 'https://current.blaxel.test'])(
+    'refreshes the saved PTY destination from provider metadata (%s)',
+    async (url) => {
+      const client = new BlaxelSandboxClient({ apiKey: 'synthetic-key' });
+      const session = await client.create(new Manifest());
+      const state = await client.deserializeSessionState({
+        ...(await client.serializeSessionState(session.state)),
+        sandboxUrl: 'https://saved.example.test',
+        ownsSandbox: false,
+      });
+      getMock.mockResolvedValueOnce(makeSandbox({ url }));
+
+      const resumed = await client.resume(state);
+
+      expect(resumed.state.sandboxUrl).toBe(url);
+      expect(resumed.supportsPty()).toBe(Boolean(url));
+    },
+  );
+
   test('resumes by sandbox name and respects pauseOnExit', async () => {
     const client = new BlaxelSandboxClient({
       pauseOnExit: true,

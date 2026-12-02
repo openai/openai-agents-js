@@ -1099,10 +1099,7 @@ export class BlaxelSandboxClient implements SandboxClient<
       assertBlaxelSandboxIdentityMatchesState(sandbox, state);
     }
 
-    const sandboxUrl = extractBlaxelSandboxUrl(sandbox);
-    if (sandboxUrl) {
-      state.sandboxUrl = sandboxUrl;
-    }
+    state.sandboxUrl = extractBlaxelSandboxUrl(sandbox);
     const session = new BlaxelSandboxSession({
       state,
       sandbox,

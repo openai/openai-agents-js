@@ -8,6 +8,7 @@ import {
   type SandboxClient,
   type SandboxClientCreateArgs,
   type SandboxClientOptions,
+  type SandboxClientResumeOptions,
   type SandboxPreservedSessionReuseOptions,
   type SandboxArchiveLimits,
   type SandboxConcurrencyLimits,
@@ -1499,13 +1500,12 @@ export class DaytonaSandboxClient implements SandboxClient<
 
   async resume(
     state: DaytonaSandboxSessionState,
+    options: SandboxClientResumeOptions<DaytonaSandboxClientOptions> = {},
   ): Promise<DaytonaSandboxSession> {
     assertRemoteSandboxSessionStateCanResume(state);
     const client = await createDaytonaClient({
       ...this.options,
-      apiKey: state.apiKey ?? this.options.apiKey,
-      apiUrl: state.apiUrl ?? this.options.apiUrl,
-      target: state.target ?? this.options.target,
+      ...options.clientOptions,
     });
     let sandbox: DaytonaSandboxLike;
     try {

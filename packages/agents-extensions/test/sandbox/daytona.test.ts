@@ -1428,38 +1428,42 @@ describe('DaytonaSandboxClient', () => {
     expect(executeCommandMock).not.toHaveBeenCalled();
   });
 
-  test('persists create-time client auth options for serialized resume', async () => {
-    const client = new DaytonaSandboxClient();
-    const session = await client.create(new Manifest(), {
-      apiKey: 'daytona-create-key',
-      apiUrl: 'https://daytona.example.test',
-      target: 'us',
-      pauseOnExit: true,
-    });
-    const serialized = await client.serializeSessionState(session.state);
-    const restoredClient = new DaytonaSandboxClient();
-    const restored = await restoredClient.deserializeSessionState(serialized);
-    daytonaConstructorMock.mockClear();
+  test.each(['default', 'constructor', 'resume'] as const)(
+    'uses trusted %s connection options for serialized resume',
+    async (configuration) => {
+      const source = new DaytonaSandboxClient();
+      const session = await source.create(new Manifest(), {
+        apiKey: 'saved-key',
+        apiUrl: 'https://saved.example.test',
+        target: 'saved-target',
+        pauseOnExit: true,
+      });
+      const trustedOptions =
+        configuration === 'default'
+          ? {}
+          : {
+              apiKey: 'current-key',
+              apiUrl: 'https://current.example.test',
+              target: 'current-target',
+            };
+      const client = new DaytonaSandboxClient(
+        configuration === 'constructor' ? trustedOptions : {},
+      );
+      const state = await client.deserializeSessionState(
+        await source.serializeSessionState(session.state),
+      );
+      daytonaConstructorMock.mockClear();
 
-    await restoredClient.resume(restored);
+      await client.resume(state, {
+        clientOptions: configuration === 'resume' ? trustedOptions : undefined,
+      });
 
-    expect(serialized).toMatchObject({
-      apiKey: 'daytona-create-key',
-      apiUrl: 'https://daytona.example.test',
-      target: 'us',
-    });
-    expect(restored).toMatchObject({
-      apiKey: 'daytona-create-key',
-      apiUrl: 'https://daytona.example.test',
-      target: 'us',
-    });
-    expect(daytonaConstructorMock).toHaveBeenCalledWith({
-      useDeprecatedPolling: true,
-      apiKey: 'daytona-create-key',
-      apiUrl: 'https://daytona.example.test',
-      target: 'us',
-    });
-  });
+      expect(daytonaConstructorMock).toHaveBeenCalledWith({
+        useDeprecatedPolling: true,
+        ...trustedOptions,
+      });
+    },
+  );
 
   test('delete terminates even when pauseOnExit is enabled', async () => {
     const client = new DaytonaSandboxClient();
