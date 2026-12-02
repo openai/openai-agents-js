@@ -1,4 +1,7 @@
-import { getRunStateSessionTrustedConfig } from '../internal/sessionStateTrust';
+import {
+  getRunStateSessionTrustedConfig,
+  isRunStateSessionState,
+} from '../internal/sessionStateTrust';
 import type {
   ApplyPatchOperation,
   ApplyPatchResult,
@@ -129,6 +132,15 @@ const RUN_AS_LOOKUP_TIMEOUT_MS = 10_000;
 const DEFAULT_SANDBOX_COMMAND_PATH =
   '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
 
+type LocalWorkspaceAuthority = {
+  workspaceRootPath: string;
+  workspaceRootOwned: boolean;
+};
+
+// Object identity preserves live authority; JSON persistence cannot grant it.
+const localWorkspaceAuthority = new WeakMap<object, LocalWorkspaceAuthority>();
+const persistedLocalStates = new WeakSet<object>();
+
 export interface UnixLocalSandboxClientOptions extends SandboxClientOptions {
   /**
    * Host file protection. Requires trusted Python 3 with descriptor-relative
@@ -138,6 +150,15 @@ export interface UnixLocalSandboxClientOptions extends SandboxClientOptions {
    */
   fileIOProtection?: LocalFileIOProtection;
   workspaceBaseDir?: string;
+  /**
+   * Current trusted workspace binding for durable resume. Never load it from
+   * persisted state. Without a live binding, resume restores a snapshot into
+   * a new workspace. Ownership defaults to false for configured workspaces.
+   */
+  resumeWorkspace?: {
+    workspaceRootPath: string;
+    workspaceRootOwned?: boolean;
+  };
   snapshot?: LocalSandboxSnapshotSpec;
   defaultShell?: string;
   exposedPorts?: number[];
@@ -192,6 +213,7 @@ export class UnixLocalSandboxSession<
   private stopPromise?: Promise<void>;
   private fileOperationGeneration = 0;
   private readonly hostFiles: UnixLocalFiles | null;
+  private readonly cleanupWorkspace: LocalWorkspaceAuthority;
 
   private get files(): UnixLocalFiles {
     if (!this.hostFiles) {
@@ -213,11 +235,26 @@ export class UnixLocalSandboxSession<
     fileIOProtection?: LocalFileIOProtection;
     [preparedFileIO]?: UnixLocalFiles | null;
   }) {
+    if (
+      (persistedLocalStates.has(args.state) ||
+        isRunStateSessionState(args.state)) &&
+      !localWorkspaceAuthority.has(args.state)
+    ) {
+      throw new UserError(
+        'Persisted UnixLocal state must be resumed through UnixLocalSandboxClient.',
+      );
+    }
     this.hostFiles =
       args[preparedFileIO] === null
         ? null
         : (args[preparedFileIO] ?? new UnixLocalFiles(args.fileIOProtection));
-    this.state = args.state;
+    const workspace = localWorkspaceAuthority.get(args.state) ?? {
+      workspaceRootPath: args.state.workspaceRootPath,
+      workspaceRootOwned: args.state.workspaceRootOwned,
+    };
+    this.state = Object.assign(args.state, workspace);
+    this.cleanupWorkspace = { ...workspace };
+    localWorkspaceAuthority.set(this.state, this.cleanupWorkspace);
     this.defaultShell = args.defaultShell;
     this.setArchiveLimits(args.archiveLimits);
     this.captureFilesystemRoots();
@@ -650,8 +687,11 @@ export class UnixLocalSandboxSession<
     await this.hostFiles?.close();
     await this.stop();
 
-    if (this.state.workspaceRootOwned) {
-      await rm(this.state.workspaceRootPath, { recursive: true, force: true });
+    if (this.cleanupWorkspace.workspaceRootOwned) {
+      await rm(this.cleanupWorkspace.workspaceRootPath, {
+        recursive: true,
+        force: true,
+      });
     }
   }
 
@@ -1266,7 +1306,25 @@ export class UnixLocalSandboxClient implements SandboxClient<
     const files = new UnixLocalFiles(
       currentOptions?.fileIOProtection ?? this.options.fileIOProtection,
     );
-    const restoredState = await this.restoreIfNeeded(state, archiveLimits);
+    const configuredWorkspace =
+      currentOptions?.resumeWorkspace ?? this.options.resumeWorkspace;
+    const workspace = configuredWorkspace
+      ? {
+          workspaceRootPath: configuredWorkspace.workspaceRootPath,
+          workspaceRootOwned: configuredWorkspace.workspaceRootOwned === true,
+        }
+      : (localWorkspaceAuthority.get(state) ??
+        (!persistedLocalStates.has(state) && !isRunStateSessionState(state)
+          ? {
+              workspaceRootPath: state.workspaceRootPath,
+              workspaceRootOwned: state.workspaceRootOwned,
+            }
+          : undefined));
+    const restoredState = await this.restoreIfNeeded(
+      workspace ? { ...state, ...workspace } : state,
+      archiveLimits,
+      workspace !== undefined,
+    );
     return new UnixLocalSandboxSession({
       [preparedFileIO]: files,
       state: restoredState,
@@ -1304,23 +1362,37 @@ export class UnixLocalSandboxClient implements SandboxClient<
       exposedPorts: state.exposedPorts ?? null,
     };
     assertSandboxStateGenerationUnchanged(state, stateGeneration);
+    const workspace = localWorkspaceAuthority.get(state);
+    if (workspace) {
+      localWorkspaceAuthority.set(serialized, { ...workspace });
+    }
     return serialized;
   }
 
   async deserializeSessionState(
     state: Record<string, unknown>,
   ): Promise<UnixLocalSandboxSessionState> {
-    return deserializeLocalSandboxSessionStateValues(
+    const restoredState = await deserializeLocalSandboxSessionStateValues(
       state,
       this.options.snapshot,
     );
+    persistedLocalStates.add(restoredState);
+    const workspace = localWorkspaceAuthority.get(state);
+    if (workspace) {
+      Object.assign(restoredState, workspace);
+      localWorkspaceAuthority.set(restoredState, { ...workspace });
+    } else {
+      restoredState.workspaceRootOwned = false;
+    }
+    return restoredState;
   }
 
   private async restoreIfNeeded(
     state: UnixLocalSandboxSessionState,
     archiveLimits?: SandboxArchiveLimits | null,
+    reuseWorkspace = true,
   ): Promise<UnixLocalSandboxSessionState> {
-    if (await pathExists(state.workspaceRootPath)) {
+    if (reuseWorkspace && (await pathExists(state.workspaceRootPath))) {
       if (await canReuseLocalSnapshotWorkspace(state)) {
         return state;
       }
@@ -1336,7 +1408,7 @@ export class UnixLocalSandboxClient implements SandboxClient<
 
     if (!(await localSnapshotIsRestorable(state))) {
       throw new UserError(
-        'UnixLocal sandbox workspace is unavailable and no local snapshot could be restored.',
+        'UnixLocal sandbox workspace is unavailable or lacks a trusted runtime binding, and no local snapshot could be restored.',
       );
     }
 
@@ -1344,15 +1416,22 @@ export class UnixLocalSandboxClient implements SandboxClient<
       join(this.options.workspaceBaseDir ?? tmpdir(), 'openai-agents-sandbox-'),
     );
 
-    return await restoreSnapshotAndMounts(
-      {
-        ...state,
+    try {
+      return await restoreSnapshotAndMounts(
+        {
+          ...state,
+          workspaceRootPath,
+          workspaceRootOwned: true,
+        },
         workspaceRootPath,
-        workspaceRootOwned: true,
-      },
-      workspaceRootPath,
-      archiveLimits,
-    );
+        archiveLimits,
+      );
+    } catch (error) {
+      await rm(workspaceRootPath, { recursive: true, force: true }).catch(
+        () => {},
+      );
+      throw error;
+    }
   }
 }
 

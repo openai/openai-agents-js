@@ -2598,7 +2598,11 @@ describe('UnixLocalSandboxClient', () => {
     await symlink(outsideDir, priorWorkspaceRoot);
 
     await expect(
-      client.resume(await client.deserializeSessionState(serialized)),
+      client.resume(await client.deserializeSessionState(serialized), {
+        clientOptions: {
+          resumeWorkspace: { workspaceRootPath: priorWorkspaceRoot },
+        },
+      }),
     ).rejects.toThrow(/snapshot path changed while copying/);
     await expect(
       readFile(join(outsideDir, 'outside.txt'), 'utf8'),
