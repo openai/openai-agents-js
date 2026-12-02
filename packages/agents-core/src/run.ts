@@ -3776,21 +3776,28 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       model.supportsPromptModelSelection === true &&
       executionAgent.prompt !== undefined &&
       !explicitlyModelSet;
-    const implicitModelSettings =
+    const fallback =
       hasExplicitAgentModelSettings || promptOwnsModel
         ? undefined
-        : !explicitlyModelSet &&
-            typeof model.getDefaultModelSettings === 'function'
-          ? // The provider picked the model, so use that model's defaults
-            // rather than the SDK default model's.
-            model.getDefaultModelSettings()
-          : getImplicitModelSettingsForResolvedModel(
-              explicitlyModelSet,
-              resolvedModelName,
-            );
+        : getImplicitModelSettingsForResolvedModel(
+            explicitlyModelSet,
+            resolvedModelName,
+          );
+    let implicitModelSettings = fallback;
+    let ownOverrides = this.config.modelSettings;
+    if (
+      fallback &&
+      !explicitlyModelSet &&
+      typeof model.getDefaultModelSettings === 'function'
+    ) {
+      // Read the caller's own settings once, just as the ordinary merge does.
+      ownOverrides = { ...this.config.modelSettings };
+      implicitModelSettings = model.getDefaultModelSettings(ownOverrides);
+    }
     let modelSettings = mergeModelSettings(
       implicitModelSettings,
       this.config.modelSettings,
+      { mergeBase: fallback, ownOverrides },
     );
     modelSettings = mergeModelSettings(modelSettings, agentModelSettings);
     // Record effort ownership before legacy model cleanup can remove an explicit choice.
@@ -3800,7 +3807,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const modelRequestInternal = {
       reasoningEffortImplicit: hasReasoningEffort
         ? implicitModelSettings?.reasoning?.effort !== undefined &&
-          !hasExplicitTopLevelReasoningEffort(this.config.modelSettings) &&
+          (fallback?.reasoning
+            ? !hasExplicitTopLevelReasoningEffort(this.config.modelSettings)
+            : !Object.prototype.hasOwnProperty.call(
+                ownOverrides,
+                'reasoning',
+              )) &&
           !hasExplicitTopLevelReasoningEffort(agentModelSettings)
         : undefined,
       tracingParent:

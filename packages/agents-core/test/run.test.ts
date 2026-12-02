@@ -9408,6 +9408,23 @@ describe('Runner.run', () => {
       expect(agent.modelSettings).toEqual(createGpt5ModelSettings());
     });
 
+    it('keeps SDK defaults when the provider returns a model without its own defaults hook', async () => {
+      const model = new InspectableModel({
+        output: [fakeModelMessage('Hello default model')],
+        usage: new Usage(),
+      });
+      const runner = new Runner({
+        modelProvider: new InspectableModelProvider(model),
+      });
+
+      await runner.run(new Agent({ name: 'Assistant' }), 'hello');
+
+      expect(model.lastRequest?.modelSettings).toMatchObject({
+        reasoning: { effort: 'none' },
+        text: { verbosity: 'low' },
+      });
+    });
+
     it('keeps GPT-5-only settings when the agent relies on the default model', async () => {
       const modelResponse: ModelResponse = {
         output: [fakeModelMessage('Hello default GPT-5')],

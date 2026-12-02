@@ -42,7 +42,10 @@ import {
 
 import { protocol } from '@openai/agents-core';
 import { getOpenAIRetryAdvice } from './retryAdvice';
-import { normalizePromptCacheRetention } from './utils/modelSettings';
+import {
+  normalizePromptCacheRetention,
+  hasRequestBodyField,
+} from './utils/modelSettings';
 import type { OpenAIClient } from './openaiClient';
 import {
   CONTENT_FILTER_REFUSAL_MESSAGE,
@@ -141,8 +144,22 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#strictFeatureValidation = options.strictFeatureValidation ?? false;
   }
 
-  getDefaultModelSettings(): ModelSettings {
-    return getDefaultModelSettings(this.#model);
+  getDefaultModelSettings(settings?: ModelSettings): ModelSettings {
+    const providerData = settings?.providerData;
+    if (hasRequestBodyField(providerData, 'model')) {
+      return getDefaultModelSettings();
+    }
+    const defaults = getDefaultModelSettings(this.#model);
+    // Don't introduce a top-level default that would replace an existing wire override.
+    if (
+      defaults.text &&
+      !getDefaultModelSettings().text &&
+      hasRequestBodyField(providerData, 'verbosity') &&
+      providerData?.verbosity !== undefined
+    ) {
+      delete defaults.text;
+    }
+    return defaults;
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {

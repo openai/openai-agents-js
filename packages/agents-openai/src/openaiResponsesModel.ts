@@ -2,6 +2,7 @@ import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
   ModelSettings,
+  getDefaultModel,
   getDefaultModelSettings,
   Usage,
   withResponseSpan,
@@ -59,7 +60,10 @@ import {
 } from './responsesTransportUtils';
 import type { OpenAIClient } from './openaiClient';
 import { camelOrSnakeToSnakeCase } from './utils/providerData';
-import { normalizePromptCacheRetention } from './utils/modelSettings';
+import {
+  normalizePromptCacheRetention,
+  hasRequestBodyField,
+} from './utils/modelSettings';
 import {
   normalizeInstructions,
   searchParamsToAuthHeaderQuery,
@@ -1510,8 +1514,34 @@ export class OpenAIResponsesModel implements Model {
     this._model = model;
   }
 
-  getDefaultModelSettings(): ModelSettings {
-    return getDefaultModelSettings(this._model);
+  getDefaultModelSettings(settings?: ModelSettings): ModelSettings {
+    const sdkModel = getDefaultModel();
+    const sdkDefaults = getDefaultModelSettings(sdkModel);
+    if (this._model === sdkModel) return sdkDefaults;
+    const providerData = settings?.providerData;
+    // Match splitResponsesTransportOverrides without validating transport options early.
+    const snakeBody = providerData?.extra_body;
+    const extraBody =
+      snakeBody !== undefined ? snakeBody : providerData?.extraBody;
+    if (
+      hasRequestBodyField(providerData, 'model') ||
+      hasRequestBodyField(extraBody, 'model')
+    ) {
+      return sdkDefaults;
+    }
+    const defaults = getDefaultModelSettings(this._model);
+    // Preserve whether the request merged or passed through an existing raw group.
+    for (const key of ['reasoning', 'text'] as const) {
+      if (
+        !!sdkDefaults[key] === !!defaults[key] ||
+        !hasRequestBodyField(providerData, key) ||
+        providerData?.[key] === undefined
+      )
+        continue;
+      if (sdkDefaults[key]) defaults[key] = {};
+      else delete defaults[key];
+    }
+    return defaults;
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {

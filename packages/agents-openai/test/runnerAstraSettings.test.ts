@@ -25,8 +25,10 @@ describe('Runner GPT-5-and-newer settings', () => {
     prompt?: Agent['prompt'];
     runnerSettings?: ModelSettings;
     defaultModel?: string;
+    providerModel?: string;
+    wireModel?: string | null;
     expectedVerbosity?: string;
-    expectedReasoning?: Record<string, unknown>;
+    expectedReasoning?: Record<string, unknown> | null;
   }[] = [
     ...(['low', 'high'] as const).map((effort) => ({
       name: `provider reasoning ${effort}`,
@@ -50,6 +52,121 @@ describe('Runner GPT-5-and-newer settings', () => {
       name: 'Astra environment defaults',
       defaultModel: 'gpt-6-astra',
       expectedReasoning: { effort: 'low' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'explicit null reasoning when the provider introduces a reasoning default',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: { providerData: { reasoning: null } },
+      expectedReasoning: null,
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'provider reasoning when raw null is inherited and absent from the request',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: {
+        providerData: Object.create({
+          get reasoning() {
+            return null;
+          },
+        }),
+      },
+      expectedReasoning: { effort: 'low' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'legacy settings when providerData selects the wire model',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: { providerData: { model: 'gpt-4o' } },
+      wireModel: 'gpt-4o',
+    },
+    {
+      name: 'legacy settings when extraBody selects the wire model',
+      defaultModel: 'gpt-5.6-luna',
+      providerModel: 'gpt-5',
+      runnerSettings: {
+        providerData: { extra_body: undefined, extraBody: { model: 'gpt-4o' } },
+      },
+      wireModel: 'gpt-4o',
+      expectedReasoning: { effort: 'none' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'provider defaults when extra_body shadows an unused extraBody model',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: {
+        providerData: { extra_body: {}, extraBody: { model: 'gpt-4o' } },
+      },
+      expectedReasoning: { effort: 'low' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'legacy settings when an undefined wire model defers to a stored prompt',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: {
+        providerData: { prompt: { id: 'pmpt_test' }, model: undefined },
+      },
+      wireModel: null,
+    },
+    {
+      name: 'provider defaults when a raw prompt leaves the adapter model in place',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: { providerData: { prompt: { id: 'pmpt_test' } } },
+      expectedReasoning: { effort: 'low' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'existing reasoning precedence when the SDK already supplies reasoning',
+      defaultModel: 'gpt-5.6-luna',
+      runnerSettings: { providerData: { reasoning: null } },
+      expectedReasoning: { effort: 'none' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'existing reasoning precedence when the runner supplies an empty object',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: { reasoning: {}, providerData: { reasoning: null } },
+      expectedReasoning: {},
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'a caller-only reasoning group without adding effort',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: { reasoning: { summary: 'auto' } },
+      expectedReasoning: { summary: 'auto' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'raw Responses groups previously passed through without a merge',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      runnerSettings: {
+        providerData: { reasoning: { summary: 'auto' }, text: {} },
+      },
+      expectedReasoning: { summary: 'auto' },
+    },
+    {
+      name: 'a previously merged raw group without carrying over the SDK effort',
+      defaultModel: 'gpt-5',
+      providerModel: 'gpt-5-mini',
+      runnerSettings: { providerData: { reasoning: null } },
+      expectedReasoning: {},
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'the selected effort when reasoning already merged with SDK defaults',
+      defaultModel: 'gpt-5.6-luna',
+      providerModel: 'gpt-5',
+      runnerSettings: { reasoning: { summary: 'auto' } },
+      expectedReasoning: { effort: 'low', summary: 'auto' },
       expectedVerbosity: 'low',
     },
     {
@@ -139,6 +256,8 @@ describe('Runner GPT-5-and-newer settings', () => {
         prompt,
         runnerSettings,
         defaultModel,
+        providerModel,
+        wireModel,
         expectedVerbosity,
       }) => {
         if (defaultModel) vi.stubEnv('OPENAI_DEFAULT_MODEL', defaultModel);
@@ -190,7 +309,11 @@ describe('Runner GPT-5-and-newer settings', () => {
         const runner = new Runner({
           model: modelOnRunner ? configuredModel : undefined,
           modelSettings: runnerSettings,
-          modelProvider: new OpenAIProvider({ openAIClient: client }),
+          modelProvider: providerModel
+            ? {
+                getModel: () => new OpenAIResponsesModel(client, providerModel),
+              }
+            : new OpenAIProvider({ openAIClient: client }),
           tracingDisabled: true,
         });
         const agent = new Agent({
@@ -209,11 +332,14 @@ describe('Runner GPT-5-and-newer settings', () => {
         expect(result.finalOutput).toBe('391');
         expect(bodies).toHaveLength(1);
         expect(bodies[0].model).toBe(
-          prompt && !selectedModel
+          wireModel === null || (prompt && !selectedModel)
             ? undefined
-            : (selectedModel ?? defaultModel),
+            : (wireModel ?? selectedModel ?? providerModel ?? defaultModel),
         );
         if (prompt) expect(bodies[0].prompt).toBeDefined();
+        if (runnerSettings?.providerData?.prompt) {
+          expect(bodies[0].prompt).toEqual(runnerSettings.providerData.prompt);
+        }
         if (promptCallback) expect(promptCallback).toHaveBeenCalledTimes(1);
         expect(bodies[0].stream).toBe(stream);
         expect(bodies[0].reasoning).toEqual(expectedReasoning);

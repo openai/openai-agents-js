@@ -10,23 +10,6 @@ function isPlainObjectLike(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function mergeNestedObjectMap(
-  targetRecord: Record<string, unknown>,
-  inheritedRecord: Record<string, unknown>,
-  overrideRecord: Record<string, unknown>,
-  key: string,
-): void {
-  if (
-    isPlainObjectLike(inheritedRecord[key]) &&
-    isPlainObjectLike(overrideRecord[key])
-  ) {
-    targetRecord[key] = {
-      ...inheritedRecord[key],
-      ...overrideRecord[key],
-    };
-  }
-}
-
 function mergeRetrySettings(
   targetRecord: Record<string, unknown>,
   inheritedRecord: Record<string, unknown>,
@@ -62,13 +45,17 @@ function mergeRetrySettings(
 export function mergeModelSettings(
   inheritedModelSettings?: ModelSettings,
   overrideModelSettings?: ModelSettings,
+  {
+    mergeBase = inheritedModelSettings,
+    ownOverrides = overrideModelSettings,
+  }: { mergeBase?: ModelSettings; ownOverrides?: ModelSettings } = {},
 ): ModelSettings {
   const mergedModelSettings: ModelSettings = {
     ...inheritedModelSettings,
-    ...overrideModelSettings,
+    ...ownOverrides,
   };
 
-  if (!inheritedModelSettings || !overrideModelSettings) {
+  if (!inheritedModelSettings || !overrideModelSettings || !mergeBase) {
     return mergedModelSettings;
   }
 
@@ -85,13 +72,18 @@ export function mergeModelSettings(
     unknown
   >;
 
+  // The original defaults determine which caller groups were merged. Only
+  // the values in that merge come from the selected model's defaults.
   for (const key of NESTED_MODEL_SETTINGS_MERGE_KEYS) {
-    mergeNestedObjectMap(
-      mergedModelSettingsRecord,
-      inheritedModelSettingsRecord,
-      overrideModelSettingsRecord,
-      key,
-    );
+    if (
+      isPlainObjectLike(mergeBase[key]) &&
+      isPlainObjectLike(overrideModelSettings[key])
+    ) {
+      mergedModelSettingsRecord[key] = {
+        ...inheritedModelSettings[key],
+        ...overrideModelSettings[key],
+      };
+    }
   }
   mergeRetrySettings(
     mergedModelSettingsRecord,
