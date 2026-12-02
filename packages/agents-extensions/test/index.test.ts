@@ -6,7 +6,7 @@ import type {
   WebSocket as NodeWebSocket,
 } from 'ws';
 
-vi.mock('ws', () => {
+vi.mock('@openai/agents-realtime/_shims', async (importOriginal) => {
   class FakeWebSocket {
     url: string;
     listeners: Record<string, ((ev: any) => void)[]> = {};
@@ -26,7 +26,10 @@ vi.mock('ws', () => {
       (this.listeners[type] || []).forEach((fn) => fn(ev));
     }
   }
-  return { WebSocket: FakeWebSocket };
+  return {
+    ...(await importOriginal<Record<string, unknown>>()),
+    WebSocket: FakeWebSocket,
+  };
 });
 
 class FakeTwilioWebSocket extends EventEmitter {

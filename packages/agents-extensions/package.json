@@ -16,7 +16,7 @@
   "dependencies": {
     "@openai/agents-core": "workspace:*",
     "@types/ws": "^8.18.2",
-    "ws": "^8.21.3"
+    "ws": "^8.23.0"
   },
   "exports": {
     ".": {
@@ -81,7 +81,6 @@
     "ai": "^6.0.0 || ^7.0.0",
     "e2b": "^2.14.1",
     "modal": "^0.7.6",
-    "ws": "^8.21.3",
     "zod": "^4.0.0"
   },
   "peerDependenciesMeta": {
