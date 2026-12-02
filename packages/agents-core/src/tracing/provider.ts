@@ -118,11 +118,7 @@ export class TraceProvider {
    */
   async dispatchTrace(trace: Trace): Promise<void> {
     if (this.#disabled) {
-      if (logger.dontLogModelData || logger.dontLogToolData) {
-        logger.debug('Tracing is disabled. Not dispatching trace.');
-      } else {
-        logger.debug('Tracing is disabled, Not dispatching trace %o', trace);
-      }
+      logger.debug('Tracing is disabled. Not dispatching trace.');
       return;
     }
 
@@ -140,11 +136,7 @@ export class TraceProvider {
     span: Span<TSpanData>,
   ): Promise<void> {
     if (this.#disabled) {
-      if (logger.dontLogModelData || logger.dontLogToolData) {
-        logger.debug('Tracing is disabled. Not dispatching span.');
-      } else {
-        logger.debug('Tracing is disabled, Not dispatching span %o', span);
-      }
+      logger.debug('Tracing is disabled. Not dispatching span.');
       return;
     }
 
@@ -161,14 +153,7 @@ export class TraceProvider {
     span: Span<TSpanData>,
   ): Promise<void> {
     if (this.#disabled) {
-      if (logger.dontLogModelData || logger.dontLogToolData) {
-        logger.debug('Tracing is disabled. Not dispatching span start.');
-      } else {
-        logger.debug(
-          'Tracing is disabled, Not dispatching span start %o',
-          span,
-        );
-      }
+      logger.debug('Tracing is disabled. Not dispatching span start.');
       return;
     }
 
@@ -185,11 +170,7 @@ export class TraceProvider {
     span: Span<TSpanData>,
   ): Promise<void> {
     if (this.#disabled) {
-      if (logger.dontLogModelData || logger.dontLogToolData) {
-        logger.debug('Tracing is disabled. Not dispatching span end.');
-      } else {
-        logger.debug('Tracing is disabled, Not dispatching span end %o', span);
-      }
+      logger.debug('Tracing is disabled. Not dispatching span end.');
       return;
     }
 
@@ -198,14 +179,7 @@ export class TraceProvider {
 
   createTrace(traceOptions: TraceOptions): Trace {
     if (this.#disabled) {
-      if (logger.dontLogModelData || logger.dontLogToolData) {
-        logger.debug('Tracing is disabled. Not creating trace.');
-      } else {
-        logger.debug(
-          'Tracing is disabled, Not creating trace %o',
-          traceOptions,
-        );
-      }
+      logger.debug('Tracing is disabled. Not creating trace.');
       return new NoopTrace();
     }
 
@@ -226,11 +200,7 @@ export class TraceProvider {
     parent?: Span<any> | Trace,
   ): Span<TSpanData> {
     if (this.#disabled || spanOptions.disabled) {
-      if (logger.dontLogModelData || logger.dontLogToolData) {
-        logger.debug('Tracing is disabled. Not creating span.');
-      } else {
-        logger.debug('Tracing is disabled, Not creating span %o', spanOptions);
-      }
+      logger.debug('Tracing is disabled. Not creating span.');
       return new NoopSpan(spanOptions.data, this.#multiProcessor);
     }
 
