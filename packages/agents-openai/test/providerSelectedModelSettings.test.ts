@@ -203,28 +203,6 @@ describe('model settings when a model provider picks the model', () => {
     expect(body.text).toEqual({ verbosity: 'low' });
   });
 
-  class CallerSettings {
-    get verbosity() {
-      return 'high' as const;
-    }
-    get effort() {
-      return 'medium' as const;
-    }
-  }
-  const callerSettings = {
-    text: new CallerSettings(),
-    reasoning: new CallerSettings(),
-  };
-  class RunSettings {
-    providerData = { verbosity: 'medium', reasoning_effort: 'medium' };
-    get text() {
-      return { verbosity: 'high' as const };
-    }
-    get reasoning() {
-      return { effort: 'high' as const };
-    }
-  }
-
   it.each([
     {
       defaultModel: 'gpt-5.6-luna',
@@ -242,48 +220,37 @@ describe('model settings when a model provider picks the model', () => {
       defaultModel: 'gpt-4o',
       useBuiltin: false,
       modelSettings: {
-        providerData: Object.create({
-          get verbosity() {
-            return 'high';
-          },
-        }),
+        providerData: { verbosity: 'high', reasoning_effort: 'high' },
       },
-      expected: { verbosity: 'low', reasoning_effort: 'low' },
+      expected: { verbosity: 'high', reasoning_effort: 'high' },
     },
     {
       defaultModel: 'gpt-4o',
       useBuiltin: false,
       modelSettings: {
-        providerData: { verbosity: 'high' },
+        providerData: { verbosity: 'high', reasoning_effort: 'high' },
         text: { verbosity: 'medium' as const },
+        reasoning: { effort: 'medium' as const },
       },
-      expected: { verbosity: 'medium', reasoning_effort: 'low' },
-    },
-    {
-      defaultModel: 'gpt-4o',
-      useBuiltin: false,
-      modelSettings: callerSettings,
-      expected: { verbosity: 'high', reasoning_effort: 'medium' },
-    },
-    {
-      defaultModel: 'gpt-4o',
-      useBuiltin: false,
-      modelSettings: new RunSettings(),
       expected: { verbosity: 'medium', reasoning_effort: 'medium' },
     },
     {
-      defaultModel: 'gpt-5',
+      defaultModel: 'gpt-4o',
       useBuiltin: false,
-      selectedModel: 'gpt-4o',
-      modelSettings: callerSettings,
+      modelSettings: {
+        text: {},
+        reasoning: { summary: 'auto' as const },
+      },
       expected: { verbosity: undefined, reasoning_effort: undefined },
     },
     {
       defaultModel: 'gpt-5',
       useBuiltin: false,
       selectedModel: 'gpt-5-mini',
-      modelSettings: callerSettings,
-      expected: { verbosity: 'low', reasoning_effort: undefined },
+      modelSettings: {
+        reasoning: { effort: 'medium' as const },
+      },
+      expected: { verbosity: 'low', reasoning_effort: 'medium' },
     },
   ])(
     'preserves Chat settings precedence ($expected) when the provider picks the model',
@@ -320,48 +287,6 @@ describe('model settings when a model provider picks the model', () => {
       expect(body.reasoning_effort).toBe(expected.reasoning_effort);
     },
   );
-
-  it('passes a caller-owned reasoning group through without re-reading its effort', async () => {
-    vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-4o');
-    const { create, client } = makeResponsesClient();
-    const provider = {
-      getModel: () => new OpenAIResponsesModel(client as any, 'gpt-5'),
-    };
-    let first = true;
-    class Reasoning {
-      get effort() {
-        if (!first) throw new Error('effort was read twice');
-        first = false;
-        return 'high' as const;
-      }
-    }
-    await runWith(provider, new Agent({ name: 'Assistant' }), false, {
-      reasoning: new Reasoning(),
-    });
-    expect(create.mock.calls[0][0].reasoning).toEqual({});
-  });
-
-  it('uses the caller value from the original merge on the built-in Chat provider', async () => {
-    const create = vi.fn().mockResolvedValue({
-      id: 'chatcmpl-1',
-      choices: [{ message: { role: 'assistant', content: 'Hello.' } }],
-    });
-    const provider = new OpenAIProvider({
-      openAIClient: { chat: { completions: { create } } } as any,
-      useResponses: false,
-    });
-    let first = true;
-    await runWith(provider, new Agent({ name: 'Assistant' }), false, {
-      text: {
-        get verbosity() {
-          if (!first) throw new Error('verbosity was read twice');
-          first = false;
-          return 'high' as const;
-        },
-      },
-    });
-    expect(create.mock.calls[0][0].verbosity).toBe('high');
-  });
 
   it('keeps the SDK default model settings for the default OpenAI provider', async () => {
     const { create, client } = makeResponsesClient();

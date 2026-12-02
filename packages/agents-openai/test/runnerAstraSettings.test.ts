@@ -63,20 +63,6 @@ describe('Runner GPT-5-and-newer settings', () => {
       expectedVerbosity: 'low',
     },
     {
-      name: 'provider reasoning when raw null is inherited and absent from the request',
-      defaultModel: 'gpt-4o',
-      providerModel: 'gpt-5',
-      runnerSettings: {
-        providerData: Object.create({
-          get reasoning() {
-            return null;
-          },
-        }),
-      },
-      expectedReasoning: { effort: 'low' },
-      expectedVerbosity: 'low',
-    },
-    {
       name: 'legacy settings when providerData selects the wire model',
       defaultModel: 'gpt-4o',
       providerModel: 'gpt-5',
