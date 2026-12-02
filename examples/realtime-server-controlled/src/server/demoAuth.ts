@@ -4,6 +4,7 @@ import type { IncomingMessage } from 'node:http';
 const COOKIE_NAME = 'realtime_demo_session';
 const SESSION_TTL_SECONDS = 60 * 60;
 const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+const CLEANUP_BATCH_SIZE = 8;
 
 export type DemoPrincipal = {
   csrfToken: string;
@@ -32,6 +33,7 @@ function parseCookies(header: string | undefined): Map<string, string> {
 
 export class DemoAuthStore {
   readonly #principals = new Map<string, StoredPrincipal>();
+  #cleanup = this.#principals.entries();
   readonly #secureCookie: boolean;
   readonly #now: () => number;
 
@@ -51,6 +53,20 @@ export class DemoAuthStore {
         principal: existing,
         setCookie: this.#serializeCookie(existing.token),
       };
+    }
+
+    const now = this.#now();
+    // Advance through the existing map without scanning every live principal.
+    for (let remaining = CLEANUP_BATCH_SIZE; remaining > 0; remaining--) {
+      const entry = this.#cleanup.next();
+      if (entry.done) {
+        this.#cleanup = this.#principals.entries();
+        break;
+      }
+      const [token, principal] = entry.value;
+      if (principal.expiresAt <= now) {
+        this.#principals.delete(token);
+      }
     }
 
     const token = randomBytes(32).toString('base64url');
