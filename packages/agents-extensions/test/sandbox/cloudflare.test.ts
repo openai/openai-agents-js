@@ -1669,13 +1669,36 @@ describe('CloudflareSandboxClient', () => {
     expect(started).toContain('Process exited with code 7');
   });
 
-  test('passes PTY auth through the URL when WebSocket headers are unavailable', async () => {
+  test('rejects authenticated PTY when WebSocket headers are unavailable', async () => {
+    vi.doMock('ws', () => {
+      throw new Error('ws unavailable');
+    });
+    const nativeWebSocket = vi.fn(function () {
+      throw new Error('Unexpected native WebSocket construction');
+    });
+    globalThis.WebSocket =
+      nativeWebSocket as unknown as typeof globalThis.WebSocket;
+    const client = new CloudflareSandboxClient({ apiKey: 'test-api-key' });
+    const session = await client.create(new Manifest(), {
+      workerUrl: 'https://worker.example.com',
+    });
+
+    await expect(
+      session.execCommand({ cmd: 'echo ready', tty: true, yieldTimeMs: 250 }),
+    ).rejects.toThrow(
+      'requires the optional `ws` package when headers are needed',
+    );
+    expect(nativeWebSocket).not.toHaveBeenCalled();
+    expect(TestWebSocket.instances).toHaveLength(0);
+  });
+
+  test('uses native PTY without authentication when ws is unavailable', async () => {
     vi.doMock('ws', () => {
       throw new Error('ws unavailable');
     });
     globalThis.WebSocket =
       TestWebSocket as unknown as typeof globalThis.WebSocket;
-    const client = new CloudflareSandboxClient({ apiKey: 'secret-token' });
+    const client = new CloudflareSandboxClient();
     const session = await client.create(new Manifest(), {
       workerUrl: 'https://worker.example.com',
     });
@@ -1695,9 +1718,7 @@ describe('CloudflareSandboxClient', () => {
     const started = await startedPromise;
     const socketUrl = new URL(socket.url);
 
-    expect(socketUrl.searchParams.get('authorization')).toBe(
-      'Bearer secret-token',
-    );
+    expect(socketUrl.searchParams.has('authorization')).toBe(false);
     expect(socketUrl.searchParams.get('cols')).toBe('80');
     expect(socketUrl.searchParams.get('rows')).toBe('24');
     expect(socket.options).toBeUndefined();
