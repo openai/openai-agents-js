@@ -265,11 +265,11 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     const socket = await openPtyWebSocket({
       url: buildBlaxelPtyWebSocketUrl({
         sandboxUrl: this.state.sandboxUrl,
-        token: this.apiKey,
         sessionId: `pty-${Math.random().toString(16).slice(2, 14)}`,
         cwd: resolveSandboxWorkdir(this.state.manifest.root, args.workdir),
       }),
       providerName: 'BlaxelSandboxClient',
+      headers: { 'X-Blaxel-Authorization': `Bearer ${this.apiKey}` },
     });
     const removeMessageListener = addPtyWebSocketListener(
       socket,
@@ -1617,7 +1617,6 @@ function extractBlaxelSandboxUrl(sandbox: unknown): string | undefined {
 
 function buildBlaxelPtyWebSocketUrl(args: {
   sandboxUrl: string;
-  token: string;
   sessionId: string;
   cwd: string;
   cols?: number;
@@ -1626,7 +1625,6 @@ function buildBlaxelPtyWebSocketUrl(args: {
   const base = args.sandboxUrl.replace(/\/$/u, '');
   const wsBase = base.replace(/^https:/u, 'wss:').replace(/^http:/u, 'ws:');
   const params = new URLSearchParams({
-    token: args.token,
     cols: String(args.cols ?? 80),
     rows: String(args.rows ?? 24),
     sessionId: args.sessionId,
