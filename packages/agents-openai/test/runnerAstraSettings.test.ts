@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import OpenAI from 'openai';
-import { Agent, Runner, setTracingDisabled } from '@openai/agents-core';
+import {
+  Agent,
+  Runner,
+  setTracingDisabled,
+  resolveModelWithSettings,
+  getDefaultModelSettings,
+} from '@openai/agents-core';
 import type { ModelSettings } from '@openai/agents-core';
 import { OpenAIProvider } from '../src/openaiProvider';
+import { OpenAIChatCompletionsModel } from '../src/openaiChatCompletionsModel';
 import { OpenAIResponsesModel } from '../src/openaiResponsesModel';
 import logger from '../src/logger';
 
@@ -26,6 +33,8 @@ describe('Runner GPT-5-and-newer settings', () => {
     runnerSettings?: ModelSettings;
     defaultModel?: string;
     providerModel?: string;
+    legacyProvider?: boolean;
+    providerDefaults?: ModelSettings;
     wireModel?: string | null;
     expectedVerbosity?: string;
     expectedReasoning?: Record<string, unknown> | null;
@@ -115,37 +124,59 @@ describe('Runner GPT-5-and-newer settings', () => {
       expectedVerbosity: 'low',
     },
     {
-      name: 'existing reasoning precedence when the runner supplies an empty object',
-      defaultModel: 'gpt-4o',
-      providerModel: 'gpt-5',
-      runnerSettings: { reasoning: {}, providerData: { reasoning: null } },
-      expectedReasoning: {},
+      name: 'released temperature and effort without provider opt-in',
+      defaultModel: 'gpt-5.6-luna',
+      providerModel: 'gpt-6-luna',
+      legacyProvider: true,
+      runnerSettings: { temperature: 0.2 },
+      expectedReasoning: { effort: 'none' },
       expectedVerbosity: 'low',
     },
     {
-      name: 'a caller-only reasoning group without adding effort',
-      defaultModel: 'gpt-4o',
-      providerModel: 'gpt-5',
-      runnerSettings: { reasoning: { summary: 'auto' } },
-      expectedReasoning: { summary: 'auto' },
+      name: 'released defaults for an opaque provider alias without opt-in',
+      defaultModel: 'gpt-5.6-luna',
+      providerModel: 'deployment-alias',
+      legacyProvider: true,
+      expectedReasoning: { effort: 'none' },
       expectedVerbosity: 'low',
     },
     {
-      name: 'raw Responses groups previously passed through without a merge',
+      name: 'explicit privacy and sampling settings over a wider settings object',
+      defaultModel: 'gpt-4o',
+      providerModel: 'deployment-alias',
+      providerDefaults: {
+        reasoning: { effort: 'low' },
+        providerData: {
+          store: true,
+          temperature: 0.9,
+          reasoning: { effort: 'high' },
+        },
+      },
+      runnerSettings: {
+        store: false,
+        temperature: 0.2,
+        reasoning: { effort: 'medium' },
+      },
+      expectedReasoning: { effort: 'medium' },
+    },
+    {
+      name: 'explicit raw fields over provider defaults',
       defaultModel: 'gpt-4o',
       providerModel: 'gpt-5',
       runnerSettings: {
-        providerData: { reasoning: { summary: 'auto' }, text: {} },
+        providerData: {
+          reasoning: { effort: 'high' },
+          text: { verbosity: 'high' },
+        },
       },
-      expectedReasoning: { summary: 'auto' },
+      expectedReasoning: { effort: 'high' },
+      expectedVerbosity: 'high',
     },
     {
-      name: 'a previously merged raw group without carrying over the SDK effort',
-      defaultModel: 'gpt-5',
-      providerModel: 'gpt-5-mini',
-      runnerSettings: { providerData: { reasoning: null } },
-      expectedReasoning: {},
-      expectedVerbosity: 'low',
+      name: 'stored prompt over provider defaults',
+      defaultModel: 'gpt-4o',
+      providerModel: 'gpt-5',
+      prompt: { promptId: 'pmpt_legacy' },
     },
     {
       name: 'the selected effort when reasoning already merged with SDK defaults',
@@ -243,6 +274,8 @@ describe('Runner GPT-5-and-newer settings', () => {
         runnerSettings,
         defaultModel,
         providerModel,
+        legacyProvider,
+        providerDefaults,
         wireModel,
         expectedVerbosity,
       }) => {
@@ -298,6 +331,14 @@ describe('Runner GPT-5-and-newer settings', () => {
           modelProvider: providerModel
             ? {
                 getModel: () => new OpenAIResponsesModel(client, providerModel),
+                [resolveModelWithSettings]: legacyProvider
+                  ? undefined
+                  : () => ({
+                      model: new OpenAIResponsesModel(client, providerModel),
+                      defaultModelSettings:
+                        providerDefaults ??
+                        getDefaultModelSettings(providerModel),
+                    }),
               }
             : new OpenAIProvider({ openAIClient: client }),
           tracingDisabled: true,
@@ -327,6 +368,12 @@ describe('Runner GPT-5-and-newer settings', () => {
           expect(bodies[0].prompt).toEqual(runnerSettings.providerData.prompt);
         }
         if (promptCallback) expect(promptCallback).toHaveBeenCalledTimes(1);
+        if (runnerSettings?.temperature !== undefined) {
+          expect(bodies[0].temperature).toBe(runnerSettings.temperature);
+        }
+        if (runnerSettings?.store !== undefined) {
+          expect(bodies[0].store).toBe(runnerSettings.store);
+        }
         expect(bodies[0].stream).toBe(stream);
         expect(bodies[0].reasoning).toEqual(expectedReasoning);
         expect(bodies[0].text?.verbosity).toBe(expectedVerbosity);
@@ -335,71 +382,161 @@ describe('Runner GPT-5-and-newer settings', () => {
       },
     );
   });
-  it.each([false, true])(
-    'keeps defaults when Chat Completions ignores a prompt (stream=%s)',
-    async (stream) => {
-      const bodies: Record<string, any>[] = [];
-      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-      const message = { role: 'assistant', content: '391' };
-      // Capture client serialization for the adapter that ignores reusable prompts.
-      const client = new OpenAI({
-        apiKey: 'test-key',
-        fetch: async (_url, init) => {
-          bodies.push(JSON.parse(init!.body as string));
-          const response = {
-            id: 'chatcmpl_prompt',
-            object: 'chat.completion',
-            created: 1,
-            model: 'gpt-5.6-luna',
-            choices: [{ index: 0, message, finish_reason: 'stop' }],
-            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-          };
-          const chunk = {
-            ...response,
-            object: 'chat.completion.chunk',
-            choices: [{ index: 0, delta: message, finish_reason: 'stop' }],
-          };
-          return new Response(
-            stream
-              ? `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
-              : JSON.stringify(response),
-            {
-              headers: {
-                'content-type': stream
-                  ? 'text/event-stream'
-                  : 'application/json',
-              },
-            },
-          );
-        },
-      });
-      const runner = new Runner({
-        modelProvider: new OpenAIProvider({
-          openAIClient: client,
-          useResponses: false,
-        }),
-        tracingDisabled: true,
-      });
-      const agent = new Agent({
-        name: 'Chat prompt',
-        prompt: { promptId: 'pmpt_legacy' },
-      });
-      const result = stream
-        ? await runner.run(agent, 'What is 17 * 23?', { stream: true })
-        : await runner.run(agent, 'What is 17 * 23?');
-      if ('completed' in result) await result.completed;
-      expect(result.finalOutput).toBe('391');
-      expect(bodies).toHaveLength(1);
-      expect(bodies[0]).toMatchObject({
+  describe.each([false, true])('Chat Completions stream=%s', (stream) => {
+    const selected: ModelSettings = {
+      reasoning: { effort: 'low' },
+      text: { verbosity: 'low' },
+    };
+    const cases: {
+      name: string;
+      model: string;
+      builtin?: boolean;
+      defaults?: ModelSettings;
+      settings?: ModelSettings;
+      expected: Record<string, unknown>;
+    }[] = [
+      {
+        name: 'built-in provider with an ignored prompt',
         model: 'gpt-5.6-luna',
-        reasoning_effort: 'none',
-        verbosity: 'low',
-        stream,
-      });
-      expect(bodies[0]).not.toHaveProperty('prompt');
-      expect(warn).toHaveBeenCalledWith(
-        expect.stringContaining('Ignoring prompt'),
-      );
-    },
-  );
+        builtin: true,
+        settings: { providerData: { verbosity: 'high' } },
+        expected: { reasoning_effort: 'none', verbosity: 'low' },
+      },
+      ...['gpt-6-luna', 'deployment-alias'].map((model) => ({
+        name: 'released settings for ' + model,
+        model,
+        settings: { temperature: 0.2 },
+        expected: {
+          temperature: 0.2,
+          reasoning_effort: 'none',
+          verbosity: 'low',
+        },
+      })),
+      {
+        name: 'raw verbosity without losing the provider effort',
+        model: 'deployment-alias',
+        defaults: selected,
+        settings: { providerData: { verbosity: 'high' } },
+        expected: { reasoning_effort: 'low', verbosity: 'high' },
+      },
+      {
+        name: 'raw effort and verbosity over provider defaults',
+        model: 'deployment-alias',
+        defaults: selected,
+        settings: {
+          providerData: { verbosity: 'high', reasoning_effort: 'high' },
+        },
+        expected: { reasoning_effort: 'high', verbosity: 'high' },
+      },
+      {
+        name: 'explicit typed settings over raw overrides',
+        model: 'deployment-alias',
+        defaults: selected,
+        settings: {
+          providerData: { verbosity: 'high', reasoning_effort: 'high' },
+          text: { verbosity: 'medium' },
+          reasoning: { effort: 'medium' },
+        },
+        expected: { reasoning_effort: 'medium', verbosity: 'medium' },
+      },
+      {
+        name: 'caller store and temperature with a wider provider settings object',
+        model: 'deployment-alias',
+        defaults: {
+          ...selected,
+          providerData: { store: true, temperature: 0.9 },
+        },
+        settings: { store: false, temperature: 0.2 },
+        expected: {
+          store: false,
+          temperature: 0.2,
+          reasoning_effort: 'low',
+          verbosity: 'low',
+        },
+      },
+    ];
+    it.each(cases)(
+      'preserves $name',
+      async ({ model, builtin, defaults, settings, expected }) => {
+        const bodies: Record<string, any>[] = [];
+        const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const message = { role: 'assistant', content: '391' };
+        // Capture client serialization for the adapter that ignores reusable prompts.
+        const client = new OpenAI({
+          apiKey: 'test-key',
+          fetch: async (_url, init) => {
+            bodies.push(JSON.parse(init!.body as string));
+            const response = {
+              id: 'chatcmpl_prompt',
+              object: 'chat.completion',
+              created: 1,
+              model: 'gpt-5.6-luna',
+              choices: [{ index: 0, message, finish_reason: 'stop' }],
+              usage: {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+              },
+            };
+            const chunk = {
+              ...response,
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: message, finish_reason: 'stop' }],
+            };
+            return new Response(
+              stream
+                ? `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
+                : JSON.stringify(response),
+              {
+                headers: {
+                  'content-type': stream
+                    ? 'text/event-stream'
+                    : 'application/json',
+                },
+              },
+            );
+          },
+        });
+        const getModel = () => new OpenAIChatCompletionsModel(client, model);
+        const runner = new Runner({
+          modelProvider: builtin
+            ? new OpenAIProvider({
+                openAIClient: client,
+                useResponses: false,
+              })
+            : {
+                getModel,
+                [resolveModelWithSettings]: defaults
+                  ? () => ({
+                      model: getModel(),
+                      defaultModelSettings: defaults,
+                    })
+                  : undefined,
+              },
+          modelSettings: settings,
+          tracingDisabled: true,
+        });
+        const agent = new Agent({
+          name: 'Chat prompt',
+          prompt: builtin ? { promptId: 'pmpt_legacy' } : undefined,
+        });
+        const result = stream
+          ? await runner.run(agent, 'What is 17 * 23?', { stream: true })
+          : await runner.run(agent, 'What is 17 * 23?');
+        if ('completed' in result) await result.completed;
+        expect(result.finalOutput).toBe('391');
+        expect(bodies).toHaveLength(1);
+        expect(bodies[0]).toMatchObject({
+          model,
+          ...expected,
+          stream,
+        });
+        expect(bodies[0]).not.toHaveProperty('prompt');
+        if (builtin)
+          expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining('Ignoring prompt'),
+          );
+      },
+    );
+  });
 });

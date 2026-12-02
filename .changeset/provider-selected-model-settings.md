@@ -3,4 +3,4 @@
 '@openai/agents-openai': patch
 ---
 
-fix: use the selected model's default settings when the provider chooses the model (#2818)
+feat: let model providers opt in to supplying defaults with the model they select (#2818)

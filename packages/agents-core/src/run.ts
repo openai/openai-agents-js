@@ -24,6 +24,7 @@ import logger, { logModelAndToolActionDebug } from './logger';
 import {
   Model,
   ModelProvider,
+  resolveModelWithSettings,
   ModelResponse,
   ModelSettings,
   type ModelRequest,
@@ -69,6 +70,7 @@ import {
 } from './runner/guardrails';
 import {
   adjustModelSettingsForLegacyModel,
+  getProviderModelSettings,
   mergeModelSettings,
   maybeResetToolChoice,
   selectModel,
@@ -528,10 +530,17 @@ type RunnerConfig = RunConfig & {
 class LazyDefaultModelProvider implements ModelProvider {
   #modelProvider: ModelProvider | undefined;
 
+  #getProvider(): ModelProvider {
+    return (this.#modelProvider ??= getDefaultModelProvider());
+  }
+
   getModel(modelName?: string): Promise<Model> | Model {
-    const modelProvider = this.#modelProvider ?? getDefaultModelProvider();
-    this.#modelProvider = modelProvider;
-    return modelProvider.getModel(modelName);
+    return this.#getProvider().getModel(modelName);
+  }
+
+  get [resolveModelWithSettings]() {
+    const provider = this.#getProvider();
+    return provider[resolveModelWithSettings]?.bind(provider);
   }
 }
 
@@ -1173,6 +1182,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     model: Model;
     explicitlyModelSet: boolean;
     resolvedModelName?: string;
+    defaultModelSettings?: ModelSettings;
   }> {
     const explicitlyModelSet =
       (agent.model !== undefined &&
@@ -1182,9 +1192,30 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const selectedModel = selectModel(agent.model, this.config.model);
     const resolvedModelName =
       typeof selectedModel === 'string' ? selectedModel : undefined;
+    const provider = this.config.modelProvider;
+    // Sandbox agents bind and cache model-specific capabilities separately.
+    if (
+      !explicitlyModelSet &&
+      typeof selectedModel === 'string' &&
+      !isSandboxRuntimeAgent(agent)
+    ) {
+      const resolve = provider[resolveModelWithSettings];
+      if (resolve) {
+        const { model, defaultModelSettings } = await resolve.call(
+          provider,
+          selectedModel,
+        );
+        return {
+          model,
+          defaultModelSettings,
+          explicitlyModelSet,
+          resolvedModelName,
+        };
+      }
+    }
     const resolvedModel =
       typeof selectedModel === 'string'
-        ? await this.config.modelProvider.getModel(selectedModel)
+        ? await provider.getModel(selectedModel)
         : selectedModel;
     return { model: resolvedModel, explicitlyModelSet, resolvedModelName };
   }
@@ -3757,8 +3788,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       filteredItems?: AgentInputItem[],
     ) => void,
   ): Promise<PreparedModelCall<TContext>> {
-    const { model, explicitlyModelSet, resolvedModelName } =
-      await this.#resolveModelForAgent(executionAgent);
+    const {
+      model,
+      explicitlyModelSet,
+      resolvedModelName,
+      defaultModelSettings,
+    } = await this.#resolveModelForAgent(executionAgent);
 
     const hasExplicitAgentModelSettings =
       executionAgent.hasExplicitModelSettings();
@@ -3776,28 +3811,21 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       model.supportsPromptModelSelection === true &&
       executionAgent.prompt !== undefined &&
       !explicitlyModelSet;
-    const fallback =
+    const implicitModelSettings =
       hasExplicitAgentModelSettings || promptOwnsModel
         ? undefined
-        : getImplicitModelSettingsForResolvedModel(
+        : (getProviderModelSettings(
+            model,
+            defaultModelSettings,
+            this.config.modelSettings,
+          ) ??
+          getImplicitModelSettingsForResolvedModel(
             explicitlyModelSet,
             resolvedModelName,
-          );
-    let implicitModelSettings = fallback;
-    let ownOverrides = this.config.modelSettings;
-    if (
-      fallback &&
-      !explicitlyModelSet &&
-      typeof model.getDefaultModelSettings === 'function'
-    ) {
-      // Read the caller's own settings once, just as the ordinary merge does.
-      ownOverrides = { ...this.config.modelSettings };
-      implicitModelSettings = model.getDefaultModelSettings(ownOverrides);
-    }
+          ));
     let modelSettings = mergeModelSettings(
       implicitModelSettings,
       this.config.modelSettings,
-      { mergeBase: fallback, ownOverrides },
     );
     modelSettings = mergeModelSettings(modelSettings, agentModelSettings);
     // Record effort ownership before legacy model cleanup can remove an explicit choice.
@@ -3807,12 +3835,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const modelRequestInternal = {
       reasoningEffortImplicit: hasReasoningEffort
         ? implicitModelSettings?.reasoning?.effort !== undefined &&
-          (fallback?.reasoning
-            ? !hasExplicitTopLevelReasoningEffort(this.config.modelSettings)
-            : !Object.prototype.hasOwnProperty.call(
-                ownOverrides,
-                'reasoning',
-              )) &&
+          !hasExplicitTopLevelReasoningEffort(this.config.modelSettings) &&
           !hasExplicitTopLevelReasoningEffort(agentModelSettings)
         : undefined,
       tracingParent:

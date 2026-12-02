@@ -27,6 +27,7 @@ import {
   type AgentInputItem,
   extractAllTextOutput,
   run,
+  resolveModelWithSettings,
   Runner,
   setDefaultModelProvider,
   setTraceProcessors,
@@ -9408,21 +9409,196 @@ describe('Runner.run', () => {
       expect(agent.modelSettings).toEqual(createGpt5ModelSettings());
     });
 
-    it('keeps SDK defaults when the provider returns a model without its own defaults hook', async () => {
-      const model = new InspectableModel({
-        output: [fakeModelMessage('Hello default model')],
-        usage: new Usage(),
-      });
+    it.each([false, true])(
+      'uses each provider-selected model and its defaults across a handoff (stream=%s)',
+      async (stream) => {
+        const transfer = handoff(new Agent({ name: 'Receiver' }));
+        const first = new ScriptedModel([
+          modelResponse({
+            output: [
+              {
+                ...TEST_MODEL_FUNCTION_CALL,
+                name: transfer.toolName,
+                arguments: '{}',
+              },
+            ],
+            usage: new Usage(),
+          }),
+        ]);
+        const second = new InspectableModel(TEST_MODEL_RESPONSE_BASIC);
+        const defaults: ModelSettings = {
+          reasoning: { effort: 'high', summary: 'detailed' },
+        };
+        const selections = [
+          { model: first, defaultModelSettings: defaults },
+          { model: second, defaultModelSettings: {} },
+        ];
+        const runner = new Runner({
+          modelProvider: {
+            getModel: () => first,
+            [resolveModelWithSettings]: async () => selections.shift()!,
+          },
+          modelSettings: { reasoning: { summary: 'auto' } },
+        });
+        const agent = new Agent({ name: 'Sender', handoffs: [transfer] });
+
+        const result = stream
+          ? await runner.run(agent, 'hello', { stream: true })
+          : await runner.run(agent, 'hello');
+        if ('completed' in result) await result.completed;
+
+        expect(result.finalOutput).toBe('Hello World');
+        expect(first.lastCall?.request.modelSettings).toEqual({
+          reasoning: { effort: 'high', summary: 'auto' },
+        });
+        expect(second.lastCall?.request.modelSettings).toEqual({
+          reasoning: { summary: 'auto' },
+        });
+      },
+    );
+
+    it('takes only reasoning and text defaults from a wider provider settings object', async () => {
+      const model = new InspectableModel(TEST_MODEL_RESPONSE_BASIC);
+      const defaults: ModelSettings = {
+        reasoning: { effort: 'high' },
+        text: { verbosity: 'medium' },
+        temperature: 0.2,
+        providerData: { reasoning_effort: 'low' },
+      };
       const runner = new Runner({
-        modelProvider: new InspectableModelProvider(model),
+        modelProvider: {
+          getModel: () => model,
+          [resolveModelWithSettings]: () => ({
+            model,
+            defaultModelSettings: defaults,
+          }),
+        },
+        modelSettings: { temperature: 0.7 },
       });
 
       await runner.run(new Agent({ name: 'Assistant' }), 'hello');
 
-      expect(model.lastRequest?.modelSettings).toMatchObject({
-        reasoning: { effort: 'none' },
-        text: { verbosity: 'low' },
+      expect(model.lastCall?.request.modelSettings).toEqual({
+        reasoning: { effort: 'high' },
+        text: { verbosity: 'medium' },
+        temperature: 0.7,
       });
+    });
+
+    it.each(['agent', 'runner'] as const)(
+      'uses the named model and its SDK defaults when the %s selects it',
+      async (source) => {
+        const model = new InspectableModel(TEST_MODEL_RESPONSE_BASIC);
+        const runner = new Runner({
+          model: source === 'runner' ? 'gpt-5' : undefined,
+          modelProvider: {
+            getModel: (name) =>
+              name === 'gpt-5' ? model : new ScriptedModel(),
+            [resolveModelWithSettings]: () => ({ model: new ScriptedModel() }),
+          },
+        });
+        const agent = new Agent({
+          name: 'Assistant',
+          model: source === 'agent' ? 'gpt-5' : undefined,
+        });
+
+        await runner.run(agent, 'hello');
+
+        expect(model.lastCall?.request.modelSettings).toMatchObject({
+          reasoning: { effort: 'low' },
+          text: { verbosity: 'low' },
+        });
+      },
+    );
+
+    it.each([
+      { owner: 'prompt', options: { prompt: { promptId: 'pmpt_test' } } },
+      { owner: 'agent settings', options: { modelSettings: {} } },
+    ])(
+      'suppresses provider defaults for explicit $owner',
+      async ({ options }) => {
+        const model = Object.assign(
+          new InspectableModel(TEST_MODEL_RESPONSE_BASIC),
+          { supportsPromptModelSelection: true },
+        );
+        const runner = new Runner({
+          modelProvider: {
+            getModel: () => model,
+            [resolveModelWithSettings]: () => ({
+              model,
+              defaultModelSettings: { reasoning: { effort: 'high' } },
+            }),
+          },
+        });
+
+        await runner.run(new Agent({ name: 'Assistant', ...options }), 'hello');
+
+        expect(model.lastCall?.request.modelSettings).toEqual({});
+      },
+    );
+
+    it.each(['unrelated string methods', 'omitted defaults'] as const)(
+      'keeps SDK defaults with %s',
+      async (kind) => {
+        const model = Object.assign(
+          new InspectableModel(TEST_MODEL_RESPONSE_BASIC),
+          {
+            getDefaultModelSettings: () => ({ reasoning: { effort: 'high' } }),
+          },
+        );
+        const provider = {
+          getModel: () => model,
+          resolveModelWithSettings: () => ({ model, defaultModelSettings: {} }),
+          ...(kind === 'omitted defaults'
+            ? { [resolveModelWithSettings]: () => ({ model }) }
+            : {}),
+        };
+
+        await new Runner({ modelProvider: provider }).run(
+          new Agent({ name: 'Assistant' }),
+          'hello',
+        );
+
+        expect(model.lastCall?.request.modelSettings).toEqual({
+          reasoning: { effort: 'none' },
+          text: { verbosity: 'low' },
+        });
+      },
+    );
+
+    it('uses the global provider on first use by Runner and run, then keeps it', async () => {
+      // Isolate the shared run() singleton from earlier tests in this file.
+      vi.resetModules();
+      const sdk = await import('../src');
+      sdk.setTracingDisabled(true);
+      const runner = new sdk.Runner();
+      const model = new ScriptedModel(
+        Array.from({ length: 3 }, () =>
+          modelResponse(TEST_MODEL_RESPONSE_BASIC),
+        ),
+      );
+      const provider = {
+        getModel: () => model,
+        [sdk.resolveModelWithSettings]() {
+          return {
+            model: this.getModel(),
+            defaultModelSettings: { reasoning: { effort: 'high' as const } },
+          };
+        },
+      };
+      sdk.setDefaultModelProvider(provider);
+      const agent = new sdk.Agent({ name: 'Assistant' });
+
+      await runner.run(agent, 'hello');
+      await sdk.run(agent, 'hello');
+      sdk.setDefaultModelProvider(new ScriptedModelProvider());
+      await runner.run(agent, 'hello');
+
+      expect(model.calls.map((call) => call.request.modelSettings)).toEqual([
+        { reasoning: { effort: 'high' } },
+        { reasoning: { effort: 'high' } },
+        { reasoning: { effort: 'high' } },
+      ]);
     });
 
     it('keeps GPT-5-only settings when the agent relies on the default model', async () => {

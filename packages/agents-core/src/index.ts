@@ -159,6 +159,7 @@ export {
 export {
   Model,
   ModelProvider,
+  resolveModelWithSettings,
   ModelRetryAdvice,
   ModelRetryAdviceRequest,
   ModelRetryBackoffSettings,

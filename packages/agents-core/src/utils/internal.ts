@@ -44,3 +44,4 @@ export {
 } from '../toolInvocation';
 export { getAgentToolParentRunConfigFromDetails } from '../agentToolRunConfig';
 export { isTracingDisabledByEnvironment } from '../config';
+export { adjustProviderModelSettings } from '../runner/modelSettings';

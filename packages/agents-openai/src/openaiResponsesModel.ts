@@ -1,9 +1,8 @@
+import { adjustProviderModelSettings } from '@openai/agents-core/utils/internal';
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
   ModelSettings,
-  getDefaultModel,
-  getDefaultModelSettings,
   Usage,
   withResponseSpan,
   createResponseSpan,
@@ -60,10 +59,7 @@ import {
 } from './responsesTransportUtils';
 import type { OpenAIClient } from './openaiClient';
 import { camelOrSnakeToSnakeCase } from './utils/providerData';
-import {
-  normalizePromptCacheRetention,
-  hasRequestBodyField,
-} from './utils/modelSettings';
+import { normalizePromptCacheRetention } from './utils/modelSettings';
 import {
   normalizeInstructions,
   searchParamsToAuthHeaderQuery,
@@ -1514,34 +1510,24 @@ export class OpenAIResponsesModel implements Model {
     this._model = model;
   }
 
-  getDefaultModelSettings(settings?: ModelSettings): ModelSettings {
-    const sdkModel = getDefaultModel();
-    const sdkDefaults = getDefaultModelSettings(sdkModel);
-    if (this._model === sdkModel) return sdkDefaults;
-    const providerData = settings?.providerData;
-    // Match splitResponsesTransportOverrides without validating transport options early.
-    const snakeBody = providerData?.extra_body;
-    const extraBody =
-      snakeBody !== undefined ? snakeBody : providerData?.extraBody;
+  /** @internal */
+  [adjustProviderModelSettings](
+    defaults: ModelSettings,
+    raw?: ModelSettings['providerData'],
+  ) {
+    const { providerData, overrides } = splitResponsesTransportOverrides(raw);
     if (
-      hasRequestBodyField(providerData, 'model') ||
-      hasRequestBodyField(extraBody, 'model')
+      'model' in providerData ||
+      (overrides.extraBody && 'model' in overrides.extraBody)
     ) {
-      return sdkDefaults;
+      return undefined;
     }
-    const defaults = getDefaultModelSettings(this._model);
-    // Preserve whether the request merged or passed through an existing raw group.
+    // An explicit null must not become a settings object when the adapter spreads the raw group.
+    const result = { ...defaults };
     for (const key of ['reasoning', 'text'] as const) {
-      if (
-        !!sdkDefaults[key] === !!defaults[key] ||
-        !hasRequestBodyField(providerData, key) ||
-        providerData?.[key] === undefined
-      )
-        continue;
-      if (sdkDefaults[key]) defaults[key] = {};
-      else delete defaults[key];
+      if (providerData[key] === null) delete result[key];
     }
-    return defaults;
+    return result;
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {

@@ -1,9 +1,9 @@
+import { adjustProviderModelSettings } from '@openai/agents-core/utils/internal';
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
   ModelSettings,
   NoopSpan,
-  getDefaultModelSettings,
   Usage,
   UserError,
   withGenerationSpan,
@@ -42,10 +42,7 @@ import {
 
 import { protocol } from '@openai/agents-core';
 import { getOpenAIRetryAdvice } from './retryAdvice';
-import {
-  normalizePromptCacheRetention,
-  hasRequestBodyField,
-} from './utils/modelSettings';
+import { normalizePromptCacheRetention } from './utils/modelSettings';
 import type { OpenAIClient } from './openaiClient';
 import {
   CONTENT_FILTER_REFUSAL_MESSAGE,
@@ -144,20 +141,18 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#strictFeatureValidation = options.strictFeatureValidation ?? false;
   }
 
-  getDefaultModelSettings(settings?: ModelSettings): ModelSettings {
-    const providerData = settings?.providerData;
-    if (hasRequestBodyField(providerData, 'model')) {
-      return getDefaultModelSettings();
-    }
-    const defaults = getDefaultModelSettings(this.#model);
-    // Don't introduce a top-level default that would replace an existing wire override.
-    if (
-      defaults.text &&
-      !getDefaultModelSettings().text &&
-      hasRequestBodyField(providerData, 'verbosity') &&
-      providerData?.verbosity !== undefined
-    ) {
-      delete defaults.text;
+  /** @internal */
+  [adjustProviderModelSettings](
+    defaults: ModelSettings,
+    raw?: ModelSettings['providerData'],
+  ) {
+    const providerData = { ...raw };
+    if ('model' in providerData) return undefined;
+    // Chat writes typed verbosity after raw fields. Only an explicit typed value should win.
+    if (defaults.text && providerData.verbosity !== undefined) {
+      const copy = { ...defaults };
+      delete copy.text;
+      return copy;
     }
     return defaults;
   }

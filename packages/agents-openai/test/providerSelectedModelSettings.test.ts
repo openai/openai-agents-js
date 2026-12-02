@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   Agent,
+  getDefaultModelSettings,
+  resolveModelWithSettings,
   ModelProvider,
   ModelSettings,
   Runner,
@@ -148,7 +150,7 @@ describe('model settings when a model provider picks the model', () => {
 
   for (const stream of [false, true]) {
     it(`does not send the SDK default model's settings to a custom provider's model (stream: ${stream})`, async () => {
-      // Same shape as examples/model-providers/custom-example-provider.ts.
+      // A dynamic provider opts out of SDK defaults for this selection.
       const { create, client } = makeChatClient(stream);
       const provider: ModelProvider = {
         getModel: (name?: string) =>
@@ -156,6 +158,9 @@ describe('model settings when a model provider picks the model', () => {
             client as any,
             name || 'accounts/fireworks/models/gpt-oss-120b',
           ),
+        async [resolveModelWithSettings]() {
+          return { model: await this.getModel(), defaultModelSettings: {} };
+        },
       };
       const agent = new Agent({
         name: 'Assistant',
@@ -180,6 +185,10 @@ describe('model settings when a model provider picks the model', () => {
         {
           getModel: () =>
             new OpenAIChatCompletionsModel(client as any, 'gpt-5'),
+          [resolveModelWithSettings]: () => ({
+            model: new OpenAIChatCompletionsModel(client as any, 'gpt-5'),
+            defaultModelSettings: getDefaultModelSettings('gpt-5'),
+          }),
         },
         new Agent({ name: 'Assistant', tools: [getWeather()] }),
         stream,
@@ -194,6 +203,10 @@ describe('model settings when a model provider picks the model', () => {
     const { create, client } = makeResponsesClient();
     const provider: ModelProvider = {
       getModel: () => new OpenAIResponsesModel(client as any, 'gpt-5'),
+      [resolveModelWithSettings]: () => ({
+        model: new OpenAIResponsesModel(client as any, 'gpt-5'),
+        defaultModelSettings: getDefaultModelSettings('gpt-5'),
+      }),
     };
 
     await runWith(provider, new Agent({ name: 'Assistant' }), false);
@@ -202,91 +215,6 @@ describe('model settings when a model provider picks the model', () => {
     expect(body.reasoning).toEqual({ effort: 'low' });
     expect(body.text).toEqual({ verbosity: 'low' });
   });
-
-  it.each([
-    {
-      defaultModel: 'gpt-5.6-luna',
-      useBuiltin: true,
-      modelSettings: { providerData: { verbosity: 'high' } },
-      expected: { verbosity: 'low', reasoning_effort: 'none' },
-    },
-    {
-      defaultModel: 'gpt-4o',
-      useBuiltin: false,
-      modelSettings: { providerData: { verbosity: 'high' } },
-      expected: { verbosity: 'high', reasoning_effort: 'low' },
-    },
-    {
-      defaultModel: 'gpt-4o',
-      useBuiltin: false,
-      modelSettings: {
-        providerData: { verbosity: 'high', reasoning_effort: 'high' },
-      },
-      expected: { verbosity: 'high', reasoning_effort: 'high' },
-    },
-    {
-      defaultModel: 'gpt-4o',
-      useBuiltin: false,
-      modelSettings: {
-        providerData: { verbosity: 'high', reasoning_effort: 'high' },
-        text: { verbosity: 'medium' as const },
-        reasoning: { effort: 'medium' as const },
-      },
-      expected: { verbosity: 'medium', reasoning_effort: 'medium' },
-    },
-    {
-      defaultModel: 'gpt-4o',
-      useBuiltin: false,
-      modelSettings: {
-        text: {},
-        reasoning: { summary: 'auto' as const },
-      },
-      expected: { verbosity: undefined, reasoning_effort: undefined },
-    },
-    {
-      defaultModel: 'gpt-5',
-      useBuiltin: false,
-      selectedModel: 'gpt-5-mini',
-      modelSettings: {
-        reasoning: { effort: 'medium' as const },
-      },
-      expected: { verbosity: 'low', reasoning_effort: 'medium' },
-    },
-  ])(
-    'preserves Chat settings precedence ($expected) when the provider picks the model',
-    async ({
-      defaultModel,
-      useBuiltin,
-      selectedModel = 'gpt-5',
-      modelSettings,
-      expected,
-    }) => {
-      vi.stubEnv('OPENAI_DEFAULT_MODEL', defaultModel);
-      const create = vi.fn().mockResolvedValue({
-        id: 'chatcmpl-1',
-        choices: [{ message: { role: 'assistant', content: 'Hello.' } }],
-      });
-      const client = { chat: { completions: { create } } };
-      const runner = new Runner({
-        modelProvider: useBuiltin
-          ? new OpenAIProvider({
-              openAIClient: client as any,
-              useResponses: false,
-            })
-          : {
-              getModel: () =>
-                new OpenAIChatCompletionsModel(client as any, selectedModel),
-            },
-        modelSettings,
-      });
-
-      await runner.run(new Agent({ name: 'Assistant' }), 'hello');
-
-      const body = create.mock.calls[0][0];
-      expect(body.verbosity).toBe(expected.verbosity);
-      expect(body.reasoning_effort).toBe(expected.reasoning_effort);
-    },
-  );
 
   it('keeps the SDK default model settings for the default OpenAI provider', async () => {
     const { create, client } = makeResponsesClient();
@@ -308,6 +236,13 @@ describe('model settings when a model provider picks the model', () => {
     const provider: ModelProvider = {
       getModel: () =>
         new OpenAIChatCompletionsModel(client as any, 'some-provider-model'),
+      [resolveModelWithSettings]: () => ({
+        model: new OpenAIChatCompletionsModel(
+          client as any,
+          'some-provider-model',
+        ),
+        defaultModelSettings: {},
+      }),
     };
     const agent = new Agent({
       name: 'Assistant',
