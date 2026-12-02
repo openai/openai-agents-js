@@ -192,6 +192,7 @@ export class UnixLocalSandboxSession<
   private stopPromise?: Promise<void>;
   private fileOperationGeneration = 0;
   private readonly hostFiles: UnixLocalFiles | null;
+  private readonly cleanupWorkspaceRootPath: string;
 
   private get files(): UnixLocalFiles {
     if (!this.hostFiles) {
@@ -218,6 +219,7 @@ export class UnixLocalSandboxSession<
         ? null
         : (args[preparedFileIO] ?? new UnixLocalFiles(args.fileIOProtection));
     this.state = args.state;
+    this.cleanupWorkspaceRootPath = args.state.workspaceRootPath;
     this.defaultShell = args.defaultShell;
     this.setArchiveLimits(args.archiveLimits);
     this.captureFilesystemRoots();
@@ -651,7 +653,7 @@ export class UnixLocalSandboxSession<
     await this.stop();
 
     if (this.state.workspaceRootOwned) {
-      await rm(this.state.workspaceRootPath, { recursive: true, force: true });
+      await rm(this.cleanupWorkspaceRootPath, { recursive: true, force: true });
     }
   }
 

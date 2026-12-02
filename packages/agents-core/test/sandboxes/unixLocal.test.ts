@@ -27,6 +27,7 @@ import {
   skills,
   UnixLocalSandboxClient,
   UnixLocalSandboxSession,
+  type UnixLocalSandboxSessionState,
   urlForExposedPort,
 } from '../../src/sandbox/local';
 import {
@@ -55,6 +56,55 @@ describe('UnixLocalSandboxClient', () => {
 
   afterEach(async () => {
     await rm(rootDir, { recursive: true, force: true });
+  });
+
+  it('cleans the original managed workspace after the public state path changes', async () => {
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const session = await client.create(new Manifest());
+    const originalWorkspaceRootPath = session.state.workspaceRootPath;
+    const otherWorkspaceRootPath = await mkdtemp(join(rootDir, 'other-'));
+    const otherFilePath = join(otherWorkspaceRootPath, 'keep.txt');
+    await writeFile(otherFilePath, 'other workspace');
+    session.state.workspaceRootPath = otherWorkspaceRootPath;
+
+    await session.close();
+
+    expect((await stat(otherWorkspaceRootPath)).isDirectory()).toBe(true);
+    expect(await readFile(otherFilePath, 'utf8')).toBe('other workspace');
+    await expect(stat(originalWorkspaceRootPath)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('preserves an owned workspace when the application relinquishes cleanup', async () => {
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const session = await client.create(new Manifest());
+    const workspaceRootPath = session.state.workspaceRootPath;
+    session.state.workspaceRootOwned = false;
+
+    await session.close();
+
+    expect((await stat(workspaceRootPath)).isDirectory()).toBe(true);
+  });
+
+  it('honors current cleanup ownership for an application-created workspace', async () => {
+    const workspaceRootPath = join(rootDir, 'application-workspace');
+    await mkdir(workspaceRootPath);
+    const session = new UnixLocalSandboxSession<UnixLocalSandboxSessionState>({
+      state: {
+        manifest: new Manifest(),
+        workspaceRootPath,
+        workspaceRootOwned: false,
+        environment: {},
+      },
+    });
+    session.state.workspaceRootOwned = true;
+
+    await session.close();
+
+    await expect(stat(workspaceRootPath)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
   });
 
   it('distinguishes missing local paths from invalid and recursive symbolic links', async () => {
