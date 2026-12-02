@@ -55,19 +55,7 @@ export class DemoAuthStore {
       };
     }
 
-    const now = this.#now();
-    // Advance through the existing map without scanning every live principal.
-    for (let remaining = CLEANUP_BATCH_SIZE; remaining > 0; remaining--) {
-      const entry = this.#cleanup.next();
-      if (entry.done) {
-        this.#cleanup = this.#principals.entries();
-        break;
-      }
-      const [token, principal] = entry.value;
-      if (principal.expiresAt <= now) {
-        this.#principals.delete(token);
-      }
-    }
+    this.pruneExpired();
 
     const token = randomBytes(32).toString('base64url');
     const ownerId = randomUUID();
@@ -88,6 +76,26 @@ export class DemoAuthStore {
 
   authenticate(request: IncomingMessage): DemoPrincipal | null {
     return this.#findStoredPrincipal(request);
+  }
+
+  pruneExpired(): number {
+    let removed = 0;
+    const now = this.#now();
+    // Advance through the existing map without scanning every live principal.
+    for (let remaining = CLEANUP_BATCH_SIZE; remaining > 0; remaining--) {
+      const entry = this.#cleanup.next();
+      if (entry.done) {
+        this.#cleanup = this.#principals.entries();
+        break;
+      }
+      const [token, principal] = entry.value;
+      if (principal.expiresAt <= now) {
+        this.#principals.delete(token);
+        removed++;
+      }
+    }
+
+    return removed;
   }
 
   #findStoredPrincipal(request: IncomingMessage): StoredPrincipal | null {

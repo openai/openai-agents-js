@@ -11,6 +11,50 @@ function request(cookie?: string): IncomingMessage {
 }
 
 describe('DemoAuthStore', () => {
+  it('reclaims expired principals during idle cleanup without another bootstrap', () => {
+    let now = 0;
+    const auth = new DemoAuthStore({ secureCookie: false, now: () => now });
+    auth.getOrCreate(request());
+    now = 60 * 60_000 - 1;
+    expect(auth.pruneExpired()).toBe(0);
+    now++;
+    expect(auth.pruneExpired()).toBe(1);
+    expect(auth.pruneExpired()).toBe(0);
+  });
+
+  it('eventually reclaims a store larger than one idle cleanup batch', () => {
+    let now = 0;
+    const auth = new DemoAuthStore({ secureCookie: false, now: () => now });
+    for (let index = 0; index < 25; index++) auth.getOrCreate(request());
+    now = 60 * 60_000;
+    let removed = 0;
+    for (let tick = 0; tick < 6; tick++) {
+      const batch = auth.pruneExpired();
+      expect(batch).toBeLessThanOrEqual(8);
+      removed += batch;
+    }
+    expect(removed).toBe(25);
+    expect(auth.pruneExpired()).toBe(0);
+    auth.getOrCreate(request());
+    now += 60 * 60_000;
+    expect(auth.pruneExpired()).toBe(1);
+  });
+
+  it('preserves renewed principals during idle cleanup until their existing expiry', () => {
+    let now = 0;
+    const auth = new DemoAuthStore({ secureCookie: false, now: () => now });
+    const user = auth.getOrCreate(request());
+    const cookie = user.setCookie!.split(';', 1)[0]!;
+    now = 59 * 60_000;
+    expect(auth.getOrCreate(request(cookie)).principal).toBe(user.principal);
+    now = 60 * 60_000;
+    expect(auth.pruneExpired()).toBe(0);
+    expect(auth.authenticate(request(cookie))).toBe(user.principal);
+    now = 119 * 60_000;
+    expect(auth.pruneExpired()).toBe(1);
+    expect(auth.authenticate(request(cookie))).toBeNull();
+  });
+
   it('releases expired principals on a new bootstrap without replaying their cookies', () => {
     const source = new URL('../src/server/demoAuth.ts', import.meta.url).href;
     const script = `
