@@ -1391,7 +1391,69 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(approvals[0]?.serverLabel).toBe('s1');
   });
 
-  it('ignores malformed MCP approval arguments and preserves subsequent approvals', () => {
+  it('settles malformed MCP approvals without an error listener and preserves subsequent approvals', async () => {
+    const transport = new TestBase();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'a' }), {
+      transport,
+    });
+    const approvals: any[] = [];
+    session.on('tool_approval_requested', (_context, _agent, request) => {
+      approvals.push(request.approvalItem);
+    });
+    await session.connect({ apiKey: 'synthetic' });
+    const receive = (id: string, args: string) =>
+      (transport as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.done',
+          event_id: `event-${id}`,
+          item: {
+            id,
+            type: 'mcp_approval_request',
+            server_label: 'synthetic-server',
+            name: 'synthetic-tool',
+            arguments: args,
+            approved: null,
+          },
+        }),
+      });
+
+    receive('malformed', '{');
+    expect(transport.events).toContainEqual({
+      type: 'conversation.item.create',
+      previous_item_id: 'malformed',
+      item: {
+        type: 'mcp_approval_response',
+        approval_request_id: 'malformed',
+        approve: false,
+        reason: 'Invalid MCP approval arguments.',
+      },
+    });
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+      'Invalid MCP approval arguments.',
+    );
+    expect(approvals).toHaveLength(0);
+
+    receive('valid-next', '{"city":"Example"}');
+    expect(approvals).toHaveLength(1);
+    await session.approve(approvals[0]);
+    expect(transport.events).toContainEqual({
+      type: 'conversation.item.create',
+      previous_item_id: 'valid-next',
+      item: {
+        type: 'mcp_approval_response',
+        approval_request_id: 'valid-next',
+        approve: true,
+      },
+    });
+    expect(
+      transport.events.filter(
+        (event) => event.type === 'conversation.item.create',
+      ),
+    ).toHaveLength(2);
+    session.close();
+  });
+
+  it('rejects malformed MCP approval arguments and preserves subsequent approvals', () => {
     const base = new TestBase();
     const updates = vi.fn();
     const approvals = vi.fn();
