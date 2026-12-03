@@ -2,4 +2,4 @@
 '@openai/agents-core': patch
 ---
 
-fix(sandbox): Closing a local session removes its original workspace if the session still owns it. Changing the live path no longer redirects cleanup. Set `workspaceRootOwned` to `false` before closing to keep the directory.
+fix(sandbox): Preserve both local workspaces when a session's path changes, and remove the original workspace only while the current path matches and cleanup ownership remains enabled.

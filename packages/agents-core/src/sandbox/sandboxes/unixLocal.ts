@@ -652,7 +652,10 @@ export class UnixLocalSandboxSession<
     await this.hostFiles?.close();
     await this.stop();
 
-    if (this.state.workspaceRootOwned) {
+    if (
+      this.state.workspaceRootOwned &&
+      this.state.workspaceRootPath === this.cleanupWorkspaceRootPath
+    ) {
       await rm(this.cleanupWorkspaceRootPath, { recursive: true, force: true });
     }
   }

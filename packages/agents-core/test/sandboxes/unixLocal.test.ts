@@ -58,22 +58,72 @@ describe('UnixLocalSandboxClient', () => {
     await rm(rootDir, { recursive: true, force: true });
   });
 
-  it('cleans the original managed workspace after the public state path changes', async () => {
-    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
-    const session = await client.create(new Manifest());
-    const originalWorkspaceRootPath = session.state.workspaceRootPath;
-    const otherWorkspaceRootPath = await mkdtemp(join(rootDir, 'other-'));
-    const otherFilePath = join(otherWorkspaceRootPath, 'keep.txt');
-    await writeFile(otherFilePath, 'other workspace');
-    session.state.workspaceRootPath = otherWorkspaceRootPath;
+  it.each(['close', 'shutdown', 'delete'] as const)(
+    'preserves both workspaces when the public state path changes before %s',
+    async (method) => {
+      const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+      const session = await client.create(new Manifest());
+      const originalWorkspaceRootPath = session.state.workspaceRootPath;
+      const otherWorkspaceRootPath = await mkdtemp(join(rootDir, 'other-'));
+      const otherFilePath = join(otherWorkspaceRootPath, 'keep.txt');
+      await writeFile(otherFilePath, 'other workspace');
+      session.state.workspaceRootPath = otherWorkspaceRootPath;
+
+      await session[method]();
+
+      expect((await stat(otherWorkspaceRootPath)).isDirectory()).toBe(true);
+      expect(await readFile(otherFilePath, 'utf8')).toBe('other workspace');
+      expect((await stat(originalWorkspaceRootPath)).isDirectory()).toBe(true);
+    },
+  );
+
+  it('preserves application data when handing a session to a temporary job workspace', async () => {
+    const applicationRoot = join(rootDir, 'application');
+    const temporaryJobRoot = join(rootDir, 'temporary-job');
+    await mkdir(applicationRoot);
+    await mkdir(temporaryJobRoot);
+    await writeFile(join(applicationRoot, 'notes.txt'), 'application notes');
+    await writeFile(join(temporaryJobRoot, 'result.txt'), 'job result');
+    const session = new UnixLocalSandboxSession<UnixLocalSandboxSessionState>({
+      state: {
+        manifest: new Manifest(),
+        workspaceRootPath: applicationRoot,
+        workspaceRootOwned: false,
+        environment: {},
+      },
+    });
+    session.state.workspaceRootPath = temporaryJobRoot;
+    session.state.workspaceRootOwned = true;
 
     await session.close();
 
-    expect((await stat(otherWorkspaceRootPath)).isDirectory()).toBe(true);
-    expect(await readFile(otherFilePath, 'utf8')).toBe('other workspace');
-    await expect(stat(originalWorkspaceRootPath)).rejects.toMatchObject({
-      code: 'ENOENT',
+    expect(await readFile(join(applicationRoot, 'notes.txt'), 'utf8')).toBe(
+      'application notes',
+    );
+    expect(await readFile(join(temporaryJobRoot, 'result.txt'), 'utf8')).toBe(
+      'job result',
+    );
+  });
+
+  it('preserves an application-owned workspace without a cleanup grant', async () => {
+    const workspaceRootPath = join(rootDir, 'application-workspace');
+    await mkdir(workspaceRootPath);
+    await writeFile(join(workspaceRootPath, 'notes.txt'), 'application notes');
+    const session = new UnixLocalSandboxSession({
+      state: {
+        manifest: new Manifest(),
+        workspaceRootPath,
+        workspaceRootOwned: false,
+        environment: {},
+      },
     });
+
+    await session.close();
+    await session.close();
+
+    expect(await readFile(join(workspaceRootPath, 'notes.txt'), 'utf8')).toBe(
+      'application notes',
+    );
   });
 
   it('preserves an owned workspace when the application relinquishes cleanup', async () => {
