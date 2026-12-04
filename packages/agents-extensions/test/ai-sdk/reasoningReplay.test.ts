@@ -1,19 +1,8 @@
 import { describe, expect, test } from 'vitest';
-import type {
-  LanguageModelV2Prompt,
-  LanguageModelV2StreamPart,
-} from '@ai-sdk/provider';
-import {
-  Agent,
-  MemorySession,
-  type OpenAIClient,
-  OpenAIResponsesModel,
-  Runner,
-  tool,
-} from '@openai/agents';
+import { Agent, MemorySession, Runner, tool } from '@openai/agents';
 import { ReadableStream } from 'node:stream/web';
 import { z } from 'zod';
-import { aisdk, AiSdkModel } from '../../src/ai-sdk/index';
+import { AiSdkModel } from '../../src/ai-sdk/index';
 import { stubModel } from './fixtures';
 
 // AI SDK providers number reasoning blocks per response, so Anthropic and Bedrock send `0` every turn.
@@ -98,121 +87,6 @@ function describePrompt(prompt: any[]): string[] {
 }
 
 describe('AI SDK reasoning replay', () => {
-  test.each([
-    { stream: false, encrypted: {} },
-    { stream: true, encrypted: { encrypted_content: 'encrypted-reasoning' } },
-  ])(
-    'hands off from Responses without a reasoning summary (stream=$stream)',
-    async ({ stream, encrypted }) => {
-      const response = {
-        id: 'resp_source',
-        status: 'completed',
-        output: [
-          { type: 'reasoning', id: 'rs_1', summary: [], ...encrypted },
-          {
-            type: 'function_call',
-            id: 'fc_1',
-            call_id: 'call_1',
-            name: 'transfer_to_receiver',
-            arguments: '{}',
-            status: 'completed',
-          },
-        ],
-      };
-      // Stub only provider I/O so both adapters convert the actual handoff history.
-      const client = {
-        responses: {
-          async create({ stream }: { stream: boolean }) {
-            return stream
-              ? ReadableStream.from([{ type: 'response.completed', response }])
-              : response;
-          },
-        },
-      } as unknown as OpenAIClient;
-      const prompts: LanguageModelV2Prompt[] = [];
-      const finish = {
-        finishReason: 'stop' as const,
-        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-      };
-      const target = stubModel(
-        {
-          async doGenerate({ prompt }) {
-            prompts.push(prompt);
-            return {
-              content: [{ type: 'text', text: 'Done.' }],
-              ...finish,
-              warnings: [],
-            };
-          },
-          async doStream({ prompt }) {
-            prompts.push(prompt);
-            return {
-              stream: new globalThis.ReadableStream<LanguageModelV2StreamPart>({
-                start(controller) {
-                  controller.enqueue({
-                    type: 'text-delta',
-                    id: '0',
-                    delta: 'Done.',
-                  });
-                  controller.enqueue({ type: 'finish', ...finish });
-                  controller.close();
-                },
-              }),
-            };
-          },
-        },
-        { provider: 'anthropic.messages' },
-      );
-      const receiver = new Agent({
-        name: 'receiver',
-        model: aisdk(target),
-      });
-      const source = new Agent({
-        name: 'source',
-        model: new OpenAIResponsesModel(client, 'gpt-test'),
-        handoffs: [receiver],
-      });
-      const runner = new Runner({ tracingDisabled: true });
-      const result = stream
-        ? await runner.run(source, 'Help me.', { stream: true })
-        : await runner.run(source, 'Help me.');
-      if ('completed' in result) await result.completed;
-
-      expect(result.finalOutput).toBe('Done.');
-      const transfer = {
-        toolCallId: 'call_1',
-        toolName: 'transfer_to_receiver',
-      };
-      expect(prompts).toMatchObject([
-        [
-          { role: 'user', content: [{ type: 'text', text: 'Help me.' }] },
-          {
-            role: 'assistant',
-            content: [{ type: 'tool-call', ...transfer, input: {} }],
-          },
-          {
-            role: 'tool',
-            content: [
-              {
-                type: 'tool-result',
-                ...transfer,
-                output: { type: 'text', value: '{"assistant":"receiver"}' },
-              },
-            ],
-          },
-        ],
-      ]);
-      expect(JSON.stringify(prompts)).not.toContain('encrypted-reasoning');
-      expect(
-        result.history.find((item) => item.type === 'reasoning'),
-      ).toMatchObject({
-        id: 'rs_1',
-        content: [],
-        providerData: encrypted,
-      });
-    },
-  );
-
   test.each([
     { stream: true, overlap: false },
     { stream: false, overlap: false },

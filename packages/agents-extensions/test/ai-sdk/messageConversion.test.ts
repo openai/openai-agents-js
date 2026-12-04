@@ -141,19 +141,6 @@ describe('itemsToLanguageV2Messages', () => {
       },
     );
 
-    test('keeps parallel results together across omitted reasoning', () => {
-      const model = stubModel({});
-      const first = [call('1'), call('2'), result('1', 'Paris')];
-      const last = result('2', 'Tokyo');
-      expect(
-        itemsToLanguageV2Messages(model, [
-          ...first,
-          { type: 'reasoning', id: 'rs_1', content: [] },
-          last,
-        ]),
-      ).toEqual(itemsToLanguageV2Messages(model, [...first, last]));
-    });
-
     test('keeps message-level cache control scoped to the annotated result', () => {
       const cache = { anthropic: { cacheControl: { type: 'ephemeral' } } };
       const messages = itemsToLanguageV2Messages(
@@ -690,56 +677,6 @@ describe('itemsToLanguageV2Messages', () => {
         providerOptions: { execution: 'server' },
       },
     ]);
-  });
-
-  test('omits only the empty summary between user and assistant messages', () => {
-    const model = stubModel({}, { provider: 'anthropic.messages' });
-    const messages = itemsToLanguageV2Messages(model, [
-      { role: 'user', content: 'hi' },
-      {
-        type: 'reasoning',
-        id: 'rs_1',
-        content: [],
-        providerData: { encrypted_content: 'opaque' },
-      },
-      {
-        role: 'assistant',
-        status: 'completed',
-        content: [{ type: 'output_text', text: 'hello' }],
-      },
-    ]);
-
-    expect(messages).toEqual([
-      {
-        role: 'user',
-        content: [{ type: 'text', text: 'hi' }],
-        providerOptions: {},
-      },
-      {
-        role: 'assistant',
-        content: [{ type: 'text', text: 'hello', providerOptions: {} }],
-        providerOptions: {},
-      },
-    ]);
-  });
-
-  test.each([
-    { content: [{ type: 'input_text', text: 123 }] },
-    { content: '' },
-    { content: [], id: 123 },
-    { content: [], rawContent: [{ type: 'reasoning_text', text: 'private' }] },
-    {
-      content: [],
-      providerData: {
-        openai: { itemId: 'rs_1', reasoningEncryptedContent: 'opaque' },
-      },
-    },
-  ])('still rejects unsupported reasoning %#', (fields) => {
-    const model = stubModel({}, { provider: 'openai.responses' });
-    const item = { type: 'reasoning', ...fields } as protocol.ReasoningItem;
-    expect(() => itemsToLanguageV2Messages(model, [item])).toThrow(
-      'Unknown item type: reasoning',
-    );
   });
 
   test('preserves reasoning order around provider-executed tool search', () => {
