@@ -6,7 +6,7 @@ import type {
   LanguageModelV2ToolCallPart,
   LanguageModelV2ToolResultPart,
 } from '@ai-sdk/provider';
-import { UserError, type ModelSettings, type protocol } from '@openai/agents';
+import { UserError, type ModelSettings, protocol } from '@openai/agents';
 import {
   getToolSearchProviderCallId,
   resolveToolSearchCallId,
@@ -271,6 +271,25 @@ function hasOnlyToolPartOptions(
   );
 }
 
+// Native Responses IDs and ciphertext stay in history for native replay. They
+// aren't AI SDK provider options, and there's no summary to put in the prompt.
+function isEmptyResponsesReasoning(item: protocol.ReasoningItem): boolean {
+  if (
+    item.content.length !== 0 ||
+    item.rawContent !== undefined ||
+    !protocol.ReasoningItem.safeParse(item).success
+  ) {
+    return false;
+  }
+  return Object.entries(item.providerData ?? {}).every(([key, value]) => {
+    if (key === 'content') return Array.isArray(value) && value.length === 0;
+    return (
+      ['type', 'id', 'status', 'encrypted_content'].includes(key) &&
+      (typeof value === 'string' || value == null)
+    );
+  });
+}
+
 /**
  * @internal
  * Converts a list of model items to a list of language model V2 messages.
@@ -368,12 +387,20 @@ export function itemsToLanguageV2Messages(
     }
   };
 
-  for (const [index, item] of collapsedItems.entries()) {
+  let previousItem: protocol.ModelItem | undefined;
+  for (const item of collapsedItems) {
     if ('caller' in item && item.caller?.type === 'program') {
       throw new UserError(
         'The AI SDK adapter does not support Programmatic Tool Calling history. Use a Responses API model directly.',
       );
     }
+
+    if (item.type === 'reasoning' && isEmptyResponsesReasoning(item)) {
+      continue;
+    }
+
+    const followsFunctionResult = previousItem?.type === 'function_call_result';
+    previousItem = item;
 
     if (item.type === 'message' || typeof item.type === 'undefined') {
       const { role, content, providerData } = item;
@@ -548,7 +575,7 @@ export function itemsToLanguageV2Messages(
       const previousMessage = messages[messages.length - 1];
       // Gemini needs all function responses from one turn in one tool message.
       if (
-        collapsedItems[index - 1]?.type === 'function_call_result' &&
+        followsFunctionResult &&
         previousMessage?.role === 'tool' &&
         hasOnlyToolPartOptions(previousMessage.providerOptions) &&
         hasOnlyToolPartOptions(toolResult.providerOptions)
