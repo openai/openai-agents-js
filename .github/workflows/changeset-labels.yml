@@ -1,0 +1,202 @@
+name: Changeset labels
+
+on:
+  workflow_run:
+    workflows: [Changeset]
+    types: [completed]
+
+jobs:
+  sync-labels:
+    if: >-
+      github.repository == 'openai/openai-agents-js' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/changeset.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Serialize writes without letting an older completion displace a pending update.
+    concurrency:
+      group: changeset-labels-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      queue: max
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # On workflow_run, github.sha is the trusted default-branch commit.
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync package labels
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          script: |
+            const { execFileSync } = require('node:child_process');
+            const { isDeepStrictEqual } = require('node:util');
+            const run = context.payload.workflow_run;
+            const headRepo = run.head_repository;
+            const headSha = run.head_sha;
+            if (!headRepo?.id || !headRepo.owner?.login || !run.head_branch ||
+                !/^[0-9a-f]{40}$/.test(headSha)) {
+              core.info('Missing source repository, branch or commit. Skipping labels.');
+              return;
+            }
+
+            const matchesSource = (pr) =>
+              pr.base.repo.id === context.payload.repository.id &&
+              pr.base.ref === 'main' &&
+              pr.head.repo?.id === headRepo.id &&
+              pr.head.ref === run.head_branch &&
+              pr.head.sha === headSha;
+            // Without a PR number, include closed PRs so a delayed fork run
+            // cannot select a replacement with the same branch and commit.
+            const associations = run.pull_requests ?? [];
+            const pulls = await github.paginate(github.rest.pulls.list, {
+              ...context.repo,
+              state: associations.length ? 'open' : 'all',
+              base: 'main',
+              head: `${headRepo.owner.login}:${run.head_branch}`,
+              per_page: 100,
+            });
+            const matches = pulls.filter(matchesSource);
+            if (matches.length !== 1 || matches[0].state !== 'open' ||
+                (associations.length && !associations.some((pr) => pr.number === matches[0].number))) {
+              core.info('No unique, current pull request for this run. Skipping labels.');
+              return;
+            }
+            const { number, base } = matches[0];
+            const baseSha = base.sha;
+            if (!Number.isSafeInteger(number) || number <= 0 || !/^[0-9a-f]{40}$/.test(baseSha)) {
+              throw new Error('Invalid pull request number or base commit.');
+            }
+
+            // Fetch only from the base repository. Never check out or execute PR content.
+            const git = (...args) => execFileSync('git', args, {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            git('fetch', '--no-tags', '--recurse-submodules=no', 'origin',
+              `refs/pull/${number}/head`, baseSha);
+            if (git('rev-parse', 'FETCH_HEAD').trim() !== headSha) {
+              core.info('Pull request head changed. Skipping labels.');
+              return;
+            }
+            // Compare only the PR's changes, as the validator does.
+            const mergeBase = git('merge-base', baseSha, headSha).trim();
+            const changedFiles = git('diff', '--name-only', '-z', mergeBase, headSha, '--')
+              .split('\0').filter(Boolean);
+            const changesetFiles = changedFiles.filter((file) =>
+              file.startsWith('.changeset/') && file.endsWith('.md') && !file.endsWith('README.md'),
+            );
+
+            function readJsonFromGit(ref, filePath) {
+              try {
+                return JSON.parse(git('show', `${ref}:${filePath}`));
+              } catch (_error) {
+                return null;
+              }
+            }
+
+            let devDependenciesOnly = false;
+            if (changedFiles.includes('package.json')) {
+              const basePackageJson = readJsonFromGit(mergeBase, 'package.json');
+              const headPackageJson = readJsonFromGit(headSha, 'package.json');
+              if (basePackageJson && headPackageJson) {
+                const { devDependencies: _baseDev, ...baseRest } =
+                  basePackageJson;
+                const { devDependencies: _headDev, ...headRest } =
+                  headPackageJson;
+                devDependenciesOnly = isDeepStrictEqual(baseRest, headRest);
+              }
+            }
+
+            const docsChanged = changedFiles.some((file) =>
+              file.startsWith('docs/'),
+            );
+            const projectConfigFiles = new Set([
+              'eslint.config.mjs',
+              'pnpm-workspace.yaml',
+              'tsc-multi.json',
+              'tsconfig.examples.json',
+              'tsconfig.json',
+              'tsconfig.test.json',
+              'vitest.config.ts',
+              'vitest.integration.config.ts',
+            ]);
+            const projectConfigPrefixes = [
+              '.agents/',
+              '.github/',
+              'scripts/',
+            ];
+            const projectChanged = changedFiles.some((file) => {
+              if (projectConfigFiles.has(file)) return true;
+              if (projectConfigPrefixes.some((prefix) => file.startsWith(prefix)))
+                return true;
+              if (file === 'package.json') return devDependenciesOnly;
+              if (file === 'pnpm-lock.yaml') return devDependenciesOnly;
+              return false;
+            });
+
+            const packageToLabel = new Map([
+              ['@openai/agents-core', 'package:agents-core'],
+              ['@openai/agents-openai', 'package:agents-openai'],
+              ['@openai/agents-realtime', 'package:agents-realtime'],
+              ['@openai/agents-extensions', 'package:agents-extensions'],
+            ]);
+
+            const desired = new Set();
+            for (const file of changesetFiles) {
+              let content;
+              try {
+                content = git('show', `${headSha}:${file}`);
+              } catch (_error) {
+                continue;
+              }
+              const parts = content.split('---');
+              if (parts.length < 3) {
+                continue;
+              }
+              const frontmatter = parts[1];
+              for (const line of frontmatter.split(/\r?\n/)) {
+                const match = line.match(/["']?([^"':]+)["']?\s*:/);
+                if (!match) continue;
+                const pkg = match[1].trim();
+                const label = packageToLabel.get(pkg);
+                if (label) desired.add(label);
+              }
+            }
+
+            if (docsChanged) desired.add('documentation');
+            if (projectChanged) desired.add('project');
+
+            const managedLabels = new Set([...packageToLabel.values(), 'documentation', 'project']);
+            const issue = { ...context.repo, issue_number: number };
+            async function currentLabels() {
+              const { data: pr } = await github.rest.pulls.get({
+                ...context.repo, pull_number: number,
+              });
+              if (pr.state !== 'open' || !matchesSource(pr) || pr.base.sha !== baseSha) {
+                core.info('Pull request changed. Skipping remaining label updates.');
+                return null;
+              }
+              return new Set(pr.labels.map((label) => label.name));
+            }
+
+            // Only touch managed labels. Recheck the PR immediately before each write.
+            const existing = await currentLabels();
+            if (!existing) return;
+            const additions = [...desired].filter((name) => !existing.has(name));
+            if (additions.length) {
+              await github.rest.issues.addLabels({ ...issue, labels: additions });
+            }
+            for (const name of managedLabels) {
+              if (desired.has(name) || !existing.has(name)) continue;
+              const latest = await currentLabels();
+              if (!latest) return;
+              if (latest.has(name)) {
+                await github.rest.issues.removeLabel({ ...issue, name });
+              }
+            }
