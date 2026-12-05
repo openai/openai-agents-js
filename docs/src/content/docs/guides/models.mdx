@@ -247,7 +247,7 @@ Do not combine this model with SDK handoffs, `reasoning.summary`, or `max_tool_c
 | `toolChoice` | `'auto' \| 'required' \| 'none' \| string` | See [forcing tool use](/openai-agents-js/guides/agents#forcing-tool-use). On OpenAI Responses, `toolChoice: 'computer'` forces the GA built-in computer tool when available. |
 | `parallelToolCalls` | `boolean` | Allow parallel function calls where supported. |
 | `truncation` | `'auto' \| 'disabled'` | Token truncation strategy. |
-| `maxTokens` | `number` | Maximum tokens in the response. On OpenAI Chat Completions, the SDK sends this as `max_tokens`. |
+| `maxTokens` | `number` | Maximum tokens in the response. |
 | `timeoutMs` | `number` | Cooperative timeout in milliseconds for each model request attempt. Must be finite, greater than `0`, and no greater than `2147483647`. |
 | `store` | `boolean` | Persist the response for retrieval / RAG workflows. |
 | `promptCacheRetention` | `'in-memory' \| '24h' \| null` | Controls the legacy maximum prompt-cache retention policy when supported. This is independent of `promptCacheOptions.ttl`. |
@@ -268,7 +268,14 @@ You can set `modelSettings` on an agent or a runner.
 
 Explicit agent settings override conflicting runner settings. If the agent sets `providerData`, it replaces the runner's entire `providerData` object. Include any provider options the agent still needs from the runner. Nested fields in `reasoning`, `text`, `promptCacheOptions`, and `retry` are merged across runner and agent settings unless you explicitly clear an inherited value with `undefined`.
 
-If your OpenAI Chat Completions model rejects `max_tokens` and accepts [`max_completion_tokens`](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create), omit `maxTokens` from both the agent and the runner. Set `modelSettings.providerData.max_completion_tokens` on the agent and leave `max_tokens` out of `providerData`. The limit includes both reasoning tokens and visible output tokens for each completion.
+<Aside type="note" title="When OpenAI Chat Completions rejects max_tokens">
+  If the error asks for
+  [`max_completion_tokens`](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create),
+  set `modelSettings.providerData.max_completion_tokens` on the agent. Omit
+  `maxTokens` and `providerData.max_tokens` from both agent and runner settings
+  for this request. The limit includes reasoning tokens and visible output
+  tokens.
+</Aside>
 
 When `timeoutMs` expires, the SDK aborts the current model request attempt. If retry processing neither starts another attempt nor surfaces a different failure, the SDK raises [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror). A run-level abort signal still cancels the whole run. If model retries are enabled, the retry policy evaluates the timeout like another failed attempt; the SDK retries only when that policy opts in and the request is safe to replay or the application explicitly approves an unsafe replay.
 
