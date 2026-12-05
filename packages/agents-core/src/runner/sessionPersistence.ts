@@ -153,6 +153,7 @@ export function prepareSessionCompactionExchange(
   session: Session | undefined,
   state: RunState<any, any>,
   input: AgentInputItem[],
+  replayedRetainedUsers: boolean,
 ): (output: AgentInputItem[], responseId?: string) => void {
   const binding = getSessionCompactionState(session, state);
   if (!binding) {
@@ -166,6 +167,7 @@ export function prepareSessionCompactionExchange(
       items: [...snapshot, ...structuredClone(output)],
       responseId,
       reasoningItemIdPolicy,
+      ...(replayedRetainedUsers ? { replayedRetainedUsers: true } : {}),
     };
   };
 }
