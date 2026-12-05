@@ -3,6 +3,7 @@ import { UserError } from '../../errors';
 import { tool, type Tool, type ToolCallDetails } from '../../tool';
 import type { ExecCommandArgs, WriteStdinArgs } from '../session';
 import { withSandboxSpan } from '../runtime/spans';
+import { withShellExitSpan } from '../shared/shellExit';
 import {
   Capability,
   type ConfigureCapabilityTools,
@@ -121,8 +122,8 @@ class ShellCapability extends Capability {
               tty,
               run_as: this._runAs,
             },
-            async () =>
-              await session.execCommand!({
+            async (span) => {
+              const args = {
                 cmd,
                 workdir: effectiveWorkdir,
                 shell,
@@ -131,7 +132,14 @@ class ShellCapability extends Capability {
                 yieldTimeMs: yield_time_ms,
                 maxOutputTokens: max_output_tokens,
                 runAs: this._runAs,
-              } satisfies ExecCommandArgs),
+              } satisfies ExecCommandArgs;
+              return withShellExitSpan(
+                span,
+                session,
+                args,
+                session.execCommand!,
+              );
+            },
             this.tracingParent(details),
           );
         },
@@ -190,13 +198,20 @@ class ShellCapability extends Capability {
               {
                 session_id,
               },
-              async () =>
-                await session.writeStdin!({
+              async (span) => {
+                const args = {
                   sessionId: session_id,
                   chars,
                   yieldTimeMs: yield_time_ms,
                   maxOutputTokens: max_output_tokens,
-                } satisfies WriteStdinArgs),
+                } satisfies WriteStdinArgs;
+                return withShellExitSpan(
+                  span,
+                  session,
+                  args,
+                  session.writeStdin!,
+                );
+              },
               this.tracingParent(details),
             ),
         }),
