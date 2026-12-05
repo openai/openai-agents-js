@@ -129,7 +129,7 @@ import {
   OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
 } from './runner/outputGuardrailBlockedMessage';
 import type { OutputGuardrailBlockedMessage } from './runner/outputGuardrailBlockedMessage';
-import { prepareTurn } from './runner/turnPreparation';
+import { bindGuardrailReplay, prepareTurn } from './runner/turnPreparation';
 import type { NextStep } from './runner/steps';
 import {
   commitPendingInput,
@@ -940,6 +940,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             // When the server tracks conversation state we only send the new turn inputs;
             // previous messages are recovered via conversationId/previousResponseId.
             includeHistoryInPreparedInput: !serverManagesConversation,
+            hasCallModelInputFilter,
             preserveDroppedNewItems: serverManagesConversation,
             reasoningItemIdPolicy,
           },
@@ -1298,6 +1299,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               : options.maxTurns,
           );
       bindSessionCompactionState(state, sessionCompaction);
+      if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
       if (isResumedState) {
         state._agentToolInvocation = undefined;
@@ -1841,37 +1843,41 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             };
             const previousPersistedCount = state._currentTurnPersistedItemCount;
             const previousGeneratedCount = state._generatedItems.length;
-            const { turnInput, pendingInputItems, pendingInputSourceItems } =
-              await prepareTurn({
-                state,
-                input: state._originalInput,
-                generatedItems: state._generatedItems,
-                isResumedState,
-                preserveTurnPersistenceOnResume,
-                continuingInterruptedTurn: wasContinuingInterruptedTurn,
-                serverConversationTracker,
-                inputGuardrailDefs: this.inputGuardrailDefs,
-                guardrailHandlers: {
-                  onParallelPromise: guardrailTracker.setPromise,
-                  onParallelError: guardrailTracker.setError,
-                  onParallelTripwire: guardrailTracker.markTripwireTriggered,
-                },
-                emitAgentStart: (context, agent, inputItems) => {
-                  this.emit('agent_start', context, agent, inputItems);
-                },
-                onAgentSpanReady: useTaskAndTurnSpans
-                  ? (turn, agentName) => {
-                      currentTurnSpan = ensureTurnSpan(
-                        currentTurnSpan,
-                        turn,
-                        agentName,
-                        state._currentAgentSpan,
-                      );
-                      setRunStateTurnSpanParent(state, currentTurnSpan.span);
-                    }
-                  : undefined,
-                agentSpanParent: taskSpan?.span ?? invocationSpanParent,
-              });
+            const {
+              turnInput,
+              pendingInputItems,
+              pendingInputSourceItems,
+              replayedRetainedUsers,
+            } = await prepareTurn({
+              state,
+              input: state._originalInput,
+              generatedItems: state._generatedItems,
+              isResumedState,
+              preserveTurnPersistenceOnResume,
+              continuingInterruptedTurn: wasContinuingInterruptedTurn,
+              serverConversationTracker,
+              inputGuardrailDefs: this.inputGuardrailDefs,
+              guardrailHandlers: {
+                onParallelPromise: guardrailTracker.setPromise,
+                onParallelError: guardrailTracker.setError,
+                onParallelTripwire: guardrailTracker.markTripwireTriggered,
+              },
+              emitAgentStart: (context, agent, inputItems) => {
+                this.emit('agent_start', context, agent, inputItems);
+              },
+              onAgentSpanReady: useTaskAndTurnSpans
+                ? (turn, agentName) => {
+                    currentTurnSpan = ensureTurnSpan(
+                      currentTurnSpan,
+                      turn,
+                      agentName,
+                      state._currentAgentSpan,
+                    );
+                    setRunStateTurnSpanParent(state, currentTurnSpan.span);
+                  }
+                : undefined,
+              agentSpanParent: taskSpan?.span ?? invocationSpanParent,
+            });
             if (
               preserveTurnPersistenceOnResume &&
               state._currentTurn > previousTurn &&
@@ -2032,6 +2038,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               options.session,
               state,
               preparedCall.modelInput.input,
+              replayedRetainedUsers,
             );
             const pendingModelResponse = getResponseWithRetry(
               preparedCall.model,
@@ -3186,6 +3193,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             options.session,
             result.state,
             preparedCall.modelInput.input,
+            preparedTurn.replayedRetainedUsers,
           );
           try {
             for await (const event of getStreamedResponseWithRetry(
@@ -3602,6 +3610,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               : options.maxTurns,
           );
       bindSessionCompactionState(state, sessionCompaction);
+      if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
       if (isResumedState) {
         state._agentToolInvocation = undefined;

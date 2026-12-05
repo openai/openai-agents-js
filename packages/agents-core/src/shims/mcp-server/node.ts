@@ -30,6 +30,7 @@ import {
   type WithListedToolKey,
   clearServerToolsCache,
   localToolsCache,
+  markGeneratedName,
   beginServerToolsCacheListing,
 } from '../../mcpToolCache';
 import type {
@@ -671,7 +672,15 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
     } else {
       this.params = params;
     }
-    this._name = params.name || `stdio: ${this.params.command}`;
+    const name = params.name;
+    this._name = name || `stdio: ${this.params.command}`;
+    if (!name) {
+      markGeneratedName(
+        this,
+        NodeMCPServerStdio.prototype,
+        () => this._toolsCacheGeneration,
+      );
+    }
   }
 
   async connect(): Promise<void> {
@@ -957,7 +966,15 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
     this.maxListPages = validateMaxListPages(params.maxListPages);
     this.clientSessionTimeoutSeconds = params.clientSessionTimeoutSeconds ?? 5;
     this.params = params;
-    this._name = params.name || `sse: ${this.params.url}`;
+    const name = params.name;
+    this._name = name || `sse: ${this.params.url}`;
+    if (!name) {
+      markGeneratedName(
+        this,
+        NodeMCPServerSSE.prototype,
+        () => this._toolsCacheGeneration,
+      );
+    }
     this.timeout = params.timeout ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
   }
 
@@ -1274,7 +1291,15 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     this.maxListPages = validateMaxListPages(params.maxListPages);
     this.clientSessionTimeoutSeconds = params.clientSessionTimeoutSeconds ?? 5;
     this.params = params;
-    this._name = params.name || `streamable-http: ${this.params.url}`;
+    const name = params.name;
+    this._name = name || `streamable-http: ${this.params.url}`;
+    if (!name) {
+      markGeneratedName(
+        this,
+        NodeMCPServerStreamableHttp.prototype,
+        () => this._toolsCacheGeneration,
+      );
+    }
     this.timeout = params.timeout ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
   }
 

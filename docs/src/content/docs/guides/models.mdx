@@ -247,7 +247,7 @@ Do not combine this model with SDK handoffs, `reasoning.summary`, or `max_tool_c
 | `toolChoice` | `'auto' \| 'required' \| 'none' \| string` | See [forcing tool use](/openai-agents-js/guides/agents#forcing-tool-use). On OpenAI Responses, `toolChoice: 'computer'` forces the GA built-in computer tool when available. |
 | `parallelToolCalls` | `boolean` | Allow parallel function calls where supported. |
 | `truncation` | `'auto' \| 'disabled'` | Token truncation strategy. |
-| `maxTokens` | `number` | Maximum tokens in the response. |
+| `maxTokens` | `number` | Maximum output tokens per response, where supported. OpenAI reasoning models count reasoning tokens toward this limit and can reach it before producing text. See [Chat Completions truncation](#chat-completions-truncation). |
 | `timeoutMs` | `number` | Cooperative timeout in milliseconds for each model request attempt. Must be finite, greater than `0`, and no greater than `2147483647`. |
 | `store` | `boolean` | Persist the response for retrieval / RAG workflows. |
 | `promptCacheRetention` | `'in-memory' \| '24h' \| null` | Controls the legacy maximum prompt-cache retention policy when supported. This is independent of `promptCacheOptions.ttl`. |
@@ -262,11 +262,11 @@ Do not combine this model with SDK handoffs, `reasoning.summary`, or `max_tool_c
 | `preserveRawUsage` | `boolean` | Preserve a detached, JSON-compatible snapshot of provider usage before SDK normalization on each completed model response. Disabled by default. |
 | `retry` | `ModelRetrySettings` | Runtime-only opt-in retry config. See [Model retries](#model-retries). |
 
-Attach settings at either level:
+Set `modelSettings` on a runner to share defaults across agents. The agent below uses a `temperature` of `0.7` even if the runner sets it to `0.3`.
 
 <Code lang="typescript" code={modelSettingsExample} title="Model settings" />
 
-`Runner`‑level settings override conflicting per-agent settings. Nested fields in `reasoning`, `text`, `promptCacheOptions`, and `retry` are merged across runner and agent settings unless you explicitly clear an inherited value with `undefined`.
+The SDK merges `reasoning`, `text`, `promptCacheOptions`, and `retry` field by field. Omit a field to inherit the runner's value, or set it to `undefined` to clear that value. If the agent sets `providerData`, it replaces the runner's entire `providerData` object.
 
 When `timeoutMs` expires, the SDK aborts the current model request attempt. If retry processing neither starts another attempt nor surfaces a different failure, the SDK raises [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror). A run-level abort signal still cancels the whole run. If model retries are enabled, the retry policy evaluates the timeout like another failed attempt; the SDK retries only when that policy opts in and the request is safe to replay or the application explicitly approves an unsafe replay.
 

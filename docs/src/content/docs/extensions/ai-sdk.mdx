@@ -4,6 +4,7 @@ description: Connect your Agents SDK agents to any model through Vercel's AI SDK
 ---
 
 import { Steps, Code } from '@astrojs/starlight/components';
+import aiSdkHandoffExample from '../../../../../examples/docs/extensions/ai-sdk-handoff.ts?raw';
 import aiSdkImportsExample from '../../../../../examples/docs/extensions/ai-sdk-imports.ts?raw';
 import aiSdkModelExample from '../../../../../examples/docs/extensions/ai-sdk-model.ts?raw';
 import aiSdkProviderDataExample from '../../../../../examples/docs/extensions/ai-sdk-providerData.ts?raw';
@@ -49,6 +50,26 @@ Out of the box the Agents SDK works with OpenAI models through the Responses API
 ## Code examples
 
 <Code lang="typescript" code={aiSdkSetupExample} title="AI SDK Setup" />
+
+## Hand off from a Responses agent
+
+A Responses agent can include a reasoning item with no summary when it hands off. The AI SDK adapter can then raise `Unknown item type: reasoning` before it calls the receiving model.
+
+Use this example only for a trusted two-agent handoff. It assumes that only the Responses agent produces empty reasoning items, that those items have no raw content field, and that you want to share the rest of the history with the receiver.
+
+The [model input filter](/openai-agents-js/guides/running-agents#call-model-input-filter) leaves the empty item out of each request to the receiver. The receiver still gets the handoff call and result, its own tool calls, and any signed reasoning.
+
+<Code
+  lang="typescript"
+  code={aiSdkHandoffExample}
+  title="Filter only the receiver's input"
+/>
+
+Create the runner with `const runner = createHandoffRunner(receiver)`, using the same `receiver` you put in `source.handoffs`. Call `await runner.run(source, input)` to start the run. Reuse `runner` for later calls with that history.
+
+In this flow, the source item stays in `result.history` and in `MemorySession` if you use one.
+
+The filter passes every other item and its provider data through unchanged. For histories with other sources or private provider data, choose what to share before sending the history to the receiver.
 
 ## Passing provider metadata
 

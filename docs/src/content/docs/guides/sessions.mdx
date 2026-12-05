@@ -22,7 +22,7 @@ Sessions give the Agents SDK a **persistent memory layer**. Provide any object t
 
 This removes the need to manually call `toInputList()` or stitch history between turns. The TypeScript SDK ships with two implementations: `OpenAIConversationsSession` for the Conversations API and `MemorySession`, which is intended for local development. Because they share the `Session` interface, you can plug in your own storage backend. For inspiration beyond the Conversations API, explore the sample session backends under `examples/memory/` (Prisma, file-backed, and more). When you use an OpenAI Responses model, wrap any session with `OpenAIResponsesCompactionSession` to automatically shrink stored conversation history via [`responses.compact`](https://platform.openai.com/docs/api-reference/responses/compact).
 
-> Tip: To run the `OpenAIConversationsSession` examples on this page, set the `OPENAI_API_KEY` environment variable (or provide an `apiKey` when constructing the session) so the SDK can call the Conversations API.
+> Tip: To run the `OpenAIConversationsSession` examples on this page, set the `OPENAI_API_KEY` environment variable.
 
 Use sessions when you want the SDK to manage client-side memory for you. If you are already using OpenAI server-managed state with `conversationId` or `previousResponseId`, you usually do not also need a session for the same conversation history.
 
@@ -55,11 +55,15 @@ For local demos, tests, or process-local chat state, `MemorySession` provides th
 | Option | Type | Notes |
 | --- | --- | --- |
 | `conversationId` | `string` | Reuse an existing conversation instead of creating one lazily. |
-| `client` | `OpenAI` | Pass a preconfigured OpenAI client. |
-| `apiKey` | `string` | API key used when creating an internal OpenAI client. |
-| `baseURL` | `string` | Base URL for OpenAI-compatible endpoints. |
-| `organization` | `string` | OpenAI organization ID for requests. |
-| `project` | `string` | OpenAI project ID for requests. |
+| `client` | `OpenAIClient` | The session selects its client for Conversations API requests at construction. It uses `client` if you pass one, then falls back to the default set with `setDefaultOpenAIClient()`. If neither is set, the session creates a client. |
+| `apiKey` | `string` | API key for a new client. Defaults to the key set with `setDefaultOpenAIKey()`, then `OPENAI_API_KEY`. |
+| `baseURL` | `string` | Base URL for a new client. |
+| `organization` | `string` | OpenAI organization ID for a new client. |
+| `project` | `string` | OpenAI project ID for a new client. |
+
+The session ignores `apiKey`, `baseURL`, `organization`, and `project` when it uses an existing client. To read and write a tenant's conversation history, pass that tenant's configured OpenAI client, as in `new OpenAIConversationsSession({ client: tenantClient })`. Configure the [model provider](/openai-agents-js/guides/models#provider-options-reference) separately for model requests.
+
+To create the conversation in advance, call `await startOpenAIConversationsSession(tenantClient)`. Pass the returned ID as `conversationId` and the same `tenantClient` as `client` when you construct the session.
 
 `MemorySession` constructor options:
 
@@ -70,8 +74,6 @@ For local demos, tests, or process-local chat state, `MemorySession` provides th
 | `logger` | `Logger` | Override the logger used for debug output. |
 
 `MemorySession` stores everything in local process memory, so it is reset when your process exits.
-
-If you need to pre-create a conversation ID before constructing the session, use `startOpenAIConversationsSession(client?)` and pass the returned ID as `conversationId`.
 
 ---
 

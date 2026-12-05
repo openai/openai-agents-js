@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import OpenAI from 'openai';
 import { z } from 'zod';
 import {
   Agent,
+  InputGuardrailTripwireTriggered,
   MemorySession,
   Runner,
   RunContext,
@@ -20,7 +22,7 @@ import {
   assistantMessage,
   functionCall,
 } from '@openai/agents-core/testing';
-import { OpenAIResponsesCompactionSession } from '../src';
+import { OpenAIResponsesCompactionSession, OpenAIResponsesModel } from '../src';
 
 function deferred() {
   let resolve!: () => void;
@@ -345,6 +347,438 @@ describe('Runner compaction ownership', () => {
       ]);
     },
   );
+});
+
+describe('Standalone compaction replay', () => {
+  const texts = ['Check inventory for SKU-204.', 'Confirm the lookup.'];
+  const retained = texts.map(
+    (text) =>
+      ({
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text }],
+      }) satisfies AgentInputItem,
+  );
+  const marker = {
+    type: 'compaction',
+    id: 'cmp_inventory',
+    encrypted_content: 'synthetic-marker',
+  } as const;
+  const compacted = [...retained, marker];
+
+  async function setupReplay(
+    Session = OpenAIResponsesCompactionSession,
+    underlyingSession = new MemorySession({ initialItems: texts.map(user) }),
+  ) {
+    const session = new Session({
+      underlyingSession,
+      client: {
+        responses: { compact: async () => ({ output: compacted }) },
+      } as any,
+      compactionMode: 'input',
+      replayRetainedUserMessages: true,
+      shouldTriggerCompaction: () => false,
+    });
+    await session.runCompaction({ force: true });
+    const model = new ScriptedModel([
+      [assistantMessage('done')],
+      [assistantMessage('done')],
+    ]);
+    const agent = new Agent({ name: 'Inventory', model });
+    const runner = new Runner({ tracingDisabled: true });
+    return { session, model, agent, runner };
+  }
+
+  it.each([
+    { replay: undefined, stream: false },
+    { replay: true, stream: false },
+    { replay: true, stream: true },
+  ])(
+    'replays retained users only to the model and guardrail when enabled (replay=$replay, stream=$stream)',
+    async ({ replay, stream }) => {
+      const requests: OpenAI.Responses.ResponseCreateParams[] = [];
+      // Use the client's fetch boundary to check the serialized Responses input.
+      const client = new OpenAI({
+        apiKey: 'test-key',
+        fetch: async (url, init) => {
+          if (new URL(String(url)).pathname.endsWith('/responses/compact')) {
+            return Response.json({
+              object: 'response.compaction',
+              output: compacted,
+            });
+          }
+          const body = JSON.parse(init!.body as string);
+          requests.push(body);
+          const response = {
+            id: `resp_${requests.length}`,
+            object: 'response',
+            status: 'completed',
+            output: [
+              {
+                type: 'message',
+                role: 'assistant',
+                id: `msg_${requests.length}`,
+                status: 'completed',
+                content: [
+                  { type: 'output_text', text: 'Done.', annotations: [] },
+                ],
+              },
+            ],
+            usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+          };
+          if (!body.stream) return Response.json(response);
+          const event = {
+            type: 'response.completed',
+            sequence_number: 0,
+            response,
+          };
+          return new Response(
+            `event: response.completed\ndata: ${JSON.stringify(event)}\n\n`,
+            {
+              headers: { 'content-type': 'text/event-stream' },
+            },
+          );
+        },
+      });
+      const session = new OpenAIResponsesCompactionSession({
+        client,
+        underlyingSession: new MemorySession(),
+        compactionMode: 'input',
+        shouldTriggerCompaction: () => requests.length === 1,
+        ...(replay === undefined ? {} : { replayRetainedUserMessages: replay }),
+      });
+      const guardrailInputs: unknown[] = [];
+      const guardrailModel = new ScriptedModel([
+        [assistantMessage('ok')],
+        [assistantMessage('ok')],
+      ]);
+      const guardrailAgent = new Agent({
+        name: 'Check',
+        model: guardrailModel,
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const agent = new Agent({
+        name: 'Inventory',
+        model: new OpenAIResponsesModel(client, 'gpt-5'),
+        inputGuardrails: [
+          {
+            name: 'Record input',
+            runInParallel: stream,
+            execute: async ({ input, context }) => {
+              guardrailInputs.push(input);
+              if (stream) {
+                const check = await runner.run(guardrailAgent, input, {
+                  context,
+                  stream: true,
+                });
+                await check.completed;
+              } else {
+                await runner.run(guardrailAgent, input, { context });
+              }
+              return { tripwireTriggered: false, outputInfo: null };
+            },
+          },
+        ],
+      });
+      await runner.run(agent, texts.map(user), { session });
+      expect(await session.getItems()).toEqual(compacted);
+
+      const question = 'Continue with the lookup.';
+      const result = stream
+        ? await runner.run(agent, question, { session, stream: true })
+        : await runner.run(agent, question, { session });
+      if ('completed' in result) await result.completed;
+      const originalInput = [marker, user(question)];
+      expect(requests[1].input).toEqual([
+        ...(replay
+          ? retained.map(({ role, content }) => ({ role, content }))
+          : []),
+        marker,
+        { role: 'user', content: question },
+      ]);
+      expect(guardrailInputs[1]).toEqual([
+        ...(replay ? retained : []),
+        ...originalInput,
+      ]);
+      expect(guardrailModel.calls[1].request.input).toEqual(guardrailInputs[1]);
+      expect(result.input).toEqual(originalInput);
+      expect(result.state.toJSON().originalInput).toEqual(originalInput);
+      expect(await session.getItems()).toEqual([
+        ...compacted,
+        user(question),
+        expect.objectContaining({ role: 'assistant', id: 'msg_2' }),
+      ]);
+    },
+  );
+
+  it('lets a blocking agent check retained users without enabling replay outside the guardrail', async () => {
+    const { session, model, runner } = await setupReplay();
+    const checkModel = new ScriptedModel([
+      {
+        type: 'responder',
+        respond: ({ request }) => [
+          assistantMessage(
+            JSON.stringify(request.input).includes(texts[0]) ? 'stop' : 'ok',
+          ),
+        ],
+      },
+      [assistantMessage('ok')],
+    ]);
+    const check = new Agent({ name: 'Check inventory', model: checkModel });
+    let savedInput: string | AgentInputItem[] = [];
+    const agent = new Agent({
+      name: 'Inventory',
+      model,
+      inputGuardrails: [
+        {
+          name: 'Review lookup',
+          runInParallel: false,
+          execute: async ({ input, context }) => {
+            savedInput = input;
+            const result = await runner.run(check, input, { context });
+            return {
+              tripwireTriggered: result.finalOutput === 'stop',
+              outputInfo: null,
+            };
+          },
+        },
+      ],
+    });
+    await expect(
+      runner.run(agent, 'Continue', { session }),
+    ).rejects.toBeInstanceOf(InputGuardrailTripwireTriggered);
+    expect(model.calls).toHaveLength(0);
+    expect(await session.getItems()).toEqual(compacted);
+    await runner.run(check, savedInput);
+    expect(checkModel.calls[1].request.input).toEqual([
+      marker,
+      user('Continue'),
+    ]);
+  });
+
+  async function setupAutomaticReplay(
+    maxRollbackItems: number | undefined,
+    underlyingSession = new MemorySession(),
+  ) {
+    const compact = vi.fn().mockResolvedValue({ output: compacted });
+    const session = new OpenAIResponsesCompactionSession({
+      underlyingSession,
+      client: { responses: { compact } } as any,
+      compactionMode: 'input',
+      replayRetainedUserMessages: true,
+      maxRollbackItems,
+      shouldTriggerCompaction: () => true,
+    });
+    const reply = assistantMessage('done');
+    const model = new ScriptedModel([[assistantMessage('first')], [reply]]);
+    const agent = new Agent({ name: 'Inventory', model });
+    const runner = new Runner({ tracingDisabled: true });
+    await runner.run(agent, texts.map(user), { session });
+    expect(await session.getItems()).toEqual(compacted);
+    return { session, compact, model, reply, agent, runner };
+  }
+
+  it.each([false, true])(
+    'returns the saved answer when retained replay exceeds the rollback budget (stream=%s)',
+    async (stream) => {
+      const { session, compact, model, reply, agent, runner } =
+        await setupAutomaticReplay(4);
+      const result = await startRun(runner, agent, stream, { session });
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('done');
+      expect(model.calls.map((call) => call.request.input)).toEqual([
+        texts.map(user),
+        [...compacted, user('hello')],
+      ]);
+      await expect(session.runCompaction({ force: true })).rejects.toThrow(
+        'exceeds maxRollbackItems',
+      );
+      expect(compact).toHaveBeenCalledTimes(1);
+      expect(await session.getItems()).toEqual([
+        ...compacted,
+        user('hello'),
+        reply,
+      ]);
+    },
+  );
+
+  it.each([5, undefined])(
+    'compacts replayed history at the rollback limit or without one (budget=%s)',
+    async (budget) => {
+      const { session, compact, agent, runner } =
+        await setupAutomaticReplay(budget);
+      const result = await runner.run(agent, 'hello', { session });
+      expect(result.finalOutput).toBe('done');
+      expect(compact).toHaveBeenCalledTimes(2);
+      expect(await session.getItems()).toEqual(compacted);
+    },
+  );
+
+  class ExpiringSession extends MemorySession {
+    expired = 0;
+    override async getItems(limit?: number) {
+      const items = (await super.getItems()).slice(this.expired);
+      return limit === undefined
+        ? items
+        : items.slice(Math.max(0, items.length - limit));
+    }
+  }
+
+  it('reloads surviving history for manual compaction after an over-budget replay skip', async () => {
+    const store = new ExpiringSession();
+    const { session, compact, agent, runner } = await setupAutomaticReplay(
+      4,
+      store,
+    );
+    const result = await runner.run(agent, 'hello', { session });
+    expect(result.finalOutput).toBe('done');
+    expect(compact).toHaveBeenCalledTimes(1);
+
+    store.expired = retained.length;
+    await session.runCompaction({ force: true });
+    expect(compact.mock.calls[1][0].input).toMatchObject([
+      marker,
+      { role: 'user', content: 'hello' },
+      {
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'done' }],
+      },
+    ]);
+  });
+
+  it('keeps the budget error when retained users expired before the run', async () => {
+    const store = new ExpiringSession();
+    const { session, compact, model, reply, agent, runner } =
+      await setupAutomaticReplay(3, store);
+    store.expired = retained.length;
+    const input = [user('next'), user('continue')];
+    await expect(runner.run(agent, input, { session })).rejects.toThrow(
+      'exceeds maxRollbackItems',
+    );
+    expect(model.calls[1].request.input).toEqual([marker, ...input]);
+    expect(compact).toHaveBeenCalledTimes(1);
+    expect(await session.getItems()).toEqual([marker, ...input, reply]);
+  });
+
+  it('keeps the session callback authoritative over marker-first history', async () => {
+    const { session, model, agent, runner } = await setupReplay();
+    await runner.run(agent, 'next', {
+      session,
+      sessionInputCallback: (history, input) => {
+        expect(history).toEqual([marker]);
+        return input;
+      },
+    });
+    expect(model.calls[0].request.input).toEqual([user('next')]);
+  });
+
+  it('keeps the model filter authoritative over marker-first input', async () => {
+    const { session, model, agent, runner } = await setupReplay();
+    await runner.run(agent, 'next', {
+      session,
+      callModelInputFilter: ({ modelData }) => {
+        expect(modelData.input).toEqual([marker, user('next')]);
+        return { ...modelData, input: modelData.input.slice(1) };
+      },
+    });
+    expect(model.calls[0].request.input).toEqual([user('next')]);
+  });
+
+  it.each(['remove', 'replace'])(
+    'honors an overridden history read that changes the prefix (%s)',
+    async (edit) => {
+      class EditedSession extends OpenAIResponsesCompactionSession {
+        override async getItemsWithCompactionOwnership() {
+          const read = await super.getItemsWithCompactionOwnership();
+          if (edit === 'remove') read.items.shift();
+          else read.items[0] = user('replacement');
+          read.items[read.items.length - 1] = user('selected suffix');
+          return read;
+        }
+      }
+      const { session, model, agent, runner } =
+        await setupReplay(EditedSession);
+      await session.addItems([user('stored suffix')]);
+      await runner.run(agent, 'next', { session });
+      expect(model.calls[0].request.input).toEqual([
+        marker,
+        user('selected suffix'),
+        user('next'),
+      ]);
+    },
+  );
+
+  it.each(['replacement', 'append', 'inline'])(
+    'captures %s before the backing store consumes the batch',
+    async (mode) => {
+      class ConsumingStore extends MemorySession {
+        consume = mode === 'replacement';
+        override async addItems(items: AgentInputItem[]) {
+          await super.addItems(this.consume ? items.splice(0) : items);
+        }
+        override async getItems(limit?: number) {
+          return super.getItems(limit ?? (mode === 'inline' ? 3 : undefined));
+        }
+      }
+      const store = new ConsumingStore({ initialItems: texts.map(user) });
+      const { session, model, agent, runner } = await setupReplay(
+        OpenAIResponsesCompactionSession,
+        store,
+      );
+      store.consume = true;
+      if (mode === 'inline') await session.addItems([...compacted]);
+      if (mode === 'append') await session.addItems([user('suffix')]);
+      await runner.run(agent, 'next', { session });
+      expect(model.calls[0].request.input).toEqual([
+        ...(mode === 'inline' ? [marker] : compacted),
+        ...(mode === 'append' ? [user('suffix')] : []),
+        user('next'),
+      ]);
+    },
+  );
+
+  it('retires the retained window after popping and re-adding the same marker', async () => {
+    const { session, model, agent, runner } = await setupReplay();
+    const popped = await session.popItem();
+    await session.addItems([popped!]);
+    await runner.run(agent, 'next', { session });
+    expect(model.calls[0].request.input).toEqual([marker, user('next')]);
+  });
+
+  it('keeps overlapping selections separate when they share retained rows', async () => {
+    const started = deferred();
+    const proceed = deferred();
+    let shared: AgentInputItem[] | undefined;
+    class OverlappingSession extends OpenAIResponsesCompactionSession {
+      override async getItemsWithCompactionOwnership() {
+        const read = await super.getItemsWithCompactionOwnership();
+        if (!shared) {
+          shared = read.items.slice();
+          read.items.shift();
+          started.resolve();
+          await proceed.promise;
+        } else {
+          read.items = shared.slice();
+        }
+        return read;
+      }
+    }
+    const { session, model, agent, runner } =
+      await setupReplay(OverlappingSession);
+    const first = runner.run(agent, 'first', { session });
+    await started.promise;
+    try {
+      await runner.run(agent, 'second', { session });
+    } finally {
+      proceed.resolve();
+    }
+    await first;
+    expect(model.calls[0].request.input).toEqual([
+      ...compacted,
+      user('second'),
+    ]);
+    expect(model.calls[1].request.input).toEqual([marker, user('first')]);
+  });
 });
 
 describe('Runner compaction model visibility', () => {
