@@ -221,6 +221,7 @@ export interface OpenAIResponsesCompactionAwareSession extends Session {
       items: AgentInputItem[];
       responseId?: string;
       reasoningItemIdPolicy?: 'preserve' | 'omit';
+      replayedRetainedUsers?: true;
     },
   ):
     | Promise<OpenAIResponsesCompactionResult | null>
