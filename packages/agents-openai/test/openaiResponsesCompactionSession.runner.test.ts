@@ -3,6 +3,7 @@ import OpenAI from 'openai';
 import { z } from 'zod';
 import {
   Agent,
+  InputGuardrailTripwireTriggered,
   MemorySession,
   Runner,
   RunContext,
@@ -447,20 +448,38 @@ describe('Standalone compaction replay', () => {
         ...(replay === undefined ? {} : { replayRetainedUserMessages: replay }),
       });
       const guardrailInputs: unknown[] = [];
+      const guardrailModel = new ScriptedModel([
+        [assistantMessage('ok')],
+        [assistantMessage('ok')],
+      ]);
+      const guardrailAgent = new Agent({
+        name: 'Check',
+        model: guardrailModel,
+      });
+      const runner = new Runner({ tracingDisabled: true });
       const agent = new Agent({
         name: 'Inventory',
         model: new OpenAIResponsesModel(client, 'gpt-5'),
         inputGuardrails: [
           {
             name: 'Record input',
-            execute: async ({ input }) => {
+            runInParallel: stream,
+            execute: async ({ input, context }) => {
               guardrailInputs.push(input);
+              if (stream) {
+                const check = await runner.run(guardrailAgent, input, {
+                  context,
+                  stream: true,
+                });
+                await check.completed;
+              } else {
+                await runner.run(guardrailAgent, input, { context });
+              }
               return { tripwireTriggered: false, outputInfo: null };
             },
           },
         ],
       });
-      const runner = new Runner({ tracingDisabled: true });
       await runner.run(agent, texts.map(user), { session });
       expect(await session.getItems()).toEqual(compacted);
 
@@ -481,6 +500,7 @@ describe('Standalone compaction replay', () => {
         ...(replay ? retained : []),
         ...originalInput,
       ]);
+      expect(guardrailModel.calls[1].request.input).toEqual(guardrailInputs[1]);
       expect(result.input).toEqual(originalInput);
       expect(result.state.toJSON().originalInput).toEqual(originalInput);
       expect(await session.getItems()).toEqual([
@@ -490,6 +510,51 @@ describe('Standalone compaction replay', () => {
       ]);
     },
   );
+
+  it('lets a blocking agent check retained users without enabling replay outside the guardrail', async () => {
+    const { session, model, runner } = await setupReplay();
+    const checkModel = new ScriptedModel([
+      {
+        type: 'responder',
+        respond: ({ request }) => [
+          assistantMessage(
+            JSON.stringify(request.input).includes(texts[0]) ? 'stop' : 'ok',
+          ),
+        ],
+      },
+      [assistantMessage('ok')],
+    ]);
+    const check = new Agent({ name: 'Check inventory', model: checkModel });
+    let savedInput: string | AgentInputItem[] = [];
+    const agent = new Agent({
+      name: 'Inventory',
+      model,
+      inputGuardrails: [
+        {
+          name: 'Review lookup',
+          runInParallel: false,
+          execute: async ({ input, context }) => {
+            savedInput = input;
+            const result = await runner.run(check, input, { context });
+            return {
+              tripwireTriggered: result.finalOutput === 'stop',
+              outputInfo: null,
+            };
+          },
+        },
+      ],
+    });
+    await expect(
+      runner.run(agent, 'Continue', { session }),
+    ).rejects.toBeInstanceOf(InputGuardrailTripwireTriggered);
+    expect(model.calls).toHaveLength(0);
+    expect(await session.getItems()).toEqual(compacted);
+    await runner.run(check, savedInput);
+    expect(checkModel.calls[1].request.input).toEqual([
+      marker,
+      user('Continue'),
+    ]);
+  });
 
   async function setupAutomaticReplay(
     maxRollbackItems: number | undefined,
