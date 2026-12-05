@@ -78,6 +78,7 @@ export class NativeVoiceWebRTC<
  * lowering on hosts without WebAssembly; an on-device binding also implements control.
  * For text-only sessions, set media.enableAudio to false and set
  * agent.settings.output_modalities to ['text'].
+ * The result includes callId when the SDP response exposes a same-origin call Location.
  */
 export function connectPortableVoiceReactNative<
   Stream extends NativeVoiceMediaStream,
@@ -92,6 +93,7 @@ export function connectPortableVoiceReactNative<
 }): Promise<{
   session: PortableVoiceSession;
   media: NativeVoiceWebRTC<Stream>;
+  callId?: string;
 }> {
   return connectPortableVoiceWebRTC(
     options,

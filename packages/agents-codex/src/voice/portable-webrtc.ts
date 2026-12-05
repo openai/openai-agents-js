@@ -26,6 +26,44 @@ interface MediaConnection {
   connect(options: { exchangeSdp: VoiceSdpExchange }): Promise<void>;
   close(): void;
 }
+
+function providerCallId(response: Response, endpoint: URL): string | undefined {
+  const location = response.headers?.get('Location');
+  // Fetch joins repeated headers with commas, even after a query.
+  if (!location || /[^\x21-\x7e]|[,\\#]|%(?![\da-f]{2})/i.test(location))
+    return;
+  // URL would silently encode malformed query text. Accept only URI query characters.
+  const path =
+    /^(?:https:\/\/[^/@%?]+)?(\/(?!\/)[^?]*)(?:\?[\w.!$%&'()*+/:;=?@~-]*)?$/i.exec(
+      location,
+    )?.[1];
+  if (!path || /%2f|%5c/i.test(path)) return;
+  try {
+    const url = new URL(location, endpoint);
+    // Normalize the authority, but reject rewritten paths such as ../calls.
+    if (
+      url.origin !== endpoint.origin ||
+      url.username ||
+      url.password ||
+      url.pathname !== path
+    )
+      return;
+  } catch {
+    return;
+  }
+
+  const slash = path.lastIndexOf('/');
+  const collection = path.slice(0, slash);
+  const id = path.slice(slash + 1);
+  if (!/^rtc_[\w-]+$/.test(id)) return;
+  if (
+    collection === endpoint.pathname.replace(/\/$/, '') ||
+    collection === '/v1/realtime/calls' ||
+    collection === '/v1/calls'
+  )
+    return id;
+}
+
 /** Shared direct-client connection; media and Rust control stay application-owned. */
 export async function connectPortableVoiceWebRTC<Media extends MediaConnection>(
   options: {
@@ -43,7 +81,7 @@ export async function connectPortableVoiceWebRTC<Media extends MediaConnection>(
     signal?: AbortSignal;
   },
   createMedia: (callbacks: MediaCallbacks) => Media,
-): Promise<{ session: PortableVoiceSession; media: Media }> {
+): Promise<{ session: PortableVoiceSession; media: Media; callId?: string }> {
   if (options.signal?.aborted)
     throw options.signal.reason ?? new Error('Voice connection aborted.');
   const apiKey = await resolvePortableVoiceApiKey(
@@ -120,6 +158,7 @@ export async function connectPortableVoiceWebRTC<Media extends MediaConnection>(
   });
   options.signal?.addEventListener('abort', abort, { once: true });
   try {
+    let callId: string | undefined;
     await media.connect({
       exchangeSdp: async (offer, signal) => {
         let body: string | FormData = offer;
@@ -142,11 +181,12 @@ export async function connectPortableVoiceWebRTC<Media extends MediaConnection>(
           await response.body?.cancel();
           throw new Error(`Voice SDP exchange failed (${response.status}).`);
         }
+        callId = providerCallId(response, endpoint);
         return response.text();
       },
     });
     await session.start();
-    return { session, media };
+    return callId ? { session, media, callId } : { session, media };
   } catch (error) {
     try {
       await session.close();

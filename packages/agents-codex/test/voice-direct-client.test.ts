@@ -656,6 +656,12 @@ describe.runIf(enabled)('direct client Rust authority', () => {
       };
       const fetch = vi.fn(async () => ({
         ok: true,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === 'location'
+              ? '/v1/realtime/calls/rtc_mobile'
+              : null,
+        },
         text: async () => 'mobile-answer',
       }));
       vi.stubGlobal('fetch', fetch);
@@ -677,6 +683,7 @@ describe.runIf(enabled)('direct client Rust authority', () => {
               }
             : { enableAudio: false, createPeerConnection: () => peer },
       });
+      expect(call.callId).toBe('rtc_mobile');
       expect(
         sent.find((event) => event.type === 'session.update')?.session,
       ).toMatchObject({ output_modalities: [modality] });

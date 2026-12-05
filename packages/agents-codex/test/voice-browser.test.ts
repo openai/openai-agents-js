@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NativeVoiceWebRTC } from '@openai/agents/voice/browser';
+import {
+  connectPortableVoiceBrowser,
+  NativeVoiceWebRTC,
+} from '@openai/agents/voice/browser';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -59,6 +62,64 @@ describe('native-backed browser voice media', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+
+  it.each([
+    ['/v1/realtime/calls/rtc_browser', 'rtc_browser'],
+    ['https://api.openai.com/v1/calls/rtc_app?private=example', 'rtc_app'],
+    ['/gateway/realtime/rtc_proxy', 'rtc_proxy'],
+    ['https://api.openai.com:443/v1/calls/rtc_1', 'rtc_1'],
+    ['https://API.OPENAI.COM/v1/calls/rtc_2', 'rtc_2'],
+    [
+      '/team%20x/calls/rtc_3?ref=one%20two',
+      'rtc_3',
+      'https://gateway.invalid/team%20x/calls',
+    ],
+    ['/rtc_4', 'rtc_4', 'https://gateway.invalid/'],
+    ['/v1/unrelated/calls/rtc_wrong', undefined],
+    ['/v1/calls/history', undefined],
+    ['/v1/calls/../calls/rtc_wrong', undefined],
+    ['/v1/calls/%2e%2e/calls/rtc_wrong', undefined],
+    ['/v1/calls/rtc_%31', undefined],
+    ['/v1/calls/rtc_one?bad=%xx', undefined],
+    ['/v1/calls/rtc_one?next=<private>', undefined],
+    ['/v1/calls/rtc_one?state={"ref":1}', undefined],
+    ["/v1/calls/rtc_one?ref=one's/next?value=%3Cprivate%3E", 'rtc_one'],
+    ['/v1/calls/rtc_one?ref=a b', undefined],
+    ['/v1/calls/rtc_one?ref=a\tb', undefined],
+    ['/v1/calls?next=/v1/calls/rtc_wrong', undefined],
+    [
+      '/v1/calls/rtc_one?x=1, https://other.invalid/v1/calls/rtc_two',
+      undefined,
+    ],
+    ['https://other.invalid/v1/calls/rtc_other', undefined],
+    ['https://api.openai.com:444/v1/calls/rtc_other', undefined],
+    ['https://user@api.openai.com/v1/calls/rtc_user', undefined],
+    ['https://[invalid', undefined],
+    [undefined, undefined],
+  ])(
+    'reads an optional call ID from %s',
+    async (location, expected, endpoint?: string) => {
+      const mic = microphone();
+      const exchange = vi.fn(
+        async () =>
+          new Response('answer', {
+            headers: location ? { Location: location } : {},
+          }),
+      );
+      vi.stubGlobal('fetch', exchange);
+      const call = await connectPortableVoiceBrowser({
+        control: { apply: () => [{ type: 'ready' }] },
+        apiKey: 'ek_example',
+        callUrl: endpoint ?? 'https://api.openai.com/gateway/realtime',
+        agent: { model: 'test', instructions: 'Help' },
+        media: { mediaStream: mic.stream },
+      });
+      await call.session.close();
+      expect(call.callId).toBe(expected);
+      expect(exchange).toHaveBeenCalledOnce();
+      expect(mic.track.stop).not.toHaveBeenCalled();
+    },
+  );
 
   it('exchanges SDP, observes data and preserves caller media after close', async () => {
     const mic = microphone();

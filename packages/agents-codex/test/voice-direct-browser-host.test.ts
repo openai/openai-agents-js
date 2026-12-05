@@ -136,7 +136,9 @@ it.skipIf(
 
           await gathered(remote);
 
-          return new Response(remote.localDescription!.sdp);
+          return new Response(remote.localDescription!.sdp, {
+            headers: { Location: '/v1/realtime/calls/rtc_browser' },
+          });
         };
         let channelOpened = 0;
         let channelMessages = 0;
@@ -197,6 +199,7 @@ it.skipIf(
           )
             await new Promise((resolve) => setTimeout(resolve, 20));
           const result = {
+            callId: call.callId,
             channelOpened,
             channelObserved: channelMessages > 0,
             executions,
@@ -225,6 +228,7 @@ it.skipIf(
         }
       });
       expect(result).toEqual({
+        callId: 'rtc_browser',
         channelOpened: 1,
         channelObserved: true,
         executions: 1,

@@ -79,6 +79,7 @@ export class NativeVoiceWebRTC extends NativeVoiceMedia<MediaStream> {
 
 /** Browser-hosted Rust control over the provider's WebRTC data channel.
  * Supply a short-lived client credential and the reviewed native control module.
+ * The result includes callId when the SDP response exposes a same-origin call Location.
  */
 export function connectPortableVoiceBrowser(options: {
   control: PortableVoiceControl;
@@ -89,7 +90,11 @@ export function connectPortableVoiceBrowser(options: {
   media: NativeVoiceWebRTCOptions;
   callUrl?: string;
   signal?: AbortSignal;
-}): Promise<{ session: PortableVoiceSession; media: NativeVoiceWebRTC }> {
+}): Promise<{
+  session: PortableVoiceSession;
+  media: NativeVoiceWebRTC;
+  callId?: string;
+}> {
   return connectPortableVoiceWebRTC(
     {
       ...options,
