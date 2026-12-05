@@ -1088,6 +1088,26 @@ describe('codexTool', () => {
     expect(instance?.resumeThread).not.toHaveBeenCalled();
   });
 
+  test('does not add an ambient API key to a replacement environment', async () => {
+    process.env.CODEX_API_KEY = 'synthetic-host-key';
+    process.env.OPENAI_API_KEY = 'synthetic-fallback-key';
+    const tool = codexTool({ codexOptions: { env: {} } });
+    codexMockState.events = [
+      { type: 'thread.started', thread_id: 'thread-1' },
+      {
+        type: 'turn.completed',
+        usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 0 },
+      },
+    ];
+
+    await tool.invoke(
+      new RunContext(),
+      JSON.stringify({ inputs: [{ type: 'text', text: 'Run' }] }),
+    );
+
+    expect(codexConstructorState.options).toEqual({ env: {} });
+  });
+
   test('prefers CODEX_API_KEY from codexOptions.env', async () => {
     codexMockState.events = [
       { type: 'thread.started', thread_id: 'thread-1' },
@@ -1698,6 +1718,80 @@ describe('codexTool', () => {
     expect(result).toBe(
       'An error occurred while running the tool. Please try again.',
     );
+  });
+
+  test.each([false, true])(
+    'requires a completed CLI turn before returning text or saving the thread (stream=%s)',
+    async (stream) => {
+      for (const events of [[], policyEvents().slice(0, -1)]) {
+        codexMockState.events = events;
+        const { result, context } = await runPolicyTool({ stream });
+        expect(result.finalOutput).toBe(
+          'An error occurred while running the tool. Please try again.',
+        );
+        expect(context).not.toHaveProperty('codexThreadId');
+      }
+    },
+  );
+
+  test.each(['error', 'turn.failed', 'iterator'])(
+    'drains the CLI stream and discards the receipt on a later %s failure',
+    async (failure) => {
+      codexMockState.events = policyEvents();
+      if (failure === 'iterator') {
+        codexMockState.streamError = new SyntaxError('invalid trailing JSON');
+      } else {
+        codexMockState.events.push(
+          failure === 'turn.failed'
+            ? { type: failure, error: { message: 'failed' } }
+            : { type: failure, message: 'failed' },
+        );
+      }
+      const { result, context } = await runPolicyTool({ stream: true });
+      expect(result.finalOutput).toBe(
+        'An error occurred while running the tool. Please try again.',
+      );
+      expect(context).not.toHaveProperty('codexThreadId');
+    },
+  );
+
+  test('only reuses a persistent thread after a completed first turn', async () => {
+    const tool = codexTool({ persistSession: true });
+    const context = new RunContext();
+    const input = JSON.stringify({ inputs: [{ type: 'text', text: 'Run' }] });
+    codexMockState.events = policyEvents().slice(0, -1);
+    await tool.invoke(context, input);
+    expect(context.usage.requests).toBe(0);
+    codexMockState.events = [{ type: 'turn.completed', usage: null }];
+    expect(await tool.invoke(context, input)).toMatchObject({
+      response: 'Codex task completed with inputs.',
+      usage: null,
+    });
+    await tool.invoke(context, input);
+    expect(codexConstructorState.instance?.startThread).toHaveBeenCalledTimes(
+      2,
+    );
+  });
+
+  test('shares the first persistent thread and retains it if an overlapping turn succeeds', async () => {
+    const context = new RunContext();
+    const input = JSON.stringify({ inputs: [{ type: 'text', text: 'Run' }] });
+    let overlapping: unknown;
+    const tool = codexTool({
+      persistSession: true,
+      async onStream({ event }) {
+        if (event.type !== 'thread.started') return;
+        codexMockState.events = [{ type: 'turn.completed', usage: null }];
+        overlapping = await tool.invoke(context, input);
+      },
+    });
+    codexMockState.events = [{ type: 'thread.started', thread_id: 'thread-1' }];
+    expect(await tool.invoke(context, input)).toBe(
+      'An error occurred while running the tool. Please try again.',
+    );
+    expect(overlapping).toMatchObject({ usage: null });
+    await tool.invoke(context, input);
+    expect(codexConstructorState.instance?.startThread).toHaveBeenCalledOnce();
   });
 
   test('returns a default response when no agent message is streamed', async () => {

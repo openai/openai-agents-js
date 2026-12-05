@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Codex, type CodexOptions } from '@openai/codex-sdk';
@@ -7,7 +7,11 @@ import {
   invokeFunctionTool,
   registerToolSessionOwner,
 } from '../../src/runtime/tools';
-import { nativeCodexTool } from '../../../agents-extensions/src/experimental/codex';
+import { RunContext } from '@openai/agents/classic';
+import {
+  codexTool,
+  nativeCodexTool,
+} from '../../../agents-extensions/src/experimental/codex';
 import { usageReportBinding } from '../../src/runtime/run-events';
 
 const roots: string[] = [];
@@ -108,7 +112,7 @@ it
       configuration === 'empty'
         ? {
             SDK_UNRELATED_TOKEN: null,
-            CODEX_API_KEY: selected.CODEX_API_KEY,
+            CODEX_API_KEY: null,
             HOME: null,
             HTTPS_PROXY: null,
             PYTHONPATH: null,
@@ -132,4 +136,66 @@ it
             },
     );
   },
+);
+
+it.skipIf(process.platform === 'win32')(
+  'does not launch a second Classic CLI conversation before the first thread has an ID',
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'codex-persistent-start-'));
+    roots.push(root);
+    const cli = join(root, 'codex');
+    const calls = join(root, 'calls');
+    const release = join(root, 'release');
+    await writeFile(
+      cli,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const calls = ${JSON.stringify(calls)};
+const release = ${JSON.stringify(release)};
+process.stdin.resume();
+process.stdin.on('end', () => {
+  const first = !fs.existsSync(calls);
+  const resume = process.argv.indexOf('resume');
+  fs.appendFileSync(calls, (resume < 0 ? 'new' : process.argv[resume + 1]) + '\\n');
+  const finish = () => {
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'shared' }));
+    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }));
+  };
+  if (!first) return finish();
+  const gate = setInterval(() => {
+    if (!fs.existsSync(release)) return;
+    clearInterval(gate);
+    finish();
+  }, 10);
+  setTimeout(() => process.exit(1), 10000).unref();
+});
+`,
+    );
+    await chmod(cli, 0o700);
+    const tool = codexTool({
+      codex: new Codex({ codexPathOverride: cli, env: {} }),
+      persistSession: true,
+    });
+    const input = JSON.stringify({ inputs: [{ type: 'text', text: 'Run' }] });
+    const invoke = () => tool.invoke(new RunContext(), input);
+    const first = invoke();
+    let overlap: unknown;
+    try {
+      await vi.waitFor(
+        async () => expect(await readFile(calls, 'utf8')).toBe('new\n'),
+        { timeout: 5000 },
+      );
+      overlap = await invoke();
+    } finally {
+      await writeFile(release, '');
+      await first;
+    }
+    expect(await first).toMatchObject({ threadId: 'shared' });
+    expect(await invoke()).toMatchObject({ threadId: 'shared' });
+    expect(await readFile(calls, 'utf8')).toBe('new\nshared\n');
+    expect(overlap).toBe(
+      'An error occurred while running the tool. Please try again.',
+    );
+  },
+  15000,
 );

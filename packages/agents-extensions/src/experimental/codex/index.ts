@@ -270,6 +270,8 @@ export type CodexToolOptions = {
   codex?: Codex;
   /**
    * Options passed to the Codex constructor when {@link CodexToolOptions.codex} is undefined.
+   * Setting `env` replaces the process environment for API key lookup as well.
+   * An explicit `apiKey` takes precedence.
    */
   codexOptions?: CodexOptions;
   /**
@@ -297,7 +299,9 @@ export type CodexToolOptions = {
    */
   defaultTurnOptions?: TurnOptions;
   /**
-   * Reuse a single Codex thread across tool invocations.
+   * Reuse a single Codex thread across tool invocations. A concurrent call
+   * fails while the first call is waiting for its thread ID. Once the ID is
+   * known, calls may overlap. Keep the thread if any call completes successfully.
    */
   persistSession?: boolean;
   /**
@@ -325,15 +329,7 @@ function resolveDefaultCodexApiKey(options?: CodexOptions): string | undefined {
     return options.apiKey;
   }
 
-  const envOverride = options?.env;
-  if (envOverride?.CODEX_API_KEY) {
-    return envOverride.CODEX_API_KEY;
-  }
-  if (envOverride?.OPENAI_API_KEY) {
-    return envOverride.OPENAI_API_KEY;
-  }
-
-  const env = loadEnv();
+  const env = options?.env ?? loadEnv();
   if (env.CODEX_API_KEY) {
     return env.CODEX_API_KEY;
   }
@@ -441,7 +437,8 @@ export function codexTool(
             : {}),
         }
       : undefined;
-  let persistedThread: Thread | null = null;
+  let persisted:
+    { thread: Thread; active: number; completed: boolean } | undefined;
 
   return tool<CodexToolParametersSchema, unknown, CodexToolResult>({
     name,
@@ -470,35 +467,45 @@ export function codexTool(
       );
 
       const codex = await resolveCodex();
+      // Starting a second SDK stream without an ID would create another thread.
+      if (persisted?.active && !persisted.thread.id) {
+        throw new UserError('Codex is still waiting for the first thread ID.');
+      }
       const thread = persistSession
         ? getOrCreatePersistedThread(
             codex,
             callThreadId,
             resolvedThreadOptions,
-            persistedThread,
+            persisted?.thread ?? null,
           )
         : getThread(codex, callThreadId, resolvedThreadOptions);
-      if (persistSession && !persistedThread) {
-        persistedThread = thread;
-      }
       const turnOptions = buildTurnOptions(
         defaultTurnOptions,
         validatedOutputSchema,
       );
       const codexInput = buildCodexInput(args);
 
-      const streamResult = await thread.runStreamed(codexInput, turnOptions);
-
-      const {
-        response,
-        usage,
-        threadId: streamedThreadId,
-      } = await consumeEvents(streamResult, {
-        args,
-        includeSensitiveData,
-        onStream,
-        toolCall: details?.toolCall,
-      });
+      // Overlapping first turns share one thread. Keep it if any turn succeeds.
+      const session = persistSession
+        ? (persisted ??= { thread, active: 0, completed: false })
+        : undefined;
+      if (session) session.active++;
+      let result: Awaited<ReturnType<typeof consumeEvents>>;
+      try {
+        const streamResult = await thread.runStreamed(codexInput, turnOptions);
+        result = await consumeEvents(streamResult, {
+          args,
+          includeSensitiveData,
+          onStream,
+          toolCall: details?.toolCall,
+        });
+        if (session) session.completed = true;
+      } finally {
+        if (session && --session.active === 0 && !session.completed) {
+          persisted = undefined;
+        }
+      }
+      const { response, usage, threadId: streamedThreadId } = result;
       const resolvedThreadId = thread.id ?? streamedThreadId;
 
       if (usage) {
@@ -1349,6 +1356,7 @@ async function consumeEvents(
   const { args, onStream, toolCall, includeSensitiveData } = options;
   const activeSpans = new Map<string, CustomSpan>();
   let finalResponse = '';
+  let completed = false;
   let usage: CodexUsage | null = null;
   let threadId: string | null = null;
 
@@ -1381,6 +1389,7 @@ async function consumeEvents(
           }
           break;
         case 'turn.completed':
+          completed = true;
           usage = event.usage ?? null;
           break;
         case 'turn.failed':
@@ -1401,6 +1410,9 @@ async function consumeEvents(
     activeSpans.clear();
   }
 
+  if (!completed) {
+    throw new UserError('Codex CLI stream ended before successful completion');
+  }
   if (!finalResponse) {
     finalResponse = buildDefaultResponse(args);
   }

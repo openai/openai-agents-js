@@ -66,6 +66,9 @@
     },
     "./experimental/codex": {
       "types": "./dist/experimental/codex/index.d.ts",
+      "node": {
+        "module-sync": "./dist/experimental/codex/index.mjs"
+      },
       "require": "./dist/experimental/codex/index.js",
       "import": "./dist/experimental/codex/index.mjs"
     }

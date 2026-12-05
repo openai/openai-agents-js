@@ -6,7 +6,7 @@ import { expect, test } from 'vitest';
 const execFileAsync = promisify(execFile);
 const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
-test('honors the tracing policy with a CJS Runner and an ESM Codex tool', async () => {
+test('shares the Codex tools and tracing policy across CommonJS and ESM', async () => {
   // A native Node child bypasses Vitest's source aliases and exercises the
   // package export conditions from the distribution built by pnpm build.
   const { stdout } = await execFileAsync(
@@ -20,7 +20,14 @@ const { Agent, Runner, setTraceProcessors, setTracingDisabled } = require('@open
 const { ScriptedModel, functionCall } = require('@openai/agents-core/testing');
 
 (async () => {
-  const { codexTool } = await import('@openai/agents-extensions/experimental/codex');
+  const specifier = '@openai/agents-extensions/experimental/codex';
+  const required = process.features.require_module ? require(specifier) : undefined;
+  const imported = await import(specifier);
+  if (required) {
+    assert.equal(required.codexTool, imported.codexTool);
+    assert.equal(required.nativeCodexTool, imported.nativeCodexTool);
+  }
+  const { codexTool } = imported;
   const snapshots = [];
   setTracingDisabled(false);
   setTraceProcessors([{
