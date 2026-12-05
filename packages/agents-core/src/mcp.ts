@@ -56,8 +56,8 @@ import {
   type WithListedToolKey,
   beginServerToolsCacheListing,
   localToolsCache,
-  cachedMcpToolKeysByServer as _cachedToolKeysByServer,
-  cachedMcpTools as _cachedTools,
+  inheritGeneratedName,
+  discoveryToolsCache,
 } from './mcpToolCache';
 import { getToolCallParentSpanFromDetails } from './agentToolRunConfig';
 import {
@@ -326,6 +326,7 @@ export class MCPServerStdio
   constructor(options: MCPServerStdioOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerStdio(options);
+    inheritGeneratedName(this, MCPServerStdio.prototype, this.underlying);
   }
   get name(): string {
     return this.underlying.name;
@@ -406,6 +407,11 @@ export class MCPServerStreamableHttp
   constructor(options: MCPServerStreamableHttpOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerStreamableHttp(options);
+    inheritGeneratedName(
+      this,
+      MCPServerStreamableHttp.prototype,
+      this.underlying,
+    );
   }
   private get [TOOLS_CACHE_SESSION_ID](): string | undefined {
     return this.sessionId;
@@ -525,6 +531,7 @@ export class MCPServerSSE
   constructor(options: MCPServerSSEOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerSSE(options);
+    inheritGeneratedName(this, MCPServerSSE.prototype, this.underlying);
   }
   get name(): string {
     return this.underlying.name;
@@ -655,11 +662,15 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   const skipSharedCache =
     TOOLS_CACHE_SESSION_ID in server &&
     server[TOOLS_CACHE_SESSION_ID] === undefined;
-  // Use cache key generator injected from the outside, or the default if absent.
-  const cachedMcpTools =
-    server.cacheToolsList && !skipSharedCache
-      ? _cachedTools[cacheKey]
-      : undefined;
+  const cache = skipSharedCache
+    ? undefined
+    : discoveryToolsCache(
+        server,
+        serverName,
+        cacheKey,
+        !!generateMCPToolCacheKey,
+      );
+  const cachedMcpTools = cache?.tools;
   const cacheListing = beginServerToolsCacheListing(serverName);
 
   const listToolsForServer = async (
@@ -728,17 +739,8 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
       span.spanData.result = mcpTools.map((t) => t.name);
     }
     // Cache discovery only; filter decisions belong to the current lookup.
-    if (
-      !cachedMcpTools &&
-      server.cacheToolsList &&
-      !skipSharedCache &&
-      cacheListing.isCurrent()
-    ) {
-      _cachedTools[cacheKey] = snapshotMcpTools(fetchedMcpTools);
-      if (!_cachedToolKeysByServer[serverName]) {
-        _cachedToolKeysByServer[serverName] = new Set();
-      }
-      _cachedToolKeysByServer[serverName].add(cacheKey);
+    if (server.cacheToolsList && cacheListing.isCurrent()) {
+      cache?.store?.(fetchedMcpTools);
     }
     return snapshotMcpTools(mcpTools);
   };
