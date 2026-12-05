@@ -1744,6 +1744,18 @@ describe('OpenAIChatCompletionsModel', () => {
       providerData: { prediction: { type: 'content', content: 'x' } },
       expected: { max_tokens: 128 },
     },
+    ...['predictive_response', 'speculative_completion'].flatMap((key) =>
+      [false, true].map((stream) => ({
+        label: `${key} with stream=${stream}`,
+        baseURL: 'https://api.openai.com/v1',
+        stream,
+        maxTokens: 128,
+        providerData: {
+          [key]: { type: 'static_content', static_content: { content: 'ok' } },
+        },
+        expected: { max_tokens: 128 },
+      })),
+    ),
     { label: 'no limit', expected: { max_tokens: undefined } },
   ])(
     'sends the token limit for $label',
@@ -1776,6 +1788,9 @@ describe('OpenAIChatCompletionsModel', () => {
 
       expect(client.chat.completions.create).toHaveBeenCalledTimes(1);
       const [body] = client.chat.completions.create.mock.calls[0];
+      expect(body).toEqual(
+        expect.objectContaining({ stream, ...providerData }),
+      );
       expect(
         Object.fromEntries(
           Object.entries(body).filter(

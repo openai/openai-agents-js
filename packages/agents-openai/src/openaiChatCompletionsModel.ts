@@ -736,12 +736,13 @@ export class OpenAIChatCompletionsModel implements Model {
     const tokenLimitField =
       maxTokens !== undefined &&
       isOfficialOpenAIEndpoint(this.#client.baseURL, 'http') &&
-      !Object.prototype.hasOwnProperty.call(providerData, 'max_tokens') &&
-      !Object.prototype.hasOwnProperty.call(
-        providerData,
+      ![
+        'max_tokens',
         'max_completion_tokens',
-      ) &&
-      !Object.prototype.hasOwnProperty.call(providerData, 'prediction')
+        'prediction',
+        'predictive_response',
+        'speculative_completion',
+      ].some((key) => Object.prototype.hasOwnProperty.call(providerData, key))
         ? 'max_completion_tokens'
         : 'max_tokens';
 
