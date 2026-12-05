@@ -5,7 +5,6 @@
     "skipLibCheck": false,
     "types": ["node"],
     "lib": ["ES2018", "DOM"],
-    "baseUrl": ".",
     "paths": {
       "@openai/agents-realtime/_shims": ["./dist/shims/shims-node.d.ts"],
       "@openai/agents-core/_shims": [

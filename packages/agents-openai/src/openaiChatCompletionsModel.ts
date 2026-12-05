@@ -10,12 +10,14 @@ import {
   setCurrentSpan,
 } from '@openai/agents-core';
 import type {
+  GenerationSpanData,
   ModelRetryAdvice,
   ModelRetryAdviceRequest,
   ModelRequest,
   ModelResponse,
   ResponseStreamEvent,
   SerializedOutputType,
+  Span,
   UsageInput,
 } from '@openai/agents-core';
 import OpenAI from 'openai';
@@ -28,8 +30,6 @@ import type {
   ResponseFormatJSONSchema,
   ResponseFormatJSONObject,
 } from 'openai/resources/shared';
-import { Span } from '@openai/agents-core/dist/tracing/spans';
-import { GenerationSpanData } from '@openai/agents-core/dist/tracing/spans';
 import { convertChatCompletionsStreamToResponses } from './openaiChatCompletionsStreaming';
 import {
   getCompatibleToolChoice,
