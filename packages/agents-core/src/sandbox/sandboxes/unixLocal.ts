@@ -115,6 +115,7 @@ import {
   restoreWorkspaceArchive,
 } from './shared/workspaceArchive';
 import { spawnInPseudoTerminal } from './shared/pty';
+import { discardShellExit, recordShellExit } from '../shared/shellExit';
 import { runSandboxProcess } from './shared/runProcess';
 import { resolveLocalShellCommand } from './shared/shellCommand';
 import {
@@ -154,6 +155,23 @@ export interface UnixLocalSandboxSessionState extends SandboxSessionState {
   snapshotFingerprint?: string | null;
   snapshotFingerprintVersion?: string | null;
   configuredExposedPorts?: number[];
+}
+
+// Only children spawned directly here have an authoritative local shell status.
+// Docker and other launch implementations do not add their wrapper processes.
+const nativePipedCommands = new WeakSet<ChildProcessWithoutNullStreams>();
+
+function recordLocalExit(
+  session: UnixLocalSandboxSession,
+  args: ExecCommandArgs | WriteStdinArgs,
+  child: ChildProcessWithoutNullStreams,
+  method: object,
+): void {
+  if (nativePipedCommands.has(child)) {
+    const code = child.exitCode;
+    if (code !== null && code >= 0)
+      recordShellExit(session, args, method, code);
+  }
 }
 
 type ActiveProcess = {
@@ -266,7 +284,10 @@ export class UnixLocalSandboxSession<
   }
 
   async execCommand(args: ExecCommandArgs): Promise<string> {
-    return formatExecResponse(await this.exec(args));
+    const exec = this.exec;
+    // An override may return a result from a different command.
+    if (exec !== stockExec) discardShellExit(args);
+    return formatExecResponse(await Reflect.apply(exec, this, [args]));
   }
 
   async exec(args: ExecCommandArgs): Promise<SandboxExecResult> {
@@ -296,6 +317,7 @@ export class UnixLocalSandboxSession<
       );
       const processOutput = consumeActiveProcessOutput(activeProcess);
       if (activeProcess.done) {
+        recordLocalExit(this, args, child, stockExecCommand);
         const output = truncateOutput(
           this.translateCommandOutput(processOutput.output),
           args.maxOutputTokens,
@@ -395,7 +417,9 @@ export class UnixLocalSandboxSession<
       args.maxOutputTokens,
     );
     if (activeProcess.done) {
-      this.activeProcesses.delete(args.sessionId);
+      if (this.activeProcesses.delete(args.sessionId)) {
+        recordLocalExit(this, args, activeProcess.child, stockWriteStdin);
+      }
       return formatExecResponse({
         output: output.text,
         wallTimeSeconds: elapsedSeconds(start),
@@ -961,7 +985,7 @@ export class UnixLocalSandboxSession<
       });
     }
 
-    return spawn(shellPath, [flag, command], {
+    const child = spawn(shellPath, [flag, command], {
       cwd: args.cwd,
       env,
       ...(runAs
@@ -972,6 +996,8 @@ export class UnixLocalSandboxSession<
         : {}),
       stdio: 'pipe',
     });
+    nativePipedCommands.add(child);
+    return child;
   }
 
   protected translateCommandInput(command: string): string {
@@ -1169,6 +1195,13 @@ export class UnixLocalSandboxSession<
     return sessionId;
   }
 }
+
+// Capture the implementations once. A later prototype replacement is an override.
+const {
+  exec: stockExec,
+  execCommand: stockExecCommand,
+  writeStdin: stockWriteStdin,
+} = UnixLocalSandboxSession.prototype;
 
 /**
  * Local sandbox client for Unix hosts.
