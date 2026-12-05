@@ -20,6 +20,7 @@ import {
   splitInputGuardrails,
 } from './guardrails';
 import { prepareModelInputItems } from './items';
+import { retainedUsersForTurn } from './sessionPersistence';
 import { ensureAgentSpan } from './tracing';
 import type { Span, Trace } from '../tracing';
 import { getToolCallOutputItem } from './toolExecution';
@@ -185,11 +186,13 @@ export async function prepareTurn<
   onAgentSpanReady?.(state._currentTurn, state._currentAgent.name);
 
   const pendingInputSourceItems = [...state._pendingInput];
+  const retainedUsers = retainedUsersForTurn(state, isResumedState);
   await runInputGuardrailsForTurn(
     state,
     inputGuardrailDefs,
     isResumingFromInterruption,
     guardrailHandlers,
+    retainedUsers,
   );
 
   const pendingInputOccurrences = new WeakMap<object, number>();
@@ -206,7 +209,7 @@ export async function prepareTurn<
   const generatedItemsForTurn = generatedItems.concat(pendingInputItems);
   const preparedOriginalInput = getPreparedOriginalInput(state, input);
 
-  const turnInput = serverConversationTracker
+  const selectedInput = serverConversationTracker
     ? serverConversationTracker.prepareInput(
         preparedOriginalInput,
         generatedItemsForTurn,
@@ -218,6 +221,11 @@ export async function prepareTurn<
         generatedItemsForTurn,
         state._reasoningItemIdPolicy,
       );
+
+  const turnInput =
+    retainedUsers && selectedInput[0] === preparedOriginalInput[0]
+      ? [...retainedUsers, ...selectedInput]
+      : selectedInput;
 
   if (state._noActiveAgentRun) {
     state._currentAgent.emit(
@@ -319,6 +327,7 @@ async function runInputGuardrailsForTurn<
   runnerGuardrails: InputGuardrailDefinition[],
   isResumingFromInterruption: boolean,
   handlers: GuardrailHandlers = {},
+  retainedUsers?: AgentInputItem[],
 ): Promise<void> {
   const guardrailInput =
     state._pendingInput.length > 0 ? state.pendingInput : undefined;
@@ -339,9 +348,14 @@ async function runInputGuardrailsForTurn<
       state._initialInputGuardrailsCompleted = true;
     }
   };
+  const input =
+    guardrailInput ??
+    (retainedUsers && Array.isArray(state._originalInput)
+      ? [...retainedUsers, ...state._originalInput]
+      : undefined);
   if (guardrails.blocking.length > 0) {
     await runInputGuardrails(state, guardrails.blocking, {
-      input: guardrailInput,
+      input,
     });
   }
   if (guardrails.parallel.length > 0) {
@@ -349,7 +363,7 @@ async function runInputGuardrailsForTurn<
       state,
       guardrails.parallel,
       {
-        input: guardrailInput,
+        input,
         onErrorObserved: handlers.onParallelError,
         onTripwireObserved: handlers.onParallelTripwire,
       },

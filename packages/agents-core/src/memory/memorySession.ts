@@ -264,7 +264,7 @@ function snapshotAgentItems(items: AgentInputItem[]): AgentInputItem[] {
   });
 }
 
-function trySnapshotAgentItems(
+export function trySnapshotAgentItems(
   items: AgentInputItem[],
 ): AgentInputItem[] | undefined {
   try {
