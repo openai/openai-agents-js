@@ -1702,6 +1702,105 @@ describe('OpenAIChatCompletionsModel', () => {
     },
   );
 
+  it.each([
+    {
+      label: 'the official endpoint',
+      maxTokens: 128,
+      expected: { max_completion_tokens: 128 },
+    },
+    {
+      label: 'a streamed zero limit',
+      stream: true,
+      maxTokens: 0,
+      expected: { max_completion_tokens: 0 },
+    },
+    {
+      label: 'a compatible endpoint',
+      baseURL: 'https://compatible.example/v1',
+      maxTokens: 128,
+      expected: { max_tokens: 128 },
+    },
+    {
+      label: 'an explicit max_tokens',
+      maxTokens: 128,
+      providerData: { max_tokens: null },
+      expected: { max_tokens: null },
+    },
+    {
+      label: 'an explicit max_completion_tokens',
+      maxTokens: 128,
+      providerData: { max_completion_tokens: 32 },
+      expected: { max_tokens: 128, max_completion_tokens: 32 },
+    },
+    {
+      label: 'an explicit undefined max_completion_tokens',
+      maxTokens: 128,
+      providerData: { max_completion_tokens: undefined },
+      expected: { max_tokens: 128, max_completion_tokens: undefined },
+    },
+    {
+      label: 'predicted outputs',
+      maxTokens: 128,
+      providerData: { prediction: { type: 'content', content: 'x' } },
+      expected: { max_tokens: 128 },
+    },
+    ...['predictive_response', 'speculative_completion'].flatMap((key) =>
+      [false, true].map((stream) => ({
+        label: `${key} with stream=${stream}`,
+        baseURL: 'https://api.openai.com/v1',
+        stream,
+        maxTokens: 128,
+        providerData: {
+          [key]: { type: 'static_content', static_content: { content: 'ok' } },
+        },
+        expected: { max_tokens: 128 },
+      })),
+    ),
+    { label: 'no limit', expected: { max_tokens: undefined } },
+  ])(
+    'sends the token limit for $label',
+    async ({
+      baseURL = 'https://api.openai.com/v1',
+      stream = false,
+      maxTokens,
+      providerData,
+      expected,
+    }) => {
+      const client = new FakeClient();
+      client.baseURL = baseURL;
+      client.chat.completions.create.mockResolvedValue(
+        stream ? [] : { id: 'r', choices: [{ message: { content: 'done' } }] },
+      );
+      const model = new OpenAIChatCompletionsModel(client as any, 'gpt-4o');
+
+      await callModel(
+        model,
+        {
+          input: 'hello',
+          modelSettings: { maxTokens, providerData },
+          outputType: 'text',
+          tools: [],
+          handoffs: [],
+          tracing: false,
+        },
+        stream ? 'streaming' : 'non-streaming',
+      );
+
+      expect(client.chat.completions.create).toHaveBeenCalledTimes(1);
+      const [body] = client.chat.completions.create.mock.calls[0];
+      expect(body).toEqual(
+        expect.objectContaining({ stream, ...providerData }),
+      );
+      expect(
+        Object.fromEntries(
+          Object.entries(body).filter(
+            ([key]) => key === 'max_tokens' || key === 'max_completion_tokens',
+          ),
+        ),
+      ).toStrictEqual(expected);
+    },
+  );
+
   it.each(['gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'])(
     'omits implicit reasoning effort for %s function tools',
     async (modelName) => {
