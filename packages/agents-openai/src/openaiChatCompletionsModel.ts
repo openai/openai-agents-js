@@ -731,6 +731,21 @@ export class OpenAIChatCompletionsModel implements Model {
       | (OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming &
           Record<string, unknown>);
 
+    // Keep the existing mapping for compatible providers, explicit overrides, and predicted outputs.
+    const { maxTokens } = request.modelSettings;
+    const tokenLimitField =
+      maxTokens !== undefined &&
+      isOfficialOpenAIEndpoint(this.#client.baseURL, 'http') &&
+      ![
+        'max_tokens',
+        'max_completion_tokens',
+        'prediction',
+        'predictive_response',
+        'speculative_completion',
+      ].some((key) => Object.prototype.hasOwnProperty.call(providerData, key))
+        ? 'max_completion_tokens'
+        : 'max_tokens';
+
     const requestData: ChatCompletionRequestParams = {
       model: this.#model,
       messages,
@@ -739,7 +754,7 @@ export class OpenAIChatCompletionsModel implements Model {
       top_p: request.modelSettings.topP,
       frequency_penalty: request.modelSettings.frequencyPenalty,
       presence_penalty: request.modelSettings.presencePenalty,
-      max_tokens: request.modelSettings.maxTokens,
+      [tokenLimitField]: maxTokens,
       tool_choice: getCompatibleToolChoice(
         request.modelSettings.toolChoice,
         tools,
