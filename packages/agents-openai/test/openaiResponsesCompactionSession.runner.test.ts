@@ -491,6 +491,110 @@ describe('Standalone compaction replay', () => {
     },
   );
 
+  async function setupAutomaticReplay(
+    maxRollbackItems: number | undefined,
+    underlyingSession = new MemorySession(),
+  ) {
+    const compact = vi.fn().mockResolvedValue({ output: compacted });
+    const session = new OpenAIResponsesCompactionSession({
+      underlyingSession,
+      client: { responses: { compact } } as any,
+      compactionMode: 'input',
+      replayRetainedUserMessages: true,
+      maxRollbackItems,
+      shouldTriggerCompaction: () => true,
+    });
+    const reply = assistantMessage('done');
+    const model = new ScriptedModel([[assistantMessage('first')], [reply]]);
+    const agent = new Agent({ name: 'Inventory', model });
+    const runner = new Runner({ tracingDisabled: true });
+    await runner.run(agent, texts.map(user), { session });
+    expect(await session.getItems()).toEqual(compacted);
+    return { session, compact, model, reply, agent, runner };
+  }
+
+  it.each([false, true])(
+    'returns the saved answer when retained replay exceeds the rollback budget (stream=%s)',
+    async (stream) => {
+      const { session, compact, model, reply, agent, runner } =
+        await setupAutomaticReplay(4);
+      const result = await startRun(runner, agent, stream, { session });
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('done');
+      expect(model.calls.map((call) => call.request.input)).toEqual([
+        texts.map(user),
+        [...compacted, user('hello')],
+      ]);
+      await expect(session.runCompaction({ force: true })).rejects.toThrow(
+        'exceeds maxRollbackItems',
+      );
+      expect(compact).toHaveBeenCalledTimes(1);
+      expect(await session.getItems()).toEqual([
+        ...compacted,
+        user('hello'),
+        reply,
+      ]);
+    },
+  );
+
+  it.each([5, undefined])(
+    'compacts replayed history at the rollback limit or without one (budget=%s)',
+    async (budget) => {
+      const { session, compact, agent, runner } =
+        await setupAutomaticReplay(budget);
+      const result = await runner.run(agent, 'hello', { session });
+      expect(result.finalOutput).toBe('done');
+      expect(compact).toHaveBeenCalledTimes(2);
+      expect(await session.getItems()).toEqual(compacted);
+    },
+  );
+
+  class ExpiringSession extends MemorySession {
+    expired = 0;
+    override async getItems(limit?: number) {
+      const items = (await super.getItems()).slice(this.expired);
+      return limit === undefined
+        ? items
+        : items.slice(Math.max(0, items.length - limit));
+    }
+  }
+
+  it('reloads surviving history for manual compaction after an over-budget replay skip', async () => {
+    const store = new ExpiringSession();
+    const { session, compact, agent, runner } = await setupAutomaticReplay(
+      4,
+      store,
+    );
+    const result = await runner.run(agent, 'hello', { session });
+    expect(result.finalOutput).toBe('done');
+    expect(compact).toHaveBeenCalledTimes(1);
+
+    store.expired = retained.length;
+    await session.runCompaction({ force: true });
+    expect(compact.mock.calls[1][0].input).toMatchObject([
+      marker,
+      { role: 'user', content: 'hello' },
+      {
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'done' }],
+      },
+    ]);
+  });
+
+  it('keeps the budget error when retained users expired before the run', async () => {
+    const store = new ExpiringSession();
+    const { session, compact, model, reply, agent, runner } =
+      await setupAutomaticReplay(3, store);
+    store.expired = retained.length;
+    const input = [user('next'), user('continue')];
+    await expect(runner.run(agent, input, { session })).rejects.toThrow(
+      'exceeds maxRollbackItems',
+    );
+    expect(model.calls[1].request.input).toEqual([marker, ...input]);
+    expect(compact).toHaveBeenCalledTimes(1);
+    expect(await session.getItems()).toEqual([marker, ...input, reply]);
+  });
+
   it('keeps the session callback authoritative over marker-first history', async () => {
     const { session, model, agent, runner } = await setupReplay();
     await runner.run(agent, 'next', {

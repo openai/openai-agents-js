@@ -105,10 +105,12 @@ export type OpenAIResponsesCompactionSessionOptions = {
    * Optional positive integer budget for complete history snapshots used for rollback.
    * The budget plus one must be a safe integer. Omitting the budget preserves unlimited reads.
    *
-   * Snapshot reads request at most this many items plus one overflow item. Oversized history
-   * throws a `UserError` before the compaction API call, including forced calls. The snapshot is
-   * refreshed and checked again after the API call, before replacing history. Automatic
-   * compaction that passes the ownership and model-visibility checks also honors this budget.
+   * Snapshot reads request at most this many items plus one overflow item. When the runner
+   * replays users from a still-active compaction window, it skips automatic compaction if the
+   * stored history covered by the model input and response already exceeds the budget.
+   * Otherwise, an oversized rollback snapshot throws a `UserError`, including for manual and
+   * forced calls. The session checks the snapshot before the compaction API call and refreshes
+   * it before replacing history.
    *
    * This does not limit bytes, tokens, stored history, model input, or ordinary candidate reads.
    * Underlying retrieval defaults remain independent of this budget.
@@ -127,8 +129,11 @@ export type OpenAIResponsesCompactionSessionOptions = {
    * later compaction item ends replay of that window. Session and model input
    * filters, server-managed history, handoffs, and resumes keep their usual
    * input selection. Replay can increase token usage and allow automatic
-   * compaction to run again. A maxRollbackItems error can then occur after
-   * the answer has been saved.
+   * compaction to run again. If the replayed window is still active and the
+   * stored history covered by the model input and response already exceeds
+   * `maxRollbackItems`, the session skips automatic compaction and keeps the
+   * saved history. Other compaction errors can still surface after the answer
+   * has been saved.
    */
   replayRetainedUserMessages?: boolean;
   /**
@@ -275,6 +280,7 @@ export class OpenAIResponsesCompactionSession
         args,
         automaticInput,
         completeApprovalGroups,
+        modelExchange?.replayedRetainedUsers,
       );
       if (result && ownership) {
         this.compactionOwnership.set(ownership, this.mutationGeneration);
@@ -287,6 +293,7 @@ export class OpenAIResponsesCompactionSession
     args: OpenAIResponsesCompactionArgs,
     automaticInput?: AgentInputItem[],
     completeApprovalGroups = true,
+    replayedRetainedUsers = false,
   ): Promise<OpenAIResponsesCompactionResult | null> {
     this.responseId = args.responseId ?? this.responseId ?? undefined;
     if (args.store !== undefined) {
@@ -336,6 +343,17 @@ export class OpenAIResponsesCompactionSession
     }
 
     if (args.force !== true && this.maxRollbackItems !== undefined) {
+      if (
+        replayedRetainedUsers &&
+        this.retainedWindow &&
+        automaticInput &&
+        automaticInput.length > this.maxRollbackItems
+      ) {
+        this.sessionItems = undefined;
+        this.compactionCandidateItems = undefined;
+        logger.debug('skip: replayed history exceeds maxRollbackItems');
+        return null;
+      }
       storedItemCount = (await this.getAllUnderlyingSessionItems()).length;
     }
 

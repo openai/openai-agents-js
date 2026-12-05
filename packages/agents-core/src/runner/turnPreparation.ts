@@ -34,6 +34,7 @@ type GuardrailHandlers = {
 
 type PreparedTurn = {
   turnInput: AgentInputItem[];
+  replayedRetainedUsers: boolean;
   pendingInputItems: RunInputItem[];
   pendingInputSourceItems: AgentInputItem[];
 };
@@ -222,10 +223,11 @@ export async function prepareTurn<
         state._reasoningItemIdPolicy,
       );
 
-  const turnInput =
-    retainedUsers && selectedInput[0] === preparedOriginalInput[0]
-      ? [...retainedUsers, ...selectedInput]
-      : selectedInput;
+  const replayedRetainedUsers =
+    !!retainedUsers && selectedInput[0] === preparedOriginalInput[0];
+  const turnInput = replayedRetainedUsers
+    ? [...retainedUsers, ...selectedInput]
+    : selectedInput;
 
   if (state._noActiveAgentRun) {
     state._currentAgent.emit(
@@ -239,6 +241,7 @@ export async function prepareTurn<
 
   return {
     turnInput,
+    replayedRetainedUsers,
     pendingInputItems,
     pendingInputSourceItems,
   };
