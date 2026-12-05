@@ -34,7 +34,7 @@ import { openai } from '@ai-sdk/openai';
 // import { google } from '@ai-sdk/google';
 
 (async function () {
-  const model = aisdk(openai('gpt-4.1-nano'));
+  const model = aisdk(openai.responses('gpt-6.2-sol'));
   // const model = aisdk(anthropic('claude-sonnet-4-20250514'));
   // const model = aisdk(google('gemini-2.5-flash'));
   await runAgents(model);

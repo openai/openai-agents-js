@@ -20,6 +20,8 @@ import {
   splitInputGuardrails,
 } from './guardrails';
 import { prepareModelInputItems } from './items';
+import { agentItemRangeMatches } from './sessionItems';
+import { retainedUsersForTurn } from './sessionPersistence';
 import { ensureAgentSpan } from './tracing';
 import type { Span, Trace } from '../tracing';
 import { getToolCallOutputItem } from './toolExecution';
@@ -33,6 +35,7 @@ type GuardrailHandlers = {
 
 type PreparedTurn = {
   turnInput: AgentInputItem[];
+  replayedRetainedUsers: boolean;
   pendingInputItems: RunInputItem[];
   pendingInputSourceItems: AgentInputItem[];
 };
@@ -40,12 +43,28 @@ type PreparedTurn = {
 // Keep run-local input normalizations stable so identity-preserving filters can reuse them
 // across turns without changing the serialized RunState boundary.
 type PreparedInputIdentityCache = {
+  guardrailPrefix?: AgentInputItem[];
   normalizedStringInput?: {
     source: string;
     items: AgentInputItem[];
   };
   pendingInputItems: WeakMap<object, RunInputItem[]>;
 };
+
+// Only the exact array handed to a live guardrail can carry replay into a
+// fresh run. Ordinary history, including copies, still trims at compaction.
+const activeGuardrailPrefixes = new WeakMap<
+  AgentInputItem[],
+  AgentInputItem[]
+>();
+
+export function bindGuardrailReplay(
+  state: RunState<any, any>,
+  input: AgentInputItem[],
+) {
+  const prefix = activeGuardrailPrefixes.get(input);
+  if (prefix) getPreparedInputIdentityCache(state).guardrailPrefix = prefix;
+}
 
 const preparedInputIdentityByRunState = new WeakMap<
   RunState<any, any>,
@@ -185,11 +204,20 @@ export async function prepareTurn<
   onAgentSpanReady?.(state._currentTurn, state._currentAgent.name);
 
   const pendingInputSourceItems = [...state._pendingInput];
+  const retainedUsers = retainedUsersForTurn(state, isResumedState);
+  const cache = preparedInputIdentityByRunState.get(state);
+  if (
+    cache &&
+    (isResumedState || (state._noActiveAgentRun && state._currentTurn > 1))
+  ) {
+    cache.guardrailPrefix = undefined;
+  }
   await runInputGuardrailsForTurn(
     state,
     inputGuardrailDefs,
     isResumingFromInterruption,
     guardrailHandlers,
+    retainedUsers,
   );
 
   const pendingInputOccurrences = new WeakMap<object, number>();
@@ -206,7 +234,7 @@ export async function prepareTurn<
   const generatedItemsForTurn = generatedItems.concat(pendingInputItems);
   const preparedOriginalInput = getPreparedOriginalInput(state, input);
 
-  const turnInput = serverConversationTracker
+  const selectedInput = serverConversationTracker
     ? serverConversationTracker.prepareInput(
         preparedOriginalInput,
         generatedItemsForTurn,
@@ -218,6 +246,26 @@ export async function prepareTurn<
         generatedItemsForTurn,
         state._reasoningItemIdPolicy,
       );
+
+  const replayedRetainedUsers =
+    !!retainedUsers && selectedInput[0] === preparedOriginalInput[0];
+  let turnInput = replayedRetainedUsers
+    ? [...retainedUsers, ...selectedInput]
+    : selectedInput;
+  // RunState clones caller input. Restore only a matching prefix when
+  // normal preparation still selected its original marker.
+  const prefix = cache?.guardrailPrefix;
+  if (
+    prefix &&
+    !serverConversationTracker &&
+    selectedInput[0] === preparedOriginalInput[prefix.length - 1] &&
+    agentItemRangeMatches(preparedOriginalInput, prefix, 0)
+  ) {
+    turnInput = [
+      ...preparedOriginalInput.slice(0, prefix.length - 1),
+      ...selectedInput,
+    ];
+  }
 
   if (state._noActiveAgentRun) {
     state._currentAgent.emit(
@@ -231,6 +279,7 @@ export async function prepareTurn<
 
   return {
     turnInput,
+    replayedRetainedUsers,
     pendingInputItems,
     pendingInputSourceItems,
   };
@@ -319,6 +368,7 @@ async function runInputGuardrailsForTurn<
   runnerGuardrails: InputGuardrailDefinition[],
   isResumingFromInterruption: boolean,
   handlers: GuardrailHandlers = {},
+  retainedUsers?: AgentInputItem[],
 ): Promise<void> {
   const guardrailInput =
     state._pendingInput.length > 0 ? state.pendingInput : undefined;
@@ -339,21 +389,36 @@ async function runInputGuardrailsForTurn<
       state._initialInputGuardrailsCompleted = true;
     }
   };
-  if (guardrails.blocking.length > 0) {
-    await runInputGuardrails(state, guardrails.blocking, {
-      input: guardrailInput,
+  const input =
+    guardrailInput ??
+    (retainedUsers && Array.isArray(state._originalInput)
+      ? [...retainedUsers, ...state._originalInput]
+      : undefined);
+  const prefix =
+    retainedUsers &&
+    guardrailInput === undefined &&
+    Array.isArray(input) &&
+    guardrailDefs.length > 0
+      ? structuredClone(input.slice(0, retainedUsers.length + 1))
+      : undefined;
+  const runGroup = (group: InputGuardrailDefinition[], parallel = false) => {
+    const options = {
+      input,
+      onErrorObserved: parallel ? handlers.onParallelError : undefined,
+      onTripwireObserved: parallel ? handlers.onParallelTripwire : undefined,
+    };
+    if (!prefix || !Array.isArray(input))
+      return runInputGuardrails(state, group, options);
+    activeGuardrailPrefixes.set(input, prefix);
+    return runInputGuardrails(state, group, options).finally(() => {
+      activeGuardrailPrefixes.delete(input);
     });
+  };
+  if (guardrails.blocking.length > 0) {
+    await runGroup(guardrails.blocking);
   }
   if (guardrails.parallel.length > 0) {
-    const parallelGuardrailPromise = runInputGuardrails(
-      state,
-      guardrails.parallel,
-      {
-        input: guardrailInput,
-        onErrorObserved: handlers.onParallelError,
-        onTripwireObserved: handlers.onParallelTripwire,
-      },
-    )
+    const parallelGuardrailPromise = runGroup(guardrails.parallel, true)
       .then((results) => {
         completeInitialInputGuardrails();
         return results;

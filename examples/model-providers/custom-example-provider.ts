@@ -60,7 +60,10 @@ async function main() {
   });
 
   // This will use the custom model provider
-  const runner = new Runner({ modelProvider: CUSTOM_MODEL_PROVIDER });
+  const runner = new Runner({
+    modelProvider: CUSTOM_MODEL_PROVIDER,
+    model: MODEL_NAME,
+  });
   const result = await runner.run(agent, "What's the weather in Tokyo?");
   console.log(result.finalOutput);
 }

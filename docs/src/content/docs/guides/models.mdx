@@ -20,7 +20,7 @@ import gpt56RequestControlsExample from '../../../../../examples/docs/models/gpt
 Every Agent ultimately calls an LLM. The SDK abstracts models behind two lightweight interfaces:
 
 - [`Model`](/openai-agents-js/openai/agents/interfaces/model) – knows how to make _one_ request against a specific API.
-- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) – resolves human‑readable model **names** (e.g. `'gpt-5.6-sol'`) to `Model` instances.
+- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) – resolves human‑readable model **names** (e.g. `'gpt-6.2-sol'`) to `Model` instances.
 
 In day‑to‑day work you normally only interact with model **names** and occasionally `ModelSettings`.
 
@@ -36,12 +36,12 @@ In day‑to‑day work you normally only interact with model **names** and occas
 
 When neither the `Agent` nor the `Runner` specifies a model, the OpenAI provider uses its default unless a [stored prompt](#prompt) supplies the model. The default is currently [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) with `reasoning.effort: "none"` and `text.verbosity: "low"` for efficient, high-volume agent workloads.
 
-If you want to switch to another model like `gpt-5.6-sol`, there are two ways to configure your agents.
+If you want to switch to another model like `gpt-6.2-sol`, there are two ways to configure your agents.
 
 First, set the OpenAI provider's default model with the `OPENAI_DEFAULT_MODEL` environment variable before running your agents.
 
 ```bash
-export OPENAI_DEFAULT_MODEL=gpt-5.6-sol
+export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
 node my-awesome-agent.js
 ```
 
@@ -67,7 +67,7 @@ If latency and cost matter, start with the default `gpt-5.6-luna` configuration 
 
 #### Non-GPT-5 models
 
-If you pass a non–GPT-5 model name without custom `modelSettings`, the SDK reverts to generic `modelSettings` compatible with any model.
+For GPT-6.2 Sol, the SDK defaults to low text verbosity and lets the API choose the reasoning effort. Use `modelSettings: { reasoning: { effort: 'low' } }` to set the effort explicitly. The SDK uses generic `modelSettings` for models outside the GPT-5-and-newer reasoning family.
 
 ---
 
@@ -247,7 +247,7 @@ Do not combine this model with SDK handoffs, `reasoning.summary`, or `max_tool_c
 | `toolChoice` | `'auto' \| 'required' \| 'none' \| string` | See [forcing tool use](/openai-agents-js/guides/agents#forcing-tool-use). On OpenAI Responses, `toolChoice: 'computer'` forces the GA built-in computer tool when available. |
 | `parallelToolCalls` | `boolean` | Allow parallel function calls where supported. |
 | `truncation` | `'auto' \| 'disabled'` | Token truncation strategy. |
-| `maxTokens` | `number` | Maximum tokens in the response. |
+| `maxTokens` | `number` | Maximum output tokens per response, where supported. OpenAI reasoning models count reasoning tokens toward this limit and can reach it before producing text. See [Chat Completions truncation](#chat-completions-truncation). |
 | `timeoutMs` | `number` | Cooperative timeout in milliseconds for each model request attempt. Must be finite, greater than `0`, and no greater than `2147483647`. |
 | `store` | `boolean` | Persist the response for retrieval / RAG workflows. |
 | `promptCacheRetention` | `'in-memory' \| '24h' \| null` | Controls the legacy maximum prompt-cache retention policy when supported. This is independent of `promptCacheOptions.ttl`. |
@@ -262,11 +262,11 @@ Do not combine this model with SDK handoffs, `reasoning.summary`, or `max_tool_c
 | `preserveRawUsage` | `boolean` | Preserve a detached, JSON-compatible snapshot of provider usage before SDK normalization on each completed model response. Disabled by default. |
 | `retry` | `ModelRetrySettings` | Runtime-only opt-in retry config. See [Model retries](#model-retries). |
 
-Attach settings at either level:
+Set `modelSettings` on a runner to share defaults across agents. The agent below uses a `temperature` of `0.7` even if the runner sets it to `0.3`.
 
 <Code lang="typescript" code={modelSettingsExample} title="Model settings" />
 
-`Runner`‑level settings override conflicting per-agent settings. Nested fields in `reasoning`, `text`, `promptCacheOptions`, and `retry` are merged across runner and agent settings unless you explicitly clear an inherited value with `undefined`.
+The SDK merges `reasoning`, `text`, `promptCacheOptions`, and `retry` field by field. Omit a field to inherit the runner's value, or set it to `undefined` to clear that value. If the agent sets `providerData`, it replaces the runner's entire `providerData` object.
 
 When `timeoutMs` expires, the SDK aborts the current model request attempt. If retry processing neither starts another attempt nor surfaces a different failure, the SDK raises [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror). A run-level abort signal still cancels the whole run. If model retries are enabled, the retry policy evaluates the timeout like another failed attempt; the SDK retries only when that policy opts in and the request is safe to replay or the application explicitly approves an unsafe replay.
 
@@ -368,7 +368,7 @@ Agents can be configured with a `prompt` parameter, indicating a server-stored p
 
 Any additional agent configuration, like tools or instructions, will override the values you may have configured in your stored prompt.
 
-When a stored prompt already defines the model, the SDK does not send the agent's default model unless you explicitly override it. That matters for `computerTool()`: prompt-managed runs keep the legacy preview wire shape by default for compatibility. To opt into the GA Responses computer tool on a prompt-managed run, explicitly set `modelSettings.toolChoice: 'computer'` or send an explicit model such as [`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol). See [Tools](/openai-agents-js/guides/tools#computer-tool-specifics) for the surrounding computer-use details.
+When a stored prompt already defines the model, the SDK does not send the agent's default model unless you explicitly override it. That matters for `computerTool()`: prompt-managed runs keep the legacy preview wire shape by default for compatibility. To opt into the GA Responses computer tool on a prompt-managed run, explicitly set `modelSettings.toolChoice: 'computer'` or send an explicit model such as [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol). See [Tools](/openai-agents-js/guides/tools#computer-tool-specifics) for the surrounding computer-use details.
 
 ---
 

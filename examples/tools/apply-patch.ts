@@ -146,7 +146,7 @@ async function main() {
 
   const agent = new Agent({
     name: 'Patch Assistant',
-    model: 'gpt-5.4',
+    model: 'gpt-6.2-sol',
     modelSettings: {
       reasoning: { effort: 'low' },
     },

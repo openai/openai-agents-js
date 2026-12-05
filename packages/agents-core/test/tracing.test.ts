@@ -2119,6 +2119,92 @@ describe('completed trace dispatch helpers', () => {
 // -----------------------------------------------------------------------------------------
 
 describe('TraceProvider disabled behavior', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('keeps disabled tracing diagnostics free of trace and span payloads', async () => {
+    vi.spyOn(coreLogger, 'dontLogModelData', 'get').mockReturnValue(false);
+    vi.spyOn(coreLogger, 'dontLogToolData', 'get').mockReturnValue(false);
+    const debug = vi.spyOn(coreLogger, 'debug').mockImplementation(() => {});
+    const processor = new TestProcessor();
+    const provider = new TraceProvider();
+    provider.setDisabled(true);
+    provider.registerProcessor(processor);
+    const traceOptions = {
+      name: 'synthetic workflow',
+      metadata: { input: 'synthetic trace input' },
+    };
+    const spanOptions = {
+      data: {
+        type: 'function' as const,
+        name: 'synthetic tool',
+        input: 'synthetic tool input',
+        output: 'synthetic tool output',
+      },
+    };
+    const trace = new Trace(traceOptions, processor);
+    const span = new Span(
+      { ...spanOptions, traceId: trace.traceId },
+      processor,
+    );
+
+    const noopTrace = provider.createTrace(traceOptions);
+    const noopSpan = provider.createSpan(spanOptions, noopTrace);
+    await noopTrace.start();
+    noopSpan.start();
+    noopSpan.end();
+    noopSpan.end();
+    await noopTrace.end();
+    await provider.dispatchTrace(trace);
+    await provider.dispatchSpan(span);
+    await provider.dispatchSpanStart(span);
+    await provider.dispatchSpanEnd(span);
+
+    expect(noopTrace).toBeInstanceOf(NoopTrace);
+    expect(noopSpan).toBeInstanceOf(NoopSpan);
+    expect(debug.mock.calls).toEqual([
+      ['Tracing is disabled. Not creating trace.'],
+      ['Tracing is disabled. Not creating span.'],
+      ['Tracing is disabled. Not dispatching trace.'],
+      ['Tracing is disabled. Not dispatching span.'],
+      ['Tracing is disabled. Not dispatching span start.'],
+      ['Tracing is disabled. Not dispatching span end.'],
+    ]);
+    expect(processor.tracesStarted).toEqual([]);
+    expect(processor.tracesEnded).toEqual([]);
+    expect(processor.spansStarted).toEqual([]);
+    expect(processor.spansEnded).toEqual([]);
+  });
+
+  it('keeps per-span disabled diagnostics free of payloads with tracing enabled', () => {
+    vi.spyOn(coreLogger, 'dontLogModelData', 'get').mockReturnValue(false);
+    vi.spyOn(coreLogger, 'dontLogToolData', 'get').mockReturnValue(false);
+    const provider = new TraceProvider();
+    provider.setDisabled(false);
+    const trace = provider.createTrace({ name: 'synthetic workflow' });
+    const debug = vi.spyOn(coreLogger, 'debug').mockImplementation(() => {});
+
+    const span = provider.createSpan(
+      {
+        disabled: true,
+        data: {
+          type: 'custom',
+          name: 'synthetic span',
+          data: { input: 'synthetic input' },
+        },
+      },
+      trace,
+    );
+    span.start();
+    span.end();
+
+    expect(span).toBeInstanceOf(NoopSpan);
+    expect(debug.mock.calls).toEqual([
+      ['Tracing is disabled. Not creating span.'],
+    ]);
+  });
+
   it('returns NoopTrace/NoopSpan when disabled', () => {
     const provider = new TraceProvider();
     provider.setDisabled(true);

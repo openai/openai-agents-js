@@ -4,6 +4,7 @@ import type { IncomingMessage } from 'node:http';
 const COOKIE_NAME = 'realtime_demo_session';
 const SESSION_TTL_SECONDS = 60 * 60;
 const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+const CLEANUP_BATCH_SIZE = 8;
 
 export type DemoPrincipal = {
   csrfToken: string;
@@ -32,6 +33,7 @@ function parseCookies(header: string | undefined): Map<string, string> {
 
 export class DemoAuthStore {
   readonly #principals = new Map<string, StoredPrincipal>();
+  #cleanup = this.#principals.entries();
   readonly #secureCookie: boolean;
   readonly #now: () => number;
 
@@ -53,6 +55,8 @@ export class DemoAuthStore {
       };
     }
 
+    this.pruneExpired();
+
     const token = randomBytes(32).toString('base64url');
     const ownerId = randomUUID();
     const principal: StoredPrincipal = {
@@ -72,6 +76,26 @@ export class DemoAuthStore {
 
   authenticate(request: IncomingMessage): DemoPrincipal | null {
     return this.#findStoredPrincipal(request);
+  }
+
+  pruneExpired(): number {
+    let removed = 0;
+    const now = this.#now();
+    // Advance through the existing map without scanning every live principal.
+    for (let remaining = CLEANUP_BATCH_SIZE; remaining > 0; remaining--) {
+      const entry = this.#cleanup.next();
+      if (entry.done) {
+        this.#cleanup = this.#principals.entries();
+        break;
+      }
+      const [token, principal] = entry.value;
+      if (principal.expiresAt <= now) {
+        this.#principals.delete(token);
+        removed++;
+      }
+    }
+
+    return removed;
   }
 
   #findStoredPrincipal(request: IncomingMessage): StoredPrincipal | null {

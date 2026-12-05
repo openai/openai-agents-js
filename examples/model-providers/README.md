@@ -2,7 +2,7 @@
 
 This directory contains small scripts showing how to integrate custom model providers. Run them with `pnpm` using the commands shown below.
 
-- `custom-example-agent.ts` – Pass a model instance directly to an `Agent`.
+- `custom-example-agent.ts` – Pass a Responses model instance directly to an `Agent`.
   ```bash
   pnpm -F model-providers start:custom-example-agent
   ```

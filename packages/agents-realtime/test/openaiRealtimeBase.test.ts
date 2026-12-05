@@ -1391,6 +1391,122 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(approvals[0]?.serverLabel).toBe('s1');
   });
 
+  it('settles malformed MCP approvals without an error listener and preserves subsequent approvals', async () => {
+    const transport = new TestBase();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'a' }), {
+      transport,
+    });
+    const approvals: any[] = [];
+    session.on('tool_approval_requested', (_context, _agent, request) => {
+      approvals.push(request.approvalItem);
+    });
+    await session.connect({ apiKey: 'synthetic' });
+    const receive = (id: string, args: string) =>
+      (transport as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.done',
+          event_id: `event-${id}`,
+          item: {
+            id,
+            type: 'mcp_approval_request',
+            server_label: 'synthetic-server',
+            name: 'synthetic-tool',
+            arguments: args,
+            approved: null,
+          },
+        }),
+      });
+
+    receive('malformed', '{');
+    expect(transport.events).toContainEqual({
+      type: 'conversation.item.create',
+      previous_item_id: 'malformed',
+      item: {
+        type: 'mcp_approval_response',
+        approval_request_id: 'malformed',
+        approve: false,
+        reason: 'Invalid MCP approval arguments.',
+      },
+    });
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+      'Invalid MCP approval arguments.',
+    );
+    expect(approvals).toHaveLength(0);
+
+    receive('valid-next', '{"city":"Example"}');
+    expect(approvals).toHaveLength(1);
+    await session.approve(approvals[0]);
+    expect(transport.events).toContainEqual({
+      type: 'conversation.item.create',
+      previous_item_id: 'valid-next',
+      item: {
+        type: 'mcp_approval_response',
+        approval_request_id: 'valid-next',
+        approve: true,
+      },
+    });
+    expect(
+      transport.events.filter(
+        (event) => event.type === 'conversation.item.create',
+      ),
+    ).toHaveLength(2);
+    session.close();
+  });
+
+  it('rejects malformed MCP approval arguments and preserves subsequent approvals', () => {
+    const base = new TestBase();
+    const updates = vi.fn();
+    const approvals = vi.fn();
+    const rawEvents = vi.fn();
+    base.on('item_update', updates);
+    base.on('mcp_approval_request', approvals);
+    base.on('*', rawEvents);
+
+    const receive = (id: string, args: string | undefined) =>
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.done',
+          event_id: `event-${id}`,
+          item: {
+            id,
+            type: 'mcp_approval_request',
+            server_label: 'synthetic-server',
+            name: 'synthetic-tool',
+            arguments: args,
+            approved: null,
+          },
+        }),
+      });
+
+    expect(() => receive('malformed', '{')).not.toThrow();
+    expect(updates).not.toHaveBeenCalled();
+    expect(approvals).not.toHaveBeenCalled();
+    expect(rawEvents).toHaveBeenCalledTimes(1);
+
+    // Valid JSON that is not an argument object remains rejected by the schema.
+    receive('non-object', 'null');
+    expect(updates).not.toHaveBeenCalled();
+    expect(approvals).not.toHaveBeenCalled();
+
+    receive('valid', '{"city":"Example"}');
+    receive('empty', '');
+    receive('omitted', undefined);
+    const expected = [
+      { itemId: 'valid', arguments: { city: 'Example' } },
+      { itemId: 'empty', arguments: {} },
+      { itemId: 'omitted', arguments: {} },
+    ].map((item) => ({
+      ...item,
+      type: 'mcp_approval_request',
+      serverLabel: 'synthetic-server',
+      name: 'synthetic-tool',
+      approved: null,
+    }));
+    expect(approvals.mock.calls.map(([item]) => item)).toEqual(expected);
+    expect(updates.mock.calls.map(([item]) => item)).toEqual(expected);
+    expect(rawEvents).toHaveBeenCalledTimes(5);
+  });
+
   it('reaches session history when the server omits status', async () => {
     const { RealtimeSession } = await import('../src/realtimeSession');
     const { RealtimeAgent } = await import('../src/realtimeAgent');

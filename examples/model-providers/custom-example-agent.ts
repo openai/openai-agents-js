@@ -3,7 +3,7 @@ import {
   Agent,
   run,
   withTrace,
-  OpenAIChatCompletionsModel,
+  OpenAIResponsesModel,
   tool,
 } from '@openai/agents';
 import { OpenAI } from 'openai';
@@ -21,13 +21,13 @@ const getWeatherTool = tool({
 const client = new OpenAI();
 const agent = new Agent({
   name: 'Assistant',
-  model: new OpenAIChatCompletionsModel(client, 'gpt-5.4'),
+  model: new OpenAIResponsesModel(client, 'gpt-6.2-sol'),
   instructions: 'You only respond in haikus.',
   tools: [getWeatherTool],
 });
 
 async function main() {
-  await withTrace('ChatCompletions Assistant Example', async () => {
+  await withTrace('Responses Assistant Example', async () => {
     const result = await run(agent, "What's the weather in Tokyo?");
     console.log(`[Final response]\n${result.finalOutput}`);
   });

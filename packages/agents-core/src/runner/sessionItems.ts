@@ -1,3 +1,4 @@
+import { trySnapshotAgentItems } from '../memory/memorySession';
 import type { AgentInputItem } from '../types';
 import {
   type FunctionCallResultItem,
@@ -23,6 +24,47 @@ import type {
   Session,
   OpenAIResponsesCompactionAwareSession,
 } from '../memory/session';
+
+type RetainedWindow = { prefix: AgentInputItem[]; length: number };
+// The wrapper and Runner can load different ESM and CommonJS copies of core.
+const retainedWindowKey = Symbol.for('openai.agents.retainedCompactionWindow');
+type RetainedRead = { [retainedWindowKey]?: RetainedWindow };
+
+function matchingPrefix(items: AgentInputItem[], window: RetainedWindow) {
+  if (items.length !== window.length) return;
+  const selected = items.slice(0, window.prefix.length);
+  const snapshot = trySnapshotAgentItems(selected);
+  return snapshot && sessionItemArraysMatch(snapshot, window.prefix)
+    ? selected
+    : undefined;
+}
+
+// Check inside the wrapper's queue, before another read can mutate shared rows.
+export function recordRetainedWindow(
+  read: { items: AgentInputItem[] },
+  window: RetainedWindow,
+) {
+  if (matchingPrefix(read.items, window))
+    Object.defineProperty(read, retainedWindowKey, { value: { ...window } });
+}
+
+// A public read override can still change which rows reach the runner.
+export function getRetainedUserMessages(
+  read: object,
+  items: AgentInputItem[],
+  history: AgentInputItem[],
+  preparedInput: AgentInputItem[],
+): AgentInputItem[] | undefined {
+  const window = (read as RetainedRead)[retainedWindowKey];
+  if (
+    !window ||
+    items.length - history.length !== window.prefix.length - 1 ||
+    preparedInput[0] !== history[0] ||
+    preparedInput.slice(1).some((item) => item.type === 'compaction')
+  )
+    return;
+  return matchingPrefix(items, window)?.slice(0, -1);
+}
 
 /** Return model-visible representations only when every stored occurrence is covered in order. */
 export function getModelVisibleSessionItems(

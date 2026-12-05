@@ -2,7 +2,7 @@
   "name": "@openai/agents-extensions",
   "repository": "https://github.com/openai/openai-agents-js",
   "homepage": "https://openai.github.io/openai-agents-js/",
-  "version": "0.23.0",
+  "version": "0.23.1",
   "description": "Extensions for the OpenAI Agents SDK",
   "author": "OpenAI <support@openai.com>",
   "main": "dist/index.js",
@@ -15,7 +15,8 @@
   },
   "dependencies": {
     "@openai/agents-core": "workspace:*",
-    "@types/ws": "^8.18.2"
+    "@types/ws": "^8.18.2",
+    "ws": "^8.23.0"
   },
   "exports": {
     ".": {
@@ -80,7 +81,6 @@
     "ai": "^6.0.0 || ^7.0.0",
     "e2b": "^2.14.1",
     "modal": "^0.7.6",
-    "ws": "^8.21.3",
     "zod": "^4.0.0"
   },
   "peerDependenciesMeta": {
@@ -131,7 +131,6 @@
     "e2b": "2.52.0",
     "modal": "0.7.6",
     "undici-types": "8.12.3",
-    "ws": "^8.22.1",
     "zod": "^4.6.7"
   },
   "files": [

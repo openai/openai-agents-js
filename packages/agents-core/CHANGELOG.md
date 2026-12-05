@@ -1,5 +1,18 @@
 # @openai/agents-core
 
+## 0.23.1
+
+### Patch Changes
+
+- 5c708cf: feat(core): Pass the tool call ID to apply_patch editors, including the sandbox function fallback (#2094).
+- dad5f76: fix(core): Require `@modelcontextprotocol/client` ^2.3.0 for its default redirect restrictions in SSE and Streamable HTTP (#2794). Modern tool listing stops on a repeated cursor only when the tools also repeat. If the tools change, listing continues and can hit `maxListPages`. Legacy clients still reject repeated cursors.
+- 90fc5e5: fix(mcp): Keep refused redirects out of tool discovery traces and tool output. Redirect errors now report the operation and HTTP status without the response body, reason phrase or destination. HTTP errors keep their SDK code and status (follow-up to #2794).
+- fb98a1f: fix(core): Preserve response-level `providerData` in `rawResponses` for streamed runs (#2808).
+- d8ecae1: docs(core): Clarify when the runner uses an agent's model or the runner default (#2707).
+- 8720442: fix: Preserve exact tool approval decisions when changing defaults, including saved runs.
+- 93f5dc6: fix(realtime): honor OPENAI_AGENTS_DISABLE_TRACING for Realtime API tracing (#2768)
+- c8eb1d7: fix(core): stop model retries once a parallel input guardrail has tripped (#2770)
+
 ## 0.23.0
 
 ### Minor Changes

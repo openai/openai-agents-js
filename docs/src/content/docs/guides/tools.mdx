@@ -95,7 +95,7 @@ Sandbox capability tools are different from process-wide built-in tools: they ar
 - An initializer function that creates a `Computer` per run.
 - A provider object with `{ create, dispose }` when you need run-scoped setup and teardown.
 
-To use OpenAI's current computer-use path, set a computer-capable model such as [`gpt-5.4`](https://developers.openai.com/api/docs/models/gpt-5.4). When the request model is explicit, the SDK sends the GA built-in `computer` tool shape. If the effective model still comes from a stored prompt or another older integration, the SDK keeps the legacy `computer_use_preview` wire shape for compatibility unless you explicitly opt into the GA path with `modelSettings.toolChoice: 'computer'`.
+To use OpenAI's current computer-use path, set a computer-capable model such as [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol). When the request model is explicit, the SDK sends the GA built-in `computer` tool shape. If the effective model still comes from a stored prompt or another older integration, the SDK keeps the legacy `computer_use_preview` wire shape for compatibility unless you explicitly opt into the GA path with `modelSettings.toolChoice: 'computer'`.
 
 GA computer calls can contain batched `actions[]` in a single `computer_call`. The SDK executes them in order, evaluates `needsApproval` against each action, and returns the final screenshot as the tool output. If you build an approval UI from `interruption.rawItem`, read `actions` when present and fall back to `action` for legacy preview items.
 

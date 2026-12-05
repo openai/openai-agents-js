@@ -1,5 +1,20 @@
 # @openai/agents-openai
 
+## 0.23.1
+
+### Patch Changes
+
+- a53780b: fix: Refuse manual input compaction before it can replace history omitted by a session read window (#2805).
+- Updated dependencies [5c708cf]
+- Updated dependencies [dad5f76]
+- Updated dependencies [90fc5e5]
+- Updated dependencies [fb98a1f]
+- Updated dependencies [d8ecae1]
+- Updated dependencies [8720442]
+- Updated dependencies [93f5dc6]
+- Updated dependencies [c8eb1d7]
+  - @openai/agents-core@0.23.1
+
 ## 0.23.0
 
 ### Patch Changes

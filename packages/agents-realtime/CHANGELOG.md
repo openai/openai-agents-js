@@ -1,5 +1,21 @@
 # @openai/agents-realtime
 
+## 0.23.1
+
+### Patch Changes
+
+- 93f5dc6: fix(realtime): honor OPENAI_AGENTS_DISABLE_TRACING for Realtime API tracing (#2768)
+- 569f5c7: fix(realtime): Reject `updateHistory()` edits with a `function_call` replacement before deleting any items (#645).
+- Updated dependencies [5c708cf]
+- Updated dependencies [dad5f76]
+- Updated dependencies [90fc5e5]
+- Updated dependencies [fb98a1f]
+- Updated dependencies [d8ecae1]
+- Updated dependencies [8720442]
+- Updated dependencies [93f5dc6]
+- Updated dependencies [c8eb1d7]
+  - @openai/agents-core@0.23.1
+
 ## 0.23.0
 
 ### Patch Changes

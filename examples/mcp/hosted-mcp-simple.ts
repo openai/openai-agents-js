@@ -4,7 +4,7 @@ async function main(verbose: boolean, stream: boolean): Promise<void> {
   await withTrace('Hosted MCP Example', async () => {
     const agent = new Agent({
       name: 'MCP Assistant',
-      model: 'gpt-5.4',
+      model: 'gpt-6.2-sol',
       instructions:
         'You must always use the MCP tools to answer repository questions. Keep the final answer to one short sentence.',
       tools: [

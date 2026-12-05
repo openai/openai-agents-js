@@ -4,7 +4,7 @@ import { DockerSandboxClient } from '@openai/agents/sandbox/local';
 
 const agent = new SandboxAgent({
   name: 'Workspace reviewer',
-  model: 'gpt-5.6-sol',
+  model: 'gpt-6.2-sol',
   instructions: 'Inspect the sandbox workspace before answering.',
 });
 

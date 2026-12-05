@@ -31,7 +31,7 @@ const orchestratorAgent = new Agent({
       toolDescription: "Translate the user's message to Spanish",
       // You can customize both runner init options and additional options for its execution
       runConfig: {
-        model: 'gpt-5.4',
+        model: 'gpt-6.2-sol',
         modelSettings: {
           reasoning: { effort: 'low' },
           text: { verbosity: 'low' },

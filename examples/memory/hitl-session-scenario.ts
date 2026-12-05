@@ -430,7 +430,7 @@ async function main() {
     process.exit(1);
   }
 
-  const modelOverride = process.env.HITL_MODEL ?? 'gpt-5.4';
+  const modelOverride = process.env.HITL_MODEL ?? 'gpt-6.2-sol';
   await runFileSessionScenario(modelOverride);
   await runOpenAISessionScenario(modelOverride);
 }

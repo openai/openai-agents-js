@@ -4,7 +4,7 @@ import { UnixLocalSandboxClient } from '@openai/agents/sandbox/local';
 
 const agent = new SandboxAgent({
   name: 'Repository inspector',
-  model: 'gpt-5.6-sol',
+  model: 'gpt-6.2-sol',
   instructions: 'Inspect the repository before answering.',
 });
 

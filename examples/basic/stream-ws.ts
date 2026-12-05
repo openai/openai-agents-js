@@ -12,7 +12,7 @@
  * - `OPENAI_API_KEY`.
  *
  * Optional environment variables:
- * - `OPENAI_MODEL` (defaults to `gpt-5.4`).
+ * - `OPENAI_MODEL` (defaults to `gpt-6.2-sol`).
  * - `OPENAI_BASE_URL`.
  * - `OPENAI_WEBSOCKET_BASE_URL`.
  * - `EXAMPLES_INTERACTIVE_MODE=auto` (auto-approve HITL prompts for scripted runs).
@@ -210,14 +210,14 @@ async function runStreamedTurn(
 }
 
 async function main() {
-  const model = process.env.OPENAI_MODEL ?? 'gpt-5.4';
+  const model = process.env.OPENAI_MODEL ?? 'gpt-6.2-sol';
 
   const policyAgent = new Agent({
     name: 'RefundPolicySpecialist',
     instructions:
       'You are a refund policy specialist. Orders delivered within 7 days are eligible for a full refund. Older delivered orders are not. Return a short answer with eligibility and a one-line reason.',
     model,
-    modelSettings: { maxTokens: 120 },
+    modelSettings: { maxTokens: 1024 },
   });
 
   const supportAgent = new Agent({
@@ -226,7 +226,7 @@ async function main() {
       'You are a support agent. For refund requests: 1) call lookup_order, 2) call refund_policy_specialist, 3) if the user asked to proceed and the order is eligible, call submit_refund. When asked only for the refund ticket, return only the ticket token (for example RF-1001).',
     model,
     modelSettings: {
-      maxTokens: 240,
+      maxTokens: 2048,
       reasoning: { effort: 'medium', summary: 'detailed' },
     },
     tools: [

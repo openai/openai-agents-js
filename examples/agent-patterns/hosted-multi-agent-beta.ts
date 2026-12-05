@@ -73,7 +73,7 @@ async function main() {
     );
   }
 
-  const model = new OpenAIHostedMultiAgentModel(new OpenAI(), 'gpt-5.6-sol');
+  const model = new OpenAIHostedMultiAgentModel(new OpenAI(), 'gpt-6.2-sol');
   try {
     const agent = new Agent({
       name: 'Hosted proposal coordinator',

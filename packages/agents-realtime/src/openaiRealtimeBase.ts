@@ -459,13 +459,33 @@ export abstract class OpenAIRealtimeBase
         ) {
           return;
         }
+        let args: unknown;
+        try {
+          args = JSON.parse(item.arguments || '{}');
+        } catch {
+          const reason = 'Invalid MCP approval arguments.';
+          if (typeof item.id === 'string') {
+            this.sendEvent({
+              type: 'conversation.item.create',
+              previous_item_id: item.id,
+              item: {
+                type: 'mcp_approval_response',
+                approval_request_id: item.id,
+                approve: false,
+                reason,
+              },
+            });
+          }
+          logger.warn(reason);
+          return;
+        }
         const mcpApprovalRequest = realtimeMcpCallApprovalRequestItem.safeParse(
           {
             itemId: item.id,
             type: item.type,
             serverLabel: item.server_label,
             name: item.name,
-            arguments: JSON.parse(item.arguments || '{}'),
+            arguments: args,
             approved: item.approved,
           },
         );
