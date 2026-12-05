@@ -33,11 +33,16 @@ function providerCallId(response: Response, endpoint: URL): string | undefined {
   if (!location || /[^\x21-\x7e]|[,\\#]|%(?![\da-f]{2})/i.test(location))
     return;
   // URL would silently encode malformed query text. Accept only URI query characters.
-  const path =
-    /^(?:https:\/\/[^/@%?]+)?(\/(?!\/)[^?]*)(?:\?[\w.!$%&'()*+/:;=?@~-]*)?$/i.exec(
+  const reference =
+    /^(?:(?:https:)?\/\/[^/@%?]+(?=\/))?(\/(?!\/)[^?]*|[^/:?]+(?:\/[^?]*)?)(?:\?[\w.!$%&'()*+/:;=?@~-]*)?$/i.exec(
       location,
     )?.[1];
-  if (!path || /%2f|%5c/i.test(path)) return;
+  if (!reference || /%2f|%5c/i.test(reference)) return;
+  // Resolve relative paths against the request directory without normalizing dot segments.
+  const path = reference.startsWith('/')
+    ? reference
+    : endpoint.pathname.slice(0, endpoint.pathname.lastIndexOf('/') + 1) +
+      reference;
   try {
     const url = new URL(location, endpoint);
     // Normalize the authority, but reject rewritten paths such as ../calls.

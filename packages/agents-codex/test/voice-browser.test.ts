@@ -64,6 +64,27 @@ describe('native-backed browser voice media', () => {
   });
 
   it.each([
+    [
+      'calls/rtc_relative?ref=safe',
+      'rtc_relative',
+      'https://api.openai.com/v1/realtime/calls',
+    ],
+    ['//api.openai.com/v1/realtime/calls/rtc_network', 'rtc_network'],
+    ['rtc_gateway', 'rtc_gateway', 'https://gateway.invalid/team/calls/'],
+    ['realtime/rtc_proxy', 'rtc_proxy'],
+    ['//api.openai.com:443/v1/calls/rtc_default', 'rtc_default'],
+    ['//foreign.invalid/v1/calls/rtc_other', undefined],
+    ['//user@api.openai.com/v1/calls/rtc_other', undefined],
+    ['//api.openai.com:444/v1/calls/rtc_other', undefined],
+    ['///api.openai.com/v1/calls/rtc_other', undefined],
+    ['http://api.openai.com/v1/calls/rtc_other', undefined],
+    ['https:realtime/rtc_malformed', undefined],
+    ['../v1/calls/rtc_wrong', undefined],
+    ['%2e%2e/v1/calls/rtc_wrong', undefined],
+    ['realtime/../realtime/rtc_wrong', undefined],
+    ['realtime/rtc_wrong?x=1,//api.openai.com/v1/calls/rtc_two', undefined],
+    ['realtime/rtc_wrong?bad=<private>', undefined],
+    ['unrelated/rtc_wrong', undefined],
     ['/v1/realtime/calls/rtc_browser', 'rtc_browser'],
     ['https://api.openai.com/v1/calls/rtc_app?private=example', 'rtc_app'],
     ['/gateway/realtime/rtc_proxy', 'rtc_proxy'],
