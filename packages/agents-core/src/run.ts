@@ -129,7 +129,7 @@ import {
   OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
 } from './runner/outputGuardrailBlockedMessage';
 import type { OutputGuardrailBlockedMessage } from './runner/outputGuardrailBlockedMessage';
-import { prepareTurn } from './runner/turnPreparation';
+import { bindGuardrailReplay, prepareTurn } from './runner/turnPreparation';
 import type { NextStep } from './runner/steps';
 import {
   commitPendingInput,
@@ -1299,6 +1299,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               : options.maxTurns,
           );
       bindSessionCompactionState(state, sessionCompaction);
+      if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
       if (isResumedState) {
         state._agentToolInvocation = undefined;
@@ -3609,6 +3610,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               : options.maxTurns,
           );
       bindSessionCompactionState(state, sessionCompaction);
+      if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
       if (isResumedState) {
         state._agentToolInvocation = undefined;
