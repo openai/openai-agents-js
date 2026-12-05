@@ -1,5 +1,14 @@
 # @openai/agents-core
 
+## 0.23.2
+
+### Patch Changes
+
+- 11fa1d1: fix(tracing): When tracing or a span is disabled, the debug logger gets a fixed message. It no longer receives trace objects, span objects, or creation options.
+- 0992265: fix: let callers opt into replaying retained user messages from standalone compaction on fresh runs with the same session wrapper (#2851)
+- 9558baa: fix: skip automatic compaction after replaying retained user messages when the saved history already exceeds maxRollbackItems (#2851, #2855)
+- f2abc2c: fix: keep cached MCP tool lists separate when generated server names collide under the default cache key (#2846)
+
 ## 0.23.1
 
 ### Patch Changes

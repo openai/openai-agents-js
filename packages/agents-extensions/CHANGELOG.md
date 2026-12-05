@@ -1,5 +1,19 @@
 # @openai/agents-extensions
 
+## 0.23.2
+
+### Patch Changes
+
+- c03ba24: fix: restore Blaxel PTY connections in Cloudflare Workers
+- b568254: fix: use header authentication for Blaxel PTY connections
+- c63c4c3: fix: include the WebSocket dependency for sandbox PTY connections
+- e6c39ab: fix(extensions): Blaxel resume has been selecting its terminal destination from the current provider SDK, including its runtime URL when metadata omits one.
+- Updated dependencies [11fa1d1]
+- Updated dependencies [0992265]
+- Updated dependencies [9558baa]
+- Updated dependencies [f2abc2c]
+  - @openai/agents-core@0.23.2
+
 ## 0.23.1
 
 ### Patch Changes
