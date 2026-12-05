@@ -1,5 +1,16 @@
 # @openai/agents-realtime
 
+## 0.23.2
+
+### Patch Changes
+
+- 013843d: fix: Reject Realtime MCP approval requests with malformed arguments and log a warning. Valid requests still reach the approval handler.
+- Updated dependencies [11fa1d1]
+- Updated dependencies [0992265]
+- Updated dependencies [9558baa]
+- Updated dependencies [f2abc2c]
+  - @openai/agents-core@0.23.2
+
 ## 0.23.1
 
 ### Patch Changes
