@@ -213,15 +213,18 @@ function vercelS3Manifest(
   });
 }
 
-vi.mock('@vercel/sandbox', () => ({
-  Sandbox: {
-    create: createMock,
-    get: getMock,
-  },
-}));
+// The provider-wire boundary intentionally covers both advertised SDK shapes.
+const sandboxClassMock = {
+  create: createMock,
+  get: getMock,
+  getOrCreate: undefined as undefined | (() => void),
+};
+
+vi.mock('@vercel/sandbox', () => ({ Sandbox: sandboxClassMock }));
 
 describe('VercelSandboxClient', () => {
   beforeEach(() => {
+    sandboxClassMock.getOrCreate = undefined;
     vi.stubEnv('VERCEL_PROJECT_ID', '');
     vi.stubEnv('VERCEL_TEAM_ID', '');
     vi.stubEnv('VERCEL_TOKEN', '');
@@ -258,6 +261,147 @@ describe('VercelSandboxClient', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  test.each([410, 422])(
+    'does not resume or replay an operation after provider status %i',
+    async (status) => {
+      sandboxClassMock.getOrCreate = vi.fn();
+      const sessionRunCommand = vi.fn(defaultRunCommand);
+      const execution = {
+        ...makeSandbox('session-id'),
+        runCommand: sessionRunCommand,
+      };
+      const highLevelRunCommand = vi.fn();
+      createMock.mockResolvedValue({
+        ...makeSandbox('unused'),
+        sandboxId: undefined,
+        name: 'stable-name',
+        currentSession: () => execution,
+        runCommand: highLevelRunCommand,
+      });
+      const session = await new VercelSandboxClient().create(new Manifest());
+      sessionRunCommand.mockClear();
+      sessionRunCommand.mockRejectedValueOnce(vercelHttpError(status));
+      await expect(
+        session.execCommand({ cmd: 'sensitive-operation' }),
+      ).rejects.toThrow();
+      expect(sessionRunCommand).toHaveBeenCalledOnce();
+      expect(highLevelRunCommand).not.toHaveBeenCalled();
+      expect(createMock).toHaveBeenCalledOnce();
+      await session.close();
+    },
+  );
+
+  test('uses the fixed session for commands and snapshots', async () => {
+    sandboxClassMock.getOrCreate = vi.fn();
+    const execution = makeSandbox('session-id');
+    const highLevelRunCommand = vi.fn();
+    const highLevelSnapshot = vi.fn();
+    createMock.mockResolvedValue({
+      ...execution,
+      sandboxId: undefined,
+      name: 'stable-name',
+      currentSession: () => execution,
+      runCommand: highLevelRunCommand,
+      snapshot: highLevelSnapshot,
+    });
+    const session = await new VercelSandboxClient({
+      workspacePersistence: 'snapshot',
+    }).create(new Manifest());
+    await session.execCommand({ cmd: 'true' });
+    expect(runCommandMock).toHaveBeenCalledWith(
+      expect.objectContaining({ detached: false }),
+    );
+    await session.close();
+    expect(snapshotMock).toHaveBeenCalledOnce();
+    expect(highLevelSnapshot).not.toHaveBeenCalled();
+    expect(highLevelRunCommand).not.toHaveBeenCalled();
+    expect(stopMock).toHaveBeenCalledOnce();
+  });
+
+  test.each([
+    [undefined, 'vercel/sandbox/node:al-24'],
+    ['node22', 'vercel/sandbox/node:al-22'],
+    ['node24', 'vercel/sandbox/node:al-24'],
+    ['node26', 'vercel/sandbox/node:al-26'],
+    ['python3.13', 'vercel/sandbox/python:al-3.13.1'],
+  ])(
+    'preserves legacy runtime %s with a named sandbox',
+    async (runtime, image) => {
+      sandboxClassMock.getOrCreate = vi.fn();
+      const { sandboxId: _sandboxId, ...sandbox } = makeSandbox('unused');
+      createMock.mockResolvedValue({ ...sandbox, name: 'stable-name' });
+      const client = new VercelSandboxClient({ runtime });
+      const session = await client.create(new Manifest());
+      expect(createMock).toHaveBeenCalledWith(
+        expect.objectContaining({ image, persistent: false }),
+      );
+      expect(createMock.mock.calls[0][0]).not.toHaveProperty('runtime');
+      expect(session.state.sandboxId).toBe('stable-name');
+      await session.close();
+      expect(stopMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  test('looks up named sandboxes with current trusted credentials', async () => {
+    sandboxClassMock.getOrCreate = vi.fn();
+    const { sandboxId: _sandboxId, ...sandbox } = makeSandbox('unused');
+    getMock.mockResolvedValue({ ...sandbox, name: 'stable-name' });
+    const client = new VercelSandboxClient({
+      projectId: 'current-project',
+      teamId: 'current-team',
+      token: 'current-token',
+    });
+    const state = await client.deserializeSessionState({
+      manifest: new Manifest(),
+      sandboxId: 'stable-name',
+      workspacePersistence: 'tar',
+    });
+    const session = await client.resume(state);
+    expect(getMock).toHaveBeenCalledWith({
+      name: 'stable-name',
+      projectId: 'current-project',
+      teamId: 'current-team',
+      token: 'current-token',
+    });
+    expect(session.state.sandboxId).toBe('stable-name');
+    await session.close();
+  });
+
+  test('preserves a native snapshot image instead of applying a runtime image', async () => {
+    sandboxClassMock.getOrCreate = vi.fn();
+    const client = new VercelSandboxClient({
+      runtime: 'python3.13',
+      workspacePersistence: 'snapshot',
+    });
+    const session = await client.create(new Manifest());
+    createMock.mockClear();
+    await session.hydrateWorkspace(
+      encodeNativeSnapshotRef({
+        provider: 'vercel',
+        snapshotId: 'snap_restore',
+      }),
+    );
+    expect(createMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: { type: 'snapshot', snapshotId: 'snap_restore' },
+        persistent: false,
+      }),
+    );
+    expect(createMock.mock.calls[0][0]).not.toHaveProperty('image');
+    expect(createMock.mock.calls[0][0]).not.toHaveProperty('runtime');
+    await session.close();
+  });
+
+  test('rejects an unmapped named-sandbox runtime before provisioning', async () => {
+    sandboxClassMock.getOrCreate = vi.fn();
+    await expect(
+      new VercelSandboxClient({ runtime: 'unmapped-runtime' }).create(
+        new Manifest(),
+      ),
+    ).rejects.toThrow('no supported image mapping');
+    expect(createMock).not.toHaveBeenCalled();
   });
 
   test.each(['constructor', 'create options', 'undefined override'] as const)(
@@ -1135,49 +1279,65 @@ describe('VercelSandboxClient', () => {
     ).toBe(true);
   });
 
-  test('reconciles a timed-out mount command before rolling it back', async () => {
-    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(
-      AbortSignal.abort(new DOMException('timed out', 'TimeoutError')),
-    );
-    let mountCommand: ReturnType<typeof commandResult> | undefined;
-    runCommandMock.mockImplementation(
-      async (params: MockRunCommandParams = {}) => {
-        const isolated = isolatedMountCommand(params);
-        if (isolated?.command !== 'mount-s3') {
-          return await defaultRunCommand(params);
-        }
-        const result = commandResult(137);
-        result.wait.mockImplementation(
-          async (options?: { signal?: AbortSignal }) => {
-            options?.signal?.throwIfAborted();
-            mountedPaths.add(isolated.args[1]!);
-            return result;
-          },
-        );
-        mountCommand = result;
-        return result;
-      },
-    );
-    stopMock.mockRejectedValueOnce(new Error('RAW_STOP_OUTPUT_SENTINEL'));
-
-    const error = await new VercelSandboxClient()
-      .create(vercelS3Manifest())
-      .then(
-        () => undefined,
-        (caught: unknown) => caught,
+  test.each(['legacy', 'named'])(
+    'reconciles a timed-out %s mount command before rolling it back',
+    async (generation) => {
+      if (generation === 'named') {
+        sandboxClassMock.getOrCreate = vi.fn();
+        const execution = makeSandbox('session-id');
+        createMock.mockResolvedValue({
+          ...execution,
+          sandboxId: undefined,
+          name: 'stable-name',
+          currentSession: () => execution,
+          runCommand: vi.fn(() => {
+            throw new Error('Unexpected automatic-resume command.');
+          }),
+        });
+      }
+      vi.spyOn(AbortSignal, 'timeout').mockReturnValue(
+        AbortSignal.abort(new DOMException('timed out', 'TimeoutError')),
       );
-    expect(error).toBeInstanceOf(SandboxMountError);
-    expect(JSON.stringify(error)).not.toContain('RAW_STOP_OUTPUT_SENTINEL');
+      let mountCommand: ReturnType<typeof commandResult> | undefined;
+      runCommandMock.mockImplementation(
+        async (params: MockRunCommandParams = {}) => {
+          const isolated = isolatedMountCommand(params);
+          if (isolated?.command !== 'mount-s3') {
+            return await defaultRunCommand(params);
+          }
+          const result = commandResult(137);
+          result.wait.mockImplementation(
+            async (options?: { signal?: AbortSignal }) => {
+              options?.signal?.throwIfAborted();
+              mountedPaths.add(isolated.args[1]!);
+              return result;
+            },
+          );
+          mountCommand = result;
+          return result;
+        },
+      );
+      stopMock.mockRejectedValueOnce(new Error('RAW_STOP_OUTPUT_SENTINEL'));
 
-    expect(mountCommand?.kill).toHaveBeenCalledWith('SIGKILL');
-    expect(mountCommand?.wait).toHaveBeenCalledTimes(2);
-    expect(mountedPaths.size).toBe(0);
-    expect(
-      runCommandMock.mock.calls.some(
-        ([params]) => isolatedMountCommand(params)?.command === 'umount',
-      ),
-    ).toBe(true);
-  });
+      const error = await new VercelSandboxClient()
+        .create(vercelS3Manifest())
+        .then(
+          () => undefined,
+          (caught: unknown) => caught,
+        );
+      expect(error).toBeInstanceOf(SandboxMountError);
+      expect(JSON.stringify(error)).not.toContain('RAW_STOP_OUTPUT_SENTINEL');
+
+      expect(mountCommand?.kill).toHaveBeenCalledWith('SIGKILL');
+      expect(mountCommand?.wait).toHaveBeenCalledTimes(2);
+      expect(mountedPaths.size).toBe(0);
+      expect(
+        runCommandMock.mock.calls.some(
+          ([params]) => isolatedMountCommand(params)?.command === 'umount',
+        ),
+      ).toBe(true);
+    },
+  );
 
   test('rejects dynamic manifest mutation after mounting', async () => {
     const client = new VercelSandboxClient();
@@ -1707,6 +1867,7 @@ describe('VercelSandboxClient', () => {
     ]);
     expect(mkDirMock).not.toHaveBeenCalledWith('/vercel/sandbox');
     expect(runCommandMock).toHaveBeenCalledWith({
+      detached: false,
       cmd: '/bin/sh',
       args: ['-lc', 'ls'],
       cwd: '/vercel/sandbox',
@@ -3665,6 +3826,7 @@ describe('VercelSandboxClient', () => {
       snapshotSandboxId: 'vercel_replacement',
     });
     expect(replacementRunCommandMock).toHaveBeenCalledWith({
+      detached: false,
       cmd: '/bin/sh',
       args: ['-lc', 'true'],
       cwd: '/',
@@ -3675,6 +3837,7 @@ describe('VercelSandboxClient', () => {
     await session.execCommand({ cmd: 'echo after-persist' });
 
     expect(replacementRunCommandMock).toHaveBeenCalledWith({
+      detached: false,
       cmd: '/bin/sh',
       args: ['-lc', 'echo after-persist'],
       cwd: '/vercel/sandbox',
@@ -3868,6 +4031,7 @@ describe('VercelSandboxClient', () => {
     await session.execCommand({ cmd: 'echo after-recovery' });
 
     expect(recoveredRunCommandMock).toHaveBeenCalledWith({
+      detached: false,
       cmd: '/bin/sh',
       args: ['-lc', 'echo after-recovery'],
       cwd: '/vercel/sandbox',
@@ -4268,6 +4432,7 @@ describe('VercelSandboxClient', () => {
 
     expect(exists).toBe(true);
     expect(runCommandMock).toHaveBeenCalledWith({
+      detached: false,
       cmd: '/bin/sh',
       args: ['-c', "test -e '/vercel/sandbox/README.md'"],
       cwd: '/vercel/sandbox',

@@ -2,4 +2,4 @@
 '@openai/agents-extensions': patch
 ---
 
-fix(deps): update the Vercel Sandbox development dependency to 5.0.0.
+fix: support Vercel Sandbox 5 while preserving legacy runtime and session behavior.
