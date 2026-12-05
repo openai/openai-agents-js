@@ -1,6 +1,7 @@
 export { getFunctionToolApprovalInput } from './functionToolApproval';
 export {
   getModelVisibleSessionItems,
+  recordRetainedWindow,
   hasCompleteApprovalGroups,
 } from '../runner/sessionItems';
 export { formatInlineData, getInlineMediaType } from './inlineData';
@@ -44,3 +45,4 @@ export {
 } from '../toolInvocation';
 export { getAgentToolParentRunConfigFromDetails } from '../agentToolRunConfig';
 export { isTracingDisabledByEnvironment } from '../config';
+export { trySnapshotAgentItems } from '../memory/memorySession';

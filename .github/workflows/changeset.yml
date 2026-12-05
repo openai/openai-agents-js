@@ -1,246 +1,43 @@
 name: Changeset
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
 
 jobs:
   changeset-validation:
     if: ${{ github.repository == 'openai/openai-agents-js' }}
-    # Use pull_request_target so labels can be updated.
-    # Always checkout base and fetch head to avoid executing forked code and reduce skipped checks.
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: write
     steps:
-      - name: Resolve PR context
-        id: pr
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const pr = context.payload.pull_request;
-            if (!pr) {
-              core.setFailed('Missing pull request context.');
-              return;
-            }
-            const headRepo = pr.head.repo.full_name;
-            const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
-            core.setOutput('pr_number', pr.number);
-            core.setOutput('base_sha', pr.base.sha);
-            core.setOutput('head_sha', pr.head.sha);
-            core.setOutput('head_repo', headRepo);
-            core.setOutput('is_fork', headRepo !== repoFullName);
-
       - name: Checkout base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
-          ref: ${{ steps.pr.outputs.base_sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
       - name: Fetch PR head
         env:
-          PR_HEAD_REPO: ${{ steps.pr.outputs.head_repo }}
-          PR_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          # Fetch commit objects only; do not execute forked code.
-          git fetch --no-tags --prune --recurse-submodules=no \
-            "https://github.com/${PR_HEAD_REPO}.git" \
-            "${PR_HEAD_SHA}"
-      - name: Install pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-        with:
-          run_install: false
+          # Keep the trusted base checked out and read the PR only as Git objects.
+          git fetch --no-tags --recurse-submodules=no origin "refs/pull/${PR_NUMBER}/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
+
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
+          package-manager-cache: false
 
       - name: Run lightweight changeset check
-        run: |
-          pnpm changeset:validate-lite -- \
-            --base ${{ steps.pr.outputs.base_sha }} \
-            --head ${{ steps.pr.outputs.head_sha }}
-
-      - name: Sync package labels
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         env:
-          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
-          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const { execFileSync } = require('child_process');
-
-            const baseSha = process.env.BASE_SHA;
-            const headSha = process.env.HEAD_SHA;
-            const issueNumber = Number(process.env.PR_NUMBER || context.issue.number);
-
-            const changedFilesDiff = execFileSync(
-              'git',
-              ['diff', '--name-only', baseSha, headSha],
-              { encoding: 'utf8' },
-            ).trim();
-            const changedFiles = changedFilesDiff
-              ? changedFilesDiff.split(/\r?\n/).filter(Boolean)
-              : [];
-
-            // Read changeset paths from git directly to avoid shell interpolation.
-            const diff = execFileSync(
-              'git',
-              ['diff', '--name-only', baseSha, headSha, '--', '.changeset'],
-              { encoding: 'utf8' },
-            ).trim();
-            const files = diff ? diff.split(/\r?\n/).filter(Boolean) : [];
-            const changesetFiles = files.filter(
-              (file) => file.endsWith('.md') && !file.endsWith('README.md'),
-            );
-
-            function readJsonFromGit(ref, filePath) {
-              try {
-                return JSON.parse(
-                  execFileSync('git', ['show', `${ref}:${filePath}`], {
-                    encoding: 'utf8',
-                  }),
-                );
-              } catch (_error) {
-                return null;
-              }
-            }
-
-            function sortObject(value) {
-              if (Array.isArray(value)) {
-                return value.map(sortObject);
-              }
-              if (value && typeof value === 'object') {
-                return Object.keys(value)
-                  .sort()
-                  .reduce((acc, key) => {
-                    acc[key] = sortObject(value[key]);
-                    return acc;
-                  }, {});
-              }
-              return value;
-            }
-
-            function deepEqual(left, right) {
-              return (
-                JSON.stringify(sortObject(left)) ===
-                JSON.stringify(sortObject(right))
-              );
-            }
-
-            let devDependenciesOnly = false;
-            if (changedFiles.includes('package.json')) {
-              const basePackageJson = readJsonFromGit(baseSha, 'package.json');
-              const headPackageJson = readJsonFromGit(headSha, 'package.json');
-              if (basePackageJson && headPackageJson) {
-                const { devDependencies: _baseDev, ...baseRest } =
-                  basePackageJson;
-                const { devDependencies: _headDev, ...headRest } =
-                  headPackageJson;
-                devDependenciesOnly = deepEqual(baseRest, headRest);
-              }
-            }
-
-            const docsChanged = changedFiles.some((file) =>
-              file.startsWith('docs/'),
-            );
-            const projectConfigFiles = new Set([
-              'eslint.config.mjs',
-              'pnpm-workspace.yaml',
-              'tsc-multi.json',
-              'tsconfig.examples.json',
-              'tsconfig.json',
-              'tsconfig.test.json',
-              'vitest.config.ts',
-              'vitest.integration.config.ts',
-            ]);
-            const projectConfigPrefixes = [
-              '.agents/',
-              '.github/',
-              'scripts/',
-            ];
-            const projectChanged = changedFiles.some((file) => {
-              if (projectConfigFiles.has(file)) return true;
-              if (projectConfigPrefixes.some((prefix) => file.startsWith(prefix)))
-                return true;
-              if (file === 'package.json') return devDependenciesOnly;
-              if (file === 'pnpm-lock.yaml') return devDependenciesOnly;
-              return false;
-            });
-
-            const packageToLabel = {
-              '@openai/agents-core': 'package:agents-core',
-              '@openai/agents-openai': 'package:agents-openai',
-              '@openai/agents-realtime': 'package:agents-realtime',
-              '@openai/agents-extensions': 'package:agents-extensions',
-            };
-
-            const desired = new Set();
-            for (const file of changesetFiles) {
-              let content;
-              try {
-                content = execFileSync('git', ['show', `${headSha}:${file}`], {
-                  encoding: 'utf8',
-                });
-              } catch (_error) {
-                continue;
-              }
-              const parts = content.split('---');
-              if (parts.length < 3) {
-                continue;
-              }
-              const frontmatter = parts[1];
-              for (const line of frontmatter.split(/\r?\n/)) {
-                const match = line.match(/["']?([^"':]+)["']?\s*:/);
-                if (!match) continue;
-                const pkg = match[1].trim();
-                const label = packageToLabel[pkg];
-                if (label) desired.add(label);
-              }
-            }
-
-            if (docsChanged) desired.add('documentation');
-            if (projectChanged) desired.add('project');
-
-            const managedLabels = new Set(Object.values(packageToLabel));
-            managedLabels.add('documentation');
-            managedLabels.add('project');
-            const { data: issue } = await github.rest.issues.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-            });
-            const existing = issue.labels.map((label) =>
-              typeof label === 'string' ? label : label.name,
-            );
-            const preserved = existing.filter(
-              (label) => !managedLabels.has(label),
-            );
-            const finalLabels = Array.from(new Set([...preserved, ...desired]));
-
-            const normalize = (labels) => labels.slice().sort();
-            const same =
-              normalize(existing).join('\n') === normalize(finalLabels).join('\n');
-
-            if (same) {
-              console.log('Labels already up to date.');
-              return;
-            }
-
-            await github.rest.issues.setLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              labels: finalLabels,
-            });
-
-            console.log(
-              `Updated labels: ${finalLabels.join(', ') || '(none)'}`,
-            );
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/changeset-validation-lite.mjs --base "$BASE_SHA" --head "$HEAD_SHA"

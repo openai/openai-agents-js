@@ -29,7 +29,7 @@ import {
 
 class StubServer extends NodeMCPServerStdio {
   public toolList: any[];
-  constructor(name: string, tools: any[]) {
+  constructor(name: string | undefined, tools: any[]) {
     super({ command: 'noop', name });
     this.toolList = tools;
     this.cacheToolsList = true;
@@ -350,14 +350,15 @@ describe('MCP tools cache invalidation', () => {
         },
       ];
 
-      const serverA = new StubServer('server', tools);
+      // An explicit name can be identical to the transport's default.
+      const serverA = new StubServer('stdio: noop', tools);
       await getAllMcpTools({
         mcpServers: [serverA],
         runContext: new RunContext({}),
         agent: new Agent({ name: 'test' }),
       });
 
-      const serverB = new StubServer('server', tools);
+      const serverB = new StubServer(serverA.name, [toolNamed('b')]);
       let called = false;
       (serverB as any).callTool = async () => {
         called = true;
@@ -369,11 +370,79 @@ describe('MCP tools cache invalidation', () => {
         runContext: new RunContext({}),
         agent: new Agent({ name: 'test' }),
       })) as FunctionTool[];
+      expect(cachedTools[0].name).toBe('a');
       await cachedTools[0].invoke({} as any, '{}');
 
       expect(called).toBe(true);
     });
   });
+
+  it.each(['default', 'custom'])(
+    'keeps the same snapshot across matching keys, starting with %s',
+    async (start) => {
+      const first = new StubServer(undefined, [toolNamed('first')]);
+      const second = new StubServer(undefined, [toolNamed('second')]);
+      const custom = (server: StubServer) =>
+        getAllMcpTools({
+          mcpServers: [server],
+          generateMCPToolCacheKey: ({ server }) => server.name,
+        });
+      const ordinary = (server: StubServer) => getAllMcpTools([server]);
+      await invalidateServerToolsCache(first.name);
+      try {
+        await (start === 'default' ? ordinary : custom)(first);
+        (await first.listTools())[0].name = 'edited';
+        await expect(
+          (start === 'default' ? custom : ordinary)(first),
+        ).resolves.toMatchObject([{ name: 'first' }]);
+        await expect(custom(second)).resolves.toMatchObject([
+          { name: 'first' },
+        ]);
+        await expect(ordinary(second)).resolves.toMatchObject([
+          { name: 'second' },
+        ]);
+        await expect(custom(second)).resolves.toMatchObject([
+          { name: 'first' },
+        ]);
+      } finally {
+        await invalidateServerToolsCache(first.name);
+      }
+    },
+  );
+
+  it.each(['plain', 'agent'])(
+    'keeps a generated %s default private when another server selects its name',
+    async (key) => {
+      const first = new StubServer(undefined, [toolNamed('first')]);
+      if (key === 'agent') first.toolFilter = async () => true;
+      const second = new StubServer('other', [toolNamed('second')]);
+      const ordinary = () =>
+        getAllMcpTools({
+          mcpServers: [first],
+          agent: new Agent({ name: 'agent' }),
+          runContext: new RunContext({}),
+        });
+      const custom = () =>
+        getAllMcpTools({
+          mcpServers: [second],
+          generateMCPToolCacheKey: () => first.name,
+        });
+      try {
+        await ordinary();
+        await expect(custom()).resolves.toMatchObject([{ name: 'second' }]);
+        (await first.listTools())[0].name = 'edited';
+        await invalidateServerToolsCache(second.name);
+        await expect(ordinary()).resolves.toMatchObject([{ name: 'first' }]);
+        await custom();
+        (await second.listTools())[0].name = 'edited';
+        await invalidateServerToolsCache(first.name);
+        await expect(custom()).resolves.toMatchObject([{ name: 'second' }]);
+      } finally {
+        await invalidateServerToolsCache(first.name);
+        await invalidateServerToolsCache(second.name);
+      }
+    },
+  );
 
   it('clears agent-specific cache entries when cache is invalidated', async () => {
     await withTrace('test', async () => {
@@ -1714,30 +1783,30 @@ const wrapperCacheCases = [
   {
     label: 'MCPServerStdio',
     serverName: 'stdio-wrapper-cache',
-    createServer: () =>
+    createServer: (name?: string) =>
       new MCPServerStdio({
         command: 'noop',
-        name: 'stdio-wrapper-cache',
+        name,
         cacheToolsList: true,
       }),
   },
   {
     label: 'MCPServerStreamableHttp',
     serverName: 'streamable-http-wrapper-cache',
-    createServer: () =>
+    createServer: (name?: string) =>
       new MCPServerStreamableHttp({
         url: 'http://localhost:1',
-        name: 'streamable-http-wrapper-cache',
+        name,
         cacheToolsList: true,
       }),
   },
   {
     label: 'MCPServerSSE',
     serverName: 'sse-wrapper-cache',
-    createServer: () =>
+    createServer: (name?: string) =>
       new MCPServerSSE({
         url: 'http://localhost:1',
-        name: 'sse-wrapper-cache',
+        name,
         cacheToolsList: true,
       }),
   },
@@ -1750,8 +1819,7 @@ describe.each(wrapperCacheCases)(
       await invalidateServerToolsCache(serverName);
     });
 
-    function createHarness() {
-      const server = createServer();
+    function createHarness(server = createServer(serverName)) {
       const {
         stub,
         setTools,
@@ -1761,7 +1829,7 @@ describe.each(wrapperCacheCases)(
         invalidateCalls,
         listCalls,
         underlyingCachedTools,
-      } = createStubUnderlying(serverName, [toolWithNestedMetadata('a')]);
+      } = createStubUnderlying(server.name, [toolWithNestedMetadata('a')]);
       (server as unknown as { underlying: typeof stub }).underlying = stub;
       return {
         server,
@@ -1774,6 +1842,39 @@ describe.each(wrapperCacheCases)(
         underlyingCachedTools,
       };
     }
+
+    it('keeps cached tools separate for servers with the same generated name', async () => {
+      const first = createHarness(createServer());
+      const second = createHarness(createServer());
+      first.setTools([toolNamed('read_file')]);
+      second.setTools([toolNamed('create_issue')]);
+      const agent = new Agent({
+        name: 'Both',
+        mcpServers: [first.server, second.server],
+      });
+      try {
+        await first.server.connect();
+        await second.server.connect();
+        expect(first.server.name).toBe(second.server.name);
+        await expect(getAllMcpTools([first.server])).resolves.toMatchObject([
+          { name: 'read_file' },
+        ]);
+        await expect(getAllMcpTools([second.server])).resolves.toMatchObject([
+          { name: 'create_issue' },
+        ]);
+        await expect(
+          agent.getAllTools(new RunContext({})),
+        ).resolves.toMatchObject([
+          { name: 'read_file' },
+          { name: 'create_issue' },
+        ]);
+        expect(first.listCalls()).toBe(1);
+        expect(second.listCalls()).toBe(1);
+      } finally {
+        await first.server.close();
+        await second.server.close();
+      }
+    });
 
     it('does not expose its cached tool definitions to callers', async () => {
       const { server, listCalls } = createHarness();
@@ -2094,6 +2195,141 @@ function toolWithHeader(name: string, header = 'X-Test-Token'): MCPTool {
     },
   };
 }
+
+it.each(['default', 'custom'])(
+  'keeps the last completed list for matching keys when %s starts first',
+  async (start) => {
+    const started = createDeferredVoid();
+    const resume = createDeferredVoid();
+    let calls = 0;
+    const server = new MCPServerStreamableHttp({
+      ...sessionlessHttpOptions(async () => {
+        const n = ++calls;
+        if (n === 1) {
+          started.resolve();
+          await resume.promise;
+        }
+        return [toolNamed(`tool${n}`)];
+      }),
+      name: undefined,
+      sessionId: 'persistent',
+    });
+    const ordinary = () => getAllMcpTools([server]);
+    const custom = () =>
+      getAllMcpTools({
+        mcpServers: [server],
+        generateMCPToolCacheKey: ({ server }) => server.name,
+      });
+    await server.connect();
+    try {
+      const first = (start === 'default' ? ordinary : custom)();
+      await started.promise;
+      await expect(
+        (start === 'default' ? custom : ordinary)(),
+      ).resolves.toMatchObject([{ name: 'tool2' }]);
+      resume.resolve();
+      await first;
+      await expect(ordinary()).resolves.toMatchObject([{ name: 'tool1' }]);
+      await expect(custom()).resolves.toMatchObject([{ name: 'tool1' }]);
+      expect(calls).toBe(2);
+    } finally {
+      resume.resolve();
+      await server.close();
+    }
+  },
+);
+
+it('keeps detached discovery snapshots for different agents on the same unnamed shim', async () => {
+  class ExistingServer extends ExportedStreamableHttp {
+    listCalls = 0;
+    override async listTools() {
+      this.listCalls++;
+      return super.listTools();
+    }
+  }
+  const server = new ExistingServer({
+    ...sessionlessHttpOptions(async () => [toolNamed('original')]),
+    name: undefined,
+    sessionId: 'persistent',
+    toolFilter: async () => true,
+  });
+  const discover = (name: string) =>
+    getAllMcpTools({
+      mcpServers: [server],
+      agent: new Agent({ name }),
+      runContext: new RunContext({}),
+    });
+  await server.connect();
+  try {
+    await discover('first');
+    await discover('second');
+    const [listed] = await server.listTools();
+    listed.name = 'edited';
+    await expect(discover('first')).resolves.toMatchObject([
+      { name: 'original' },
+    ]);
+    expect(server.listCalls).toBe(3);
+  } finally {
+    await server.close();
+  }
+});
+
+it('honors both module copies when invalidating generated-name discovery', async () => {
+  let listing = 0;
+  const server = new ExportedStreamableHttp({
+    ...sessionlessHttpOptions(async () => [toolNamed(`tool${++listing}`)]),
+    name: undefined,
+    sessionId: 'persistent',
+  });
+  vi.resetModules();
+  const other = await import('../src/mcp');
+  const list = vi.spyOn(server, 'listTools');
+  await server.connect();
+  try {
+    await other.getAllMcpTools([server]);
+    await invalidateServerToolsCache(server.name);
+    await expect(other.getAllMcpTools([server])).resolves.toMatchObject([
+      { name: 'tool2' },
+    ]);
+    // The reader owns discovery. Only the transport's copy owns its local list.
+    await other.invalidateServerToolsCache(server.name);
+    await expect(other.getAllMcpTools([server])).resolves.toMatchObject([
+      { name: 'tool2' },
+    ]);
+    expect(list).toHaveBeenCalledTimes(3);
+  } finally {
+    list.mockRestore();
+    await server.close();
+    await other.invalidateServerToolsCache(server.name);
+  }
+});
+
+it('shares discovery when a shim subclass supplies a name that matches the default', async () => {
+  class NamedServer extends ExportedStreamableHttp {
+    override get name() {
+      return 'streamable-http: https://example.test/mcp';
+    }
+  }
+  const createServer = (toolName: string) =>
+    new NamedServer({
+      ...sessionlessHttpOptions(async () => [toolNamed(toolName)]),
+      name: undefined,
+      sessionId: 'persistent',
+    });
+  const first = createServer('first');
+  const second = createServer('second');
+  try {
+    await first.connect();
+    await second.connect();
+    await getAllMcpTools([first]);
+    await expect(getAllMcpTools([second])).resolves.toMatchObject([
+      { name: 'first' },
+    ]);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
 
 it('preserves exported Streamable HTTP shim subclass fields and listed call headers', async () => {
   class ExistingServer extends ExportedStreamableHttp {

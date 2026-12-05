@@ -59,6 +59,7 @@ import {
 } from './blockedOutputPersistence';
 import {
   agentItemRangeMatches,
+  getRetainedUserMessages,
   normalizeItemsForSessionPersistence,
   sessionItemArraysMatch,
   storedToolOutputMatches,
@@ -95,6 +96,7 @@ const SESSION_LIMIT_UNSET = Symbol('sessionLimitUnset');
 export type SessionCompactionState = {
   session: Session;
   ownership: object | null;
+  retainedUsers?: AgentInputItem[];
   modelExchange?: Parameters<
     OpenAIResponsesCompactionAwareSession['runCompaction']
   >[3];
@@ -133,11 +135,25 @@ export function bindSessionCompactionState(
   }
 }
 
+export function retainedUsersForTurn(
+  state: RunState<any, any>,
+  isResumedState: boolean,
+) {
+  const binding = sessionCompactionStates.get(state);
+  if (!binding?.retainedUsers) return;
+  // A new agent starts with the history selected by its handoff.
+  if (isResumedState || (state._noActiveAgentRun && state._currentTurn > 1)) {
+    binding.retainedUsers = undefined;
+  }
+  return binding.retainedUsers;
+}
+
 /** Capture final input now, but authorize compaction only after the response succeeds. */
 export function prepareSessionCompactionExchange(
   session: Session | undefined,
   state: RunState<any, any>,
   input: AgentInputItem[],
+  replayedRetainedUsers: boolean,
 ): (output: AgentInputItem[], responseId?: string) => void {
   const binding = getSessionCompactionState(session, state);
   if (!binding) {
@@ -151,6 +167,7 @@ export function prepareSessionCompactionExchange(
       items: [...snapshot, ...structuredClone(output)],
       responseId,
       reasoningItemIdPolicy,
+      ...(replayedRetainedUsers ? { replayedRetainedUsers: true } : {}),
     };
   };
 }
@@ -2085,6 +2102,7 @@ export async function prepareInputItemsWithSession(
   sessionInputCallback?: SessionInputCallback,
   options?: {
     includeHistoryInPreparedInput?: boolean;
+    hasCallModelInputFilter?: boolean;
     preserveDroppedNewItems?: boolean;
     reasoningItemIdPolicy?: ReasoningItemIdPolicy;
   },
@@ -2106,11 +2124,12 @@ export async function prepareInputItemsWithSession(
   const reasoningItemIdPolicy = options?.reasoningItemIdPolicy;
 
   let storedItems: AgentInputItem[];
+  let snapshot: { items: AgentInputItem[]; ownership: object } | undefined;
   if (
     compactionState?.session === session &&
     isOpenAIResponsesCompactionOwnershipAwareSession(session)
   ) {
-    const snapshot = await session.getItemsWithCompactionOwnership(runContext);
+    snapshot = await session.getItemsWithCompactionOwnership(runContext);
     compactionState.ownership = snapshot.ownership;
     storedItems = snapshot.items;
   } else {
@@ -2127,6 +2146,30 @@ export async function prepareInputItemsWithSession(
           pruningIndexes: new Set(history.map((_, index) => index)),
         })
       : newInputItems;
+    if (
+      snapshot &&
+      compactionState &&
+      includeHistoryInPreparedInput &&
+      !options?.hasCallModelInputFilter
+    ) {
+      const users = getRetainedUserMessages(
+        snapshot,
+        storedItems,
+        history,
+        preparedInput,
+      );
+      if (users) {
+        compactionState.retainedUsers = structuredClone(
+          users.map((item) =>
+            prepareHistoryItemForModelInput(
+              session,
+              item,
+              reasoningItemIdPolicy,
+            ),
+          ),
+        );
+      }
+    }
     return {
       preparedInput,
       sessionItems: newInputItems,
