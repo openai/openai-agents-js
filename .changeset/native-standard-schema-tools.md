@@ -2,4 +2,4 @@
 '@openai/agents-codex': patch
 ---
 
-Accept synchronous Standard Schema parameters in native function tools with strict schema conversion and validated input transformation.
+feat: Accept synchronous Standard Schema validators for native function inputs and direct agent outputs. Convert object schemas for strict generation and return validated, transformed values.

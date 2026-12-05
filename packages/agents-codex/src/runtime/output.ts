@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import type { StandardSchemaWithJSON } from '@openai/agents-core';
+import { getSchemaAndParserFromInputType } from '@openai/agents-core/utils/tool-schema';
 import { createHash } from 'node:crypto';
 import {
   decode,
@@ -9,9 +11,10 @@ import {
   type JsonValue,
 } from './binding';
 
-/** A captured Zod contract using native JSON generation or prompted text. */
+/** Native JSON output accepts synchronous object-root Standard Schema or Zod. Prompted output requires Zod. */
 export type OutputSpec<Output> =
   | z.ZodType<Output>
+  | StandardSchemaWithJSON<unknown, Output>
   | {
       readonly mode: 'native';
       /** Provider schema enforcement; local validation always runs. */
@@ -174,7 +177,6 @@ export function prepareOutput<Output>(
         'Application decision output requires strict schemas',
       );
   }
-  const schema = explicit ? output.schema : output;
   const validate =
     (parse: (text: string) => Output, wrapped = false) =>
     (text: string): Output => {
@@ -188,6 +190,22 @@ export function prepareOutput<Output>(
         );
       }
     };
+  if (!explicit && !(output instanceof z.ZodType)) {
+    if (!('~standard' in output))
+      throw new TypeError('Agent output requires Zod or Standard Schema');
+    const prepared = getSchemaAndParserFromInputType(output, 'output', {
+      strict: true,
+    });
+    const schema = losslessJsonObjectSchema.parse(prepared.schema);
+    return {
+      identity: captureOutputIdentity('native', { schema, wrapped: false }),
+      schema,
+      wrapped: false,
+      // The shared parser normalizes optional values and rejects async validation.
+      parse: validate((text) => prepared.parser(text) as Output),
+    };
+  }
+  const schema = explicit ? output.schema : output;
   if (explicit && output.mode === 'prompted') {
     const prompted = decode(
       jsonObject,
