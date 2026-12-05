@@ -1942,6 +1942,118 @@ export type AiSdkPromptProviderOptionsResolver = (input: {
   readonly context: unknown;
 }) => JsonObject | undefined;
 
+// Only an explicit AI SDK provider definition can opt into hosted search.
+const aiSdkServerSearch = z.strictObject({
+  type: z.literal('tool_search'),
+  execution: z.literal('server'),
+  aiSdkProviderTool: z.strictObject({
+    id: z.string().trim().min(1),
+    args: losslessJsonObjectSchema.optional(),
+  }),
+});
+
+function isAiSdkSearchItem(item: JsonObject) {
+  return (
+    item?.type === 'tool_search_call' || item?.type === 'tool_search_output'
+  );
+}
+
+// OpenAI uses distinct wire item IDs and pairs null-call-ID results in order.
+// Other providers identify both items by the same explicit call ID.
+function aiSdkSearchPairs(items: JsonObject[], openai: boolean) {
+  const seen = new Set<string>();
+  if (openai)
+    for (const item of items)
+      if (!isAiSdkSearchItem(item) && typeof item.id === 'string')
+        seen.add(item.id);
+  const pending = new Set<string>();
+  const pairs = new Map<JsonObject, string>();
+  for (const item of items) {
+    if (!isAiSdkSearchItem(item)) continue;
+    if (openai) {
+      if (
+        item.call_id !== null ||
+        typeof item.id !== 'string' ||
+        !item.id.trim() ||
+        seen.has(item.id) ||
+        item.status !== 'completed'
+      )
+        throw new TypeError(
+          'AiSdkModel requires complete, distinct OpenAI server search items',
+        );
+      seen.add(item.id);
+    }
+    const call = item.type === 'tool_search_call';
+    const id = openai
+      ? call
+        ? item.id
+        : pending.values().next().value
+      : item.call_id;
+    if (
+      item.execution !== 'server' ||
+      typeof id !== 'string' ||
+      !id.trim() ||
+      (call ? pending.has(id) : !pending.delete(id))
+    )
+      throw new TypeError(
+        'AiSdkModel requires paired server tool search items',
+      );
+    if (
+      !call &&
+      (!Array.isArray(item.tools) ||
+        item.tools.some(
+          (tool) => !tool || typeof tool !== 'object' || Array.isArray(tool),
+        ) ||
+        (item.status === 'failed' && item.tools.length !== 1))
+    )
+      throw new TypeError('AiSdkModel received an invalid tool search result');
+    if (call) pending.add(id);
+    pairs.set(item, id);
+  }
+  if (pending.size)
+    throw new TypeError('AiSdkModel received an incomplete server tool search');
+  return pairs;
+}
+
+// The normalized OpenAI parts omit execution and status. Require the original
+// wire items before exposing either search history or any local tool call.
+function openAiSearchItems(items: JsonObject[], content: any[]) {
+  const pairs = aiSdkSearchPairs(items, true);
+  const parts = content.filter(
+    (part) =>
+      part.toolName === 'tool_search' &&
+      (part.type === 'tool-call' || part.type === 'tool-result'),
+  );
+  const wire = new Map<string, JsonObject>();
+  for (const [item, id] of pairs) {
+    const part = parts[wire.size];
+    const call = item.type === 'tool_search_call';
+    if (
+      part?.toolCallId !== id ||
+      part.providerMetadata?.openai?.itemId !== item.id ||
+      part.type !== (call ? 'tool-call' : 'tool-result') ||
+      (call && part.providerExecuted !== true)
+    )
+      throw new TypeError(
+        'AiSdkModel requires matching OpenAI server search items. Use ResponsesModel for other providers.',
+      );
+    const { type, execution, status, call_id } = item;
+    wire.set(item.id as string, {
+      type,
+      id: item.id,
+      execution,
+      status,
+      call_id,
+      ...(call ? { arguments: item.arguments } : { tools: item.tools }),
+    });
+  }
+  if (wire.size !== parts.length)
+    throw new TypeError(
+      'AiSdkModel requires original OpenAI server search items. Use ResponsesModel if unavailable.',
+    );
+  return wire;
+}
+
 function aiSdkCompactionItem(metadata: JsonObject | undefined): JsonObject {
   const value = metadata?.openai;
   if (
@@ -1990,6 +2102,7 @@ export class AiSdkModel implements NativeModel {
   readonly #resolveFileOptions: AiSdkFileOptionsResolver | undefined;
   readonly #resolvePromptProviderOptions?: AiSdkPromptProviderOptionsResolver;
   readonly #transformOutputText?: AiSdkOutputTextTransform;
+  readonly #toolProviderOptions: Readonly<Record<string, JsonObject>>;
 
   constructor(
     readonly model: AiSdkLanguageModel,
@@ -2007,6 +2120,8 @@ export class AiSdkModel implements NativeModel {
       readonly resolvePromptProviderOptions?: AiSdkPromptProviderOptionsResolver;
       /** Normalize finalized assistant text. Stream deltas retain provider text. */
       readonly transformOutputText?: AiSdkOutputTextTransform;
+      /** Provider-specific function options by qualified AI SDK tool name, such as Anthropic deferLoading. */
+      readonly toolProviderOptions?: Readonly<Record<string, JsonObject>>;
     } = {},
   ) {
     if (!['v2', 'v3', 'v4'].includes(model.specificationVersion))
@@ -2047,6 +2162,9 @@ export class AiSdkModel implements NativeModel {
     this.#resolvePromptProviderOptions =
       adapterOptions.resolvePromptProviderOptions;
     this.#transformOutputText = adapterOptions.transformOutputText;
+    this.#toolProviderOptions = z
+      .record(z.string(), losslessJsonObjectSchema)
+      .parse(adapterOptions.toolProviderOptions ?? {});
     this.#openai =
       adapterOptions.providerFamily === 'openai' ||
       model.provider.startsWith('openai.');
@@ -2199,9 +2317,26 @@ export class AiSdkModel implements NativeModel {
         }
       | undefined;
     const declarations = [...((body.tools ?? []) as JsonObject[])];
+    const declaredSearch = declarations.find(
+      (tool) => tool.type === 'tool_search',
+    );
+    const search =
+      declaredSearch && aiSdkServerSearch.safeParse(declaredSearch).data;
+    const openaiSearch = search?.aiSdkProviderTool.id === 'openai.tool_search';
+    const searchHistory =
+      search && aiSdkSearchPairs(body.input as JsonObject[], openaiSearch);
     const names = new Map<string, string>();
     const patchCalls = new Map<string, ApplyPatchWire>();
     for (const [inputIndex, item] of (body.input as JsonObject[]).entries()) {
+      if (
+        item.caller &&
+        typeof item.caller === 'object' &&
+        !Array.isArray(item.caller) &&
+        item.caller.type === 'program'
+      )
+        throw new TypeError(
+          'AiSdkModel does not support programmatic tool calling history',
+        );
       const providerMetadata = replayModelProviderMetadata(
         request,
         inputIndex,
@@ -2414,6 +2549,45 @@ export class AiSdkModel implements NativeModel {
             ...(assistantOptions ? { providerOptions: assistantOptions } : {}),
           });
         }
+      } else if (isAiSdkSearchItem(item)) {
+        const call = item.type === 'tool_search_call';
+        const id = searchHistory?.get(item);
+        if (!id)
+          throw new TypeError('AiSdkModel requires a declared server search');
+        const failed = item.status === 'failed';
+        const searchMetadata = openaiSearch
+          ? mergeModelProviderMetadata(providerMetadata, {
+              openai: { itemId: item.id },
+            })
+          : providerMetadata;
+        const part = {
+          toolCallId: id,
+          toolName: 'tool_search',
+          ...(searchMetadata ? { providerOptions: searchMetadata } : {}),
+          ...(call
+            ? {
+                type: 'tool-call',
+                providerExecuted: true,
+                input: openaiSearch
+                  ? { arguments: item.arguments, call_id: null }
+                  : item.arguments,
+              }
+            : {
+                type: 'tool-result',
+                output: {
+                  type: failed ? 'error-json' : 'json',
+                  value:
+                    failed && Array.isArray(item.tools)
+                      ? item.tools[0]
+                      : openaiSearch
+                        ? { tools: item.tools }
+                        : item.tools,
+                },
+              }),
+        };
+        const previous = prompt.at(-1);
+        if (previous?.role === 'assistant') previous.content.push(part);
+        else prompt.push({ role: 'assistant', content: [part] });
       } else if (toolCall) {
         const patchCall = patchCallReplay(item);
         const name = patchCall
@@ -2600,6 +2774,17 @@ export class AiSdkModel implements NativeModel {
     >();
     let applyPatchWire: ApplyPatchWire | undefined;
     const addTool = (item: JsonObject, inheritedNamespace?: string): void => {
+      if (item.defer_loading === true)
+        throw new TypeError(
+          'AiSdkModel does not support deferred Responses tools',
+        );
+      if (
+        Array.isArray(item.allowed_callers) &&
+        item.allowed_callers.includes('programmatic')
+      )
+        throw new TypeError(
+          'AiSdkModel does not support programmatic tool calling',
+        );
       const patchWire = patchWireForTool(item);
       const namespace = (item.namespace ?? inheritedNamespace) as
         string | undefined;
@@ -2618,6 +2803,34 @@ export class AiSdkModel implements NativeModel {
           );
         for (const tool of item.tools as JsonObject[])
           addTool(tool, item.name as string);
+      } else if (item.type === 'tool_search') {
+        if (
+          !search ||
+          namespace != null ||
+          tools.some((tool) => tool.name === 'tool_search')
+        )
+          throw new TypeError(
+            'AiSdkModel requires one explicit server aiSdkProviderTool search declaration',
+          );
+        const { id, args } = search.aiSdkProviderTool;
+        if (
+          (args?.execution != null && args.execution !== 'server') ||
+          (openaiSearch
+            ? !this.#openaiResponses
+            : this.#openai || id.startsWith('openai.'))
+        )
+          throw new TypeError(
+            'AiSdkModel requires a matching server search provider tool. Use ResponsesModel for OpenAI Responses tools.',
+          );
+        tools.push({
+          type:
+            this.model.specificationVersion === 'v2'
+              ? 'provider-defined'
+              : 'provider',
+          id,
+          args: args ?? {},
+          name: 'tool_search',
+        });
       } else if (patchWire) {
         if (namespace != null && namespace !== 'functions')
           throw new TypeError(
@@ -2666,6 +2879,28 @@ export class AiSdkModel implements NativeModel {
       } else throw new TypeError('AiSdkModel supports function tools');
     };
     for (const declaration of declarations) addTool(declaration);
+    for (const tool of tools) {
+      if (
+        tool.type !== 'function' ||
+        !Object.hasOwn(this.#toolProviderOptions, tool.name)
+      )
+        continue;
+      const options = this.#toolProviderOptions[tool.name];
+      const openai = options.openai;
+      if (
+        openai &&
+        typeof openai === 'object' &&
+        !Array.isArray(openai) &&
+        (openai.deferLoading === true ||
+          (Array.isArray(openai.allowedCallers) &&
+            openai.allowedCallers.includes('programmatic')) ||
+          openai.outputSchema != null)
+      )
+        throw new TypeError(
+          'AiSdkModel does not support these Responses function options',
+        );
+      tool.providerOptions = copyJsonValue(options);
+    }
     const choice = body.tool_choice;
     let toolChoice: any;
     if (typeof choice === 'string') toolChoice = { type: choice };
@@ -2786,9 +3021,14 @@ export class AiSdkModel implements NativeModel {
       this.#parameters(request);
     request.signal.throwIfAborted();
     const observeRaw = hasRawProviderEvents(request);
+    const searchItems: JsonObject[] | undefined = tools.some(
+      (tool) => tool.id === 'openai.tool_search',
+    )
+      ? []
+      : undefined;
     const { stream } = await this.model.doStream!({
       ...options,
-      ...(observeRaw ? { includeRawChunks: true } : {}),
+      ...(observeRaw || searchItems ? { includeRawChunks: true } : {}),
     });
     const reader = stream.getReader();
     let cancellation: Promise<void> | undefined;
@@ -2827,8 +3067,22 @@ export class AiSdkModel implements NativeModel {
         request.signal.throwIfAborted();
         if (next.done) break;
         const part = next.value;
-        if (part.type === 'raw' && !observeRaw) continue;
-        const encoded = JSON.stringify(part);
+        let retained = part;
+        if (part.type === 'raw') {
+          const frame = part.rawValue;
+          if (
+            searchItems &&
+            frame?.type === 'response.output_item.done' &&
+            frame.item
+          ) {
+            const item = isAiSdkSearchItem(frame.item)
+              ? (copyJsonValue(frame.item) as JsonObject)
+              : { id: frame.item.id };
+            searchItems.push(item);
+            if (!observeRaw) retained = item;
+          } else if (!observeRaw) continue;
+        }
+        const encoded = JSON.stringify(retained);
         bytes += Buffer.byteLength(encoded);
         if (bytes > maxChatStreamBytes)
           throw new TypeError('AiSdkModel stream exceeded its buffer limit');
@@ -3103,6 +3357,14 @@ export class AiSdkModel implements NativeModel {
             toolInputMetadata.delete(part.toolCallId);
             break;
           }
+          case 'tool-result':
+            if (part.toolName !== 'tool_search')
+              throw new TypeError(
+                'AiSdkModel received unsupported output content',
+              );
+            text = undefined;
+            content.push(copyJsonValue(part, new Set(), true));
+            break;
           case 'finish':
             responseProviderMetadata = mergeModelProviderMetadata(
               responseProviderMetadata,
@@ -3173,6 +3435,7 @@ export class AiSdkModel implements NativeModel {
           usage,
           providerMetadata: responseProviderMetadata,
           response: { id: responseId },
+          searchItems,
         },
         tools,
         applyPatchWire,
@@ -3375,6 +3638,16 @@ export class AiSdkModel implements NativeModel {
       }
       throw new TypeError('AiSdkModel requires a completed response');
     }
+    const serverSearch = tools.find(
+      (tool) => tool.name === 'tool_search' && tool.type !== 'function',
+    );
+    const wireSearch =
+      serverSearch?.id === 'openai.tool_search'
+        ? openAiSearchItems(
+            (stream ? result.searchItems : raw?.output) ?? [],
+            result.content ?? [],
+          )
+        : undefined;
     if (this.#openaiResponses && raw?.status != null) {
       const projected = projectResponsesResponse({
         ...raw,
@@ -3390,7 +3663,7 @@ export class AiSdkModel implements NativeModel {
                 }),
                 applyPatchWire,
               )
-            : item,
+            : (wireSearch?.get(item.id) ?? item),
         ),
       });
       const values = projected.output.flatMap((item, outputIndex) => {
@@ -3492,9 +3765,14 @@ export class AiSdkModel implements NativeModel {
         pendingTextParts = [];
       }
     };
+    const pendingSearch = new Set<string>();
     const responseToolCalls = new Set<string>();
     for (const part of result.content ?? []) {
-      if (part.type === 'tool-call') responseToolCalls.add(part.toolCallId);
+      if (part.type === 'tool-call') {
+        if (serverSearch && responseToolCalls.has(part.toolCallId))
+          throw new TypeError('AiSdkModel requires unique tool call IDs');
+        responseToolCalls.add(part.toolCallId);
+      }
     }
     for (const part of result.content ?? []) {
       if (part.type === 'custom') {
@@ -3592,6 +3870,79 @@ export class AiSdkModel implements NativeModel {
         continue;
       }
       flushText();
+      if (
+        serverSearch &&
+        part.toolName === 'tool_search' &&
+        (part.type === 'tool-call' || part.type === 'tool-result')
+      ) {
+        if (wireSearch) {
+          output.push(wireSearch.get(part.providerMetadata.openai.itemId)!);
+          retainMetadata(output.length - 1, part.providerMetadata);
+          continue;
+        }
+        const id = part.toolCallId;
+        if (typeof id !== 'string' || !id.trim())
+          throw new TypeError('AiSdkModel server search requires a call ID');
+        if (part.type === 'tool-call') {
+          if (part.providerExecuted !== true)
+            throw new TypeError(
+              'AiSdkModel requires provider-executed tool search',
+            );
+          pendingSearch.add(id);
+          let input: JsonObject;
+          try {
+            input = losslessJsonObjectSchema.parse(
+              typeof part.input === 'string'
+                ? JSON.parse(part.input)
+                : part.input,
+            );
+          } catch {
+            throw new TypeError(
+              'AiSdkModel received invalid tool search arguments',
+            );
+          }
+          output.push({
+            type: 'tool_search_call',
+            id,
+            call_id: id,
+            execution: 'server',
+            status: 'completed',
+            arguments: input,
+          });
+        } else {
+          if (!pendingSearch.delete(id))
+            throw new TypeError(
+              'AiSdkModel received an unmatched tool search result',
+            );
+          const value =
+            'result' in part
+              ? part.result
+              : part.output?.type === 'json'
+                ? part.output.value
+                : undefined;
+          const failed = part.isError === true;
+          const references = z
+            .array(losslessJsonObjectSchema)
+            .safeParse(failed ? [value] : value);
+          if (!references.success)
+            throw new TypeError(
+              'AiSdkModel received an invalid tool search result',
+            );
+          output.push({
+            type: 'tool_search_output',
+            id: 'search_aisdk_' + randomUUID(),
+            call_id: id,
+            execution: 'server',
+            status: failed ? 'failed' : 'completed',
+            tools: references.data,
+          });
+        }
+        retainMetadata(
+          output.length - 1,
+          part.providerMetadata ?? result.providerMetadata,
+        );
+        continue;
+      }
       if (part.type === 'tool-call' && !part.providerExecuted) {
         const args = aiSdkToolArguments(
           part.input,
@@ -3615,6 +3966,10 @@ export class AiSdkModel implements NativeModel {
       } else
         throw new TypeError('AiSdkModel received unsupported output content');
     }
+    if (pendingSearch.size)
+      throw new TypeError(
+        'AiSdkModel received an incomplete server tool search',
+      );
     flushText();
     if (refusal != null)
       output.push({
