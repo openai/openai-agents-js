@@ -1,6 +1,6 @@
 {
   "targets": [
-    { "extname": ".js", "module": "commonjs", "moduleResolution": "node" },
+    { "extname": ".js", "module": "commonjs", "moduleResolution": "bundler" },
     { "extname": ".mjs", "module": "esnext" }
   ],
   "projects": [

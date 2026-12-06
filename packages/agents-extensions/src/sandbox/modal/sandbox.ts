@@ -119,6 +119,8 @@ type ModalSandboxFilesystemLike = {
 };
 
 type ModalClientLike = {
+  version(): string;
+  profile: { imageBuilderVersion?: string };
   apps: {
     fromName(
       name: string,
@@ -173,6 +175,22 @@ type ModalSandboxSelectorLike = {
   [key: string]: unknown;
 };
 
+type ModalSnapshotResult =
+  | string
+  | {
+      objectId?: string;
+      imageId?: string;
+      id?: string;
+    };
+
+type ModalLegacyFilesystemSnapshot = (
+  timeoutMs?: number,
+) => Promise<ModalSnapshotResult>;
+type ModalFilesystemSnapshot = (params?: {
+  timeoutMs?: number;
+  ttlMs: null;
+}) => Promise<ModalSnapshotResult>;
+
 type ModalSandboxLike = {
   sandboxId: string;
   objectId?: string;
@@ -184,11 +202,10 @@ type ModalSandboxLike = {
   terminate(params?: { wait?: boolean }): Promise<void | number>;
   poll(): Promise<number | null>;
   tunnels?(timeoutMs?: number): Promise<Record<number, ModalTunnelLike>>;
-  snapshotFilesystem?(
-    timeoutMs?: number,
-  ): Promise<string | { objectId?: string; imageId?: string; id?: string }>;
+  snapshotFilesystem?: ModalLegacyFilesystemSnapshot | ModalFilesystemSnapshot;
   snapshotDirectory?(
     path: string,
+    params?: { timeoutMs?: number },
   ): Promise<string | { objectId?: string; imageId?: string; id?: string }>;
   mountImage?(path: string, image?: ModalImageLike): Promise<unknown>;
 };
@@ -337,6 +354,7 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
   readonly state: ModalSandboxSessionState;
   private readonly modal: ModalClientLike;
   private readonly app: ModalAppLike;
+  private readonly usesSnapshotOptions: boolean;
   private readonly cloudBucketMountsProvider?: ModalCloudBucketMountsProvider;
   private cloudBucketMounts?: Record<string, ModalCloudBucketMountLike>;
   private cloudBucketMountsResolved = false;
@@ -366,6 +384,7 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
   }) {
     this.state = args.state;
     this.modal = args.modal;
+    this.usesSnapshotOptions = args.modal.version().startsWith('0.11.');
     this.app = args.app;
     this.sandbox = args.sandbox;
     this.ownsSandbox = args.ownsSandbox ?? args.state.ownsSandbox ?? true;
@@ -819,10 +838,19 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
         'ModalSandboxClient',
         'modal',
         'capture snapshot_filesystem',
+        // The installed client's public version selects its supported signature.
+        // Modal 0.11 must opt out of expiry to preserve 0.7 filesystem snapshots.
         async () =>
-          await this.sandbox.snapshotFilesystem!(
-            this.state.snapshotFilesystemTimeoutMs,
-          ),
+          this.usesSnapshotOptions
+            ? await (
+                this.sandbox.snapshotFilesystem as ModalFilesystemSnapshot
+              ).call(this.sandbox, {
+                timeoutMs: this.state.snapshotFilesystemTimeoutMs,
+                ttlMs: null,
+              })
+            : await (
+                this.sandbox.snapshotFilesystem as ModalLegacyFilesystemSnapshot
+              ).call(this.sandbox, this.state.snapshotFilesystemTimeoutMs),
         { sandboxId: this.state.sandboxId },
       ),
     );
@@ -858,7 +886,11 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
         'capture snapshot_directory',
         async () =>
           await withOptionalTimeoutMs(
-            this.sandbox.snapshotDirectory!(this.state.manifest.root),
+            this.usesSnapshotOptions
+              ? this.sandbox.snapshotDirectory!(this.state.manifest.root, {
+                  timeoutMs: this.state.snapshotFilesystemTimeoutMs,
+                })
+              : this.sandbox.snapshotDirectory!(this.state.manifest.root),
             this.state.snapshotFilesystemTimeoutMs,
             'Modal snapshot_directory persistence timed out.',
             async (snapshot) => {
@@ -1809,6 +1841,8 @@ function createModalClientFromModule(
     const originalImageBuilderVersion = client.imageBuilderVersion.bind(client);
     client.imageBuilderVersion = (version?: string) =>
       originalImageBuilderVersion(version ?? options.imageBuilderVersion);
+  } else if (options.imageBuilderVersion !== undefined) {
+    client.profile.imageBuilderVersion = options.imageBuilderVersion;
   }
   return client;
 }

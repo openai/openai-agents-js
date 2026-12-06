@@ -112,7 +112,6 @@ type VercelSdkSandboxClass = typeof import('@vercel/sandbox').Sandbox;
 type VercelSdkSandbox = import('@vercel/sandbox').Sandbox;
 type VercelSdkCreateParams = Parameters<VercelSdkSandboxClass['create']>[0];
 type VercelSdkGetParams = Parameters<VercelSdkSandboxClass['get']>[0];
-type VercelSdkRunCommandParams = Parameters<VercelSdkSandbox['runCommand']>[0];
 
 type VercelActiveMount = {
   logicalPath: string;
@@ -2040,49 +2039,104 @@ async function loadVercelSandboxClass(): Promise<VercelSandboxClass> {
 function adaptVercelSandboxClass(
   Sandbox: VercelSdkSandboxClass,
 ): VercelSandboxClass {
+  // Named sandboxes and getOrCreate were introduced together in SDK 2.
+  const namedSandboxes = typeof Sandbox.getOrCreate === 'function';
   return {
-    create: async (params) =>
-      adaptVercelSandbox(await Sandbox.create(params as VercelSdkCreateParams)),
-    get: async (params) =>
-      adaptVercelSandbox(await Sandbox.get(params as VercelSdkGetParams)),
+    create: async (params) => {
+      if (!namedSandboxes) {
+        return adaptVercelSandbox(
+          await Sandbox.create(params as VercelSdkCreateParams),
+        );
+      }
+      const { runtime, ...options } = params ?? {};
+      const image =
+        options.source?.type === 'snapshot'
+          ? undefined
+          : vercelImageForRuntime(runtime ?? 'node24');
+      return adaptVercelSandbox(
+        await Sandbox.create({
+          ...options,
+          ...(image ? { image } : {}),
+          // The wrapper owns workspace persistence and explicit snapshots.
+          persistent: false,
+        } as VercelSdkCreateParams),
+      );
+    },
+    get: async (params) => {
+      const { sandboxId, ...options } = params;
+      return adaptVercelSandbox(
+        await Sandbox.get(
+          namedSandboxes
+            ? { ...options, name: sandboxId }
+            : (params as VercelSdkGetParams & VercelSandboxGetParams),
+        ),
+      );
+    },
   };
 }
 
+function vercelImageForRuntime(runtime: string): string {
+  // Preserve the legacy Amazon Linux runtime, user, and package manager.
+  // These mappings are published in the provider's SDK 5 migration guide.
+  switch (runtime) {
+    case 'node22':
+      return 'vercel/sandbox/node:al-22';
+    case 'node24':
+      return 'vercel/sandbox/node:al-24';
+    case 'node26':
+      return 'vercel/sandbox/node:al-26';
+    case 'python3.13':
+      return 'vercel/sandbox/python:al-3.13.1';
+    default:
+      throw new SandboxUnsupportedFeatureError(
+        `Vercel runtime ${runtime} has no supported image mapping. Use @vercel/sandbox 1.x for a provider-supported legacy runtime.`,
+      );
+  }
+}
+
 function adaptVercelSandbox(sandbox: VercelSdkSandbox): VercelSandboxInstance {
-  const optionalSandbox = sandbox as VercelSdkSandbox & {
+  // Session operations must fail when this VM stops. Sandbox operations in
+  // SDK 5 can transparently resume and replay them on a different VM.
+  const executionSandbox =
+    typeof sandbox.currentSession === 'function'
+      ? sandbox.currentSession()
+      : sandbox;
+  const optionalExecution = executionSandbox as typeof executionSandbox & {
     domain?: (port: number) => string;
-    stop?: () => Promise<unknown>;
     snapshot?: (params?: {
       expiration?: number;
     }) => Promise<{ snapshotId?: string }>;
   };
   const adapted: VercelSandboxInstance = {
-    sandboxId: sandbox.sandboxId,
+    sandboxId:
+      (sandbox as VercelSdkSandbox & { sandboxId?: string }).sandboxId ??
+      sandbox.name,
     runCommand: async (params) =>
       adaptVercelCommandFinished(
-        await sandbox.runCommand(params as VercelSdkRunCommandParams),
+        await executionSandbox.runCommand({ ...params, detached: false }),
       ),
     runDetachedCommand: async (params) =>
       adaptVercelCommand(
-        await sandbox.runCommand({
-          ...(params as VercelSdkRunCommandParams),
+        await executionSandbox.runCommand({
+          ...params,
           detached: true,
         }),
       ),
-    mkDir: async (path) => await sandbox.mkDir(path),
-    readFileToBuffer: async (file) => await sandbox.readFileToBuffer(file),
-    writeFiles: async (files) => await sandbox.writeFiles(files),
+    mkDir: async (path) => await executionSandbox.mkDir(path),
+    readFileToBuffer: async (file) =>
+      await executionSandbox.readFileToBuffer(file),
+    writeFiles: async (files) => await executionSandbox.writeFiles(files),
   };
-  if (typeof optionalSandbox.domain === 'function') {
-    const domain = optionalSandbox.domain.bind(sandbox);
+  if (typeof optionalExecution.domain === 'function') {
+    const domain = optionalExecution.domain.bind(executionSandbox);
     adapted.domain = (port) => domain(port);
   }
-  if (typeof optionalSandbox.stop === 'function') {
-    const stop = optionalSandbox.stop.bind(sandbox);
+  if (typeof sandbox.stop === 'function') {
+    const stop = sandbox.stop.bind(sandbox);
     adapted.stop = async () => await stop();
   }
-  if (typeof optionalSandbox.snapshot === 'function') {
-    const snapshotFn = optionalSandbox.snapshot.bind(sandbox);
+  if (typeof optionalExecution.snapshot === 'function') {
+    const snapshotFn = optionalExecution.snapshot.bind(executionSandbox);
     adapted.snapshot = async (params) => {
       const snapshot = await snapshotFn(params);
       return { snapshotId: snapshot.snapshotId };
