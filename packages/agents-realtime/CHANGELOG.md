@@ -1,5 +1,21 @@
 # @openai/agents-realtime
 
+## 0.23.2
+
+### Patch Changes
+
+- 735ee42: fix(build): Preserve ESM and CommonJS SDK builds and declarations with TypeScript 6.
+- 013843d: fix: Reject Realtime MCP approval requests with malformed arguments and log a warning. Valid requests still reach the approval handler.
+- 6f8fbaa: fix: update the ws dependency to 8.23.0.
+- Updated dependencies [1e6f260]
+- Updated dependencies [735ee42]
+- Updated dependencies [11fa1d1]
+- Updated dependencies [0992265]
+- Updated dependencies [9558baa]
+- Updated dependencies [f2abc2c]
+- Updated dependencies [02e97a0]
+  - @openai/agents-core@0.23.2
+
 ## 0.23.1
 
 ### Patch Changes
