@@ -84,6 +84,12 @@ jobs:
               core.info('Pull request head changed. Skipping labels.');
               return;
             }
+            // Run the default branch's validator before changing labels.
+            // Keep package names supplied by the PR out of the job logs.
+            execFileSync(process.execPath, [
+              'scripts/changeset-validation-lite.mjs', '--base', baseSha, '--head', headSha,
+            ], { stdio: 'ignore' });
+
             // Compare only the PR's changes, as the validator does.
             const mergeBase = git('merge-base', baseSha, headSha).trim();
             const changedFiles = git('diff', '--name-only', '-z', mergeBase, headSha, '--')

@@ -1,14 +1,18 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
-import type { WebSocket } from 'ws';
 import {
   OpenAIRealtimeWebSocket,
+  type OpenAIRealtimeWebSocketOptions,
   RealtimeAgent,
   RealtimeSession,
   type RealtimeAudioFormat,
   type RealtimeSessionConfig,
 } from '@openai/agents/realtime';
 import { TwilioRealtimeTransportLayer } from '../src/TwilioRealtimeTransport';
+
+type WebSocket = Awaited<
+  ReturnType<NonNullable<OpenAIRealtimeWebSocketOptions['createWebSocket']>>
+>;
 
 // Replace only the network connection so session merging, Twilio defaults, and
 // wire serialization all run through their production implementations.
