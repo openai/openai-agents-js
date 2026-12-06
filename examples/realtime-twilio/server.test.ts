@@ -64,6 +64,13 @@ async function server() {
   const app = buildServer(config);
   servers.push(app);
   await app.ready();
+  // @fastify/websocket 11.3.7 injects a number where Node supplies a string.
+  app.server.prependListener('upgrade', (request) => {
+    const version = request.headers['sec-websocket-version'];
+    if (typeof version === 'number') {
+      request.headers['sec-websocket-version'] = String(version);
+    }
+  });
   return app;
 }
 function noProviderWork() {
