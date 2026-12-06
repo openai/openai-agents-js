@@ -44,6 +44,8 @@ const sandboxMountImageMock = vi.fn();
 const secretFromNameMock = vi.fn();
 const secretFromObjectMock = vi.fn();
 const imageBuilderVersionMock = vi.fn();
+const modalVersionMock = vi.fn();
+const modalClientProfiles: { imageBuilderVersion?: string }[] = [];
 const modalClientParams: Record<string, unknown>[] = [];
 
 vi.mock('modal', () => {
@@ -73,10 +75,14 @@ vi.mock('modal', () => {
         fromObject: secretFromObjectMock,
       };
 
-      imageBuilderVersion = imageBuilderVersionMock;
+      readonly profile: { imageBuilderVersion?: string } = {};
+      imageBuilderVersion =
+        modalVersionMock() === '0.7.6' ? imageBuilderVersionMock : undefined;
+      version = modalVersionMock;
 
       constructor(params?: Record<string, unknown>) {
         modalClientParams.push(params ?? {});
+        modalClientProfiles.push(this.profile);
       }
     },
   };
@@ -134,6 +140,8 @@ describe('ModalSandboxClient', () => {
   const files = new Map<string, Uint8Array>();
 
   beforeEach(() => {
+    modalVersionMock.mockReset().mockReturnValue('0.7.6');
+    modalClientProfiles.length = 0;
     files.clear();
     appsFromNameMock.mockReset();
     imagesFromRegistryMock.mockReset();
@@ -1936,57 +1944,89 @@ describe('ModalSandboxClient', () => {
     expect(session.state.manifest.mountTargets()).toHaveLength(1);
   });
 
-  test('persists and hydrates snapshot_filesystem references', async () => {
-    const client = new ModalSandboxClient();
-    const session = await client.create(new Manifest(), {
+  test('keeps Modal 0.11 image builder configuration local to each client', async () => {
+    modalVersionMock.mockReturnValue('0.11.2');
+    const first = new ModalSandboxClient({
       appName: 'sandbox-tests',
-      workspacePersistence: 'snapshot_filesystem',
-      snapshotFilesystemTimeoutMs: 12_345,
-      snapshotFilesystemRestoreTimeoutMs: 23_456,
-      idleTimeoutMs: 60_000,
-      cpu: 1,
-      cpuLimit: 4,
-      memoryMiB: 2_048,
-      memoryLimitMiB: 8_192,
-      exposedPorts: [3000],
-    } satisfies ModalSandboxClientOptions);
-
-    const snapshotBytes = await session.persistWorkspace();
-    const ref = decodeNativeSnapshotRef(snapshotBytes);
-
-    expect(sandboxSnapshotFilesystemMock).toHaveBeenCalledWith(12_345);
-    expect(ref).toEqual({
-      provider: 'modal_snapshot_filesystem',
-      snapshotId: 'im_snapshot_fs',
-      workspacePersistence: 'snapshot_filesystem',
+      imageBuilderVersion: '2025.06',
     });
+    const second = new ModalSandboxClient({
+      appName: 'sandbox-tests',
+      imageBuilderVersion: '2026.01',
+    });
+    await first.create(new Manifest());
+    await second.create(new Manifest());
+    await new ModalSandboxClient({ appName: 'sandbox-tests' }).create(
+      new Manifest(),
+    );
+    expect(modalClientProfiles).toEqual([
+      { imageBuilderVersion: '2025.06' },
+      { imageBuilderVersion: '2026.01' },
+      {},
+    ]);
+    expect(modalClientProfiles[0]).not.toBe(modalClientProfiles[1]);
+  });
 
-    sandboxesCreateMock.mockClear();
-    await session.hydrateWorkspace(snapshotBytes);
-
-    expect(imagesFromIdMock).toHaveBeenCalledWith('im_snapshot_fs');
-    expect(sandboxesCreateMock).toHaveBeenCalledWith(
-      { appId: 'ap_test' },
-      { imageId: 'im_snapshot_fs' },
-      expect.objectContaining({
-        workdir: '/workspace',
-        env: {},
+  test.each([
+    ['0.7.6', 12_345],
+    ['0.11.2', { timeoutMs: 12_345, ttlMs: null }],
+  ])(
+    'persists and hydrates snapshot_filesystem references with Modal %s',
+    async (version, snapshotOptions) => {
+      modalVersionMock.mockReturnValue(version);
+      const client = new ModalSandboxClient();
+      const session = await client.create(new Manifest(), {
+        appName: 'sandbox-tests',
+        workspacePersistence: 'snapshot_filesystem',
+        snapshotFilesystemTimeoutMs: 12_345,
+        snapshotFilesystemRestoreTimeoutMs: 23_456,
         idleTimeoutMs: 60_000,
         cpu: 1,
         cpuLimit: 4,
         memoryMiB: 2_048,
         memoryLimitMiB: 8_192,
-        encryptedPorts: [3000],
-      }),
-    );
-    expect(sandboxTerminateMock).toHaveBeenCalledOnce();
-    expect(session.state.snapshotFilesystemRestoreTimeoutMs).toBe(23_456);
-    expect(session.state.idleTimeoutMs).toBe(60_000);
-    expect(session.state.cpu).toBe(1);
-    expect(session.state.cpuLimit).toBe(4);
-    expect(session.state.memoryMiB).toBe(2_048);
-    expect(session.state.memoryLimitMiB).toBe(8_192);
-  });
+        exposedPorts: [3000],
+      } satisfies ModalSandboxClientOptions);
+
+      const snapshotBytes = await session.persistWorkspace();
+      const ref = decodeNativeSnapshotRef(snapshotBytes);
+
+      expect(sandboxSnapshotFilesystemMock).toHaveBeenCalledWith(
+        snapshotOptions,
+      );
+      expect(ref).toEqual({
+        provider: 'modal_snapshot_filesystem',
+        snapshotId: 'im_snapshot_fs',
+        workspacePersistence: 'snapshot_filesystem',
+      });
+
+      sandboxesCreateMock.mockClear();
+      await session.hydrateWorkspace(snapshotBytes);
+
+      expect(imagesFromIdMock).toHaveBeenCalledWith('im_snapshot_fs');
+      expect(sandboxesCreateMock).toHaveBeenCalledWith(
+        { appId: 'ap_test' },
+        { imageId: 'im_snapshot_fs' },
+        expect.objectContaining({
+          workdir: '/workspace',
+          env: {},
+          idleTimeoutMs: 60_000,
+          cpu: 1,
+          cpuLimit: 4,
+          memoryMiB: 2_048,
+          memoryLimitMiB: 8_192,
+          encryptedPorts: [3000],
+        }),
+      );
+      expect(sandboxTerminateMock).toHaveBeenCalledOnce();
+      expect(session.state.snapshotFilesystemRestoreTimeoutMs).toBe(23_456);
+      expect(session.state.idleTimeoutMs).toBe(60_000);
+      expect(session.state.cpu).toBe(1);
+      expect(session.state.cpuLimit).toBe(4);
+      expect(session.state.memoryMiB).toBe(2_048);
+      expect(session.state.memoryLimitMiB).toBe(8_192);
+    },
+  );
 
   test('persists an empty tar when the workspace root is ephemeral', async () => {
     const client = new ModalSandboxClient();
@@ -2387,30 +2427,42 @@ describe('ModalSandboxClient', () => {
     expect(previousTerminateMock).toHaveBeenCalledTimes(2);
   });
 
-  test('persists and hydrates snapshot_directory references', async () => {
-    const client = new ModalSandboxClient();
-    const session = await client.create(new Manifest(), {
-      appName: 'sandbox-tests',
-      workspacePersistence: 'snapshot_directory',
-    } satisfies ModalSandboxClientOptions);
+  test.each(['0.7.6', '0.11.2'])(
+    'persists and hydrates snapshot_directory references with Modal %s',
+    async (version) => {
+      modalVersionMock.mockReturnValue(version);
+      const client = new ModalSandboxClient();
+      const session = await client.create(new Manifest(), {
+        appName: 'sandbox-tests',
+        workspacePersistence: 'snapshot_directory',
+        snapshotFilesystemTimeoutMs: 100_000,
+      } satisfies ModalSandboxClientOptions);
 
-    const snapshotBytes = await session.persistWorkspace();
-    const ref = decodeNativeSnapshotRef(snapshotBytes);
+      const snapshotBytes = await session.persistWorkspace();
+      const ref = decodeNativeSnapshotRef(snapshotBytes);
 
-    expect(sandboxSnapshotDirectoryMock).toHaveBeenCalledWith('/workspace');
-    expect(ref).toEqual({
-      provider: 'modal_snapshot_directory',
-      snapshotId: 'im_snapshot_dir',
-      workspacePersistence: 'snapshot_directory',
-    });
+      if (version === '0.11.2') {
+        expect(sandboxSnapshotDirectoryMock).toHaveBeenCalledWith(
+          '/workspace',
+          { timeoutMs: 100_000 },
+        );
+      } else {
+        expect(sandboxSnapshotDirectoryMock).toHaveBeenCalledWith('/workspace');
+      }
+      expect(ref).toEqual({
+        provider: 'modal_snapshot_directory',
+        snapshotId: 'im_snapshot_dir',
+        workspacePersistence: 'snapshot_directory',
+      });
 
-    await session.hydrateWorkspace(snapshotBytes);
+      await session.hydrateWorkspace(snapshotBytes);
 
-    expect(imagesFromIdMock).toHaveBeenCalledWith('im_snapshot_dir');
-    expect(sandboxMountImageMock).toHaveBeenCalledWith('/workspace', {
-      imageId: 'im_snapshot_dir',
-    });
-  });
+      expect(imagesFromIdMock).toHaveBeenCalledWith('im_snapshot_dir');
+      expect(sandboxMountImageMock).toHaveBeenCalledWith('/workspace', {
+        imageId: 'im_snapshot_dir',
+      });
+    },
+  );
 
   test('deletes snapshot_directory images that resolve after persistence timeouts', async () => {
     const pendingSnapshot = deferred<{ objectId: string }>();
