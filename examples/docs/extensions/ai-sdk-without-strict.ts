@@ -1,4 +1,4 @@
-import { Agent, run, tool } from '@openai/agents';
+import { Agent, tool } from '@openai/agents';
 import { aisdk } from '@openai/agents-extensions/ai-sdk';
 import { wrapLanguageModel, type LanguageModelMiddleware } from 'ai';
 import { z } from 'zod';

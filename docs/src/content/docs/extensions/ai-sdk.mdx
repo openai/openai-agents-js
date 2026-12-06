@@ -137,7 +137,7 @@ Install `ai` 7. The example changes only function tools named `string_length` on
   title="Omit strict for one tool name on one model"
 />
 
-Pass the provider model object to `createLengthAgent()`. The function calls `aisdk()` for you. Call `await run(createLengthAgent(model), 'How long is abc?')` to run the agent.
+Pass the provider model object to `createLengthAgent()`. The function calls `aisdk()` for you. Import `run` from `@openai/agents`, then call `await run(createLengthAgent(model), 'How long is abc?')`.
 
 Some providers require every function tool to use the same setting. Check other tools and handoffs before using the example. Keep approval checks for tools that change data.
 
