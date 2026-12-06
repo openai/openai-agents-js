@@ -440,6 +440,9 @@ importers:
       '@valibot/to-json-schema':
         specifier: ^1.8.0
         version: 1.8.0(valibot@1.5.0(typescript@6.0.3))
+      ai:
+        specifier: ^7.0.163
+        version: 7.0.163(zod@4.6.7)
       openai:
         specifier: ^7.71.0
         version: 7.71.0(@aws-sdk/credential-provider-node@3.972.33)(@smithy/signature-v4@5.7.5)(undici@8.10.2)(ws@8.21.3)(zod@4.6.7)
