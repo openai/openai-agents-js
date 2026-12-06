@@ -11,6 +11,7 @@ import aiSdkProviderDataExample from '../../../../../examples/docs/extensions/ai
 import aiSdkProviderMetadataExample from '../../../../../examples/docs/extensions/ai-sdk-providerMetadata.ts?raw';
 import aiSdkSetupExample from '../../../../../examples/docs/extensions/ai-sdk-setup.ts?raw';
 import aiSdkTransformOutputTextExample from '../../../../../examples/docs/extensions/ai-sdk-transform-output-text.ts?raw';
+import aiSdkWithoutStrictExample from '../../../../../examples/docs/extensions/ai-sdk-without-strict.ts?raw';
 import aiSdkUiMessageStreamExample from '../../../../../examples/docs/extensions/ai-sdk-ui-message-stream.ts?raw';
 import aiSdkUiMessageStreamResponseExample from '../../../../../examples/docs/extensions/ai-sdk-ui-message-stream-response.ts?raw';
 import aiSdkTextStreamResponseExample from '../../../../../examples/docs/extensions/ai-sdk-text-stream-response.ts?raw';
@@ -120,6 +121,25 @@ Some providers return structured output as plain text with extra wrapping, such 
 />
 
 `transformOutputText` runs on finalized assistant text for non-streamed responses and on the final `response_done` event for streamed responses. It does not modify incremental `output_text_delta` events.
+
+## When a provider rejects strict tools
+
+The adapter asks the provider to enforce each function tool's schema by default. If the provider rejects `strict`, choose how to handle it based on the tool's parameters.
+
+- Plain JSON Schema allows `strict: false` in `tool()`. The SDK does not validate those arguments against the schema locally. Always validate them before use.
+- For supported Zod and Standard Schema tools, keep local validation and omit `strict` using AI SDK 7 [middleware](https://ai-sdk.dev/docs/ai-sdk-core/middleware).
+
+Install `ai` 7. The example changes only function tools named `string_length` on the supplied model. Other names keep their settings.
+
+<Code
+  lang="typescript"
+  code={aiSdkWithoutStrictExample}
+  title="Omit strict for one tool name on one model"
+/>
+
+Pass the provider model object to `createLengthAgent()`. The function calls `aisdk()` for you. Call `await run(createLengthAgent(model), 'How long is abc?')` to run the agent.
+
+Some providers require every function tool to use the same setting. Check other tools and handoffs before using the example. Keep approval checks for tools that change data.
 
 ## Retries
 

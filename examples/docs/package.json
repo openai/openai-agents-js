@@ -10,6 +10,7 @@
     "@openai/agents-openai": "workspace:*",
     "@openai/agents-realtime": "workspace:*",
     "@valibot/to-json-schema": "^1.8.0",
+    "ai": "^7.0.163",
     "openai": "^7.56.0",
     "server-only": "^0.0.1",
     "valibot": "^1.5.0",
