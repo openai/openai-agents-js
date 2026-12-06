@@ -25,7 +25,7 @@ If you need to configure a specific `Agent`, `Runner`, or `run()` call instead, 
 
 ### API keys and clients
 
-By default the SDK resolves `OPENAI_API_KEY` lazily when it needs to create an OpenAI client. If setting the environment variable is not possible, call `setDefaultOpenAIKey()` manually.
+The default OpenAI model provider reads `OPENAI_API_KEY` when it creates a client. To configure its key in code, call `setDefaultOpenAIKey()` before using the provider.
 
 <Code
   lang="typescript"
@@ -33,13 +33,15 @@ By default the SDK resolves `OPENAI_API_KEY` lazily when it needs to create an O
   title="Set default OpenAI key"
 />
 
-You may also pass your own `OpenAI` client instance. The SDK will otherwise create one automatically using the default key.
+You can also set an SDK-wide `OpenAI` client with `setDefaultOpenAIClient()`.
 
 <Code
   lang="typescript"
   code={setDefaultOpenAIClientExample}
   title="Set default OpenAI client"
 />
+
+If you configure a key in code, also pass an OpenAI client to [`OpenAIResponsesCompactionSession`](/openai-agents-js/guides/sessions#compact-openai-responses-history-automatically) or set one with `setDefaultOpenAIClient()`. The compaction session does not use `setDefaultOpenAIKey()`.
 
 ### API selection
 
@@ -67,7 +69,7 @@ This process-wide default only affects models that are later resolved through th
 
 Tracing is enabled by default in supported server runtimes. It is disabled by default in browsers and when `NODE_ENV=test`.
 
-By default trace export uses the same OpenAI key from the section above.
+By default, trace export uses `OPENAI_API_KEY`.
 
 A separate key may be set via `setTracingExportApiKey()`:
 
