@@ -1,5 +1,24 @@
 # @openai/agents
 
+## 0.23.2
+
+### Patch Changes
+
+- 735ee42: fix(build): Preserve ESM and CommonJS SDK builds and declarations with TypeScript 6.
+- Updated dependencies [f99b3f7]
+- Updated dependencies [1e6f260]
+- Updated dependencies [735ee42]
+- Updated dependencies [11fa1d1]
+- Updated dependencies [013843d]
+- Updated dependencies [0992265]
+- Updated dependencies [9558baa]
+- Updated dependencies [f2abc2c]
+- Updated dependencies [02e97a0]
+- Updated dependencies [6f8fbaa]
+  - @openai/agents-openai@0.23.2
+  - @openai/agents-core@0.23.2
+  - @openai/agents-realtime@0.23.2
+
 ## 0.23.1
 
 ### Patch Changes
