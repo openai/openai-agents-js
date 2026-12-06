@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "@openai/agents-core": "workspace:*",
-    "openai": "^7.56.0"
+    "openai": "^7.71.0"
   },
   "scripts": {
     "prebuild": "node ../../scripts/embedMeta.mts",
