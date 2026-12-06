@@ -6,4 +6,4 @@
 '@openai/agents-realtime': patch
 ---
 
-fix(deps): update SDK dependencies.
+fix(deps): update SDK dependencies and preserve filesystem snapshot timeouts and nonexpiring images with Modal 0.7 and 0.11.
