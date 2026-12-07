@@ -29,6 +29,15 @@ describe('saved Session terminal output compatibility', () => {
   ] satisfies CallToolResultContent;
   it.each([
     {
+      name: 'tool output with a bigint ID',
+      output: { id: 9007199254740993n, status: 'shipped' },
+      stored: {
+        type: 'text',
+        text: '{"id":"9007199254740993","status":"shipped"}',
+      },
+      final: '{"id":"9007199254740993","status":"shipped"}',
+    },
+    {
       name: 'schema-backed JSON containing a serialized Buffer',
       outputSchema: {
         type: 'object' as const,

@@ -71,7 +71,7 @@ import type {
   ToolOutputGuardrailResult,
 } from './toolGuardrail';
 import { safeExecute } from './utils/safeExecute';
-import { toSmartString } from './utils/smartString';
+import { toToolOutputString } from './utils/smartString';
 import {
   getClientToolSearchExecutor,
   getToolSearchRuntimeRoutingKey,
@@ -4673,7 +4673,7 @@ function ownsPendingTerminalToolFinalization(
     getCompletionOutputCallId(selectedOutput, state._currentAgent) !==
       selectedCallId ||
     completionEvidence?.items[1] !== selectedOutput ||
-    toSmartString(selectedOutput.output) !== provenance.finalOutput
+    toToolOutputString(selectedOutput.output) !== provenance.finalOutput
   ) {
     return false;
   }

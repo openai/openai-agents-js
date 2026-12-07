@@ -1,6 +1,6 @@
 import { randomUUID } from '@openai/agents-core/_shims';
 import { Agent } from './agent';
-import { toSmartString } from './utils/smartString';
+import { toSmartString, toToolOutputString } from './utils/smartString';
 import * as protocol from './types/protocol';
 import {
   getFunctionToolStateKeyForCall,
@@ -172,7 +172,10 @@ export class RunToolCallOutputItem extends RunItemBase {
     return {
       ...super.toJSON(),
       agent: this.agent.toJSON(),
-      output: toSmartString(this.output),
+      output:
+        this.rawItem.type === 'function_call_result'
+          ? toToolOutputString(this.output)
+          : toSmartString(this.output),
       customData: this.customData,
       executionStatus: this.executionStatus,
     };

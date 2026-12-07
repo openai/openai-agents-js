@@ -79,7 +79,7 @@ import {
   isSiblingCancellationSignal,
 } from '../utils/abortSignals';
 import { isAsyncStandardSchemaValidationError } from '../utils/standardSchema';
-import { toSmartString } from '../utils/smartString';
+import { toToolOutputString } from '../utils/smartString';
 import { withFunctionSpan, withHandoffSpan } from '../tracing/createSpans';
 import { getCurrentTrace } from '../tracing/context';
 import type { FunctionSpanData, Span } from '../tracing/spans';
@@ -299,7 +299,7 @@ export function getToolCallOutputItem(
       );
     }
   } else {
-    textOutput = toSmartString(output);
+    textOutput = toToolOutputString(output);
   }
 
   return {
@@ -899,7 +899,7 @@ async function buildParseErrorResult<TContext>(
       }
     }
     if (span && deps.runner.config.traceIncludeSensitiveData) {
-      span.spanData.output = toSmartString(output);
+      span.spanData.output = toToolOutputString(output);
     }
     return buildFunctionFailureResult(deps, toolRun, output);
   });
@@ -975,7 +975,7 @@ async function buildApprovalRejectionResult<TContext>(
       span.spanData.input = '';
     }
     if (span && runner.config.traceIncludeSensitiveData) {
-      span.spanData.output = toSmartString(output);
+      span.spanData.output = toToolOutputString(output);
     }
     return buildFunctionFailureResult(deps, toolRun, output);
   });
@@ -1491,7 +1491,7 @@ async function runApprovedFunctionTool<TContext>(
         });
         throwIfRedactionPromoted(redactedBeforeOutputValidation);
       }
-      const stringResult = toSmartString(toolOutput);
+      const stringResult = toToolOutputString(toolOutput);
 
       const rawItem = getToolCallOutputItem(toolRun.toolCall, toolOutput, {
         outputSchema: toolRun.tool.outputSchema,
@@ -3129,7 +3129,7 @@ export async function checkForFinalOutputFromTools<
   const firstToolResult = finalizationResults[0];
   if (agent.toolUseBehavior === 'stop_on_first_tool') {
     if (firstToolResult?.type === 'function_output') {
-      const stringOutput = toSmartString(firstToolResult.output);
+      const stringOutput = toToolOutputString(firstToolResult.output);
       const callId = firstToolResult.runItem.rawItem?.callId;
       const functionOutputs = finalizationResults.flatMap((result) =>
         result.type === 'function_output' ? [result] : [],
@@ -3163,7 +3163,7 @@ export async function checkForFinalOutputFromTools<
       );
     });
     if (stoppingTool?.type === 'function_output') {
-      const stringOutput = toSmartString(stoppingTool.output);
+      const stringOutput = toToolOutputString(stoppingTool.output);
       const callId = stoppingTool.runItem.rawItem?.callId;
       if (callId) {
         recordPendingSessionWriteTerminalProducer(state, {

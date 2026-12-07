@@ -1,7 +1,24 @@
 const BYTE_PREVIEW_LIMIT = 20;
 
 export function toSmartString(value: unknown): string {
-  // Produce a human-friendly string representation while preserving enough detail for debugging workflows.
+  return formatValue(value, smartStringReplacer);
+}
+
+/** Format tool results without changing what debug logs or guardrail feedback include. */
+export function toToolOutputString(value: unknown): string {
+  return formatValue(value, toolOutputReplacer);
+}
+
+function toolOutputReplacer(key: string, value: unknown): unknown {
+  return typeof value === 'bigint'
+    ? String(value)
+    : smartStringReplacer(key, value);
+}
+
+function formatValue(
+  value: unknown,
+  replacer: typeof smartStringReplacer,
+): string {
   if (value === null || value === undefined) {
     return String(value);
   }
@@ -23,7 +40,7 @@ export function toSmartString(value: unknown): string {
 
   if (typeof value === 'object') {
     try {
-      return JSON.stringify(value, smartStringReplacer);
+      return JSON.stringify(value, replacer) ?? 'undefined';
     } catch (_e) {
       return '[object with circular references]';
     }

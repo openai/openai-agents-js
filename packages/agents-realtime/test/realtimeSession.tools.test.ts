@@ -71,6 +71,37 @@ describe('RealtimeSession', () => {
     expect(agentToolEnd).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])(
+    'preserves bigint IDs in tool results (background = %s)',
+    async (background) => {
+      const result = { id: 9007199254740993n, status: 'shipped' };
+      const lookup = tool({
+        name: 'lookup',
+        description: 'Look up an order.',
+        parameters: z.object({}),
+        execute: async () => (background ? backgroundResult(result) : result),
+      });
+      const t = new FakeTransport();
+      const s = new RealtimeSession(
+        new RealtimeAgent({ name: 'Orders', tools: [lookup] }),
+        { transport: t },
+      );
+      await s.connect({ apiKey: 'test' });
+      const pending = t.waitForNextFunctionCallOutput();
+      t.emit('function_call', {
+        type: 'function_call',
+        name: 'lookup',
+        callId: 'order',
+        arguments: '{}',
+        responseId: 'response',
+      });
+      const [, output, startResponse] = await pending;
+      expect(output).toBe('{"id":"9007199254740993","status":"shipped"}');
+      expect(startResponse).toBe(!background);
+      s.close();
+    },
+  );
+
   it('does not invoke a tool after a start listener closes the session', async () => {
     const transport = new FakeTransport();
     const execute = vi.fn(async () => 'unexpected');

@@ -4,6 +4,7 @@ import { RunContext } from '@openai/agents-core';
 
 import {
   defineRealtimeOutputGuardrail,
+  formatRealtimeGuardrailOutputInfo,
   getRealtimeGuardrailFeedbackMessage,
   getRealtimeGuardrailSettings,
 } from '../src/guardrail';
@@ -79,6 +80,11 @@ describe('realtime guardrail helpers', () => {
     } as any);
 
     expect(message).toContain('Failure Details: 42.');
+  });
+
+  it('does not expand a guardrail object with a bigint into feedback', () => {
+    const info = { id: 42n, detail: 'internal detail' };
+    expect(formatRealtimeGuardrailOutputInfo(info)).not.toContain(info.detail);
   });
 
   it('respects explicit policyHint overrides', async () => {

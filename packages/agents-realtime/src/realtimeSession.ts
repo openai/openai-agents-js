@@ -15,7 +15,7 @@ import {
   type ToolErrorFormatter,
 } from '@openai/agents-core';
 import { RuntimeEventEmitter } from '@openai/agents-core/_shims';
-import { isZodObject, toSmartString } from '@openai/agents-core/utils';
+import { isZodObject } from '@openai/agents-core/utils';
 import {
   getFunctionToolApprovalInput,
   prepareFunctionToolInput,
@@ -30,6 +30,7 @@ import {
   getToolInvocationRejectionMessage,
   isTracingDisabledByEnvironment,
   logToolActionError,
+  toToolOutputString,
   validateHandoffToolInvocation,
   validateToolInvocationApproval,
   validateToolInvocationName,
@@ -1391,7 +1392,7 @@ export class RealtimeSession<
     let stringResult: string;
     if (isBackgroundResult(guardedResult)) {
       // Don't generate a new response, just send the result
-      stringResult = toSmartString(guardedResult.content);
+      stringResult = toToolOutputString(guardedResult.content);
       this.#sendCommittedFunctionCallOutput(
         agent,
         invocation,
@@ -1400,7 +1401,7 @@ export class RealtimeSession<
         false,
       );
     } else {
-      stringResult = toSmartString(guardedResult);
+      stringResult = toToolOutputString(guardedResult);
       this.#sendCommittedFunctionCallOutput(
         agent,
         invocation,

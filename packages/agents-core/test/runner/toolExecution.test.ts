@@ -360,6 +360,60 @@ describe('getToolCallOutputItem', () => {
     });
   });
 
+  it('preserves bigints and sibling fields in tool results without an output schema', () => {
+    const result = {
+      id: 9007199254740993n,
+      changes: [-2n, 0n],
+      status: 'shipped',
+      bytes: new Uint8Array([0x2a]),
+    };
+    expect(
+      getToolCallOutputItem(TEST_MODEL_FUNCTION_CALL, result).output,
+    ).toEqual({
+      type: 'text',
+      text: '{"id":"9007199254740993","changes":["-2","0"],"status":"shipped","bytes":"[byte array 0x2a (1 bytes)]"}',
+    });
+    expect(result.id).toBe(9007199254740993n);
+    expect(() =>
+      getToolCallOutputItem(TEST_MODEL_FUNCTION_CALL, result, {
+        outputSchema: {
+          type: 'object',
+          properties: {},
+          required: [],
+          additionalProperties: true,
+        },
+      }),
+    ).toThrow(InvalidToolOutputError);
+  });
+
+  it('keeps omitted or unserializable tool results from exposing fallback data', () => {
+    const omitted = {
+      toJSON: () => undefined,
+      toString: () => 'private',
+    };
+    expect(
+      getToolCallOutputItem(TEST_MODEL_FUNCTION_CALL, omitted).output,
+    ).toEqual({
+      type: 'text',
+      text: 'undefined',
+    });
+    const cycle: Record<string, unknown> = { id: 1n };
+    cycle.self = cycle;
+    const broken = {
+      toJSON() {
+        throw new Error('private');
+      },
+    };
+    for (const result of [cycle, broken]) {
+      expect(
+        getToolCallOutputItem(TEST_MODEL_FUNCTION_CALL, result).output,
+      ).toEqual({
+        type: 'text',
+        text: '[object with circular references]',
+      });
+    }
+  });
+
   it('serializes schema-backed content-like objects as JSON text', () => {
     const output = getToolCallOutputItem(
       TEST_MODEL_FUNCTION_CALL,

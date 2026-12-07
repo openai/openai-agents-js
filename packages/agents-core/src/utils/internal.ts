@@ -1,4 +1,5 @@
 export { getFunctionToolApprovalInput } from './functionToolApproval';
+export { toToolOutputString } from './smartString';
 export {
   getModelVisibleSessionItems,
   recordRetainedWindow,
