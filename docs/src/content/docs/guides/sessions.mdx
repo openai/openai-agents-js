@@ -193,7 +193,7 @@ Output guardrails impose a stricter boundary when an approved function-tool resu
 
 | Option | Type | Notes |
 | --- | --- | --- |
-| `client` | `OpenAI` | OpenAI client used for `responses.compact`. |
+| `client` | `OpenAIClient` | Client for `responses.compact`. If omitted, the session uses the client set with `setDefaultOpenAIClient()`, or creates one using environment credentials. `setDefaultOpenAIKey()` does not apply. |
 | `underlyingSession` | `Session` | Backing session store to clear/rewrite with compacted items. Defaults to an in-memory session for demos and must not be `OpenAIConversationsSession`. |
 | `model` | `OpenAI.ResponsesModel` | Model used for compaction requests. Defaults to the SDK's current default OpenAI model. |
 | `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | Controls whether compaction uses server response chaining or local input items. |
