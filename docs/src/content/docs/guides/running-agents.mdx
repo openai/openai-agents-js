@@ -280,7 +280,11 @@ The SDK throws a small set of errors you can catch:
 - [`ToolCallError`](/openai-agents-js/openai/agents-core/classes/toolcallerror) – function tool execution failed for non-timeout errors.
 - [`UserError`](/openai-agents-js/openai/agents-core/classes/usererror) – any error thrown based on configuration or user input.
 
-All extend the base `AgentsError` class, which could provide the `state` property to access the current run state.
+These errors extend `AgentsError` and may include the current `RunState` in `error.state`.
+
+A tool can finish its work before a run fails. For example, if one tool books a table and another fails, both `ToolCallError.state` and the session history can omit the booking result. Check with the booking service before you retry or resume the run.
+
+If the service supports idempotency keys, assign a key to each reservation before the first attempt. Reuse that key for retries, even if the model requests the same booking with a new tool call ID.
 
 Here is an example code that handles `GuardrailExecutionError`. Because input guardrails only run on the first user input, the example restarts the run with the original input and context. It also shows reusing the saved state to retry output guardrails without calling the model again:
 
