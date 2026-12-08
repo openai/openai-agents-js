@@ -39,6 +39,7 @@ type ShapeCandidate = {
 };
 
 type ConversionContext = {
+  objectAncestors: Set<unknown>;
   lowerObjectIntersections: boolean;
   loweredObjectIntersection: boolean;
   loweredPrimitiveIntersection: boolean;
@@ -100,6 +101,7 @@ export function zodJsonSchemaCompat(
   input: ZodObjectLike,
 ): JsonObjectSchema<any> | undefined {
   return convertZodObjectSchema(input, {
+    objectAncestors: new Set([input]),
     lowerObjectIntersections: false,
     loweredObjectIntersection: false,
     loweredPrimitiveIntersection: false,
@@ -111,6 +113,7 @@ export function zodJsonSchemaCompatForOpenAIStrict(
   input: ZodObjectLike,
 ): OpenAIStrictZodSchemaConversion | undefined {
   return convertZodObjectSchema(input, {
+    objectAncestors: new Set([input]),
     lowerObjectIntersections: true,
     loweredObjectIntersection: false,
     loweredPrimitiveIntersection: false,
@@ -379,7 +382,13 @@ function convertSchema(
   } else {
     switch (type) {
       case 'object':
+        // Only the upstream converter can emit references for recursive objects.
+        if (context.objectAncestors.has(unwrapped)) {
+          return undefined;
+        }
+        context.objectAncestors.add(unwrapped);
         schema = buildObjectSchema(unwrapped, context);
+        context.objectAncestors.delete(unwrapped);
         break;
       case 'array':
         schema = buildArraySchema(def, context);
