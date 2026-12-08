@@ -331,6 +331,80 @@ describe('Tool', () => {
     expect(t.parameters.required.length).toEqual(1);
   });
 
+  it('keeps recursive Zod object references and validates nested tool arguments', async () => {
+    const category = z.object({
+      name: z.string().min(1),
+      get children() {
+        return z.array(category);
+      },
+    });
+    const execute = vi.fn(() => 'saved');
+    const t = tool({
+      name: 'save_tree',
+      description: 'Save a category tree.',
+      parameters: category,
+      errorFunction: null,
+      execute,
+    });
+
+    expect(serializeTool(t)).toMatchObject({
+      strict: true,
+      parameters: {
+        properties: {
+          name: { minLength: 1 },
+          children: { type: 'array', items: { $ref: '#' } },
+        },
+        required: ['name', 'children'],
+        additionalProperties: false,
+      },
+    });
+    const input = { name: 'root', children: [{ name: 'leaf', children: [] }] };
+    await t.invoke(new RunContext(), JSON.stringify(input));
+    expect(execute).toHaveBeenCalledWith(
+      input,
+      expect.any(RunContext),
+      undefined,
+    );
+
+    input.children[0].name = '';
+    await expect(
+      t.invoke(new RunContext(), JSON.stringify(input)),
+    ).rejects.toBeInstanceOf(InvalidToolInputError);
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports an unsupported optional recursive field as a user error', () => {
+    const node = z.object({
+      get next() {
+        return node.optional();
+      },
+    });
+    expect(() =>
+      tool({
+        name: 'save_node',
+        description: 'Save a node.',
+        parameters: z.object({ root: node }),
+        execute: () => 'saved',
+      }),
+    ).toThrow(UserError);
+  });
+
+  it('allows the same Zod object in sibling fields during strict conversion', () => {
+    const point = z.object({ label: z.string().optional() });
+    const t = tool({
+      name: 'add_route',
+      description: 'Add a route.',
+      parameters: z.object({ start: point, end: point }),
+      execute: () => 'added',
+    });
+    const { start, end } = t.parameters.properties;
+    expect(start).toMatchObject({
+      properties: { label: { anyOf: [{ type: 'string' }, { type: 'null' }] } },
+      required: ['label'],
+    });
+    expect(end).toEqual(start);
+  });
+
   it('supports strict Zod object intersections', async () => {
     const execute = vi.fn(() => 'ok');
     const t = tool({
