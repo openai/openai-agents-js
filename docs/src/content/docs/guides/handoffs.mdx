@@ -86,6 +86,10 @@ An `inputFilter` receives and returns a `HandoffInputData` object:
 
 If you also configure `handoffInputFilter` on the `Runner`, the per-handoff `inputFilter` takes precedence for that specific handoff.
 
+In the example above, `removeAllTools` hides tool calls and results from the FAQ agent at handoff. A local session can omit a call and its result even if the tool ran. If the run resumes after tool approval, the session can keep both. The FAQ agent can then see them on a later run.
+
+To keep a function tool result in local history, leave the call and result in the handoff. To hide them from the FAQ agent's model, use [`callModelInputFilter`](/openai-agents-js/guides/running-agents/#call-model-input-filter) to omit both items with that `callId` from each request to the FAQ agent. Apply the filter on later runs that reuse the session, too.
+
 <Aside type="note">
   Handoffs stay within a single run. Input guardrails still apply only to the
   first agent in the chain, and output guardrails only to the agent that

@@ -82,9 +82,11 @@ To create the conversation in advance, call `await startOpenAIConversationsSessi
 ### How the runner uses sessions
 
 - **Before each run** it retrieves the session history, merges it with the new turn's input, and passes the combined list to your agent.
-- **After a non-streaming run** one call to `session.addItems()` persists both the original user input and the model outputs from the latest turn.
+- **After a non-streaming run** the runner uses `session.addItems()` to save the new input and generated items.
 - **For streaming runs** it writes the user input first and appends streamed outputs once the turn completes.
 - **When resuming from `RunResult.state`** (for approvals or other interruptions) keep passing the same `session`. The resumed turn is added to memory without re-preparing the input.
+
+[Handoff filters](/openai-agents-js/guides/handoffs/#input-filters) can affect which tool calls and results a local session saves.
 
 When an output guardrail rejects a terminal function-tool result, the runner does not add the raw rejected result to new session history. The runner persists a replay-safe placeholder for a recognized function call and result pair, and omits an ambiguous current-response suffix rather than storing output whose ownership it cannot prove. This protection does not undo external tool side effects or erase data that an application stored outside the session pipeline.
 
