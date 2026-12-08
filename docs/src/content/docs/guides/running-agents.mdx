@@ -182,7 +182,7 @@ Set it per run in `runner.run(..., { callModelInputFilter })` or as a default in
 
 The return value must be a `ModelInputData` object: `{ input: AgentInputItem[], instructions? }`. The `input` field is required and must be an array. Returning any other shape throws a `UserError`.
 
-The SDK clones the prepared turn input before invoking the filter. If you are also using a `session`, the filtered clones are what get persisted, so redaction or truncation applied here is reflected in stored session history as well.
+By default, the SDK copies the input before calling the filter. With a local session, the filter can change the new input the runner saves. It doesn't rewrite existing history. The session can still store a tool result you omit from a model request. Leave sensitive fields out of the tool's return value if they don't belong in the session.
 
 If a filter relies on object identity to memoize work across repeated model calls, set `preserveInputIdentity = true` on the filter. The SDK then preserves each SDK-prepared item's identity while that item remains in the prepared input, although the array passed to each filter invocation is new. This option does not preserve the identity of caller-owned objects originally passed to `run()`.
 
