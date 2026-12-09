@@ -38,7 +38,7 @@ Call `stream.toTextStream()` to obtain a stream of the emitted text. When `compa
   meta={`{13-17}`}
 />
 
-The promise `stream.completed` resolves once the run and all pending callbacks are completed. Always await it if you want to ensure there is no more output. This includes post-processing work such as session persistence or history compaction hooks that finish after the last text token arrives.
+Always await `stream.completed`, even after the last token arrives. The SDK may still be saving the session or compacting its history. If either step fails, `stream.completed` can reject.
 
 `toTextStream()` only emits assistant text. Tool calls, handoffs, approvals, and other runtime events are available from the full event stream.
 
@@ -187,13 +187,15 @@ A fuller example that interacts with the user is [`human-in-the-loop-stream.ts`]
 
 ## Stop a stream and continue the same turn
 
-To stop a streaming run early, abort the `signal` you passed to `run()` or cancel a reader created from `stream.toStream()`. Either way, still await `stream.completed` before treating the run as settled. The SDK may still be persisting the current turn input or finishing other cleanup after your code stops consuming events.
+To stop a run, abort the `signal` you passed to `run()` or cancel the reader you got from `stream.toStream()`. Await `stream.completed` so the SDK can finish cleanup. After cancellation, `stream.cancelled` is `true` and `stream.finalOutput` may be `undefined`.
 
-When a stream is cancelled, `stream.cancelled` becomes `true`, and `stream.finalOutput` often remains `undefined` because the current turn never finished. If you want to continue that unfinished turn later, rerun the same agent with `stream.state` instead of appending a fresh user message. That keeps turn counting correct and reuses any `conversationId` or `previousResponseId` already stored in the `RunState`.
+If you abort an OpenAI request before the first model event, `stream.completed` can reject with `APIUserAbortError` from the `openai` package. This can also happen if the signal was already aborted when you called `run()`. A timeout can trigger the same error. If your app has a Stop button, check that the button triggered the abort before you handle it as a user cancellation. Rethrow other errors.
 
-If you are also using session persistence, pass the same `session` again on the resumed `run()` call so the conversation keeps writing to the same backing store.
+If `stream.completed` resolves after cancellation, you can continue the unfinished turn. After an early `APIUserAbortError`, resuming can count as another turn. With `maxTurns: 1`, the runner can throw `MaxTurnsExceededError` before sending another request.
 
-Approval pauses follow the same rule: resolve `stream.interruptions`, then resume from `stream.state` rather than starting a new turn.
+Before you resume, check for side effects. The server may have received the first request, and resuming can send another one.
+
+To resume, pass `stream.state` to `run()` with the same agent and, if you use one, the same `session`. Don't append the user message again. The state retains any `conversationId` or `previousResponseId`.
 
 ## Tips
 
