@@ -1564,6 +1564,37 @@ describe('OpenAITracingExporter', () => {
     },
   );
 
+  it('respects an opt-out while reading the tracing error body', async () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    vi.stubEnv('OPENAI_AGENTS_DONT_LOG_MODEL_DATA', '0');
+    vi.stubEnv('OPENAI_AGENTS_DONT_LOG_TOOL_DATA', '0');
+    const secret = 'private-trace-error-body';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        async text() {
+          await Promise.resolve();
+          vi.stubEnv('OPENAI_AGENTS_DONT_LOG_TOOL_DATA', '1');
+          return secret;
+        },
+      }),
+    );
+    try {
+      await new OpenAITracingExporter({ apiKey: 'key3', endpoint: 'u' }).export(
+        [fakeSpan],
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(secret);
+    expect(errorSpy).toHaveBeenCalledWith(
+      '[non-fatal] Tracing client error 400. Response data is redacted.',
+    );
+  });
+
   it('keeps tracing client errors non-fatal when response cancellation fails', async () => {
     const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
     vi.spyOn(logger, 'dontLogModelData', 'get').mockReturnValue(true);
