@@ -87,6 +87,53 @@ export type MCPToolErrorFunction = (args: {
   error: Error | unknown;
 }) => Promise<string> | string;
 
+/**
+ * Use true to request approval for all tools, or return true for selected calls.
+ * The callback receives the original MCP name and a copy of the server's hints.
+ * Only rely on hints from a trusted server. A hint can change on resume and
+ * let a pending call run. Prefer an explicit list of tools that may run without approval.
+ * Existing function tool approvals still apply. The SDK does not save the policy
+ * in run state. Use compatible SDK versions and restore the same server and policy.
+ */
+export type MCPToolApprovalPolicy =
+  | boolean
+  | ((
+      runContext: RunContext,
+      tool: Pick<MCPTool, 'name' | 'annotations'>,
+    ) => boolean | Promise<boolean>);
+
+// The server and discovery can use separate CJS and ESM copies of core.
+const TOOL_APPROVAL_POLICY = Symbol.for(
+  'openai.agents.core.mcpToolApprovalPolicy',
+);
+
+/**
+ * Set the approval policy for tools discovered from this server by any agent.
+ * Call before discovery on an extensible server. The default is false.
+ * Changing the policy affects future conversions only. Apply it again when
+ * restoring a run with a new server instance.
+ * Direct calls to server.callTool() bypass the runner's approval checks.
+ *
+ * @example
+ * ```ts
+ * setMcpToolApprovalPolicy(server, (_, tool) => tool.name !== 'list_open_dates');
+ * ```
+ */
+export function setMcpToolApprovalPolicy(
+  server: MCPServer,
+  policy: MCPToolApprovalPolicy,
+): void {
+  if (typeof policy !== 'boolean' && typeof policy !== 'function') {
+    throw new UserError(
+      'The MCP tool approval policy must be a boolean or a function.',
+    );
+  }
+  Object.defineProperty(server, TOOL_APPROVAL_POLICY, {
+    configurable: true,
+    value: policy,
+  });
+}
+
 export interface MCPCallToolOptions {
   signal?: AbortSignal;
 }
@@ -1246,6 +1293,24 @@ export function mcpToFunctionTool(
     mcpTool.annotations === undefined
       ? undefined
       : structuredClone(mcpTool.annotations);
+  const policy = Object.getOwnPropertyDescriptor(server, TOOL_APPROVAL_POLICY)
+    ?.value as MCPToolApprovalPolicy | undefined;
+  const needsApproval =
+    typeof policy === 'function'
+      ? async (context: RunContext) => {
+          const decision = await policy(context, {
+            name: rawToolName,
+            annotations: structuredClone(annotations),
+          });
+          if (typeof decision !== 'boolean') {
+            throw new UserError(
+              'The MCP tool approval policy must return a boolean.',
+            );
+          }
+          return decision;
+        }
+      : policy;
+
   function finishConversion<T extends FunctionTool<any, any, any>>(
     converted: T,
   ): T {
@@ -1397,6 +1462,7 @@ export function mcpToFunctionTool(
           parameters: strictSchema,
           strict: true,
           execute: invoke,
+          needsApproval,
           errorFunction,
           inputGuardrails,
           outputGuardrails,
@@ -1430,6 +1496,7 @@ export function mcpToFunctionTool(
       parameters: nonStrictSchema,
       strict: false,
       execute: invoke,
+      needsApproval,
       errorFunction,
       inputGuardrails,
       outputGuardrails,

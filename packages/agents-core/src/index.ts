@@ -119,6 +119,7 @@ export {
   getAllMcpTools,
   invalidateServerToolsCache,
   mcpToFunctionTool,
+  setMcpToolApprovalPolicy,
   MCPCallToolOptions,
   MCPBlobResourceContent,
   CallToolResult,
@@ -137,6 +138,7 @@ export {
   MCPServerSSE,
   MCPTextResourceContent,
   GetAllMcpToolsOptions,
+  MCPToolApprovalPolicy,
   MCPToolCacheKeyGenerator,
   MCPToolErrorFunction,
 } from './mcp';

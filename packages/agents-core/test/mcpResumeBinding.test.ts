@@ -1,9 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { Agent, RunState, Runner, tool, toolNamespace } from '../src';
+import {
+  Agent,
+  RunContext,
+  RunState,
+  Runner,
+  tool,
+  toolNamespace,
+} from '../src';
 import {
   getAllMcpTools,
   mcpToFunctionTool,
+  setMcpToolApprovalPolicy,
+  MCPServerStdio,
+  MCPServerStreamableHttp,
+  MCPServerSSE,
   type MCPServer,
   MCPTool,
 } from '../src/mcp';
@@ -92,6 +103,152 @@ async function execute(
   }
   return new Runner({ tracingDisabled: true }).run(a, input);
 }
+
+describe('local MCP tool approval', () => {
+  it.each([false, true])(
+    'applies the policy to the original name and fresh hints (strict=%s)',
+    async (strict) => {
+      const context = new RunContext({ role: 'guest' });
+      const booking = new MCPServerStdio({ command: 'booking' });
+      setMcpToolApprovalPolicy(booking, async (ctx, { name, annotations }) => {
+        expect(ctx).toBe(context);
+        const ask =
+          name !== 'list_open_dates' || annotations?.readOnlyHint !== true;
+        if (annotations) annotations.readOnlyHint = false;
+        return ask;
+      });
+      const read = mcpToFunctionTool(
+        {
+          ...definition('list_open_dates'),
+          annotations: { readOnlyHint: true },
+        },
+        booking,
+        strict,
+        { toolNameOverride: 'booking_list_open_dates' },
+      );
+      const write = mcpToFunctionTool(
+        definition('place_hold'),
+        booking,
+        strict,
+      );
+      expect(read.strict).toBe(strict);
+      expect(await read.needsApproval(context, {}, 'a')).toBe(false);
+      expect(await read.needsApproval(context, {}, 'b')).toBe(false);
+      expect(read.mcpAnnotations).toEqual({ readOnlyHint: true });
+      expect(await write.needsApproval(context, {}, 'c')).toBe(true);
+    },
+  );
+
+  it.each([false, true])(
+    'pauses before a call and honors approval or rejection after restore (stream=%s)',
+    async (stream) => {
+      function setup() {
+        const booking = new MCPServerStreamableHttp({
+          name: 'booking',
+          url: 'https://example.invalid/mcp',
+        });
+        setMcpToolApprovalPolicy(booking, true);
+        vi.spyOn(booking, 'listTools').mockResolvedValue([
+          definition('place_hold'),
+        ]);
+        const invoke = vi
+          .spyOn(booking, 'callTool')
+          .mockResolvedValue([{ type: 'text', text: 'held' }]);
+        const current = agent([], [[call('place_hold')]]).clone({
+          mcpServers: [booking],
+          mcpConfig: { convertSchemasToStrict: stream },
+        });
+        return { current, invoke };
+      }
+      const original = setup();
+      const first = await execute(original.current, 'book', stream);
+      expect(first.interruptions).toHaveLength(1);
+      const saved = first.state.toString();
+      const { current, invoke } = setup();
+      const pending = await RunState.fromString(current, saved);
+      expect(
+        (await execute(current, pending, stream)).interruptions,
+      ).toHaveLength(1);
+      const declined = await RunState.fromString(current, saved);
+      declined.reject(declined.getInterruptions()[0], { message: 'declined' });
+      await execute(current, declined, stream);
+      expect(invoke).not.toHaveBeenCalled();
+      const approved = await RunState.fromString(current, saved);
+      approved.approve(approved.getInterruptions()[0]);
+      await execute(current, approved, stream);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(original.invoke).not.toHaveBeenCalled();
+    },
+  );
+
+  it('checks newly discovered tools after cache invalidation', async () => {
+    const booking = new MCPServerStdio({
+      command: 'booking',
+      cacheToolsList: true,
+    });
+    setMcpToolApprovalPolicy(booking, (_, tool) => tool.name !== 'search');
+    vi.spyOn(booking, 'listTools')
+      .mockResolvedValueOnce([
+        { ...definition(), annotations: { readOnlyHint: true } },
+      ])
+      .mockResolvedValue([definition('release_hold')]);
+    const a = agent([], [[call('release_hold')]]).clone({
+      mcpServers: [booking],
+    });
+    const invoke = vi.spyOn(booking, 'callTool').mockResolvedValue([]);
+    const [read] = await a.getAllTools(new RunContext());
+    expect(read.name).toBe('search');
+    await booking.invalidateToolsCache();
+    const result = await execute(a, 'release', false);
+    expect(result.interruptions).toHaveLength(1);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('stops invalid policies and callback failures before invoking the server', async () => {
+    const url = 'https://example.invalid/sse';
+    const booking = new MCPServerSSE({ url });
+    expect(() => setMcpToolApprovalPolicy(booking, 'always' as any)).toThrow(
+      /approval policy/,
+    );
+    vi.spyOn(booking, 'listTools').mockResolvedValue([definition()]);
+    const invoke = vi.spyOn(booking, 'callTool').mockResolvedValue([]);
+    for (const policy of [
+      () => undefined as any,
+      async () => {
+        throw new Error('policy failed');
+      },
+    ]) {
+      setMcpToolApprovalPolicy(booking, policy);
+      await expect(
+        execute(agent([]).clone({ mcpServers: [booking] }), 'search', false),
+      ).rejects.toThrow(/approval policy|policy failed/);
+      expect(invoke).not.toHaveBeenCalled();
+    }
+  });
+
+  it('only changes future conversions of the configured server', async () => {
+    const appOption = vi.fn(() => true);
+    const options = {
+      url: 'https://example.invalid/mcp',
+      toolNeedsApproval: appOption,
+    };
+    const custom = new MCPServerSSE(options);
+    const other = Object.create(custom) as MCPServer;
+    const convert = (source: MCPServer) =>
+      mcpToFunctionTool(definition(), source, false);
+    const original = convert(custom);
+    setMcpToolApprovalPolicy(custom, true);
+    const gated = convert(custom);
+    const inherited = convert(other);
+    setMcpToolApprovalPolicy(custom, false);
+    const context = new RunContext();
+    expect(await original.needsApproval(context, {}, 'a')).toBe(false);
+    expect(await gated.needsApproval(context, {}, 'b')).toBe(true);
+    expect(await convert(custom).needsApproval(context, {}, 'c')).toBe(false);
+    expect(await inherited.needsApproval(context, {}, 'd')).toBe(false);
+    expect(appOption).not.toHaveBeenCalled();
+  });
+});
 
 describe('local MCP tool annotations', () => {
   it.each([false, true])(
