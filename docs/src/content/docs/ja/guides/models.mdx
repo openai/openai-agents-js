@@ -135,7 +135,6 @@ import { Aside, Code } from '@astrojs/starlight/components';
 import modelCustomProviderExample from '../../../../../../examples/docs/models/customProviders.ts?raw';
 import setDefaultOpenAIKeyExample from '../../../../../../examples/docs/config/setDefaultOpenAIKey.ts?raw';
 import modelSettingsExample from '../../../../../../examples/docs/models/modelSettings.ts?raw';
-import promptIdExample from '../../../../../../examples/basic/prompt-id.ts?raw';
 import agentWithModelExample from '../../../../../../examples/docs/models/agentWithModel.ts?raw';
 import runnerWithModelExample from '../../../../../../examples/docs/models/runnerWithModel.ts?raw';
 import gpt5DefaultModelSettingsExample from '../../../../../../examples/docs/models/gpt5DefaultModelSettings.ts?raw';
@@ -162,7 +161,7 @@ import gpt56RequestControlsExample from '../../../../../../examples/docs/models/
 
 ### デフォルトモデル
 
-`Agent` の初期化時にモデルを指定しない場合は、デフォルトモデルが使用されます。現在のデフォルトは [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) で、大量のエージェントワークロードを効率的に処理できるよう、`reasoning.effort: "none"` と `text.verbosity: "low"` が設定されています。
+`Agent` と `Runner` のどちらにもモデルが指定されていない場合、OpenAI プロバイダーはデフォルトモデルを使用します。現在のデフォルトは [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) で、大量のエージェントワークロードを効率的に処理するために `reasoning.effort: "none"` と `text.verbosity: "low"` が設定されています。
 
 `gpt-5.6-sol` などの別のモデルに切り替える場合、エージェントを設定する方法は 2 つあります。
 
@@ -235,7 +234,7 @@ node my-awesome-agent.js
 | `useResponsesWebSocket` | このプロバイダーが解決する Responses モデルに WebSocket トランスポートを使用します。デフォルトではプロセス全体の `setOpenAIResponsesTransport(...)` の設定を使用します。 |
 | `cacheResponsesWebSocketModels` | 接続を再利用するために、WebSocket を使用する Responses モデルラッパーを再利用します。デフォルトは `true` です。シャットダウン時に `provider.close()` を呼び出して、キャッシュされたラッパーを閉じてください。 |
 | `responsesWebSocketOptions` | `pingIntervalMs` と `pingTimeoutMs` でクライアントのキープアライブを設定します。 |
-| `strictFeatureValidation` | Chat Completions モデルで、`previousResponseId`、`conversationId`、`prompt`、アシスタントメッセージのフェーズなど、Responses 専用の機能に対して `UserError` を発生させます。デフォルトでは、これらの機能について警告を出し、無視します。 |
+| `strictFeatureValidation` | Chat Completions モデルで、`previousResponseId`、`conversationId`、アシスタントメッセージのフェーズなど、Responses 専用の機能に対して `UserError` を発生させます。デフォルトでは、これらの機能について警告を出し、無視します。 |
 
 `apiKey`、`baseURL`、`organization`、`project` のいずれかが指定されている場合、その `OpenAIProvider` は `setDefaultOpenAIClient(...)` で設定されたクライアントを再利用せず、プロバイダー固有の値を使って独自の OpenAI クライアントを構築します。これらのオプションも `openAIClient` も指定されていない場合、プロバイダーは SDK 全体のデフォルトクライアントを再利用できます。`websocketBaseURL` は Responses WebSocket の接続先を変更しますが、それだけで HTTP クライアントを置き換えることはありません。
 
@@ -483,25 +482,11 @@ SDK は、すぐに使えるヘルパーを `retryPolicies` でエクスポー�
 
 ### プロンプト
 
-エージェントには `prompt` パラメーターを設定できます。これは、エージェントの動作を制御するために使用する、サーバーに保存されたプロンプト設定を指定するものです。現在、このオプションは OpenAI の [Responses API](https://platform.openai.com/docs/api-reference/responses) を使用する場合にのみサポートされています。
+OpenAI は、2026 年 11 月 30 日に保存済みプロンプトオブジェクトのサポートを終了しました。エージェントが `prompt` を使用している場合は、そのオプションを削除し、アプリケーションコード内でプロンプトを再作成してください。
 
-`prompt` には、静的なオブジェクト、または実行時にオブジェクトを返す関数を指定できます。コールバックの形式については、[エージェント](/openai-agents-js/ja/guides/agents#dynamic-prompts)の動的プロンプトに関する説明を参照してください。
+信頼できる指示は `instructions` に配置してください。固定の指示には文字列を、実行コンテキストに依存する値には[エージェント](/openai-agents-js/ja/guides/agents#dynamic-instructions)で説明されている関数を使用してください。入力は別に構築し、`run(agent, input)` に渡してください。メッセージのロールを保持し、ユーザーが提供した値はユーザーメッセージ内に保持してください。
 
-| フィールド | 型 | 備考 |
-| --- | --- | --- |
-| `promptId` | `string` | プロンプトの一意の識別子です。 |
-| `version` | `string` | 使用するプロンプトのバージョンです。 |
-| `variables` | `object` | プロンプトに代入する変数のキーと値のペアです。値には、文字列や、テキスト、画像、ファイルなどのコンテンツ入力型を指定できます。 |
-
-<Code
-  lang="typescript"
-  code={promptIdExample}
-  title="プロンプトを使用するエージェント"
-/>
-
-tools や instructions など、エージェントに追加した設定は、保存済みプロンプトで設定されている値を上書きします。
-
-保存済みプロンプトですでにモデルが定義されている場合、明示的に上書きしない限り、SDK はエージェントのデフォルトモデルを送信しません。これは `computerTool()` で重要です。プロンプトで管理される実行は、互換性のため、デフォルトで従来のプレビュー版の通信形式を維持します。プロンプトで管理される実行で一般提供（GA）版の Responses コンピュータツールを使用するには、`modelSettings.toolChoice: 'computer'` を明示的に設定するか、[`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol) などのモデルを明示的に送信してください。関連するコンピュータ操作の詳細については、[ツール](/openai-agents-js/ja/guides/tools#computer-tool-specifics)を参照してください。
+以前は保存済みプロンプトから提供されていた `model`、`modelSettings`、`tools` を、エージェントに設定してください。[OpenAI 移行ガイド](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)を参照してください。
 
 ---
 

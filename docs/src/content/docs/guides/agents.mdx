@@ -11,7 +11,6 @@ import agentWithZodOutputType from '../../../../../examples/docs/agents/agentWit
 import agentsAsTools from '../../../../../examples/docs/agents/agentsAsTools.ts?raw';
 import agentWithHandoffs from '../../../../../examples/docs/agents/agentWithHandoffs.ts?raw';
 import agentWithDynamicInstructions from '../../../../../examples/docs/agents/agentWithDynamicInstructions.ts?raw';
-import agentWithDynamicPrompt from '../../../../../examples/docs/agents/agentWithDynamicPrompt.ts?raw';
 import agentWithLifecycleHooks from '../../../../../examples/docs/agents/agentWithLifecycleHooks.ts?raw';
 import agentCloning from '../../../../../examples/docs/agents/agentCloning.ts?raw';
 import agentForcingToolUse from '../../../../../examples/docs/agents/agentForcingToolUse.ts?raw';
@@ -33,7 +32,7 @@ Use this page as the hub for agent definition. Jump out to the adjacent guide th
 
 | If you want to... | Read next |
 | --- | --- |
-| Choose a model or configure stored prompts | [Models](/openai-agents-js/guides/models) |
+| Choose a model | [Models](/openai-agents-js/guides/models) |
 | Add capabilities to the agent | [Tools](/openai-agents-js/guides/tools) |
 | Choose a validation library for structured data | [Schema validation](/openai-agents-js/guides/schemas) |
 | Give the agent an isolated filesystem workspace | [Sandbox agents](/openai-agents-js/guides/sandbox-agents/concepts) |
@@ -57,7 +56,6 @@ The `Agent` constructor takes a single configuration object. The most commonly�
 | --- | --- | --- |
 | `name` | yes | A short human‑readable identifier. |
 | `instructions` | yes | System prompt (string **or** function – see [Dynamic instructions](#dynamic-instructions)). |
-| `prompt` | no | OpenAI Responses API prompt configuration. Accepts a static prompt object or a function. See [Prompt](/openai-agents-js/guides/models#prompt). |
 | `handoffDescription` | no | Short description used when this agent is offered as a handoff tool. |
 | `handoffs` | no | Delegate the conversation to specialist agents. See [Composition patterns](#composition-patterns) and the [Handoffs guide](/openai-agents-js/guides/handoffs). |
 | `model` | no | Model name **or** a custom [`Model`](/openai-agents-js/openai/agents/interfaces/model/) implementation. |
@@ -161,15 +159,7 @@ Both synchronous and `async` functions are supported.
 
 ### Dynamic prompts
 
-`prompt` supports the same callback shape as `instructions`, but returns a prompt configuration object instead of a string. This is useful when the prompt ID, version, or variables depend on the current run context.
-
-<Code
-  lang="typescript"
-  code={agentWithDynamicPrompt}
-  title="Agent with dynamic prompt"
-/>
-
-This is only supported when you use the OpenAI Responses API. Both synchronous and `async` functions are supported.
+To replace a saved OpenAI prompt, use [dynamic instructions](#dynamic-instructions) to build the agent's instructions from trusted context. Pass the user's message separately as the second argument to `run()`. See [Models](/openai-agents-js/guides/models#prompt) for migration details.
 
 ---
 
@@ -251,7 +241,7 @@ Note: `toolUseBehavior` only applies to **function tools**. Hosted tools always 
 
 ## Related guides
 
-- [Models](/openai-agents-js/guides/models) for model selection, stored prompts, and provider configuration.
+- [Models](/openai-agents-js/guides/models) for model selection and provider configuration.
 - [Tools](/openai-agents-js/guides/tools) for function tools, hosted tools, MCP, and `agent.asTool()`.
 - [Agent orchestration](/openai-agents-js/guides/multi-agent) for choosing between managers, handoffs, and code-driven orchestration.
 - [Handoffs](/openai-agents-js/guides/handoffs) for configuring specialist delegation.
