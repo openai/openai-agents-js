@@ -1,5 +1,31 @@
 # @openai/agents-openai
 
+## 0.23.2
+
+### Patch Changes
+
+- f99b3f7: fix: send `maxTokens` as `max_completion_tokens` on the official OpenAI Chat Completions endpoint while preserving explicit provider settings and predicted outputs (#2843)
+- ab6167e: fix(deps): update SDK dependencies and preserve filesystem snapshot timeouts and nonexpiring images with Modal 0.7 and 0.11.
+- 1e6f260: fix: preserve replayed user messages when an input guardrail forwards its input to another agent after standalone compaction.
+- 735ee42: fix(build): Preserve ESM and CommonJS SDK builds and declarations with TypeScript 6.
+- 0992265: fix: let callers opt into replaying retained user messages from standalone compaction on fresh runs with the same session wrapper (#2851)
+- 9558baa: fix: skip automatic compaction after replaying retained user messages when the saved history already exceeds maxRollbackItems (#2851, #2855)
+- fc01c9b: fix(logging): require both model and tool logging for full provider dumps and honor opt-outs during tracing error reads
+- Updated dependencies [ab6167e]
+- Updated dependencies [1e6f260]
+- Updated dependencies [735ee42]
+- Updated dependencies [11fa1d1]
+- Updated dependencies [c47bb2d]
+- Updated dependencies [0992265]
+- Updated dependencies [9558baa]
+- Updated dependencies [8fde5ee]
+- Updated dependencies [f2abc2c]
+- Updated dependencies [85a13c3]
+- Updated dependencies [b6570db]
+- Updated dependencies [02e97a0]
+- Updated dependencies [6653c6c]
+  - @openai/agents-core@0.23.2
+
 ## 0.23.1
 
 ### Patch Changes
