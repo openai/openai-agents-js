@@ -22,7 +22,7 @@ async function main(verbose: boolean, stream: boolean): Promise<void> {
   // 'always' | 'never' | { never, always }
   const requireApproval = {
     never: { toolNames: ['read_wiki_structure', 'read_wiki_contents'] },
-    always: { toolNames: ['ask_question'] },
+    always: { toolNames: ['ask_wiki_question'] },
   };
   const agent = new Agent({
     name: 'MCP Assistant',
@@ -32,7 +32,7 @@ async function main(verbose: boolean, stream: boolean): Promise<void> {
       hostedMcpTool({
         serverLabel: 'deepwiki',
         serverUrl: 'https://mcp.deepwiki.com/mcp',
-        allowedTools: ['ask_question'],
+        allowedTools: ['ask_wiki_question'],
         requireApproval,
         // when you don't pass onApproval, the agent loop will handle the approval process
       }),
