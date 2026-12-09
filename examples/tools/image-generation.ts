@@ -5,6 +5,11 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 function openFile(filePath: string): void {
+  if (process.env.EXAMPLES_INTERACTIVE_MODE?.toLowerCase() === 'auto') {
+    console.log(`Image saved to ${filePath}`);
+    return;
+  }
+
   if (process.platform === 'darwin') {
     spawnSync('open', [filePath], { stdio: 'inherit' });
   } else if (process.platform === 'win32') {
