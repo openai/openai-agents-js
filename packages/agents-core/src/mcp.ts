@@ -151,10 +151,6 @@ class MCPToolsLifecycleGuard {
     }
   }
 
-  invalidate(): void {
-    this.generation += 1;
-  }
-
   beginListing(): number {
     if (this.activeOperations > 0) {
       throw new Error(
@@ -497,8 +493,9 @@ export class MCPServerStreamableHttp
       );
     } finally {
       if (previousSessionId !== this.sessionId) {
-        this.toolsLifecycle.invalidate();
-        await this.invalidateToolsCaches();
+        // The transport invalidated old listings when it changed sessions.
+        // Invalidating again here would discard listings for the new session.
+        this.clearLocalToolsCache();
       }
     }
   }

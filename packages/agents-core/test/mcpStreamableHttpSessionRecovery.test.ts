@@ -18,7 +18,12 @@ type Request = {
 // Exercise the real MCP client and HTTP transport. A controlled fetch keeps
 // response streams open to reproduce concurrent request and close boundaries.
 function fixture(
-  options: { sessionId?: string; stateless?: boolean; url?: string } = {},
+  options: {
+    sessionId?: string;
+    stateless?: boolean;
+    url?: string;
+    beforeList?: () => Promise<void>;
+  } = {},
 ) {
   let initializations = 0;
   let expire = false;
@@ -125,7 +130,8 @@ function fixture(
           effects.push(String(body.params.arguments.ref));
         return new Response('Session not found', { status: failStatus });
       }
-      if (body.method === 'tools/list')
+      if (body.method === 'tools/list') {
+        await options.beforeList?.();
         return success({
           tools: [
             {
@@ -140,6 +146,7 @@ function fixture(
             },
           ],
         });
+      }
       if (body.method === 'tools/call') {
         effects.push(String(body.params.arguments.ref));
         return success({
@@ -455,6 +462,56 @@ describe('Streamable HTTP expired session recovery', () => {
       await f.server.close();
     }
   });
+
+  it.each(['call', 'list'])(
+    'keeps a pending %s on the new session valid when the renewing call finishes',
+    async (operation) => {
+      const first = deferred<void>();
+      const second = deferred<void>();
+      const firstStarted = deferred<void>();
+      const secondStarted = deferred<void>();
+      let lists = 0;
+      const f = fixture({
+        beforeList: async () => {
+          if (++lists === 1) {
+            firstStarted.resolve();
+            return first.promise;
+          }
+          secondStarted.resolve();
+          return second.promise;
+        },
+      });
+      await f.server.connect();
+      try {
+        f.expire = true;
+        await expect(call(f, 'expired')).rejects.toMatchObject({
+          data: { status: 404 },
+        });
+        f.expire = false;
+        const renewing = call(f, 'first');
+        await firstStarted.promise;
+        const pending =
+          operation === 'call' ? call(f, 'second') : f.server.listTools();
+        await secondStarted.promise;
+        first.resolve();
+        await renewing;
+        second.resolve();
+        await expect(pending).resolves.toMatchObject(
+          operation === 'call' ? [{ text: 'second' }] : [{ name: 'record' }],
+        );
+        expect(f.initializations).toBe(2);
+        expect(f.effects).toEqual(
+          operation === 'call'
+            ? ['expired', 'first', 'second']
+            : ['expired', 'first'],
+        );
+      } finally {
+        first.resolve();
+        second.resolve();
+        await f.server.close();
+      }
+    },
+  );
 
   it('returns a failed fresh discovery without sending or retrying the tool', async () => {
     const f = fixture();
