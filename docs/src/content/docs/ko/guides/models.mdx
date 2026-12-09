@@ -138,7 +138,6 @@ import { Aside, Code } from '@astrojs/starlight/components';
 import modelCustomProviderExample from '../../../../../../examples/docs/models/customProviders.ts?raw';
 import setDefaultOpenAIKeyExample from '../../../../../../examples/docs/config/setDefaultOpenAIKey.ts?raw';
 import modelSettingsExample from '../../../../../../examples/docs/models/modelSettings.ts?raw';
-import promptIdExample from '../../../../../../examples/basic/prompt-id.ts?raw';
 import agentWithModelExample from '../../../../../../examples/docs/models/agentWithModel.ts?raw';
 import runnerWithModelExample from '../../../../../../examples/docs/models/runnerWithModel.ts?raw';
 import gpt5DefaultModelSettingsExample from '../../../../../../examples/docs/models/gpt5DefaultModelSettings.ts?raw';
@@ -165,7 +164,7 @@ import gpt56RequestControlsExample from '../../../../../../examples/docs/models/
 
 ### 기본 모델
 
-`Agent`를 초기화할 때 모델을 지정하지 않으면 기본 모델이 사용됩니다. 현재 기본값은 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)이며, 대용량 에이전트 워크로드를 효율적으로 처리하도록 `reasoning.effort: "none"`과 `text.verbosity: "low"`가 설정되어 있습니다.
+`Agent`와 `Runner` 모두 모델을 지정하지 않으면 OpenAI 프로바이더가 기본 모델을 사용합니다. 현재 기본 모델은 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)이며, 대규모 에이전트 워크로드를 효율적으로 처리하도록 `reasoning.effort: "none"`과 `text.verbosity: "low"`가 설정되어 있습니다.
 
 `gpt-5.6-sol`과 같은 다른 모델로 전환하려면 두 가지 방법으로 에이전트를 설정할 수 있습니다.
 
@@ -238,7 +237,7 @@ node my-awesome-agent.js
 | `useResponsesWebSocket` | 이 프로바이더가 변환하는 Responses 모델에 WebSocket 전송을 사용합니다. 기본값은 프로세스 전역 `setOpenAIResponsesTransport(...)` 설정입니다. |
 | `cacheResponsesWebSocketModels` | 연결을 재사용하기 위해 WebSocket 기반 Responses 모델 래퍼를 재사용합니다. 기본값은 `true`이며, 종료 시 `provider.close()`를 호출하여 캐시된 래퍼를 닫으세요. |
 | `responsesWebSocketOptions` | `pingIntervalMs`와 `pingTimeoutMs`로 클라이언트 연결 유지를 설정합니다. |
-| `strictFeatureValidation` | Chat Completions 모델에서 `previousResponseId`, `conversationId`, `prompt`, 어시스턴트 메시지 단계와 같은 Responses 전용 기능에 대해 `UserError`를 발생시킵니다. 기본적으로 이러한 기능은 경고 후 무시됩니다. |
+| `strictFeatureValidation` | Chat Completions 모델에서 `previousResponseId`, `conversationId`, 어시스턴트 메시지 단계 등 Responses 전용 기능에 대해 `UserError`를 발생시킵니다. 기본적으로 이러한 기능은 경고 후 무시됩니다. |
 
 `apiKey`, `baseURL`, `organization`, `project` 중 하나라도 있으면 해당 `OpenAIProvider`는 `setDefaultOpenAIClient(...)`로 설정한 클라이언트를 재사용하지 않고 프로바이더별 값으로 자체 OpenAI 클라이언트를 생성합니다. 이러한 옵션과 `openAIClient`가 모두 없으면 프로바이더는 SDK 전역 기본 클라이언트를 재사용할 수 있습니다. `websocketBaseURL`은 Responses WebSocket 연결 대상을 변경하지만, 이 옵션만으로 HTTP 클라이언트가 교체되지는 않습니다.
 
@@ -484,25 +483,11 @@ SDK는 `retryPolicies`에서 미리 만들어진 헬퍼를 내보냅니다.
 
 ### 프롬프트
 
-에이전트는 `prompt` 매개변수로 설정할 수 있으며, 이 매개변수는 에이전트의 동작을 제어하는 데 사용할 서버 저장 프롬프트 설정을 지정합니다. 현재 이 옵션은 OpenAI [Responses API](https://platform.openai.com/docs/api-reference/responses)를 사용할 때만 지원됩니다.
+OpenAI는 2026년 11월 30일에 저장된 프롬프트 객체 지원을 종료했습니다. 에이전트가 `prompt`를 사용하는 경우 해당 옵션을 제거하고 애플리케이션 코드에서 프롬프트를 다시 구성해야 합니다.
 
-`prompt`는 정적 객체이거나 런타임에 객체를 반환하는 함수일 수 있습니다. 콜백 형식은 [동적 프롬프트](/openai-agents-js/ko/guides/agents#dynamic-prompts)를 참고하세요.
+신뢰할 수 있는 지침은 `instructions`에 넣습니다. 고정된 지침에는 문자열을 사용하고, 실행 컨텍스트에 따라 달라지는 값에는 [함수](/openai-agents-js/ko/guides/agents#dynamic-instructions)를 사용합니다. 입력은 별도로 구성하여 `run(agent, input)`에 전달합니다. 메시지 역할을 보존하고 사용자가 제공한 값은 사용자 메시지에 유지해야 합니다.
 
-| 필드 | 타입 | 설명 |
-| --- | --- | --- |
-| `promptId` | `string` | 프롬프트의 고유 식별자입니다. |
-| `version` | `string` | 사용할 프롬프트 버전입니다. |
-| `variables` | `object` | 프롬프트에 대입할 변수의 키/값 쌍입니다. 값은 문자열이거나 텍스트, 이미지, 파일과 같은 콘텐츠 입력 타입일 수 있습니다. |
-
-<Code
-  lang="typescript"
-  code={promptIdExample}
-  title="프롬프트가 있는 에이전트"
-/>
-
-tools나 instructions와 같은 추가 에이전트 설정은 저장된 프롬프트에 설정된 값을 재정의합니다.
-
-저장된 프롬프트에 모델이 이미 정의되어 있으면 명시적으로 재정의하지 않는 한 SDK는 에이전트의 기본 모델을 보내지 않습니다. 이는 `computerTool()`에서 중요합니다. 프롬프트로 관리되는 실행은 호환성을 위해 기본적으로 기존 프리뷰 전송 형식을 유지합니다. 프롬프트로 관리되는 실행에서 정식 출시(GA)된 Responses 컴퓨터 도구를 사용하려면 `modelSettings.toolChoice: 'computer'`를 명시적으로 설정하거나 [`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol)과 같은 명시적 모델을 보내세요. 관련 컴퓨터 사용 세부 정보는 [도구](/openai-agents-js/ko/guides/tools#computer-tool-specifics)를 참고하세요.
+이전에 저장된 프롬프트에서 제공하던 `model`, `modelSettings`, `tools`는 에이전트에 설정합니다. [OpenAI 마이그레이션 가이드](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)를 참고할 수 있습니다.
 
 ---
 

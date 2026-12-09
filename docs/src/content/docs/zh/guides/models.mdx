@@ -139,7 +139,6 @@ import { Aside, Code } from '@astrojs/starlight/components';
 import modelCustomProviderExample from '../../../../../../examples/docs/models/customProviders.ts?raw';
 import setDefaultOpenAIKeyExample from '../../../../../../examples/docs/config/setDefaultOpenAIKey.ts?raw';
 import modelSettingsExample from '../../../../../../examples/docs/models/modelSettings.ts?raw';
-import promptIdExample from '../../../../../../examples/basic/prompt-id.ts?raw';
 import agentWithModelExample from '../../../../../../examples/docs/models/agentWithModel.ts?raw';
 import runnerWithModelExample from '../../../../../../examples/docs/models/runnerWithModel.ts?raw';
 import gpt5DefaultModelSettingsExample from '../../../../../../examples/docs/models/gpt5DefaultModelSettings.ts?raw';
@@ -166,7 +165,7 @@ import gpt56RequestControlsExample from '../../../../../../examples/docs/models/
 
 ### 默认模型
 
-初始化 `Agent` 时，如果没有指定模型，就会使用默认模型。目前的默认模型是 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)，其配置为 `reasoning.effort: "none"` 和 `text.verbosity: "low"`，适合高效、大规模的智能体工作负载。
+当 `Agent` 和 `Runner` 都未指定模型时，OpenAI 提供方会使用其默认模型。目前的默认模型是 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)，采用 `reasoning.effort: "none"` 和 `text.verbosity: "low"`，适合高效、大规模的智能体工作负载。
 
 如果你想切换到其他模型，例如 `gpt-5.6-sol`，可以通过两种方式配置智能体。
 
@@ -239,7 +238,7 @@ node my-awesome-agent.js
 | `useResponsesWebSocket` | 为此提供方解析的 Responses 模型使用 WebSocket 传输。默认使用进程级的 `setOpenAIResponsesTransport(...)` 设置。 |
 | `cacheResponsesWebSocketModels` | 复用基于 WebSocket 的 Responses 模型包装器，以复用连接。默认为 `true`；请在关闭时调用 `provider.close()`，关闭缓存的包装器。 |
 | `responsesWebSocketOptions` | 使用 `pingIntervalMs` 和 `pingTimeoutMs` 配置客户端保活。 |
-| `strictFeatureValidation` | 对于 Chat Completions 模型，使用仅限 Responses 的功能（例如 `previousResponseId`、`conversationId`、`prompt` 和助手消息阶段）时抛出 `UserError`。默认情况下，会发出警告并忽略这些功能。 |
+| `strictFeatureValidation` | 对于 Chat Completions 模型，遇到 `previousResponseId`、`conversationId` 和助手消息阶段等仅限 Responses 的功能时，抛出 `UserError`。默认情况下，会针对这些功能发出警告并将其忽略。 |
 
 设置了 `apiKey`、`baseURL`、`organization` 或 `project` 时，该 `OpenAIProvider` 会使用提供方专属的值构建自己的 OpenAI 客户端，而不是复用通过 `setDefaultOpenAIClient(...)` 配置的客户端。如果既未设置这些选项，也未设置 `openAIClient`，提供方可以复用 SDK 级别的默认客户端。`websocketBaseURL` 会更改 Responses WebSocket 的目标地址，但单独设置它不会替换 HTTP 客户端。
 
@@ -485,21 +484,11 @@ SDK 通过 `retryPolicies` 导出现成的辅助函数：
 
 ### 提示词
 
-可以通过 `prompt` 参数为智能体指定存储在服务器上的提示词配置，用于控制智能体的行为。目前，只有使用 OpenAI [Responses API](https://platform.openai.com/docs/api-reference/responses) 时才支持此选项。
+OpenAI 已于 2026 年 11 月 30 日停止支持已保存的提示词对象。如果你的智能体使用了 `prompt`，请移除该选项，并在应用代码中重新构建提示词。
 
-`prompt` 可以是静态对象，也可以是在运行时返回该对象的函数。有关回调形式，请参阅[动态提示词](/openai-agents-js/zh/guides/agents#dynamic-prompts)。
+将可信指令放入 `instructions`。对于固定指令，使用字符串；对于依赖运行上下文的值，使用[函数](/openai-agents-js/zh/guides/agents#dynamic-instructions)。单独构建输入，并将其传给 `run(agent, input)`。保留消息角色，并将用户提供的值放在用户消息中。
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `promptId` | `string` | 提示词的唯一标识符。 |
-| `version` | `string` | 你希望使用的提示词版本。 |
-| `variables` | `object` | 用于替换提示词中变量的键值对。值可以是字符串，也可以是文本、图像或文件等内容输入类型。 |
-
-<Code lang="typescript" code={promptIdExample} title="使用提示词的智能体" />
-
-任何额外的智能体配置，例如 tools 或 instructions，都会覆盖你在已存储提示词中配置的相应值。
-
-当已存储的提示词已经定义模型时，除非你显式覆盖，否则 SDK 不会发送智能体的默认模型。这对 `computerTool()` 很重要：为保持兼容性，由提示词管理的运行默认保留旧版预览版的传输格式。要在由提示词管理的运行中启用正式版 Responses 计算机工具，请显式设置 `modelSettings.toolChoice: 'computer'`，或显式发送模型，例如 [`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol)。有关计算机操作的相关详情，请参阅[工具](/openai-agents-js/zh/guides/tools#computer-tool-specifics)。
+将此前由已保存的提示词提供的所有 `model`、`modelSettings` 和 `tools` 设置到智能体上。参阅 [OpenAI 迁移指南](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)。
 
 ---
 

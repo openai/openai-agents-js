@@ -87,7 +87,6 @@ import agentWithZodOutputType from '../../../../../../examples/docs/agents/agent
 import agentsAsTools from '../../../../../../examples/docs/agents/agentsAsTools.ts?raw';
 import agentWithHandoffs from '../../../../../../examples/docs/agents/agentWithHandoffs.ts?raw';
 import agentWithDynamicInstructions from '../../../../../../examples/docs/agents/agentWithDynamicInstructions.ts?raw';
-import agentWithDynamicPrompt from '../../../../../../examples/docs/agents/agentWithDynamicPrompt.ts?raw';
 import agentWithLifecycleHooks from '../../../../../../examples/docs/agents/agentWithLifecycleHooks.ts?raw';
 import agentCloning from '../../../../../../examples/docs/agents/agentCloning.ts?raw';
 import agentForcingToolUse from '../../../../../../examples/docs/agents/agentForcingToolUse.ts?raw';
@@ -109,7 +108,7 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 
 | 目的 | 次に読むガイド |
 | --- | --- |
-| モデルの選択や保存済みプロンプトの設定 | [モデル](/openai-agents-js/ja/guides/models) |
+| モデルの選択 | [モデル](/openai-agents-js/ja/guides/models) |
 | エージェントへの機能の追加 | [ツール](/openai-agents-js/ja/guides/tools) |
 | 構造化データ用の検証ライブラリの選択 | [スキーマ検証](/openai-agents-js/ja/guides/schemas) |
 | エージェントへの隔離されたファイルシステムワークスペースの提供 | [コンセプト](/openai-agents-js/ja/guides/sandbox-agents/concepts) |
@@ -133,7 +132,6 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 | --- | --- | --- |
 | `name` | はい | 人間が読みやすい短い識別子です。 |
 | `instructions` | はい | システムプロンプトです（文字列 **または** 関数。[動的な指示](#dynamic-instructions)を参照）。 |
-| `prompt` | いいえ | OpenAI Responses API のプロンプト設定です。静的なプロンプトオブジェクトまたは関数を受け取ります。[プロンプト](/openai-agents-js/ja/guides/models#prompt)を参照してください。 |
 | `handoffDescription` | いいえ | このエージェントをハンドオフツールとして提供する際に使用される短い説明です。 |
 | `handoffs` | いいえ | 専門エージェントに会話を委譲します。[構成パターン](#composition-patterns)と[ハンドオフ](/openai-agents-js/ja/guides/handoffs)を参照してください。 |
 | `model` | いいえ | モデル名 **または** カスタムの [`Model`](/openai-agents-js/openai/agents/interfaces/model/) 実装です。 |
@@ -249,15 +247,7 @@ Zod とサポート対象の Standard Schema 値は、パースされた出力�
 
 ### 動的なプロンプト
 
-`prompt` は `instructions` と同じ形式のコールバックをサポートしていますが、文字列ではなくプロンプト設定オブジェクトを返します。これは、プロンプト ID、バージョン、変数が現在の実行コンテキストに依存する場合に便利です。
-
-<Code
-  lang="typescript"
-  code={agentWithDynamicPrompt}
-  title="動的なプロンプトを持つエージェント"
-/>
-
-この機能は、OpenAI Responses API を使用する場合にのみサポートされます。同期関数と `async` 関数の両方がサポートされています。
+保存済みの OpenAI プロンプトを置き換えるには、[動的な指示](#dynamic-instructions)を使用して、信頼できるコンテキストからエージェントの指示を組み立てます。ユーザーのメッセージは、`run()` の第 2 引数として別途渡してください。移行の詳細については、[モデル](/openai-agents-js/ja/guides/models#prompt)を参照してください。
 
 ---
 
@@ -337,7 +327,7 @@ OpenAI Responses で利用可能なツールが `computerTool()` の場合、`to
 
 ## 関連ガイド
 
-- [モデル](/openai-agents-js/ja/guides/models): モデルの選択、保存済みプロンプト、プロバイダーの設定
+- [モデル](/openai-agents-js/ja/guides/models): モデルの選択とプロバイダーの設定
 - [ツール](/openai-agents-js/ja/guides/tools): 関数ツール、組み込みツール（Hosted）、MCP、`agent.asTool()`
 - [エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent): マネージャー、ハンドオフ、コードによるオーケストレーションの選択
 - [ハンドオフ](/openai-agents-js/ja/guides/handoffs): 専門エージェントへの委譲の設定

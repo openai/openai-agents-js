@@ -89,7 +89,6 @@ import agentWithZodOutputType from '../../../../../../examples/docs/agents/agent
 import agentsAsTools from '../../../../../../examples/docs/agents/agentsAsTools.ts?raw';
 import agentWithHandoffs from '../../../../../../examples/docs/agents/agentWithHandoffs.ts?raw';
 import agentWithDynamicInstructions from '../../../../../../examples/docs/agents/agentWithDynamicInstructions.ts?raw';
-import agentWithDynamicPrompt from '../../../../../../examples/docs/agents/agentWithDynamicPrompt.ts?raw';
 import agentWithLifecycleHooks from '../../../../../../examples/docs/agents/agentWithLifecycleHooks.ts?raw';
 import agentCloning from '../../../../../../examples/docs/agents/agentCloning.ts?raw';
 import agentForcingToolUse from '../../../../../../examples/docs/agents/agentForcingToolUse.ts?raw';
@@ -111,7 +110,7 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 
 | 원하는 작업 | 다음에 읽을 가이드 |
 | --- | --- |
-| 모델 선택 또는 저장된 프롬프트 설정 | [모델](/openai-agents-js/ko/guides/models) |
+| 모델 선택 | [모델](/openai-agents-js/ko/guides/models) |
 | 에이전트에 기능 추가 | [도구](/openai-agents-js/ko/guides/tools) |
 | 구조화된 데이터를 위한 검증 라이브러리 선택 | [스키마 검증](/openai-agents-js/ko/guides/schemas) |
 | 에이전트에 격리된 파일 시스템 작업 공간 제공 | [개념](/openai-agents-js/ko/guides/sandbox-agents/concepts) |
@@ -135,7 +134,6 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 | --- | --- | --- |
 | `name` | 예 | 사람이 읽기 쉬운 짧은 식별자입니다. |
 | `instructions` | 예 | 시스템 프롬프트입니다(문자열 **또는** 함수 – [동적 지침](#dynamic-instructions) 참고). |
-| `prompt` | 아니요 | OpenAI Responses API 프롬프트 설정입니다. 정적 프롬프트 객체 또는 함수를 받습니다. [프롬프트](/openai-agents-js/ko/guides/models#prompt)를 참고하세요. |
 | `handoffDescription` | 아니요 | 이 에이전트가 핸드오프 도구로 제공될 때 사용하는 짧은 설명입니다. |
 | `handoffs` | 아니요 | 전문 에이전트에 대화를 위임합니다. [구성 패턴](#composition-patterns)과 [핸드오프](/openai-agents-js/ko/guides/handoffs) 가이드를 참고하세요. |
 | `model` | 아니요 | 모델 이름 **또는** 사용자 정의 [`Model`](/openai-agents-js/openai/agents/interfaces/model/) 구현입니다. |
@@ -251,15 +249,7 @@ Zod와 지원되는 Standard Schema 값은 파싱된 출력을 로컬에서 검�
 
 ### 동적 프롬프트
 
-`prompt`는 `instructions`와 동일한 콜백 형태를 지원하지만, 문자열 대신 프롬프트 설정 객체를 반환합니다. 프롬프트 ID, 버전 또는 변수가 현재 실행 컨텍스트에 따라 달라질 때 유용합니다.
-
-<Code
-  lang="typescript"
-  code={agentWithDynamicPrompt}
-  title="동적 프롬프트를 사용하는 에이전트"
-/>
-
-이 기능은 OpenAI Responses API를 사용할 때만 지원됩니다. 동기 함수와 `async` 함수를 모두 지원합니다.
+저장된 OpenAI 프롬프트를 대체하려면 [동적 지침](#dynamic-instructions)을 사용하여 신뢰할 수 있는 컨텍스트로 에이전트의 instructions를 구성합니다. 사용자의 메시지는 `run()`의 두 번째 인수로 별도로 전달합니다. 마이그레이션에 관한 자세한 내용은 [모델](/openai-agents-js/ko/guides/models#prompt)에서 확인할 수 있습니다.
 
 ---
 
@@ -339,7 +329,7 @@ OpenAI Responses에서 사용 가능한 도구가 `computerTool()`인 경우, `t
 
 ## 관련 가이드
 
-- 모델 선택, 저장된 프롬프트 및 제공자 설정은 [모델](/openai-agents-js/ko/guides/models)을 참고하세요.
+- 모델 선택과 공급자 설정에 관한 [모델](/openai-agents-js/ko/guides/models)
 - 함수 도구, 호스티드 툴, MCP 및 `agent.asTool()`은 [도구](/openai-agents-js/ko/guides/tools)를 참고하세요.
 - 매니저, 핸드오프 및 코드 기반 오케스트레이션 중에서 선택하려면 [에이전트 오케스트레이션](/openai-agents-js/ko/guides/multi-agent)을 참고하세요.
 - 전문 에이전트로의 위임 설정은 [핸드오프](/openai-agents-js/ko/guides/handoffs)를 참고하세요.

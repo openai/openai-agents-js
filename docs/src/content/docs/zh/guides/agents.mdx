@@ -89,7 +89,6 @@ import agentWithZodOutputType from '../../../../../../examples/docs/agents/agent
 import agentsAsTools from '../../../../../../examples/docs/agents/agentsAsTools.ts?raw';
 import agentWithHandoffs from '../../../../../../examples/docs/agents/agentWithHandoffs.ts?raw';
 import agentWithDynamicInstructions from '../../../../../../examples/docs/agents/agentWithDynamicInstructions.ts?raw';
-import agentWithDynamicPrompt from '../../../../../../examples/docs/agents/agentWithDynamicPrompt.ts?raw';
 import agentWithLifecycleHooks from '../../../../../../examples/docs/agents/agentWithLifecycleHooks.ts?raw';
 import agentCloning from '../../../../../../examples/docs/agents/agentCloning.ts?raw';
 import agentForcingToolUse from '../../../../../../examples/docs/agents/agentForcingToolUse.ts?raw';
@@ -111,7 +110,7 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 
 | 如果您想要...... | 接下来阅读 |
 | --- | --- |
-| 选择模型或配置已存储的提示词 | [模型](/openai-agents-js/zh/guides/models) |
+| 选择模型 | [模型](/openai-agents-js/zh/guides/models) |
 | 为智能体添加能力 | [工具](/openai-agents-js/zh/guides/tools) |
 | 为结构化数据选择验证库 | [模式验证](/openai-agents-js/zh/guides/schemas) |
 | 为智能体提供隔离的文件系统工作区 | [概念](/openai-agents-js/zh/guides/sandbox-agents/concepts) |
@@ -135,7 +134,6 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 | --- | --- | --- |
 | `name` | 是 | 简短、易读的标识符。 |
 | `instructions` | 是 | 系统提示（字符串**或**函数——参见[动态指令](#dynamic-instructions)）。 |
-| `prompt` | 否 | OpenAI Responses API 提示词配置。接受静态提示词对象或函数。参见[提示词](/openai-agents-js/zh/guides/models#prompt)。 |
 | `handoffDescription` | 否 | 将此智能体作为交接工具提供时使用的简短描述。 |
 | `handoffs` | 否 | 将对话委派给专业智能体。参见[组合模式](#composition-patterns)和[交接](/openai-agents-js/zh/guides/handoffs)指南。 |
 | `model` | 否 | 模型名称**或**自定义的 [`Model`](/openai-agents-js/openai/agents/interfaces/model/) 实现。 |
@@ -239,15 +237,7 @@ Zod 和受支持的 Standard Schema 值会在本地验证解析后的输出，�
 
 ### 动态提示词
 
-`prompt` 支持与 `instructions` 相同的回调形式，但返回提示词配置对象，而非字符串。当提示词 ID、版本或变量取决于当前运行上下文时，这很有用。
-
-<Code
-  lang="typescript"
-  code={agentWithDynamicPrompt}
-  title="带有动态提示词的智能体"
-/>
-
-此功能仅在使用 OpenAI Responses API 时受支持。同步函数和 `async` 函数均受支持。
+如需替换已保存的 OpenAI 提示，请使用[动态指令](#dynamic-instructions)，基于可信上下文构建智能体的指令。将用户消息单独作为第二个参数传递给 `run()`。迁移详情请参阅[模型](/openai-agents-js/zh/guides/models#prompt)。
 
 ---
 
@@ -327,7 +317,7 @@ Zod 和受支持的 Standard Schema 值会在本地验证解析后的输出，�
 
 ## 相关指南
 
-- [模型](/openai-agents-js/zh/guides/models)：模型选择、已存储的提示词和提供方配置。
+- [模型](/openai-agents-js/zh/guides/models)：模型选择和提供商配置。
 - [工具](/openai-agents-js/zh/guides/tools)：函数工具、托管工具、MCP 和 `agent.asTool()`。
 - [智能体编排](/openai-agents-js/zh/guides/multi-agent)：在管理者模式、交接和代码驱动的编排之间做出选择。
 - [交接](/openai-agents-js/zh/guides/handoffs)：配置向专业智能体的委派。
