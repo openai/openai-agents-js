@@ -1469,6 +1469,19 @@ export async function* getStreamedResponseWithRetry(
         if (!decision.retry) {
           markTimedOutFailure();
           markPossiblyAcceptedFailure();
+          if (
+            !(error instanceof ModelTimeoutError) &&
+            request.signal?.aborted &&
+            providerAdvice?.normalized?.isAbort === true
+          ) {
+            // Keep provider exceptions intact for direct model callers, while
+            // routing runner cancellation through its existing reconciliation.
+            const abortError = new Error('The operation was aborted.', {
+              cause: error,
+            });
+            abortError.name = 'AbortError';
+            throw abortError;
+          }
           throw error;
         }
 

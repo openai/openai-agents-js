@@ -10,7 +10,10 @@ import {
 import OpenAI from 'openai';
 import type { ResponseStreamEvent as OpenAIResponseStreamEvent } from 'openai/resources/responses/responses';
 import {
+  Agent,
   ModelBehaviorError,
+  Runner,
+  RunState,
   setTraceProcessors,
   setTracingDisabled,
   type Span,
@@ -3158,8 +3161,80 @@ describe('OpenAIResponsesWSModel', () => {
       }),
     ).toMatchObject({
       replaySafety: 'unsafe',
+      normalized: { isAbort: true },
     });
   });
+
+  it.each(['pre', 'sent'] as const)(
+    'settles a %s websocket cancellation and resumes the unfinished turn',
+    async (mode) => {
+      const controller = new AbortController();
+      let resumed = false;
+      let sends = 0;
+      TestWebSocket.onCreate = (socket) => {
+        socket.onSend(() => {
+          sends++;
+          if (!resumed) {
+            controller.abort();
+            return;
+          }
+          socket.queueJSON({
+            type: 'response.completed',
+            sequence_number: 0,
+            response: {
+              id: 'resp_resumed',
+              output: [
+                {
+                  type: 'message',
+                  id: 'msg_resumed',
+                  role: 'assistant',
+                  status: 'completed',
+                  content: [
+                    { type: 'output_text', text: 'resumed', annotations: [] },
+                  ],
+                },
+              ],
+              usage: {},
+            },
+          });
+        });
+      };
+      const model = new OpenAIResponsesWSModel(createFakeClient(), 'gpt-ws');
+      const agent = new Agent({ name: 'WebSocketCancellation', model });
+      const runner = new Runner({ tracingDisabled: true });
+      try {
+        if (mode === 'pre') controller.abort();
+        const stream = await runner.run(agent, 'hello', {
+          stream: true,
+          signal: controller.signal,
+          maxTurns: 1,
+        });
+        stream.completed.catch(() => {});
+        for await (const _event of stream) {
+          // Cancellation settles after the provider finishes cleanup.
+        }
+        await expect(stream.completed).resolves.toBeUndefined();
+        expect(stream.cancelled).toBe(true);
+        expect(sends).toBe(mode === 'pre' ? 0 : 1);
+
+        const state = await RunState.fromString(agent, stream.state.toString());
+        resumed = true;
+        const result = await runner.run(agent, state, {
+          stream: true,
+          maxTurns: 1,
+        });
+        for await (const _event of result) {
+          // Resume explicitly, rather than automatically retrying an unsafe frame.
+        }
+        await result.completed;
+        expect(result.finalOutput).toBe('resumed');
+        expect(result.currentTurn).toBe(1);
+        expect(sends).toBe(mode === 'pre' ? 1 : 2);
+      } finally {
+        await model.close();
+      }
+    },
+  );
 
   it('refreshes auth only after a queued websocket request acquires the request lock', async () => {
     const fakeClient = createFakeClient();

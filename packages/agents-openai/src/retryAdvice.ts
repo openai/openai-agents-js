@@ -1,3 +1,4 @@
+import OpenAI from 'openai';
 import type {
   ModelRetryAdvice,
   ModelRetryAdviceRequest,
@@ -68,17 +69,36 @@ function isStatefulReplayRequest(
   return Boolean(request.conversationId || request.previousResponseId);
 }
 
+function isUserAbort(error: unknown, client?: OpenAI): boolean {
+  if (error instanceof OpenAI.APIUserAbortError) return true;
+  // A client loaded through require() can have a different error class from
+  // the one loaded here through import (and vice versa).
+  const Client = client?.constructor as typeof OpenAI | undefined;
+  const AbortError = Client?.APIUserAbortError;
+  return typeof AbortError === 'function' && error instanceof AbortError;
+}
+
 export function getOpenAIRetryAdvice(
   args: ModelRetryAdviceRequest,
+  client?: OpenAI,
 ): ModelRetryAdvice | undefined {
   const { error, request } = args;
+  const normalized =
+    args.stream && request.signal?.aborted && isUserAbort(error, client)
+      ? { isAbort: true }
+      : undefined;
   if (isUnsafeToReplayError(error)) {
     return {
       suggested: false,
       replaySafety: 'unsafe',
       reason: error instanceof Error ? error.message : undefined,
       ...(didResponseStart(error) ? { responseStarted: true } : {}),
+      ...(normalized ? { normalized } : {}),
     };
+  }
+
+  if (normalized) {
+    return { suggested: false, normalized };
   }
 
   const errorMessage =

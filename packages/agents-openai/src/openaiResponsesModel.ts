@@ -1509,7 +1509,7 @@ export class OpenAIResponsesModel implements Model {
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {
-    return getOpenAIRetryAdvice(args);
+    return getOpenAIRetryAdvice(args, this?._client);
   }
 
   /**
@@ -2233,11 +2233,15 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
   override getRetryAdvice(
     args: ModelRetryAdviceRequest,
   ): ModelRetryAdvice | undefined {
+    const providerAdvice = super.getRetryAdvice(args);
     if (isNeverSentWebSocketError(args.error)) {
       return {
         suggested: true,
         replaySafety: 'safe',
         reason: args.error instanceof Error ? args.error.message : undefined,
+        ...(providerAdvice?.normalized
+          ? { normalized: providerAdvice.normalized }
+          : {}),
       };
     }
 
@@ -2246,12 +2250,15 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
         suggested: false,
         replaySafety: 'safe',
         reason: args.error instanceof Error ? args.error.message : undefined,
+        ...(providerAdvice?.normalized
+          ? { normalized: providerAdvice.normalized }
+          : {}),
       };
     }
 
     if (isAmbiguousWebSocketReplayError(args.error)) {
       return (
-        super.getRetryAdvice(args) ?? {
+        providerAdvice ?? {
           suggested: false,
           replaySafety: 'unsafe',
           reason: args.error instanceof Error ? args.error.message : undefined,
@@ -2259,7 +2266,7 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
       );
     }
 
-    return super.getRetryAdvice(args);
+    return providerAdvice;
   }
 
   /**

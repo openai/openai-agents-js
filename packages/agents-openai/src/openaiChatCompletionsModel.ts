@@ -140,7 +140,10 @@ export class OpenAIChatCompletionsModel implements Model {
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {
-    return getOpenAIRetryAdvice(args);
+    return getOpenAIRetryAdvice(
+      args,
+      this && #client in this ? this.#client : undefined,
+    );
   }
 
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
