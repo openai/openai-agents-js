@@ -1,5 +1,23 @@
 # @openai/agents-core
 
+## 0.23.2
+
+### Patch Changes
+
+- ab6167e: fix(deps): update SDK dependencies and preserve filesystem snapshot timeouts and nonexpiring images with Modal 0.7 and 0.11.
+- 1e6f260: fix: preserve replayed user messages when an input guardrail forwards its input to another agent after standalone compaction.
+- 735ee42: fix(build): Preserve ESM and CommonJS SDK builds and declarations with TypeScript 6.
+- 11fa1d1: fix(tracing): When tracing or a span is disabled, the debug logger gets a fixed message. It no longer receives trace objects, span objects, or creation options.
+- c47bb2d: fix: prevent stack overflows when tool parameters use recursive Zod object getters (#2883)
+- 0992265: fix: let callers opt into replaying retained user messages from standalone compaction on fresh runs with the same session wrapper (#2851)
+- 9558baa: fix: skip automatic compaction after replaying retained user messages when the saved history already exceeds maxRollbackItems (#2851, #2855)
+- 8fde5ee: fix(sandbox): Record the exit code on a Unix local shell span when a command run without a TTY exits normally. The span for the call that collects the result gets the code. Thanks to @aikins01 for the report and polling tests (#2183).
+- f2abc2c: fix: keep cached MCP tool lists separate when generated server names collide under the default cache key (#2846)
+- 85a13c3: fix(deps): update tar to 8.0.4
+- b6570db: fix: update the tar dependency to 8.0.3.
+- 02e97a0: fix: update the tar dependency to 8.0.2.
+- 6653c6c: fix(core): expose hosted MCP request arguments on RunToolApprovalItem
+
 ## 0.23.1
 
 ### Patch Changes

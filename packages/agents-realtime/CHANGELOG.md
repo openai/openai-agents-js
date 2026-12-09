@@ -1,5 +1,29 @@
 # @openai/agents-realtime
 
+## 0.23.2
+
+### Patch Changes
+
+- ab6167e: fix(deps): update SDK dependencies and preserve filesystem snapshot timeouts and nonexpiring images with Modal 0.7 and 0.11.
+- 735ee42: fix(build): Preserve ESM and CommonJS SDK builds and declarations with TypeScript 6.
+- 013843d: fix: Reject Realtime MCP approval requests with malformed arguments and log a warning. Valid requests still reach the approval handler.
+- 6f8fbaa: fix: update the ws dependency to 8.23.0.
+- 6653c6c: fix(core): expose hosted MCP request arguments on RunToolApprovalItem
+- Updated dependencies [ab6167e]
+- Updated dependencies [1e6f260]
+- Updated dependencies [735ee42]
+- Updated dependencies [11fa1d1]
+- Updated dependencies [c47bb2d]
+- Updated dependencies [0992265]
+- Updated dependencies [9558baa]
+- Updated dependencies [8fde5ee]
+- Updated dependencies [f2abc2c]
+- Updated dependencies [85a13c3]
+- Updated dependencies [b6570db]
+- Updated dependencies [02e97a0]
+- Updated dependencies [6653c6c]
+  - @openai/agents-core@0.23.2
+
 ## 0.23.1
 
 ### Patch Changes

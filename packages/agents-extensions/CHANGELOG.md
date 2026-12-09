@@ -1,5 +1,32 @@
 # @openai/agents-extensions
 
+## 0.23.2
+
+### Patch Changes
+
+- c03ba24: fix: restore Blaxel PTY connections in Cloudflare Workers
+- b568254: fix: use header authentication for Blaxel PTY connections
+- ab6167e: fix(deps): update SDK dependencies and preserve filesystem snapshot timeouts and nonexpiring images with Modal 0.7 and 0.11.
+- 735ee42: fix(build): Preserve ESM and CommonJS SDK builds and declarations with TypeScript 6.
+- c63c4c3: fix: include the WebSocket dependency for sandbox PTY connections
+- fc01c9b: fix(logging): require both model and tool logging for full provider dumps and honor opt-outs during tracing error reads
+- e6c39ab: fix(extensions): Blaxel resume has been selecting its terminal destination from the current provider SDK, including its runtime URL when metadata omits one.
+- deef7bb: fix: support Vercel Sandbox 5 while preserving legacy runtime and session behavior.
+- Updated dependencies [ab6167e]
+- Updated dependencies [1e6f260]
+- Updated dependencies [735ee42]
+- Updated dependencies [11fa1d1]
+- Updated dependencies [c47bb2d]
+- Updated dependencies [0992265]
+- Updated dependencies [9558baa]
+- Updated dependencies [8fde5ee]
+- Updated dependencies [f2abc2c]
+- Updated dependencies [85a13c3]
+- Updated dependencies [b6570db]
+- Updated dependencies [02e97a0]
+- Updated dependencies [6653c6c]
+  - @openai/agents-core@0.23.2
+
 ## 0.23.1
 
 ### Patch Changes
