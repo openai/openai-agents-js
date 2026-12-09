@@ -11,6 +11,10 @@ canonicalHeadingIds:
     aliases:
       - 'コード例'
   - depth: 2
+    id: 'hand-off-from-a-responses-agent'
+    aliases:
+      - 'responses-エージェントからのハンドオフ'
+  - depth: 2
     id: 'passing-provider-metadata'
     aliases:
       - 'プロバイダーのメタデータの受け渡し'
@@ -28,6 +32,10 @@ canonicalHeadingIds:
     aliases:
       - '確定済み出力テキストの正規化'
       - '確定した出力テキストの正規化'
+  - depth: 2
+    id: 'when-a-provider-rejects-strict-tools'
+    aliases:
+      - 'プロバイダーが-strict-ツールを拒否する場合の対応'
   - depth: 2
     id: 'retries'
     aliases:
@@ -48,6 +56,7 @@ canonicalHeadingIds:
       - '画像ツールの出力'
       - '画像ツール出力'
       - 'ツールの画像出力'
+      - '画像のツール出力'
   - depth: 2
     id: 'ai-sdk-ui-stream-helpers'
     aliases:
@@ -55,17 +64,19 @@ canonicalHeadingIds:
 ---
 
 import { Steps, Code } from '@astrojs/starlight/components';
+import aiSdkHandoffExample from '../../../../../../examples/docs/extensions/ai-sdk-handoff.ts?raw';
 import aiSdkImportsExample from '../../../../../../examples/docs/extensions/ai-sdk-imports.ts?raw';
 import aiSdkModelExample from '../../../../../../examples/docs/extensions/ai-sdk-model.ts?raw';
 import aiSdkProviderDataExample from '../../../../../../examples/docs/extensions/ai-sdk-providerData.ts?raw';
 import aiSdkProviderMetadataExample from '../../../../../../examples/docs/extensions/ai-sdk-providerMetadata.ts?raw';
 import aiSdkSetupExample from '../../../../../../examples/docs/extensions/ai-sdk-setup.ts?raw';
 import aiSdkTransformOutputTextExample from '../../../../../../examples/docs/extensions/ai-sdk-transform-output-text.ts?raw';
+import aiSdkWithoutStrictExample from '../../../../../../examples/docs/extensions/ai-sdk-without-strict.ts?raw';
 import aiSdkUiMessageStreamExample from '../../../../../../examples/docs/extensions/ai-sdk-ui-message-stream.ts?raw';
 import aiSdkUiMessageStreamResponseExample from '../../../../../../examples/docs/extensions/ai-sdk-ui-message-stream-response.ts?raw';
 import aiSdkTextStreamResponseExample from '../../../../../../examples/docs/extensions/ai-sdk-text-stream-response.ts?raw';
 
-Agents SDK は、標準で Responses API または Chat Completions API を通じて OpenAI モデルを利用できます。ただし、別のモデルを使用したい場合は、[Vercel AI SDK](https://sdk.vercel.ai/) がサポートするさまざまなモデルを、このアダプターを通じて Agents SDK に組み込めます。
+Agents SDK は、標準で Responses API または Chat Completions API を通じて OpenAI モデルを利用できます。ただし、別のモデルを使いたい場合は、[Vercel AI SDK](https://sdk.vercel.ai/) がサポートするさまざまなモデルを、このアダプターを通じて Agents SDK に組み込めます。
 
 ## セットアップ
 
@@ -77,13 +88,13 @@ Agents SDK は、標準で Responses API または Chat Completions API を通�
    npm install @openai/agents-extensions
    ```
 
-2. [Vercel の AI SDK](https://ai-sdk.dev/docs/foundations/providers-and-models) から使用するモデルのパッケージを選び、インストールします。
+2. [Vercel の AI SDK](https://ai-sdk.dev/docs/foundations/providers-and-models) から使用したいモデルパッケージを選び、インストールします。
 
    ```bash
    npm install @ai-sdk/openai
    ```
 
-3. エージェントに接続するために、アダプターとモデルをインポートします。
+3. アダプターとモデルをインポートして、エージェントに接続します。
 
    <Code
      lang="typescript"
@@ -105,9 +116,29 @@ Agents SDK は、標準で Responses API または Chat Completions API を通�
   title="AI SDK のセットアップ"
 />
 
+## Responses エージェントからのハンドオフ
+
+Responses エージェントは、ハンドオフ時に要約のない推論項目を含めることがあります。その場合、AI SDK アダプターが、受け取り側のモデルを呼び出す前に `Unknown item type: reasoning` エラーを発生させることがあります。
+
+このコード例は、信頼できる 2 つのエージェント間でのハンドオフにのみ使用してください。空の推論項目を生成するのは Responses エージェントだけであり、それらの項目には元のコンテンツフィールドがなく、履歴の残りの部分を受け取り側と共有したいことを前提としています。
+
+[エージェントの実行](/openai-agents-js/ja/guides/running-agents#call-model-input-filter)で説明するモデル入力フィルターは、受け取り側への各リクエストから空の項目を除外します。受け取り側には、引き続きハンドオフの呼び出しと結果、自身のツール呼び出し、および署名付きの推論が渡されます。
+
+<Code
+  lang="typescript"
+  code={aiSdkHandoffExample}
+  title="受け取り側の入力のみをフィルタリング"
+/>
+
+`source.handoffs` に指定したものと同じ `receiver` を使い、`const runner = createHandoffRunner(receiver)` でランナーを作成します。`await runner.run(source, input)` を呼び出して実行を開始します。その履歴を使う後続の呼び出しでも、`runner` を再利用してください。
+
+このフローでは、元の項目は `result.history` に残り、`MemorySession` を使用している場合はそちらにも残ります。
+
+フィルターは、それ以外のすべての項目とそのプロバイダーデータを変更せずに通します。他のソースからの項目や非公開のプロバイダーデータを含む履歴については、受け取り側に履歴を送信する前に、共有する内容を選んでください。
+
 ## プロバイダーメタデータの受け渡し
 
-メッセージとともにプロバイダー固有のオプションを送信する必要がある場合は、`providerMetadata` を通じて渡します。値は、基盤となる AI SDK モデルに直接転送されます。たとえば、Agents SDK の次の `providerData` は、
+メッセージとともにプロバイダー固有のオプションを送信する必要がある場合は、`providerMetadata` を通じて渡してください。値は基盤となる AI SDK モデルに直接転送されます。たとえば、Agents SDK の次の `providerData` は、
 
 <Code
   lang="typescript"
@@ -115,7 +146,7 @@ Agents SDK は、標準で Responses API または Chat Completions API を通�
   title="Agents SDK の providerData"
 />
 
-AI SDK 連携を使用すると、
+AI SDK 連携を使用すると、次のように変換されます。
 
 <Code
   lang="typescript"
@@ -123,29 +154,29 @@ AI SDK 連携を使用すると、
   title="AI SDK の providerMetadata"
 />
 
-のようになります。
+これは、AI SDK 連携を使用する場合の変換です。
 
 ## プロンプトキャッシュの保持
 
-プロバイダーが `openai.responses` の AI SDK モデルでは、モデルが AI SDK 仕様バージョン v3 または v4 を使用している場合、アダプターはストリーミングリクエストと非ストリーミングリクエストで `modelSettings.promptCacheRetention` を転送します。Agents SDK の値 `'in-memory'` は AI SDK プロバイダーの値 `'in_memory'` に変換され、`'24h'` と `null` は変更されずに転送されます。
+プロバイダーが `openai.responses` の AI SDK モデルでは、モデルが AI SDK 仕様バージョン v3 または v4 を使用している場合、アダプターはストリーミングと非ストリーミングの両方のリクエストで `modelSettings.promptCacheRetention` を転送します。Agents SDK の値 `'in-memory'` は AI SDK プロバイダーの値 `'in_memory'` にマッピングされ、`'24h'` と `null` はそのまま転送されます。
 
 AI SDK v2 モデルはこのオプションをサポートしていないため、設定されている場合、アダプターはモデルへのリクエストを行う前に `UserError` を発生させます。明示的に指定された `modelSettings.providerData.providerOptions.openai.promptCacheRetention` の値は `modelSettings.promptCacheRetention` より優先されます。また、アダプターはこの設定を他の AI SDK プロバイダーには転送しません。
 
-この設定は従来の最大保持期間ポリシーを制御するもので、一部のモデルでのみサポートされています。現在のモデルの対応状況と、新しいキャッシュ有効期間の制御については、[プロンプトキャッシュの保持](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-retention)を参照してください。
+この設定は従来の最大保持ポリシーを制御するもので、一部のモデルでのみサポートされています。現在のモデルの対応状況と新しいキャッシュ有効期間の制御については、[プロンプトキャッシュの保持](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-retention)を参照してください。
 
 ## PDF ファイル入力
 
 AI SDK アダプターは、Agents SDK の `input_file` コンテンツを、AI SDK v2、v3、v4 モデルが想定するファイルパートの形式に変換します。PDF は次の形式で指定できます。
 
 - `data:application/pdf;base64,...` などの base64 データ URL
-- `.pdf` のファイル名または `providerData.mediaType` を指定した、空でない元の base64 データ
-- `.pdf` のパスまたは `providerData.mediaType` を指定した公開 HTTP(S) URL
+- `.pdf` のファイル名または `providerData.mediaType` を伴う、空でない元の base64 データ
+- `.pdf` のパスまたは `providerData.mediaType` を伴う、公開 HTTP(S) URL
 
-ファイル名または URL パスが `.pdf` で終わる場合、アダプターはメディアタイプを `application/pdf` と推定します。それ以外の場合は、`providerData: { mediaType: 'application/pdf' }` を明示的に設定してください。アダプターは公開 URL のファイルをダウンロードせず、URL を AI SDK モデルに直接転送します。そのため、選択したプロバイダーとモデルが URL ベースの PDF ファイルパートをサポートしている必要があります。サポートしていない場合は、base64 形式を使用してください。AI SDK アダプターでは OpenAI ファイル ID はサポートされていません。ファイルデータまたは公開 URL を渡すか、OpenAI Responses モデルを直接使用してください。
+ファイル名または URL パスが `.pdf` で終わる場合、アダプターはメディアタイプを `application/pdf` と推定します。それ以外の場合は、`providerData: { mediaType: 'application/pdf' }` を明示的に設定してください。アダプターは公開 URL の内容をダウンロードせずに AI SDK モデルに直接転送するため、選択したプロバイダーとモデルが URL ベースの PDF ファイルパートをサポートしている必要があります。サポートしていない場合は、base64 表現を使用してください。AI SDK アダプター経由では OpenAI ファイル ID はサポートされていません。ファイルデータまたは公開 URL を渡すか、OpenAI Responses モデルを直接使用してください。
 
 ## 確定した出力テキストの正規化
 
-一部のプロバイダーは、JSON コードフェンスなどの余分な囲みを付けたプレーンテキストとして構造化出力を返します。エージェントランタイムが最終出力を検証する前に、プロバイダー固有の整形処理が必要な場合は、アダプターの作成時に `transformOutputText` を渡してください。
+一部のプロバイダーは、構造化出力を JSON コードフェンスなどの余分な囲みを付けたプレーンテキストとして返します。エージェントランタイムが最終出力を検証する前に、プロバイダー固有の整形処理が必要な場合は、アダプターの作成時に `transformOutputText` を渡してください。
 
 <Code
   lang="typescript"
@@ -153,41 +184,60 @@ AI SDK アダプターは、Agents SDK の `input_file` コンテンツを、AI 
   title="確定した出力テキストの正規化"
 />
 
-`transformOutputText` は、非ストリーミングレスポンスでは確定したアシスタントテキストに対して、ストリーミングレスポンスでは最後の `response_done` イベントに対して実行されます。逐次送信される `output_text_delta` イベントは変更しません。
+`transformOutputText` は、非ストリーミングレスポンスでは確定したアシスタントテキストに対して実行され、ストリーミングレスポンスでは最後の `response_done` イベントに対して実行されます。逐次送信される `output_text_delta` イベントは変更しません。
 
-## リトライ
+## プロバイダーが strict ツールを拒否する場合の対応
 
-リトライはデフォルトの OpenAI プロバイダーだけでなく、エージェントランタイムによって実装されているため、`modelSettings.retry` は AI SDK を利用するモデルでも機能します。
+デフォルトでは、アダプターは各関数ツールのスキーマを強制するようプロバイダーに要求します。プロバイダーが `strict` を拒否する場合は、ツールのパラメーターに応じて対応方法を選んでください。
 
-そのため、他の場所で使用するのと同じリトライ設定を適用できます。
+- 通常の JSON Schema では、`tool()` で `strict: false` を指定できます。SDK は、それらの引数をスキーマに照らしてローカルで検証しません。使用前に必ず検証してください。
+- サポートされている Zod および Standard Schema のツールでは、AI SDK 7 の[ミドルウェア](https://ai-sdk.dev/docs/ai-sdk-core/middleware)を使って、ローカルでの検証を維持しつつ `strict` を省略してください。
+
+`ai` 7 をインストールしてください。このコード例は、渡されたモデル上の `string_length` という名前の関数ツールだけを変更します。他の名前のツールは設定を維持します。
+
+<Code
+  lang="typescript"
+  code={aiSdkWithoutStrictExample}
+  title="1 つのモデル上で特定のツール名に対してのみ strict を省略"
+/>
+
+プロバイダーのモデルオブジェクトを `createLengthAgent()` に渡してください。この関数が `aisdk()` を呼び出します。`@openai/agents` から `run` をインポートし、`await run(createLengthAgent(model), 'How long is abc?')` を呼び出してください。
+
+一部のプロバイダーでは、すべての関数ツールで同じ設定を使用する必要があります。このコード例を使用する前に、他のツールとハンドオフを確認してください。データを変更するツールでは、承認チェックを維持してください。
+
+## 再試行
+
+`modelSettings.retry` は、AI SDK ベースのモデルでも機能します。再試行は、デフォルトの OpenAI プロバイダーだけでなく、エージェントランタイムによって実装されているためです。
+
+つまり、他の場所で使用するものと同じ再試行設定を適用できます。
 
 - `Agent`、`Runner`、またはその両方に `modelSettings.retry` を設定します。
 - `networkError()`、`httpStatus([...])`、`providerSuggested()` などの `retryPolicies` を組み合わせます。
-- `providerSuggested()` が役立つのは、ラップされた AI SDK モデルがアダプターを通じてリトライに関する助言を提供できる場合のみであることに注意してください。
+- `providerSuggested()` が役立つのは、ラップされた AI SDK モデルがアダプターを通じて再試行に関する推奨情報を提供できる場合だけであることに注意してください。
 
-`aisdk(openai(...))` を使用した完全なコード例については、[`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts) を参照してください。ストリーミングやステートフルな後続リクエストに関する安全上の制約など、リトライ API 自体については、[モデル](/openai-agents-js/ja/guides/models#model-retries)を参照してください。
+`aisdk(openai(...))` を使った完全なコード例は、[`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts) を参照してください。ストリーミングやステートフルな後続リクエストにおける安全上の制約を含め、再試行 API 自体については、[モデル](/openai-agents-js/ja/guides/models#model-retries)を参照してください。
 
 ## 適切な連携方法の選択
 
 `@openai/agents-extensions` には、関連する 2 つの連携機能があります。
 
-- `@openai/agents-extensions/ai-sdk` は、AI SDK モデルを `Agent` が利用できるように適合させます。
-- `@openai/agents-extensions/ai-sdk-ui` は、Agents SDK のストリーミング実行を適合させ、AI SDK UI のルートが標準のストリーミング `Response` を返せるようにします。
+- `@openai/agents-extensions/ai-sdk` は、`Agent` が AI SDK モデル上で実行できるようにモデルを適合させます。
+- `@openai/agents-extensions/ai-sdk-ui` は、AI SDK UI のルートが標準のストリーミング `Response` を返せるように、Agents SDK のストリーミング実行を適合させます。
 
 ### AI SDK モデルに関する注意事項
 
-- `@openai/agents-extensions/ai-sdk` アダプターはまだベータ版のため、選択したプロバイダー、特に小規模なプロバイダーで入念にテストすることをおすすめします。
-- OpenAI モデルを使用する場合は、このアダプターではなく、デフォルトの OpenAI モデルプロバイダーを優先して使用してください。
-- サポート対象の AI SDK プロバイダーは、`specificationVersion` として `v2`、`v3`、または `v4` を公開している必要があります。従来の v1 プロバイダーのコード例は廃止されました。サポートされているプロバイダーインターフェースを使用するコード例については、[examples/ai-sdk](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk) を参照してください。
-- このアダプターを通じてコンピュータ操作ツールを使用する場合は、ディスプレイのメタデータが必要です。ツールに `environment` と `dimensions` の両方のメタデータが含まれていることを確認してください。
-- Responses のツールの遅延読み込みフローは、ここではサポートされていません。これには、`toolNamespace()`、`deferLoading: true` を指定した関数ツール、`toolSearchTool()` が含まれます。ツール検索が必要な場合は、OpenAI Responses モデルを直接使用してください。[ツール](/openai-agents-js/ja/guides/tools#deferred-tool-loading-with-tool-search)と[モデル](/openai-agents-js/ja/guides/models#responses-only-deferred-tool-loading)を参照してください。
-- AI SDK モデルアダプターは Programmatic Tool Calling をサポートしていません。`programmaticToolCallingTool()`、`allowedCallers` に `'programmatic'` を含むツール、Programmatic Tool Calling の履歴項目、Responses の `outputSchema` は拒否されます。これらの機能には、OpenAI Responses モデルを直接使用してください。
+- `@openai/agents-extensions/ai-sdk` アダプターはまだベータ版のため、選択したプロバイダー、特に小規模なプロバイダーでは慎重にテストすることをおすすめします。
+- OpenAI モデルを使用する場合は、このアダプターではなく、デフォルトの OpenAI モデルプロバイダーを優先してください。
+- サポート対象の AI SDK プロバイダーは、`specificationVersion` として `v2`、`v3`、または `v4` を公開している必要があります。従来の v1 プロバイダーのコード例は廃止されました。サポート対象のプロバイダーインターフェースを使うコード例は、[examples/ai-sdk](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk) を参照してください。
+- コンピュータツールをこのアダプター経由で使用する場合は、ディスプレイのメタデータが必要です。ツールに `environment` と `dimensions` の両方のメタデータが含まれていることを確認してください。
+- Responses のツール遅延読み込みフローは、ここではサポートされていません。これには、`toolNamespace()`、`deferLoading: true` を指定した関数ツール、および `toolSearchTool()` が含まれます。ツール検索が必要な場合は、OpenAI Responses モデルを直接使用してください。[ツール](/openai-agents-js/ja/guides/tools#deferred-tool-loading-with-tool-search)と[モデル](/openai-agents-js/ja/guides/models#responses-only-deferred-tool-loading)を参照してください。
+- AI SDK モデルアダプターは、プログラムによるツール呼び出し（Programmatic Tool Calling）をサポートしていません。`programmaticToolCallingTool()`、`allowedCallers` に `'programmatic'` を含むツール、プログラムによるツール呼び出しの履歴項目、および Responses の `outputSchema` を拒否します。これらの機能には、OpenAI Responses モデルを直接使用してください。
 
-### ツールの画像出力
+### 画像のツール出力
 
-アダプターは、関数ツールが返す `ToolOutputImage` の値を、リモート URL、base64 データ、OpenAI ファイル ID を含めて保持します。AI SDK v2 モデルは `media` パートを受け取ります。AI SDK v3 モデルは `image-url`、`image-data`、または `image-file-id` パートを受け取ります。AI SDK v4 モデルは `file` パートを受け取り、そのデータは URL、インラインデータ、またはファイル ID に対応するプロバイダー参照として表現されます。これにより、サポート対象の各モデルバージョンが元の画像表現を利用できます。
+アダプターは、関数ツールが返す `ToolOutputImage` の値を、リモート URL、base64 データ、OpenAI ファイル ID を含めて保持します。AI SDK v2 モデルには `media` パートが渡されます。AI SDK v3 モデルには `image-url`、`image-data`、または `image-file-id` パートが渡されます。AI SDK v4 モデルには、データを URL、インラインデータ、またはファイル ID のプロバイダー参照として表現した `file` パートが渡されます。これにより、サポート対象の各モデルバージョンが元の画像表現を利用できます。
 
-完全なコード例については、[`examples/ai-sdk/image-tool-output.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/image-tool-output.ts) を参照してください。
+完全なコード例は、[`examples/ai-sdk/image-tool-output.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/image-tool-output.ts) を参照してください。
 
 ## AI SDK UI ストリームヘルパー
 
@@ -197,19 +247,19 @@ AI SDK アダプターは、Agents SDK の `input_file` コンテンツを、AI 
 - `createAiSdkUiMessageStream(source)`：低レベルの `ReadableStream<UIMessageChunk>` 用
 - `createAiSdkUiMessageStreamResponse(source, options?)`：`UIMessageChunk` のストリーミングレスポンス用
 
-これらのヘルパーは、`StreamedRunResult`、ストリームのようなソース、または互換性のあるラッパーオブジェクトを受け取ります。レスポンスヘルパーは、ストリーミングに適したヘッダーを持つ `Response` を返します。
+これらのヘルパーは、`StreamedRunResult`、ストリームに似たソース、または互換性のあるラッパーオブジェクトを受け取ります。レスポンスヘルパーは、ストリーミングに適したヘッダーを持つ `Response` を返します。
 
-ルートから AI SDK のレスポンスを直接返す場合は、`createAiSdkUiMessageStreamResponse(...)` を使用してください。メンテナンスされている Agents SDK から AI SDK の `UIMessageChunk` への変換を利用しつつ、レスポンスやレンダリングレイヤーを自分で管理する場合は、`createAiSdkUiMessageStream(...)` を使用してください。プレーンテキストだけが必要な場合は、`createAiSdkTextStreamResponse(...)` を使用してください。
+ルートから AI SDK のレスポンスを直接返す場合は、`createAiSdkUiMessageStreamResponse(...)` を使用してください。メンテナンスされている Agents SDK から AI SDK の `UIMessageChunk` への変換機能を使いつつ、レスポンスやレンダリング層を自分で制御したい場合は、`createAiSdkUiMessageStream(...)` を使用してください。プレーンテキストだけが必要な場合は、`createAiSdkTextStreamResponse(...)` を使用してください。
 
-AI SDK モデルアダプターは Programmatic Tool Calling のフローを開始できませんが、UI ストリームヘルパーは Programmatic Tool Calling を使用する OpenAI Responses のストリーミング実行をラップできます。プログラム項目は `programmatic_tool_calling` ツール入力として出力され、対応するプログラムの実行結果は `program_output` ツール出力として出力されます。
+AI SDK モデルアダプターからプログラムによるツール呼び出しのフローを開始することはできませんが、UI ストリームヘルパーは、その機能を使用する OpenAI Responses のストリーミング実行をラップできます。プログラム項目は `programmatic_tool_calling` ツール入力として出力され、対応するプログラムの結果は `program_output` ツール出力として出力されます。
 
-レスポンスヘルパーは、`options` を通じて任意のレスポンス設定も受け取ります。
+レスポンスヘルパーは、`options` を通じて任意のレスポンス設定も受け取れます。
 
 - `headers`：ストリーミングレスポンスにマージする追加のレスポンスヘッダー
 - `status`：返される `Response` の HTTP ステータスコード
 - `statusText`：返される `Response` の HTTP ステータステキスト
 
-低レベルの UI メッセージストリームの例：
+低レベルの UI メッセージストリームのコード例：
 
 <Code
   lang="typescript"
@@ -217,20 +267,20 @@ AI SDK モデルアダプターは Programmatic Tool Calling のフローを開�
   title="UI メッセージストリーム"
 />
 
-UI メッセージストリーミング用の Next.js ルートの例：
+UI メッセージストリーミング用の Next.js ルートのコード例：
 
 <Code
   lang="typescript"
   code={aiSdkUiMessageStreamResponseExample}
-  title="UI メッセージストリームレスポンス"
+  title="UI メッセージストリームのレスポンス"
 />
 
-テキストのみのストリーミング用の Next.js ルートの例：
+テキストのみのストリーミング用の Next.js ルートのコード例：
 
 <Code
   lang="typescript"
   code={aiSdkTextStreamResponseExample}
-  title="テキストストリームレスポンス"
+  title="テキストストリームのレスポンス"
 />
 
-エンドツーエンドの使用例については、このリポジトリの `examples/ai-sdk-ui` アプリを参照してください。
+エンドツーエンドの使用方法については、このリポジトリの `examples/ai-sdk-ui` アプリを参照してください。

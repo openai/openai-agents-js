@@ -12,6 +12,10 @@ canonicalHeadingIds:
     aliases:
       - '代码示例'
   - depth: 2
+    id: 'hand-off-from-a-responses-agent'
+    aliases:
+      - 'responses-智能体的交接'
+  - depth: 2
     id: 'passing-provider-metadata'
     aliases:
       - '提供商元数据的传递'
@@ -28,6 +32,11 @@ canonicalHeadingIds:
     id: 'normalizing-finalized-output-text'
     aliases:
       - '最终输出文本规范化'
+      - '最终输出文本的规范化'
+  - depth: 2
+    id: 'when-a-provider-rejects-strict-tools'
+    aliases:
+      - '提供商拒绝严格工具时的处理'
   - depth: 2
     id: 'retries'
     aliases:
@@ -53,17 +62,19 @@ canonicalHeadingIds:
 ---
 
 import { Steps, Code } from '@astrojs/starlight/components';
+import aiSdkHandoffExample from '../../../../../../examples/docs/extensions/ai-sdk-handoff.ts?raw';
 import aiSdkImportsExample from '../../../../../../examples/docs/extensions/ai-sdk-imports.ts?raw';
 import aiSdkModelExample from '../../../../../../examples/docs/extensions/ai-sdk-model.ts?raw';
 import aiSdkProviderDataExample from '../../../../../../examples/docs/extensions/ai-sdk-providerData.ts?raw';
 import aiSdkProviderMetadataExample from '../../../../../../examples/docs/extensions/ai-sdk-providerMetadata.ts?raw';
 import aiSdkSetupExample from '../../../../../../examples/docs/extensions/ai-sdk-setup.ts?raw';
 import aiSdkTransformOutputTextExample from '../../../../../../examples/docs/extensions/ai-sdk-transform-output-text.ts?raw';
+import aiSdkWithoutStrictExample from '../../../../../../examples/docs/extensions/ai-sdk-without-strict.ts?raw';
 import aiSdkUiMessageStreamExample from '../../../../../../examples/docs/extensions/ai-sdk-ui-message-stream.ts?raw';
 import aiSdkUiMessageStreamResponseExample from '../../../../../../examples/docs/extensions/ai-sdk-ui-message-stream-response.ts?raw';
 import aiSdkTextStreamResponseExample from '../../../../../../examples/docs/extensions/ai-sdk-text-stream-response.ts?raw';
 
-Agents SDK 开箱即用，可通过 Responses API 或 Chat Completions API 使用 OpenAI 模型。如果您想使用其他模型，[Vercel AI SDK](https://sdk.vercel.ai/) 支持多种模型，可通过此适配器将它们接入 Agents SDK。
+Agents SDK 开箱即用，可通过 Responses API 或 Chat Completions API 使用 OpenAI 模型。如果您想使用其他模型，[Vercel AI SDK](https://sdk.vercel.ai/) 支持多种模型，可通过此适配器接入 Agents SDK。
 
 ## 配置
 
@@ -75,13 +86,13 @@ Agents SDK 开箱即用，可通过 Responses API 或 Chat Completions API 使�
    npm install @openai/agents-extensions
    ```
 
-2. 从 [Vercel AI SDK](https://ai-sdk.dev/docs/foundations/providers-and-models) 中选择所需的模型包并安装：
+2. 从 [Vercel 的 AI SDK](https://ai-sdk.dev/docs/foundations/providers-and-models) 中选择所需的模型包并安装：
 
    ```bash
    npm install @ai-sdk/openai
    ```
 
-3. 导入适配器和模型，将其连接到您的智能体：
+3. 导入适配器和模型，以连接到您的智能体：
 
    <Code lang="typescript" code={aiSdkImportsExample} title="导入适配器" />
 
@@ -95,9 +106,25 @@ Agents SDK 开箱即用，可通过 Responses API 或 Chat Completions API 使�
 
 <Code lang="typescript" code={aiSdkSetupExample} title="AI SDK 配置" />
 
-## 提供商元数据传递
+## Responses 智能体的交接
 
-如果需要随消息发送特定提供商的选项，请通过 `providerMetadata` 传递。这些值会直接转发给底层 AI SDK 模型。例如，Agents SDK 中的以下 `providerData`
+Responses 智能体在交接时可能包含没有摘要的推理条目。这可能导致 AI SDK 适配器在调用接收方模型之前抛出 `Unknown item type: reasoning`。
+
+请仅在可信的双智能体交接场景中使用此示例。它假定只有 Responses 智能体会生成空的推理条目，这些条目没有原始内容字段，并且您希望与接收方共享其余历史记录。
+
+[模型输入过滤器](/openai-agents-js/zh/guides/running-agents#call-model-input-filter) 会从发给接收方的每个请求中移除空条目。接收方仍会收到交接调用及其结果、自身的工具调用，以及任何带签名的推理内容。
+
+<Code lang="typescript" code={aiSdkHandoffExample} title="仅过滤接收方的输入" />
+
+使用 `const runner = createHandoffRunner(receiver)` 创建运行器，其中的 `receiver` 应与放入 `source.handoffs` 的实例相同。调用 `await runner.run(source, input)` 开始运行。后续使用该历史记录进行调用时，请复用 `runner`。
+
+在此流程中，源条目会保留在 `result.history` 中；如果您使用了 `MemorySession`，它也会保留在其中。
+
+过滤器会原样传递所有其他条目及其提供商数据。对于包含其他来源或私有提供商数据的历史记录，请先决定要共享哪些内容，再将历史记录发送给接收方。
+
+## 提供商元数据的传递
+
+如果您需要随消息发送提供商特定的选项，请通过 `providerMetadata` 传递。这些值会直接转发给底层 AI SDK 模型。例如，Agents SDK 中的以下 `providerData`
 
 <Code
   lang="typescript"
@@ -105,7 +132,7 @@ Agents SDK 开箱即用，可通过 Responses API 或 Chat Completions API 使�
   title="Agents SDK providerData"
 />
 
-在使用 AI SDK 集成时会变为
+在使用 AI SDK 集成时，会转换为
 
 <Code
   lang="typescript"
@@ -113,29 +140,29 @@ Agents SDK 开箱即用，可通过 Responses API 或 Chat Completions API 使�
   title="AI SDK providerMetadata"
 />
 
-。
+所示的形式。
 
 ## 提示缓存保留
 
-对于提供商为 `openai.responses` 的 AI SDK 模型，当模型使用 AI SDK 规范版本 v3 或 v4 时，适配器会在流式和非流式请求中转发 `modelSettings.promptCacheRetention`。它会将 Agents SDK 的值 `'in-memory'` 映射为 AI SDK 提供商的值 `'in_memory'`；`'24h'` 和 `null` 则原样转发。
+对于提供商为 `openai.responses` 的 AI SDK 模型，如果模型使用 AI SDK 规范版本 v3 或 v4，适配器会在流式和非流式请求中转发 `modelSettings.promptCacheRetention`。它会将 Agents SDK 的值 `'in-memory'` 映射为 AI SDK 提供商的值 `'in_memory'`；`'24h'` 和 `null` 则原样转发。
 
-AI SDK v2 模型不支持此选项，因此，设置此选项后，适配器会在发起模型请求之前抛出 `UserError`。显式设置的 `modelSettings.providerData.providerOptions.openai.promptCacheRetention` 值优先于 `modelSettings.promptCacheRetention`，并且适配器不会将此设置转发给其他 AI SDK 提供商。
+AI SDK v2 模型不支持此选项，因此，如果设置了此选项，适配器会在发起模型请求之前抛出 `UserError`。显式设置的 `modelSettings.providerData.providerOptions.openai.promptCacheRetention` 值优先于 `modelSettings.promptCacheRetention`，且适配器不会将此设置转发给其他 AI SDK 提供商。
 
-此设置控制旧版最大保留时长策略，且仅受部分模型支持。有关当前的模型兼容性和较新的缓存生命周期控制选项，请参阅[提示缓存保留](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-retention)。
+此设置控制旧版最大保留策略，且仅受部分模型支持。有关当前的模型兼容性和较新的缓存生命周期控制选项，请参阅[提示缓存保留](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-retention)。
 
 ## PDF 文件输入
 
 AI SDK 适配器会将 Agents SDK 的 `input_file` 内容转换为 AI SDK v2、v3 和 v4 模型所需的文件部分格式。您可以通过以下方式提供 PDF：
 
 - base64 数据 URL，例如 `data:application/pdf;base64,...`。
-- 非空的原始 base64 数据，同时提供 `.pdf` 文件名或 `providerData.mediaType`。
-- 公共 HTTP(S) URL，其路径以 `.pdf` 结尾，或同时提供 `providerData.mediaType`。
+- 非空的原始 base64 数据，并提供 `.pdf` 文件名或 `providerData.mediaType`。
+- 公共 HTTP(S) URL，其路径以 `.pdf` 结尾，或提供 `providerData.mediaType`。
 
-当文件名或 URL 路径以 `.pdf` 结尾时，适配器会推断出 `application/pdf`。否则，请显式设置 `providerData: { mediaType: 'application/pdf' }`。适配器会将公共 URL 直接转发给 AI SDK 模型，而不会下载文件，因此所选提供商和模型必须支持基于 URL 的 PDF 文件部分；如果不支持，请使用 base64 表示形式。AI SDK 适配器不支持 OpenAI 文件 ID；请传入文件数据或公共 URL，或直接使用 OpenAI Responses 模型。
+当文件名或 URL 路径以 `.pdf` 结尾时，适配器会推断媒体类型为 `application/pdf`。否则，请显式设置 `providerData: { mediaType: 'application/pdf' }`。适配器会将公共 URL 直接转发给 AI SDK 模型，而不会下载文件，因此所选的提供商和模型必须支持基于 URL 的 PDF 文件部分；如果不支持，请使用 base64 表示。AI SDK 适配器不支持 OpenAI 文件 ID；请传入文件数据或公共 URL，或直接使用 OpenAI Responses 模型。
 
-## 最终输出文本规范化
+## 最终输出文本的规范化
 
-一些提供商会将结构化输出作为带有额外包装的纯文本返回，例如用 JSON 代码围栏包裹。如果需要在智能体运行时验证最终输出之前，针对特定提供商进行清理，请在创建适配器时传入 `transformOutputText`：
+某些提供商会以纯文本形式返回结构化输出，并附加额外的包裹格式，例如 JSON 代码围栏。如果您需要在智能体运行时验证最终输出之前进行提供商特定的清理，请在创建适配器时传入 `transformOutputText`：
 
 <Code
   lang="typescript"
@@ -143,57 +170,76 @@ AI SDK 适配器会将 Agents SDK 的 `input_file` 内容转换为 AI SDK v2、v
   title="规范化最终输出文本"
 />
 
-对于非流式响应，`transformOutputText` 会对最终的助手文本执行转换；对于流式响应，它会在最终的 `response_done` 事件上执行转换。它不会修改增量 `output_text_delta` 事件。
+对于非流式响应，`transformOutputText` 会处理最终的助手文本；对于流式响应，它会在最终的 `response_done` 事件上运行。它不会修改增量 `output_text_delta` 事件。
+
+## 提供商拒绝严格工具时的处理
+
+默认情况下，适配器会要求提供商强制执行每个函数工具的模式约束。如果提供商拒绝 `strict`，请根据工具的参数选择处理方式。
+
+- 普通 JSON Schema 允许在 `tool()` 中设置 `strict: false`。SDK 不会在本地根据模式验证这些参数。使用前务必进行验证。
+- 对于受支持的 Zod 和 Standard Schema 工具，请保留本地验证，并使用 AI SDK 7 [中间件](https://ai-sdk.dev/docs/ai-sdk-core/middleware)省略 `strict`。
+
+安装 `ai` 7。此示例仅更改所提供模型上名为 `string_length` 的函数工具。其他名称的工具会保留各自的设置。
+
+<Code
+  lang="typescript"
+  code={aiSdkWithoutStrictExample}
+  title="在一个模型上为指定名称的工具省略 strict"
+/>
+
+将提供商模型对象传给 `createLengthAgent()`。该函数会为您调用 `aisdk()`。从 `@openai/agents` 导入 `run`，然后调用 `await run(createLengthAgent(model), 'How long is abc?')`。
+
+某些提供商要求所有函数工具使用相同的设置。使用此示例之前，请检查其他工具和交接。对于会更改数据的工具，请保留审批检查。
 
 ## 重试
 
-`modelSettings.retry` 也适用于由 AI SDK 提供支持的模型，因为重试由智能体运行时实现，而非仅由默认的 OpenAI 提供商实现。
+`modelSettings.retry` 同样适用于基于 AI SDK 的模型，因为重试由智能体运行时实现，而非仅由默认的 OpenAI 提供商实现。
 
 这意味着您可以使用与其他场景相同的重试配置：
 
 - 在 `Agent`、`Runner` 或两者上设置 `modelSettings.retry`。
-- 组合使用 `networkError()`、`httpStatus([...])` 或 `providerSuggested()` 等 `retryPolicies`。
+- 组合 `retryPolicies`，例如 `networkError()`、`httpStatus([...])` 或 `providerSuggested()`。
 - 请注意，只有当封装的 AI SDK 模型能够通过适配器提供重试建议时，`providerSuggested()` 才能发挥作用。
 
-有关使用 `aisdk(openai(...))` 的完整代码示例，请参阅 [`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts)。有关重试 API 本身的信息，包括流式传输和有状态后续请求的安全边界，请参阅[模型](/openai-agents-js/zh/guides/models#model-retries)指南。
+有关使用 `aisdk(openai(...))` 的完整代码示例，请参阅 [`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts)。有关重试 API 本身的说明，包括流式传输和有状态后续请求的安全边界，请参阅[模型](/openai-agents-js/zh/guides/models#model-retries)指南。
 
-## 集成方案选择
+## 合适集成的选择
 
 `@openai/agents-extensions` 中有两种相关的集成：
 
 - `@openai/agents-extensions/ai-sdk` 用于适配 AI SDK 模型，使 `Agent` 能够使用该模型运行。
-- `@openai/agents-extensions/ai-sdk-ui` 用于适配 Agents SDK 的流式执行，使 AI SDK UI 路由能够返回标准的流式 `Response`。
+- `@openai/agents-extensions/ai-sdk-ui` 用于适配 Agents SDK 的流式运行，使 AI SDK UI 路由能够返回标准的流式 `Response`。
 
 ### AI SDK 模型注意事项
 
-- `@openai/agents-extensions/ai-sdk` 适配器仍处于 beta 阶段，因此建议针对您选择的提供商进行仔细测试，尤其是规模较小的提供商。
-- 如果使用 OpenAI 模型，请优先使用默认的 OpenAI 模型提供商，而不是此适配器。
-- 受支持的 AI SDK 提供商必须暴露值为 `v2`、`v3` 或 `v4` 的 `specificationVersion`。旧版 v1 提供商代码示例已停用。有关使用受支持提供商接口的代码示例，请参阅 [examples/ai-sdk](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk)。
-- 通过此适配器使用计算机工具时，需要提供显示元数据。请确保工具同时包含 `environment` 和 `dimensions` 元数据。
-- 此适配器不支持 Responses 工具延迟加载流程，包括 `toolNamespace()`、设置了 `deferLoading: true` 的函数工具，以及 `toolSearchTool()`。如果需要工具搜索，请直接使用 OpenAI Responses 模型。请参阅[工具](/openai-agents-js/zh/guides/tools#deferred-tool-loading-with-tool-search)指南和[模型](/openai-agents-js/zh/guides/models#responses-only-deferred-tool-loading)指南。
-- AI SDK 模型适配器不支持编程式工具调用。它会拒绝 `programmaticToolCallingTool()`、`allowedCallers` 包含 `'programmatic'` 的工具、编程式工具调用历史记录项，以及 Responses `outputSchema`。如需使用这些功能，请直接使用 OpenAI Responses 模型。
+- `@openai/agents-extensions/ai-sdk` 适配器仍处于 Beta 阶段，因此建议针对所选提供商仔细测试，尤其是规模较小的提供商。
+- 如果您使用 OpenAI 模型，请优先使用默认的 OpenAI 模型提供商，而不是此适配器。
+- 受支持的 AI SDK 提供商必须公开值为 `v2`、`v3` 或 `v4` 的 `specificationVersion`。旧版 v1 提供商代码示例已停用。有关使用受支持提供商接口的代码示例，请参阅 [examples/ai-sdk](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk)。
+- 计算机工具通过此适配器使用时，需要显示环境元数据。请确保工具同时包含 `environment` 和 `dimensions` 元数据。
+- 此处不支持 Responses 工具的延迟加载流程，包括 `toolNamespace()`、设置了 `deferLoading: true` 的函数工具，以及 `toolSearchTool()`。如果您需要工具搜索，请直接使用 OpenAI Responses 模型。请参阅[工具](/openai-agents-js/zh/guides/tools#deferred-tool-loading-with-tool-search)指南和[模型](/openai-agents-js/zh/guides/models#responses-only-deferred-tool-loading)指南。
+- AI SDK 模型适配器不支持程序化工具调用。它会拒绝 `programmaticToolCallingTool()`、`allowedCallers` 中包含 `'programmatic'` 的工具、程序化工具调用历史条目，以及 Responses 的 `outputSchema`。如需使用这些功能，请直接使用 OpenAI Responses 模型。
 
 ### 图像工具输出
 
-适配器会保留函数工具返回的 `ToolOutputImage` 值，包括远程 URL、base64 数据和 OpenAI 文件 ID。AI SDK v2 模型接收 `media` 部分。AI SDK v3 模型接收 `image-url`、`image-data` 或 `image-file-id` 部分。AI SDK v4 模型接收 `file` 部分，其中的数据表示为 URL、内联数据，或用于文件 ID 的提供商引用。这样，每个受支持的模型版本都能使用原始的图像表示形式。
+适配器会保留函数工具返回的 `ToolOutputImage` 值，包括远程 URL、base64 数据和 OpenAI 文件 ID。AI SDK v2 模型接收 `media` 部分。AI SDK v3 模型接收 `image-url`、`image-data` 或 `image-file-id` 部分。AI SDK v4 模型接收 `file` 部分，其数据表示为 URL、内联数据，或文件 ID 对应的提供商引用。这使每个受支持的模型版本都能使用原始图像表示。
 
 有关完整代码示例，请参阅 [`examples/ai-sdk/image-tool-output.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/image-tool-output.ts)。
 
 ## AI SDK UI 流辅助函数
 
-`@openai/agents-extensions/ai-sdk-ui` 提供了响应辅助函数，用于将 Agents SDK 流接入 AI SDK UI 路由：
+`@openai/agents-extensions/ai-sdk-ui` 提供响应辅助函数，用于将 Agents SDK 流接入 AI SDK UI 路由：
 
 - `createAiSdkTextStreamResponse(source, options?)` 用于纯文本流式响应。
 - `createAiSdkUiMessageStream(source)` 用于更底层的 `ReadableStream<UIMessageChunk>`。
 - `createAiSdkUiMessageStreamResponse(source, options?)` 用于 `UIMessageChunk` 流式响应。
 
-这些辅助函数接受 `StreamedRunResult`、类流数据源或兼容的封装对象。响应辅助函数会返回一个 `Response`，并带有适合流式传输的响应头。
+这些辅助函数接受 `StreamedRunResult`、类似流的数据源或兼容的包装对象。响应辅助函数会返回带有适合流式传输的响应头的 `Response`。
 
-如果路由应直接返回 AI SDK 响应，请使用 `createAiSdkUiMessageStreamResponse(...)`。如果希望自行控制响应或渲染层，同时继续使用持续维护的 Agents SDK 到 AI SDK `UIMessageChunk` 的转换逻辑，请使用 `createAiSdkUiMessageStream(...)`。如果只需要纯文本，请使用 `createAiSdkTextStreamResponse(...)`。
+如果您的路由应直接返回 AI SDK 响应，请使用 `createAiSdkUiMessageStreamResponse(...)`。如果您希望自行控制响应或渲染层，同时继续使用持续维护的 Agents SDK 到 AI SDK `UIMessageChunk` 的转换功能，请使用 `createAiSdkUiMessageStream(...)`。如果您只需要纯文本，请使用 `createAiSdkTextStreamResponse(...)`。
 
-UI 流辅助函数可以封装使用编程式工具调用的 OpenAI Responses 流式执行，尽管 AI SDK 模型适配器无法发起该流程。程序项会作为 `programmatic_tool_calling` 工具输入发出，对应的程序结果则作为 `program_output` 工具输出发出。
+UI 流辅助函数可以封装使用程序化工具调用的 OpenAI Responses 流式运行，即使 AI SDK 模型适配器本身无法发起该流程。程序条目会作为 `programmatic_tool_calling` 工具输入发出，对应的程序结果则作为 `program_output` 工具输出发出。
 
-响应辅助函数还通过 `options` 接受可选的响应设置：
+响应辅助函数还可通过 `options` 接受可选的响应设置：
 
 - `headers`：要合并到流式响应中的额外响应头。
 - `status`：返回的 `Response` 的 HTTP 状态码。

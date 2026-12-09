@@ -11,6 +11,10 @@ canonicalHeadingIds:
     aliases:
       - '코드-예제'
   - depth: 2
+    id: 'hand-off-from-a-responses-agent'
+    aliases:
+      - 'responses-에이전트의-핸드오프'
+  - depth: 2
     id: 'passing-provider-metadata'
     aliases:
       - '프로바이더-메타데이터-전달'
@@ -28,6 +32,10 @@ canonicalHeadingIds:
     id: 'normalizing-finalized-output-text'
     aliases:
       - '최종-출력-텍스트-정규화'
+  - depth: 2
+    id: 'when-a-provider-rejects-strict-tools'
+    aliases:
+      - '제공자가-strict-도구를-거부하는-경우'
   - depth: 2
     id: 'retries'
     aliases:
@@ -53,17 +61,19 @@ canonicalHeadingIds:
 ---
 
 import { Steps, Code } from '@astrojs/starlight/components';
+import aiSdkHandoffExample from '../../../../../../examples/docs/extensions/ai-sdk-handoff.ts?raw';
 import aiSdkImportsExample from '../../../../../../examples/docs/extensions/ai-sdk-imports.ts?raw';
 import aiSdkModelExample from '../../../../../../examples/docs/extensions/ai-sdk-model.ts?raw';
 import aiSdkProviderDataExample from '../../../../../../examples/docs/extensions/ai-sdk-providerData.ts?raw';
 import aiSdkProviderMetadataExample from '../../../../../../examples/docs/extensions/ai-sdk-providerMetadata.ts?raw';
 import aiSdkSetupExample from '../../../../../../examples/docs/extensions/ai-sdk-setup.ts?raw';
 import aiSdkTransformOutputTextExample from '../../../../../../examples/docs/extensions/ai-sdk-transform-output-text.ts?raw';
+import aiSdkWithoutStrictExample from '../../../../../../examples/docs/extensions/ai-sdk-without-strict.ts?raw';
 import aiSdkUiMessageStreamExample from '../../../../../../examples/docs/extensions/ai-sdk-ui-message-stream.ts?raw';
 import aiSdkUiMessageStreamResponseExample from '../../../../../../examples/docs/extensions/ai-sdk-ui-message-stream-response.ts?raw';
 import aiSdkTextStreamResponseExample from '../../../../../../examples/docs/extensions/ai-sdk-text-stream-response.ts?raw';
 
-Agents SDK는 기본적으로 Responses API 또는 Chat Completions API를 통해 OpenAI 모델과 함께 작동합니다. 다른 모델을 사용하려면 [Vercel AI SDK](https://sdk.vercel.ai/)가 지원하는 다양한 모델을 이 어댑터를 통해 Agents SDK에서 사용할 수 있습니다.
+Agents SDK는 기본적으로 Responses API 또는 Chat Completions API를 통해 OpenAI 모델과 연동됩니다. 다른 모델을 사용하고 싶다면 [Vercel AI SDK](https://sdk.vercel.ai/)에서 지원하는 다양한 모델을 이 어댑터를 통해 Agents SDK에서 사용할 수 있습니다.
 
 ## 설정
 
@@ -95,9 +105,29 @@ Agents SDK는 기본적으로 Responses API 또는 Chat Completions API를 통�
 
 <Code lang="typescript" code={aiSdkSetupExample} title="AI SDK 설정" />
 
+## Responses 에이전트의 핸드오프
+
+Responses 에이전트는 핸드오프할 때 요약이 없는 추론 항목을 포함할 수 있습니다. 이 경우 AI SDK 어댑터는 수신 모델을 호출하기 전에 `Unknown item type: reasoning` 오류를 발생시킬 수 있습니다.
+
+이 예제는 신뢰할 수 있는 두 에이전트 간 핸드오프에만 사용하세요. 이 예제는 Responses 에이전트만 빈 추론 항목을 생성하고, 해당 항목에 원문 콘텐츠 필드가 없으며, 나머지 기록은 수신 에이전트와 공유하려는 경우를 전제로 합니다.
+
+[에이전트 실행](/openai-agents-js/ko/guides/running-agents#call-model-input-filter)에서 설명하는 모델 입력 필터는 수신 에이전트에 보내는 각 요청에서 빈 항목을 제외합니다. 수신 에이전트는 핸드오프 호출과 결과, 자신의 도구 호출, 서명된 추론은 그대로 받습니다.
+
+<Code
+  lang="typescript"
+  code={aiSdkHandoffExample}
+  title="수신 에이전트의 입력만 필터링"
+/>
+
+`source.handoffs`에 넣은 것과 동일한 `receiver`를 사용하여 `const runner = createHandoffRunner(receiver)`로 러너를 생성합니다. `await runner.run(source, input)`을 호출하여 실행을 시작합니다. 이후 해당 기록을 사용하는 호출에서도 `runner`를 재사용합니다.
+
+이 흐름에서 원본 항목은 `result.history`에 그대로 남으며, `MemorySession`을 사용한다면 해당 세션에도 남습니다.
+
+필터는 다른 모든 항목과 해당 항목의 제공자 데이터를 변경 없이 전달합니다. 다른 출처의 항목이나 비공개 제공자 데이터가 포함된 기록은 수신 에이전트에 보내기 전에 공유할 내용을 선택하세요.
+
 ## 제공자 메타데이터 전달
 
-메시지와 함께 제공자별 옵션을 보내야 한다면 `providerMetadata`를 통해 전달합니다. 이 값은 기반 AI SDK 모델에 직접 전달됩니다. 예를 들어, Agents SDK의 다음 `providerData`는
+메시지와 함께 제공자별 옵션을 보내야 한다면 `providerMetadata`를 통해 전달합니다. 값은 기반 AI SDK 모델에 직접 전달됩니다. 예를 들어 AI SDK 연동을 사용하면 Agents SDK의 다음 `providerData`는
 
 <Code
   lang="typescript"
@@ -105,7 +135,7 @@ Agents SDK는 기본적으로 Responses API 또는 Chat Completions API를 통�
   title="Agents SDK providerData"
 />
 
-AI SDK 연동을 사용할 때 다음과 같이 변환됩니다:
+다음과 같은 형태로
 
 <Code
   lang="typescript"
@@ -113,27 +143,29 @@ AI SDK 연동을 사용할 때 다음과 같이 변환됩니다:
   title="AI SDK providerMetadata"
 />
 
+변환됩니다.
+
 ## 프롬프트 캐시 보존
 
-제공자가 `openai.responses`인 AI SDK 모델이 AI SDK 사양 버전 v3 또는 v4를 사용하는 경우, 어댑터는 스트리밍 및 비스트리밍 요청에 `modelSettings.promptCacheRetention`을 전달합니다. Agents SDK 값인 `'in-memory'`는 AI SDK 제공자 값인 `'in_memory'`로 매핑되며, `'24h'`와 `null`은 그대로 전달됩니다.
+제공자가 `openai.responses`인 AI SDK 모델이 AI SDK 사양 버전 v3 또는 v4를 사용하는 경우, 어댑터는 스트리밍 요청과 비스트리밍 요청 모두에서 `modelSettings.promptCacheRetention`을 전달합니다. Agents SDK 값 `'in-memory'`는 AI SDK 제공자 값 `'in_memory'`로 매핑되며, `'24h'`와 `null`은 변경 없이 전달됩니다.
 
-AI SDK v2 모델은 이 옵션을 지원하지 않으므로, 이 옵션이 설정되어 있으면 어댑터는 모델 요청을 보내기 전에 `UserError`를 발생시킵니다. 명시적으로 지정한 `modelSettings.providerData.providerOptions.openai.promptCacheRetention` 값은 `modelSettings.promptCacheRetention`보다 우선하며, 어댑터는 이 설정을 다른 AI SDK 제공자에게 전달하지 않습니다.
+AI SDK v2 모델은 이 옵션을 지원하지 않으므로, 이 옵션이 설정되어 있으면 어댑터는 모델 요청을 보내기 전에 `UserError`를 발생시킵니다. 명시적인 `modelSettings.providerData.providerOptions.openai.promptCacheRetention` 값은 `modelSettings.promptCacheRetention`보다 우선하며, 어댑터는 다른 AI SDK 제공자에는 이 설정을 전달하지 않습니다.
 
-이 설정은 기존 최대 보존 정책을 제어하며 일부 모델에서만 지원됩니다. 현재 모델 호환성과 새로운 캐시 수명 제어 기능은 [프롬프트 캐시 보존](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-retention)을 참고하세요.
+이 설정은 기존 최대 보존 정책을 제어하며 특정 모델에서만 지원됩니다. 현재 모델 호환성과 새로운 캐시 수명 제어 옵션은 [프롬프트 캐시 보존](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-retention)을 참고하세요.
 
 ## PDF 파일 입력
 
-AI SDK 어댑터는 Agents SDK의 `input_file` 콘텐츠를 AI SDK v2, v3, v4 모델이 요구하는 파일 파트 형식으로 변환합니다. PDF는 다음과 같은 형태로 제공할 수 있습니다:
+AI SDK 어댑터는 Agents SDK의 `input_file` 콘텐츠를 AI SDK v2, v3, v4 모델이 기대하는 파일 파트 형식으로 변환합니다. PDF는 다음 형식으로 제공할 수 있습니다:
 
 - `data:application/pdf;base64,...`와 같은 base64 데이터 URL
-- `.pdf` 파일 이름 또는 `providerData.mediaType`이 함께 제공되는 비어 있지 않은 원문 base64 데이터
-- `.pdf` 경로 또는 `providerData.mediaType`이 있는 공개 HTTP(S) URL
+- `.pdf` 파일 이름 또는 `providerData.mediaType`이 함께 제공된 비어 있지 않은 원문 base64
+- `.pdf` 경로 또는 `providerData.mediaType`이 함께 제공된 공개 HTTP(S) URL
 
-파일 이름이나 URL 경로가 `.pdf`로 끝나면 어댑터는 미디어 유형을 `application/pdf`로 추론합니다. 그렇지 않으면 `providerData: { mediaType: 'application/pdf' }`를 명시적으로 설정하세요. 어댑터는 공개 URL의 파일을 다운로드하지 않고 URL을 AI SDK 모델에 직접 전달하므로, 선택한 제공자와 모델이 URL 기반 PDF 파일 파트를 지원해야 합니다. 지원하지 않는 경우에는 base64 표현을 사용하세요. AI SDK 어댑터는 OpenAI 파일 ID를 지원하지 않습니다. 파일 데이터나 공개 URL을 전달하거나 OpenAI Responses 모델을 직접 사용하세요.
+파일 이름이나 URL 경로가 `.pdf`로 끝나면 어댑터는 미디어 유형을 `application/pdf`로 추론합니다. 그렇지 않으면 `providerData: { mediaType: 'application/pdf' }`를 명시적으로 설정합니다. 어댑터는 공개 URL의 파일을 다운로드하지 않고 URL을 AI SDK 모델에 직접 전달하므로, 선택한 제공자와 모델이 URL 기반 PDF 파일 파트를 지원해야 합니다. 지원하지 않는 경우에는 base64 형식을 사용하세요. AI SDK 어댑터는 OpenAI 파일 ID를 지원하지 않습니다. 파일 데이터나 공개 URL을 전달하거나 OpenAI Responses 모델을 직접 사용하세요.
 
 ## 최종 출력 텍스트 정규화
 
-일부 제공자는 구조화된 출력을 JSON 코드 펜스와 같은 추가 래핑이 포함된 일반 텍스트로 반환합니다. 에이전트 런타임이 최종 출력을 검증하기 전에 제공자별로 텍스트를 정리해야 한다면, 어댑터를 생성할 때 `transformOutputText`를 전달하세요:
+일부 제공자는 JSON 코드 펜스와 같은 추가 래핑이 포함된 일반 텍스트로 구조화된 출력을 반환합니다. Agents 런타임이 최종 출력을 검증하기 전에 제공자별로 텍스트를 정리해야 한다면 어댑터를 생성할 때 `transformOutputText`를 전달합니다:
 
 <Code
   lang="typescript"
@@ -141,39 +173,58 @@ AI SDK 어댑터는 Agents SDK의 `input_file` 콘텐츠를 AI SDK v2, v3, v4 �
   title="최종 출력 텍스트 정규화"
 />
 
-`transformOutputText`는 비스트리밍 응답에서는 최종 확정된 어시스턴트 텍스트에 대해 실행되고, 스트리밍 응답에서는 마지막 `response_done` 이벤트에서 실행됩니다. 점진적으로 전달되는 `output_text_delta` 이벤트는 수정하지 않습니다.
+`transformOutputText`는 비스트리밍 응답에서는 최종 확정된 어시스턴트 텍스트에, 스트리밍 응답에서는 마지막 `response_done` 이벤트에 적용됩니다. 점진적으로 전달되는 `output_text_delta` 이벤트는 수정하지 않습니다.
+
+## 제공자가 strict 도구를 거부하는 경우
+
+어댑터는 기본적으로 각 함수 도구의 스키마를 엄격하게 적용하도록 제공자에 요청합니다. 제공자가 `strict`를 거부한다면 도구의 매개변수에 따라 처리 방법을 선택합니다.
+
+- 일반 JSON Schema는 `tool()`에서 `strict: false`를 허용합니다. SDK는 해당 인수를 로컬에서 스키마에 따라 검증하지 않습니다. 사용하기 전에 항상 검증하세요.
+- 지원되는 Zod 및 Standard Schema 도구의 경우, 로컬 검증은 유지하고 AI SDK 7 [미들웨어](https://ai-sdk.dev/docs/ai-sdk-core/middleware)를 사용하여 `strict`를 생략합니다.
+
+`ai` 7을 설치합니다. 이 예제는 전달된 모델에서 이름이 `string_length`인 함수 도구만 변경합니다. 다른 이름의 도구는 기존 설정을 유지합니다.
+
+<Code
+  lang="typescript"
+  code={aiSdkWithoutStrictExample}
+  title="한 모델에서 특정 이름의 도구에만 strict 생략"
+/>
+
+제공자의 모델 객체를 `createLengthAgent()`에 전달합니다. 이 함수는 내부적으로 `aisdk()`를 호출합니다. `@openai/agents`에서 `run`을 가져온 다음 `await run(createLengthAgent(model), 'How long is abc?')`를 호출합니다.
+
+일부 제공자는 모든 함수 도구가 동일한 설정을 사용하도록 요구합니다. 예제를 사용하기 전에 다른 도구와 핸드오프를 확인하세요. 데이터를 변경하는 도구의 승인 확인 절차는 유지하세요.
 
 ## 재시도
 
-재시도는 기본 OpenAI 제공자에만 구현된 것이 아니라 에이전트 런타임에서 구현되므로, `modelSettings.retry`는 AI SDK 기반 모델에서도 작동합니다.
+재시도는 기본 OpenAI 제공자에서만 구현되는 것이 아니라 Agents 런타임에서 구현되므로, `modelSettings.retry`는 AI SDK 기반 모델에서도 작동합니다.
 
 따라서 다른 곳에서 사용하는 것과 동일한 재시도 설정을 적용할 수 있습니다:
 
 - `Agent`, `Runner` 또는 둘 다에 `modelSettings.retry`를 설정합니다.
 - `networkError()`, `httpStatus([...])`, `providerSuggested()` 등의 `retryPolicies`를 조합합니다.
-- `providerSuggested()`는 래핑된 AI SDK 모델이 어댑터를 통해 재시도 권고를 전달할 수 있을 때만 도움이 된다는 점에 유의하세요.
+- `providerSuggested()`는 래핑된 AI SDK 모델이 어댑터를 통해 재시도 권고 정보를 제공할 수 있을 때만 도움이 된다는 점에 유의하세요.
 
-`aisdk(openai(...))`를 사용하는 전체 코드 예제는 [`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts)를 참고하세요. 스트리밍과 상태를 유지하는 후속 요청의 안전성 제약을 포함한 재시도 API 자체에 대한 내용은 [모델](/openai-agents-js/ko/guides/models#model-retries) 가이드를 참고하세요.
+`aisdk(openai(...))`를 사용하는 전체 코드 예제는 [`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts)를 참고하세요. 스트리밍 및 상태를 유지하는 후속 요청의 안전 범위를 포함한 재시도 API 자체에 관한 내용은 [모델](/openai-agents-js/ko/guides/models#model-retries) 가이드를 참고하세요.
 
 ## 적절한 연동 선택
 
-`@openai/agents-extensions`에는 두 가지 관련 연동이 있습니다:
+`@openai/agents-extensions`에는 서로 관련된 두 가지 연동 기능이 있습니다:
 
-- `@openai/agents-extensions/ai-sdk`는 `Agent`가 AI SDK 모델에서 실행될 수 있도록 모델을 변환합니다.
+- `@openai/agents-extensions/ai-sdk`는 `Agent`가 AI SDK 모델을 사용하여 실행될 수 있도록 모델을 변환합니다.
 - `@openai/agents-extensions/ai-sdk-ui`는 AI SDK UI 라우트가 표준 스트리밍 `Response`를 반환할 수 있도록 Agents SDK의 스트리밍 실행을 변환합니다.
 
 ### AI SDK 모델 관련 참고 사항
 
-- `@openai/agents-extensions/ai-sdk` 어댑터는 아직 베타 버전이므로, 선택한 제공자, 특히 소규모 제공자와 함께 사용할 때는 신중하게 테스트하는 것이 좋습니다.
-- OpenAI 모델을 사용한다면 이 어댑터 대신 기본 OpenAI 모델 제공자를 사용하는 것이 좋습니다.
+- `@openai/agents-extensions/ai-sdk` 어댑터는 아직 베타 버전이므로, 선택한 제공자, 특히 소규모 제공자를 사용할 때는 주의 깊게 테스트하는 것이 좋습니다.
+- OpenAI 모델을 사용한다면 이 어댑터보다 기본 OpenAI 모델 제공자를 사용하는 것이 좋습니다.
 - 지원되는 AI SDK 제공자는 `specificationVersion`으로 `v2`, `v3` 또는 `v4`를 노출해야 합니다. 기존 v1 제공자 코드 예제는 더 이상 제공되지 않습니다. 지원되는 제공자 인터페이스를 사용하는 코드 예제는 [examples/ai-sdk](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk)를 참고하세요.
-- 컴퓨터 도구를 이 어댑터를 통해 사용하려면 디스플레이 메타데이터가 필요합니다. 도구에 `environment`와 `dimensions` 메타데이터가 모두 포함되어 있는지 확인하세요.
-- Responses의 지연 도구 로딩 흐름은 여기서 지원되지 않습니다. 여기에는 `toolNamespace()`, `deferLoading: true`가 설정된 함수 도구, `toolSearchTool()`이 포함됩니다. 도구 검색이 필요하면 OpenAI Responses 모델을 직접 사용하세요. [도구](/openai-agents-js/ko/guides/tools#deferred-tool-loading-with-tool-search) 및 [모델](/openai-agents-js/ko/guides/models#responses-only-deferred-tool-loading) 가이드를 참고하세요.
-- AI SDK 모델 어댑터는 프로그래밍 방식 도구 호출을 지원하지 않습니다. `programmaticToolCallingTool()`, `allowedCallers`에 `'programmatic'`이 포함된 도구, 프로그래밍 방식 도구 호출 이력 항목, Responses의 `outputSchema`를 거부합니다. 이러한 기능을 사용하려면 OpenAI Responses 모델을 직접 사용하세요.
+- 이 어댑터를 통해 컴퓨터 도구를 사용할 때는 디스플레이 메타데이터가 필요합니다. 도구에 `environment`와 `dimensions` 메타데이터가 모두 포함되어 있는지 확인하세요.
+- 여기서는 Responses의 지연 도구 로딩 흐름을 지원하지 않습니다. 여기에는 `toolNamespace()`, `deferLoading: true`가 설정된 함수 도구, `toolSearchTool()`이 포함됩니다. 도구 검색이 필요하다면 OpenAI Responses 모델을 직접 사용하세요. [도구](/openai-agents-js/ko/guides/tools#deferred-tool-loading-with-tool-search) 가이드와 [모델](/openai-agents-js/ko/guides/models#responses-only-deferred-tool-loading) 가이드를 참고하세요.
+- AI SDK 모델 어댑터는 프로그래밍 방식 도구 호출을 지원하지 않습니다. `programmaticToolCallingTool()`, `allowedCallers`에 `'programmatic'`이 포함된 도구, 프로그래밍 방식 도구 호출 기록 항목, Responses의 `outputSchema`를 거부합니다. 이러한 기능을 사용하려면 OpenAI Responses 모델을 직접 사용하세요.
 
 ### 이미지 도구 출력
 
-어댑터는 원격 URL, base64 데이터, OpenAI 파일 ID를 포함하여 함수 도구가 반환하는 `ToolOutputImage` 값을 보존합니다. AI SDK v2 모델은 `media` 파트를 받습니다. AI SDK v3 모델은 `image-url`, `image-data` 또는 `image-file-id` 파트를 받습니다. AI SDK v4 모델은 데이터가 URL, 인라인 데이터 또는 파일 ID에 대한 제공자 참조로 표현되는 `file` 파트를 받습니다. 이를 통해 지원되는 각 모델 버전이 원래 이미지 표현을 사용할 수 있습니다.
+어댑터는 원격 URL, base64 데이터, OpenAI 파일 ID를 포함하여 함수 도구가 반환하는 `ToolOutputImage` 값을 보존합니다. AI SDK v2 모델은 `media` 파트를 받습니다. AI SDK v3 모델은 `image-url`, `image-data` 또는 `image-file-id` 파트를 받습니다. AI SDK v4 모델은 데이터가 URL, 인라인 데이터 또는 파일 ID에 대한 제공자 참조로 표현된 `file` 파트를 받습니다. 따라서 지원되는 각 모델 버전에서 원래 이미지 표현 형식을 그대로 사용할 수 있습니다.
 
 전체 코드 예제는 [`examples/ai-sdk/image-tool-output.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/image-tool-output.ts)를 참고하세요.
 
@@ -185,11 +236,11 @@ AI SDK 어댑터는 Agents SDK의 `input_file` 콘텐츠를 AI SDK v2, v3, v4 �
 - `createAiSdkUiMessageStream(source)`: 저수준 `ReadableStream<UIMessageChunk>`용
 - `createAiSdkUiMessageStreamResponse(source, options?)`: `UIMessageChunk` 스트리밍 응답용
 
-이 헬퍼는 `StreamedRunResult`, 스트림과 유사한 소스 또는 호환되는 래퍼 객체를 받습니다. 응답 헬퍼는 스트리밍에 적합한 헤더가 포함된 `Response`를 반환합니다.
+이 헬퍼는 `StreamedRunResult`, 스트림과 유사한 소스 또는 호환되는 래퍼 객체를 입력받습니다. 응답 헬퍼는 스트리밍에 적합한 헤더가 포함된 `Response`를 반환합니다.
 
-라우트에서 AI SDK 응답을 직접 반환해야 한다면 `createAiSdkUiMessageStreamResponse(...)`를 사용하세요. 유지 관리되는 Agents SDK에서 AI SDK `UIMessageChunk`로의 변환 기능을 활용하면서 응답 또는 렌더링 계층을 직접 제어하려면 `createAiSdkUiMessageStream(...)`를 사용하세요. 일반 텍스트만 필요하다면 `createAiSdkTextStreamResponse(...)`를 사용하세요.
+라우트에서 AI SDK 응답을 직접 반환해야 한다면 `createAiSdkUiMessageStreamResponse(...)`를 사용합니다. 지속적으로 유지 관리되는 Agents SDK에서 AI SDK `UIMessageChunk`로의 변환 기능을 활용하면서 응답 또는 렌더링 계층을 직접 제어하려면 `createAiSdkUiMessageStream(...)`을 사용합니다. 일반 텍스트만 필요하다면 `createAiSdkTextStreamResponse(...)`를 사용합니다.
 
-AI SDK 모델 어댑터는 프로그래밍 방식 도구 호출 흐름을 시작할 수 없지만, UI 스트림 헬퍼는 이 기능을 사용하는 OpenAI Responses 스트리밍 실행을 래핑할 수 있습니다. 프로그램 항목은 `programmatic_tool_calling` 도구 입력으로 출력되며, 해당 프로그램 결과는 `program_output` 도구 출력으로 출력됩니다.
+AI SDK 모델 어댑터는 프로그래밍 방식 도구 호출 흐름을 시작할 수 없지만, UI 스트림 헬퍼는 프로그래밍 방식 도구 호출을 사용하는 OpenAI Responses의 스트리밍 실행을 래핑할 수 있습니다. 프로그램 항목은 `programmatic_tool_calling` 도구 입력으로 출력되고, 이에 대응하는 프로그램 결과는 `program_output` 도구 출력으로 출력됩니다.
 
 응답 헬퍼는 `options`를 통해 선택적 응답 설정도 받습니다:
 

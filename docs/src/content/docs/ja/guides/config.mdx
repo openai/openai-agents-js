@@ -47,19 +47,19 @@ import setTracingDisabledExample from '../../../../../../examples/docs/config/se
 import getLoggerExample from '../../../../../../examples/docs/config/getLogger.ts?raw';
 import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/docs/config/setSensitiveDataLoggingEnabled.ts?raw';
 
-このページでは、デフォルトの OpenAI クライアント、トランスポート、トレースのエクスポート用キー、デバッグログの動作など、通常はアプリの起動時に一度だけ設定する **SDK 全体のデフォルト設定** について説明します。これらの設定はデフォルトでプロセス全体に適用されるため、エージェントごとや実行ごとの調整ではなく、全体に共通する設定に適しています。
+このページでは、デフォルトの OpenAI クライアント、トランスポート、トレーシングのエクスポート用キー、デバッグログの動作など、通常はアプリの起動時に一度だけ設定する **SDK 全体のデフォルト設定** について説明します。これらの設定はデフォルトでプロセス全体に適用されるため、エージェントごとや実行ごとの調整ではなく、全体に共通する設定に適しています。
 
 特定の `Agent`、`Runner`、または `run()` 呼び出しを設定する場合は、次のページをご覧ください。
 
 - [エージェントの実行](/openai-agents-js/ja/guides/running-agents)：`Runner` と実行ごとのオプション
-- [モデル](/openai-agents-js/ja/guides/models)：エージェントレベルと Runner レベルのモデル設定
+- [モデル](/openai-agents-js/ja/guides/models)：エージェントレベルとランナーレベルのモデル設定
 - [トレーシング](/openai-agents-js/ja/guides/tracing)：実行ごとのトレーシング設定とエクスポーターの動作
 
 ## OpenAI クライアントとトランスポート
 
 ### API キーとクライアント
 
-デフォルトでは、SDK は OpenAI クライアントの作成が必要になった時点で `OPENAI_API_KEY` を遅延解決します。環境変数を設定できない場合は、`setDefaultOpenAIKey()` を手動で呼び出してください。
+デフォルトの OpenAI モデルプロバイダーは、クライアントの作成時に `OPENAI_API_KEY` を読み取ります。コードでキーを設定するには、プロバイダーを使用する前に `setDefaultOpenAIKey()` を呼び出します。
 
 <Code
   lang="typescript"
@@ -67,7 +67,7 @@ import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/do
   title="デフォルトの OpenAI キーの設定"
 />
 
-独自の `OpenAI` クライアントインスタンスを渡すこともできます。渡さない場合、SDK はデフォルトのキーを使って自動的にインスタンスを作成します。
+`setDefaultOpenAIClient()` を使って、SDK 全体で使用する `OpenAI` クライアントを設定することもできます。
 
 <Code
   lang="typescript"
@@ -75,9 +75,11 @@ import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/do
   title="デフォルトの OpenAI クライアントの設定"
 />
 
+コードでキーを設定する場合は、[`OpenAIResponsesCompactionSession`](/openai-agents-js/ja/guides/sessions#compact-openai-responses-history-automatically) に OpenAI クライアントを渡すか、`setDefaultOpenAIClient()` でクライアントを設定してください。コンパクションセッションは `setDefaultOpenAIKey()` を使用しません。
+
 ### API の選択
 
-また、Responses API と Chat Completions API を切り替えることもできます。
+最後に、Responses API と Chat Completions API を切り替えることもできます。
 
 <Code lang="typescript" code={setOpenAIAPIExample} title="OpenAI API の設定" />
 
@@ -91,24 +93,24 @@ Responses API を使用している場合は、OpenAI プロバイダーのト�
   title="Responses トランスポートの設定"
 />
 
-WebSocket トランスポートを有効にするには `setOpenAIResponsesTransport('websocket')` を、HTTP に戻すには `setOpenAIResponsesTransport('http')` を使用します。WebSocket トラフィックをプロキシやゲートウェイ経由でルーティングする場合は、`OPENAI_WEBSOCKET_BASE_URL` を設定してください（または `OpenAIProvider` の `websocketBaseURL` を設定してください）。
+WebSocket トランスポートを有効にするには `setOpenAIResponsesTransport('websocket')` を使用し、元に戻すには `setOpenAIResponsesTransport('http')` を使用します。WebSocket トラフィックをプロキシやゲートウェイ経由でルーティングする場合は、`OPENAI_WEBSOCKET_BASE_URL` を設定してください（または `OpenAIProvider` の `websocketBaseURL` を設定してください）。
 
-このプロセス全体に適用されるデフォルト設定は、設定後にデフォルトの OpenAI プロバイダーを通じて解決されるモデルにのみ影響します。具体的な `Model` インスタンスやカスタムの `modelProvider` を渡す場合は、そちらでトランスポートを設定してください。[モデル](/openai-agents-js/ja/guides/models#responses-websocket-transport)をご覧ください。
+このプロセス全体のデフォルト設定は、設定後にデフォルトの OpenAI プロバイダーを通じて解決されるモデルにのみ影響します。具体的な `Model` インスタンスやカスタムの `modelProvider` を渡す場合は、そちらでトランスポートを設定してください。[モデル](/openai-agents-js/ja/guides/models#responses-websocket-transport)をご覧ください。
 
 ## 可観測性とデバッグ
 
 ### トレーシング
 
-トレーシングは、サポートされているサーバーランタイムではデフォルトで有効です。ブラウザーや `NODE_ENV=test` の場合は、デフォルトで無効です。
+トレーシングは、サポートされているサーバーランタイムではデフォルトで有効です。ブラウザー内と `NODE_ENV=test` の場合は、デフォルトで無効です。
 
-デフォルトでは、トレースのエクスポートに上記のセクションと同じ OpenAI キーを使用します。
+デフォルトでは、トレースのエクスポートに `OPENAI_API_KEY` が使用されます。
 
-`setTracingExportApiKey()` を使って別のキーを設定できます。
+`setTracingExportApiKey()` を使って、別のキーを設定できます。
 
 <Code
   lang="typescript"
   code={setTracingExportApiKeyExample}
-  title="トレースのエクスポート用 API キーの設定"
+  title="トレーシングのエクスポート用 API キーの設定"
 />
 
 トレーシングを完全に無効にすることもできます。
@@ -137,7 +139,7 @@ export DEBUG=openai-agents*
 
 #### ログ内の機密データ
 
-モデルやツールのデータは、関連するエラーオブジェクトや詳細情報を含め、デフォルトではログに記録されません。デバッグ中にこれらの詳細情報が必要な場合は、プロセス全体で機密データのログ記録を明示的に有効にできます。
+関連するエラーオブジェクトや詳細を含む、モデルとツールのデータは、デフォルトではログに含まれません。デバッグ中にこれらの詳細が必要な場合は、プロセスの機密データのログ記録を明示的に有効にできます。
 
 <Code
   lang="typescript"
@@ -145,7 +147,7 @@ export DEBUG=openai-agents*
   title="機密データのログ記録の有効化"
 />
 
-ログが安全に扱われる環境でのみ有効にしてください。このプログラムによる設定は、モデルとツールの両方のデータを制御し、以下の環境変数よりも優先されます。機密データのログ記録を再び無効にするには、`setSensitiveDataLoggingEnabled(false)` を呼び出してください。
+ログが安全に取り扱われる環境でのみ有効にしてください。プログラムによる設定はモデルとツールの両方のデータを制御し、以下の環境変数よりも優先されます。機密データのログ記録を再び無効にするには、`setSensitiveDataLoggingEnabled(false)` を呼び出してください。
 
 環境変数を使って、モデルとツールのデータのログ記録を個別に有効にすることもできます。対応する `OPENAI_AGENTS_DONT_LOG_*` 変数を `0` または `false` に設定してください。
 
@@ -154,4 +156,4 @@ export OPENAI_AGENTS_DONT_LOG_MODEL_DATA=0
 export OPENAI_AGENTS_DONT_LOG_TOOL_DATA=0
 ```
 
-いずれかの変数を `1` または `true` に設定すると、対応するデータと関連するエラーの詳細情報は引き続きマスキングされます。未設定の場合や値が認識されない場合も、安全なデフォルト設定が使用され、機密データはログに記録されません。
+いずれかの変数を `1` または `true` に設定すると、対応するデータと関連するエラーの詳細は引き続きマスキングされます。値が未設定の場合や認識されない場合も、安全なデフォルト設定が適用され、機密データはログに含まれません。

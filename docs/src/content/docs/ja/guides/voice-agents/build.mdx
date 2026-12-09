@@ -26,6 +26,7 @@ canonicalHeadingIds:
     aliases:
       - 'インタラクションフロー'
       - '対話のフロー'
+      - '対話フロー'
   - depth: 3
     id: 'turn-detection-and-voice-activity-detection'
     aliases:
@@ -70,11 +71,13 @@ canonicalHeadingIds:
       - 'hosted-mcp-ツール'
       - 'リモート-mcp-サーバーツール'
       - 'ホスト型mcpツール'
+      - 'ホスト型-mcp-ツール'
   - depth: 4
     id: 'background-results'
     aliases:
       - 'バックグラウンドの結果'
       - 'バックグラウンドの実行結果'
+      - 'バックグラウンドでの結果返却'
   - depth: 4
     id: 'timeouts'
     aliases:
@@ -136,10 +139,10 @@ import turnDetectionExample from '../../../../../../../examples/docs/voice-agent
 
 アーキテクチャは早い段階で選択してください。
 
-- `OpenAIRealtimeWebRTC` はブラウザーで利用する最もシンプルな方法で、音声の入出力を自動的に処理します。組み込みの接続では、Realtime イベント用のデータチャネルも使用します。ブラウザーでは音声のみを扱い、アプリケーションサーバーで Realtime イベント、ツール、ビジネスロジックを管理する場合は、[サーバー側の制御を伴うブラウザー音声](/openai-agents-js/ja/guides/voice-agents/transport#browser-audio-with-server-side-controls)を参照してください。
-- `OpenAIRealtimeWebSocket` では、より細かく制御できますが、音声のキャプチャと再生を自分で管理する必要があります。
-- 関数ツールは `RealtimeSession` が実行される場所で実行されます。セッションがブラウザーで実行される場合、ツールもブラウザーで実行されます。
-- Realtime のハンドオフでは、進行中の同じセッションのモデルが維持されます。音声の変更は、セッションが音声出力を生成する前にのみ可能です。別のバックエンドモデルが必要な場合は、ハンドオフではなくツールを通じて委譲してください。
+- `OpenAIRealtimeWebRTC` はブラウザーで最も簡単に利用できる方法で、音声の入出力を自動的に処理します。組み込みの接続では、Realtime イベント用にデータチャネルも使用します。ブラウザーでは音声のみを扱い、アプリケーションサーバーで Realtime イベント、ツール、ビジネスロジックを管理する場合は、[ブラウザー音声とサーバー側の制御](/openai-agents-js/ja/guides/voice-agents/transport#browser-audio-with-server-side-controls)を参照してください。
+- `OpenAIRealtimeWebSocket` では、より細かな制御が可能ですが、音声のキャプチャと再生を自分で管理する必要があります。
+- 関数ツールは `RealtimeSession` と同じ環境で実行されます。セッションをブラウザーで実行する場合、ツールもブラウザーで実行されます。
+- Realtime のハンドオフでは、同じ接続中のセッションとモデルが維持されます。ボイスを変更できるのは、セッションが音声を出力する前だけです。別のバックエンドモデルが必要な場合は、ハンドオフではなくツールを通じて委譲してください。
 
 </Aside>
 
@@ -147,222 +150,223 @@ import turnDetectionExample from '../../../../../../../examples/docs/voice-agent
 
 ### 音声の処理
 
-デフォルトの `OpenAIRealtimeWebRTC` など、一部のトランスポート層は音声の入出力を自動的に処理します。`OpenAIRealtimeWebSocket` などのほかのトランスポート方式では、セッションの音声を自分で処理する必要があります。
+デフォルトの `OpenAIRealtimeWebRTC` など、一部のトランスポート層は音声の入出力を自動的に処理します。`OpenAIRealtimeWebSocket` など、その他のトランスポート方式では、セッションの音声を自分で処理する必要があります。
 
 <Code lang="typescript" code={handleAudioExample} />
 
-基盤となるトランスポートが対応している場合、`session.muted` は現在のミュート状態を示し、`session.mute(true | false)` はマイクのキャプチャを切り替えます。`OpenAIRealtimeWebSocket` にはミュート機能が実装されていません。`session.muted` は `null` を返し、`session.mute()` は例外をスローします。そのため、WebSocket を使用する構成では、アプリケーション側でキャプチャを一時停止し、マイクを再び有効にするまで `sendAudio()` の呼び出しを停止してください。
+基盤となるトランスポートが対応している場合、`session.muted` は現在のミュート状態を返し、`session.mute(true | false)` はマイクのキャプチャを切り替えます。`OpenAIRealtimeWebSocket` はミュート機能を実装していません。`session.muted` は `null` を返し、`session.mute()` は例外をスローします。そのため、WebSocket を使用する構成では、自分でキャプチャを一時停止し、マイクを再び有効にするまで `sendAudio()` の呼び出しを停止してください。
 
 ### セッション構成
 
-セッション自体の設定は、[`RealtimeSession`](/openai-agents-js/openai/agents-realtime/classes/realtimesession/) を作成するときに、通常は `model` オプションと `config` オブジェクトを通じて行います。`connect(...)` は、任意のセッションフィールドではなく、認証情報、エンドポイント URL、既存の Realtime 通話への接続といった、接続時に関わる事項を指定するためのものです。
+セッション自体の設定は、[`RealtimeSession`](/openai-agents-js/openai/agents-realtime/classes/realtimesession/) の作成時に、通常は `model` オプションと `config` オブジェクトを通じて行います。`connect(...)` は任意のセッションフィールドを設定するためのものではなく、認証情報、エンドポイント URL、既存の Realtime 通話への接続など、接続時に必要な事項を扱います。
 
 <Code lang="typescript" code={configureSessionExample} />
 
-内部では、SDK がこの設定を Realtime の [`session.update`](https://developers.openai.com/api/reference/resources/realtime/client-events/#session.update) 形式に正規化します。[RealtimeSessionConfig](/openai-agents-js/openai/agents-realtime/type-aliases/realtimesessionconfig/) に対応するプロパティがない元のセッションフィールドを指定する必要がある場合は、`providerData` を使用するか、`session.transport.sendEvent(...)` を通じて元の `session.update` を送信してください。
+内部では、SDK がこの設定を Realtime の [`session.update`](https://developers.openai.com/api/reference/resources/realtime/client-events/#session.update) 形式に正規化します。[RealtimeSessionConfig](/openai-agents-js/openai/agents-realtime/type-aliases/realtimesessionconfig/) に対応するプロパティがない元のセッションフィールドが必要な場合は、`providerData` を使用するか、`session.transport.sendEvent(...)` を通じて元の形式の `session.update` を送信してください。
 
-`outputModalities`、`audio.input`、`audio.output` を使用する新しい SDK 設定形式を優先してください。`modalities`、`inputAudioFormat`、`outputAudioFormat`、`inputAudioTranscription`、`turnDetection` など、SDK の古いエイリアスも後方互換性のために引き続き正規化されますが、新しいコードではここに示すネストされた `audio` 構造を使用してください。
+`outputModalities`、`audio.input`、`audio.output` を使う新しい SDK 設定形式を優先してください。`modalities`、`inputAudioFormat`、`outputAudioFormat`、`inputAudioTranscription`、`turnDetection` などの古い SDK エイリアスも、後方互換性のために引き続き正規化されますが、新しいコードでは、ここで示すネストされた `audio` 構造を使用してください。
 
-`gpt-realtime-2.1` などの推論に対応した Realtime モデルでは、セッション設定で `reasoning.effort` を指定します。推論の労力を高くすると、レイテンシーとトークン使用量が増加する可能性があります。また、モデルが複数のツールを並列に呼び出せるかどうかを制御したい場合は、`parallelToolCalls` を設定できます。
+`gpt-realtime-2.1` など、推論に対応した Realtime モデルでは、セッション構成の `reasoning.effort` を設定してください。推論の労力を高くすると、レイテンシーとトークン使用量が増える可能性があります。また、モデルが複数のツールを並列に呼び出せるかどうかを制御したい場合は、`parallelToolCalls` を設定できます。
 
-入力音声の文字起こしでは、`audio.input.transcription` に一般提供（GA）されている文字起こしモデルと、そのコンテキストオプションを指定できます。低レイテンシーのストリーミング文字起こしには `gpt-live-transcribe` を使用してください。このモデルの `delay` 設定は、途中の文字起こし結果を返す速さと、最終的な文字起こしの品質とのトレードオフを調整します。`gpt-live-transcribe` と `gpt-transcribe` はどちらも、自由形式の `prompt`、そのままの語句を指定する `keywords`、`languages` 配列を受け付けます。これらのモデルでは `languages` を使用します。言語のヒントを 1 つ受け付ける従来の文字起こしモデルでは、引き続き単数形の `language` フィールドを使用します。モデルごとのワークフローについては、公式の[文字起こしのコンテキストに関するガイダンス](https://developers.openai.com/api/docs/guides/transcription/#improve-transcription-quality)と [Realtime 文字起こしガイド](https://developers.openai.com/api/docs/guides/realtime-transcription/)を参照してください。
+入力音声の文字起こしでは、`audio.input.transcription` に一般提供（GA）されている文字起こしモデルと、そのコンテキストオプションを指定できます。低レイテンシーのストリーミング文字起こしには、`gpt-live-transcribe` を使用してください。その `delay` 設定では、途中の文字起こしをより速く得ることと、最終的な文字起こしの品質とのバランスを調整できます。`gpt-live-transcribe` と `gpt-transcribe` は、どちらも自由形式の `prompt`、そのままの表記で指定する `keywords`、`languages` 配列を受け付けます。これらのモデルは `languages` を使用します。単一の言語ヒントを受け付ける古い文字起こしモデルでは、引き続き単数形の `language` フィールドを使用します。モデルごとのワークフローについては、公式の[文字起こしのコンテキストに関するガイダンス](https://developers.openai.com/api/docs/guides/transcription/#improve-transcription-quality)と [Realtime 文字起こしガイド](https://developers.openai.com/api/docs/guides/realtime-transcription/)を参照してください。
 
-音声から音声へのセッションでは、通常は `outputModalities: ['audio']` を選択します。これにより、音声出力と文字起こしが得られます。テキストのみの応答が必要な場合に限り、`['text']` に切り替えてください。
+音声入力・音声出力のセッションでは、通常は `outputModalities: ['audio']` を選択します。これにより、音声出力と文字起こしの両方が得られます。テキストのみの応答が必要な場合に限り、`['text']` に切り替えてください。
 
-新しいパラメーターで、[RealtimeSessionConfig](/openai-agents-js/openai/agents-realtime/type-aliases/realtimesessionconfig/) に対応するパラメーターがない場合は、`providerData` を使用できます。`providerData` に渡した内容はすべて、元の `session` オブジェクトの一部として転送されます。
+[RealtimeSessionConfig](/openai-agents-js/openai/agents-realtime/type-aliases/realtimesessionconfig/) に対応するパラメーターがない新しいパラメーターには、`providerData` を使用できます。`providerData` に渡したものはすべて、元の `session` オブジェクトの一部として転送されます。
 
-作成時に設定できる、そのほかの `RealtimeSession` オプションは次のとおりです。
+作成時に設定できるその他の `RealtimeSession` オプションは次のとおりです。
 
 | オプション | 型 | 用途 |
 | --- | --- | --- |
 | `context` | `TContext` | セッションコンテキストにマージする追加のローカルコンテキスト。 |
-| `historyStoreAudio` | `boolean` | ローカルの履歴スナップショットに音声データを保存します（デフォルトでは無効）。 |
+| `historyStoreAudio` | `boolean` | 音声データをローカルの履歴スナップショットに保存します（デフォルトでは無効）。 |
 | `outputGuardrails` | `RealtimeOutputGuardrail[]` | セッションの出力ガードレール（[ガードレール](#guardrails)を参照）。 |
-| `outputGuardrailSettings` | `{ debounceTextLength?: number }` | ガードレールの実行間隔。デフォルトは `100` です。完全なテキストが利用可能になった時点でのみ実行するには、`-1` を使用します。 |
+| `outputGuardrailSettings` | `{ debounceTextLength?: number }` | ガードレールの実行間隔。デフォルトは `100` です。全文が利用可能になったときだけ実行するには、`-1` を使用します。 |
 | `tracingDisabled` | `boolean` | セッションのトレーシングを無効にします。 |
-| `groupId` | `string` | 複数のセッションやバックエンド実行にわたるトレースをグループ化します。`workflowName` が必要です。 |
-| `traceMetadata` | `Record<string, any>` | セッショントレースに付加するカスタムメタデータ。`workflowName` が必要です。 |
-| `workflowName` | `string` | トレースのワークフローに付けるわかりやすい名前。 |
-| `automaticallyTriggerResponseForMcpToolCalls` | `boolean` | MCPツールの呼び出しが完了したときに、モデルの応答を自動的にトリガーします（デフォルト：`true`）。 |
-| `toolErrorFormatter` | `ToolErrorFormatter` | モデルに返すツール承認の拒否メッセージをカスタマイズします。 |
-| `toolExecution` | `RealtimeToolExecutionConfig` | ローカルのリアルタイム関数ツールに対する SDK 側の実行設定。承認待ちリクエストを発行する前に入力ガードレールを実行するには、`preApprovalInputGuardrails: true` を設定します。 |
+| `groupId` | `string` | セッションやバックエンドの実行をまたいでトレースをグループ化します。`workflowName` が必要です。 |
+| `traceMetadata` | `Record<string, any>` | セッションのトレースに付加するカスタムメタデータ。`workflowName` が必要です。 |
+| `workflowName` | `string` | トレースワークフローのわかりやすい名前。 |
+| `automaticallyTriggerResponseForMcpToolCalls` | `boolean` | MCP ツール呼び出しの完了時に、モデルの応答を自動的にトリガーします（デフォルト：`true`）。 |
+| `toolErrorFormatter` | `ToolErrorFormatter` | モデルに返すツールの承認拒否メッセージをカスタマイズします。 |
+| `toolExecution` | `RealtimeToolExecutionConfig` | ローカルのリアルタイム関数ツールに関する SDK 側の実行設定。承認待ちのリクエストを出す前に入力ガードレールを実行するには、`preApprovalInputGuardrails: true` を設定します。 |
 
 `connect(...)` のオプションは次のとおりです。
 
 | オプション | 型 | 用途 |
 | --- | --- | --- |
 | `apiKey` | `string \| (() => string \| Promise<string>)` | この接続に使用する API キー（または遅延ローダー）。 |
-| `model` | `OpenAIRealtimeModels \| string` | トランスポートレベルのオプション型に含まれます。`RealtimeSession` では、コンストラクターでモデルを設定してください。トランスポートを直接使用する場合は、接続時にモデルを指定することもできます。 |
+| `model` | `OpenAIRealtimeModels \| string` | トランスポートレベルのオプション型に含まれます。`RealtimeSession` では、コンストラクターでモデルを設定してください。元のトランスポートでは、接続時にもモデルを指定できます。 |
 | `url` | `string` | 任意のカスタム Realtime エンドポイント URL。 |
-| `callId` | `string` | WebRTC または SIP で確立された通話を含む既存の Realtime 通話に、WebSocket トランスポートをサイドバンド接続として接続します。 |
+| `callId` | `string` | WebSocket トランスポートをサイドバンド接続として既存の Realtime 通話に接続します。WebRTC または SIP で確立された通話も対象です。 |
 
 ### 会話のライフサイクル
 
-`RealtimeSession` は、長時間維持される Realtime 接続の上で動作します。会話履歴のローカルコピーを保持し、トランスポートイベントを監視し、ツールと出力ガードレールを実行し、アクティブなエージェントの設定をトランスポートと同期させます。
+`RealtimeSession` は、長時間維持される Realtime 接続の上で動作します。会話履歴のローカルコピーを保持し、トランスポートイベントを受信し、ツールと出力ガードレールを実行し、アクティブなエージェントの設定をトランスポートと同期させます。
 
-基盤となる API の動作にも引き続き注意が必要です。
+基盤となる API の動作も引き続き重要です。
 
-- 接続に成功すると `session.created` イベントで始まり、その後の設定変更では `session.updated` が発生します。
-- ほとんどのセッションプロパティは後から変更できますが、`model` は会話の途中では変更できず、`voice` はセッションが音声出力を生成する前にしか変更できません。また、Realtime APIではトレーシングを有効にした後に変更できないため、トレーシングについては事前に決めておく必要があります。
-- Realtime APIでは現在、1 つのセッションの長さが 60 分に制限されています。
-- 入力音声の文字起こしは非同期で行われるため、直近の発話の文字起こしが、応答の生成開始後に届くことがあります。
+- 接続に成功すると `session.created` イベントで開始し、その後の設定変更では `session.updated` が発生します。
+- ほとんどのセッションプロパティは後から変更できますが、`model` は会話の途中で変更できず、`voice` を変更できるのはセッションが音声を出力する前だけです。また、Realtime API ではトレーシングを有効にした後に変更できないため、トレーシングについては事前に決めておく必要があります。
+- 現在、Realtime API では 1 つのセッションの長さが 60 分に制限されています。
+- 入力音声の文字起こしは非同期で行われるため、最新の発話の文字起こしが、応答生成の開始後に届くことがあります。
 
-SDK 層では、`await session.connect()` は「会話を開始できるだけの準備がトランスポートで整った」ことを意味しますが、正確なタイミングはトランスポートによって異なります。
+SDK 層では、`await session.connect()` は「会話を開始できる程度にトランスポートの準備が整った」ことを意味しますが、正確なタイミングはトランスポートによって異なります。
 
-- デフォルトのブラウザー向け WebRTC トランスポートでは、データチャネルが開くとすぐに SDK が最初の `session.update` を送信し、対応する `session.updated` イベントを待ってから `connect()` を完了しようとします。WebRTC トランスポートがこの確認応答を待つのは、instructions、tools、モダリティが適用される前に音声がサーバーへ届くことを防ぐためです。確認応答が届かない場合、`connect()` は短いタイムアウトの後に完了します。
-- デフォルトのサーバー側 WebSocket トランスポートでは、ソケットが開いて初期設定が送信されると `connect()` が完了します。そのため、対応する `session.updated` イベントは、`connect()` の完了後に届くことがあります。
+- デフォルトのブラウザー向け WebRTC トランスポートでは、SDK はデータチャネルが開くとすぐに最初の `session.update` を送信し、対応する `session.updated` イベントを待ってから `connect()` を解決しようとします。WebRTC トランスポートがこの確認応答を待つのは、instructions と tools とモダリティが適用される前に音声がサーバーに届くことを防ぐためです。この確認応答が届かない場合、`connect()` は短いタイムアウトの後に解決する動作にフォールバックします。
+- デフォルトのサーバー側 WebSocket トランスポートでは、ソケットが開いて初期設定が送信されると、`connect()` が解決します。そのため、対応する `session.updated` イベントは、`connect()` が解決した後に届くことがあります。
 
-元のイベントモデルが必要な場合は、このページとあわせて公式の [Realtime 会話ガイド](https://developers.openai.com/api/docs/guides/realtime-conversations/)を参照してください。
+元のイベントモデルについて知る必要がある場合は、このページと併せて公式の [Realtime 会話ガイド](https://developers.openai.com/api/docs/guides/realtime-conversations/)を参照してください。
 
-## 対話のフロー
+## 対話フロー
 
 ### ターン検出と音声アクティビティ検出
 
-デフォルトでは、Realtime セッションは組み込みの音声アクティビティ検出（VAD）を使用します。これにより、API はユーザーが話し始めたタイミング、話し終えたタイミング、応答を作成するタイミングを判断できます。SDK では、`audio.input.turnDetection` を通じてこの機能を利用できます。
+デフォルトでは、Realtime セッションは組み込みの音声アクティビティ検出（VAD）を使用し、ユーザーが話し始めたタイミング、話し終えたタイミング、応答を作成するタイミングを API が判断できるようにします。SDK では、`audio.input.turnDetection` を通じてこの機能を提供します。
 
 <Code lang="typescript" code={turnDetectionExample} />
 
-一般的な 2 つのモードは次のとおりです。
+よく使われるモードは次の 2 つです。
 
-- `semantic_vad` は、より自然なターンの区切りを目指すもので、ユーザーがまだ話し終えていないように聞こえる場合は、少し長く待つことがあります。
-- `server_vad` は、よりしきい値に基づいて動作し、`threshold`、`prefixPaddingMs`、`silenceDurationMs`、`idleTimeoutMs` などの設定を提供します。
+- `semantic_vad` は、より自然なターンの区切りを目指すもので、ユーザーがまだ話し終えていないように聞こえる場合には、少し長めに待つことができます。
+- `server_vad` は、よりしきい値に基づく方式で、`threshold`、`prefixPaddingMs`、`silenceDurationMs`、`idleTimeoutMs` などの設定を提供します。
 
-ターンの区切りを自分で管理する場合は、`audio.input.turnDetection` を `null` に設定してください。基盤となる動作の詳細については、公式の[音声アクティビティ検出ガイド](https://developers.openai.com/api/docs/guides/realtime-vad/)と [Realtime 会話ガイド](https://developers.openai.com/api/docs/guides/realtime-conversations/#voice-activity-detection)を参照してください。
+ターンの区切りを自分で管理したい場合は、`audio.input.turnDetection` を `null` に設定してください。基盤となる動作の詳細については、公式の[音声アクティビティ検出ガイド](https://developers.openai.com/api/docs/guides/realtime-vad/)と [Realtime 会話ガイド](https://developers.openai.com/api/docs/guides/realtime-conversations/#voice-activity-detection)を参照してください。
 
 ### 割り込み
 
-VAD が有効な場合、エージェントが話している間にユーザーが話すと、現在の応答に割り込むことができます。WebSocket トランスポートでは、SDK が `input_audio_buffer.speech_started` を監視し、アシスタントの音声をユーザーが実際に聞いた部分までに切り詰め、`audio_interrupted` イベントを発行します。このイベントは、WebSocket を使用する構成で再生を自分で管理する場合に特に役立ちます。
+VAD が有効な場合、エージェントの発話中に話しかけることで、現在の応答に割り込めます。WebSocket トランスポートでは、SDK は `input_audio_buffer.speech_started` を受信し、アシスタントの音声をユーザーが実際に聞いた部分までに切り詰め、`audio_interrupted` イベントを発行します。このイベントは、WebSocket を使用する構成で再生を自分で管理する場合に特に役立ちます。
 
 <Code lang="typescript" code={audioInterruptedExample} />
 
-手動の停止ボタンを提供したい場合は、`interrupt()` を自分で呼び出してください。
+手動の停止ボタンを用意したい場合は、自分で `interrupt()` を呼び出してください。
 
 <Code lang="typescript" code={sessionInterruptExample} />
 
-WebRTC と WebSocket はどちらも進行中の応答を停止しますが、低レベルの仕組みはトランスポートによって異なります。WebRTC は、バッファー内の出力音声を自動的にクリアします。WebSocket を使用する構成では、ローカルでの再生を自分で停止する必要があります。また、対応する切り詰めイベントと会話イベントがトランスポートから返されると、ローカルの履歴が更新されます。
+WebRTC と WebSocket はどちらも進行中の応答を停止しますが、低レベルの仕組みはトランスポートによって異なります。WebRTC は、バッファーに蓄積された出力音声を自動的にクリアします。WebSocket を使用する構成では、ローカルの再生を自分で停止する必要があり、対応する切り詰めイベントと会話イベントがトランスポートから返ってきたときに、ローカルの履歴が更新されます。
 
 ### テキスト入力
 
-入力されたテキストや追加の構造化されたユーザーコンテンツを進行中の会話に送信するには、`sendMessage()` を使用します。
+入力したテキストや、追加の構造化されたユーザーコンテンツを進行中の会話に送信したい場合は、`sendMessage()` を使用します。
 
 <Code lang="typescript" code={sendMessageExample} />
 
-これは、テキストと音声を組み合わせた UI、通常の対話とは別経路でのコンテキストの挿入、音声入力に明示的なテキストの補足を組み合わせる場合に役立ちます。
+これは、テキストと音声を組み合わせた UI、通常の会話フローとは別経路でのコンテキストの注入、音声入力に明示的な補足テキストを添える場合などに役立ちます。
 
 ### 画像入力
 
-Realtime の音声から音声へのセッションには、画像を含めることもできます。SDK では、`addImage()` を使用して現在の会話に画像を添付します。
+Realtime の音声入力・音声出力セッションには、画像も含められます。SDK では、`addImage()` を使用して現在の会話に画像を添付します。
 
 <Code lang="typescript" code={addImageExample} />
 
-`triggerResponse: false` を渡すと、モデルに応答を求める前に、画像を後続のテキストや音声のターンとまとめることができます。これは、公式の [Realtime 会話における画像入力のガイダンス](https://developers.openai.com/api/docs/guides/realtime-conversations/#image-inputs)に沿った動作です。
+`triggerResponse: false` を渡すと、モデルに応答を求める前に、画像を後続のテキストまたは音声ターンとまとめて送信できます。これは、公式の [Realtime 会話の画像入力に関するガイダンス](https://developers.openai.com/api/docs/guides/realtime-conversations/#image-inputs)に沿った動作です。
 
-### 応答の手動制御
+### 手動での応答制御
 
-上位の SDK 層では、`sendMessage()` と `addImage()` はデフォルトで応答をトリガーします。応答の手動制御が重要になるのは、元のトランスポートイベント、プッシュトゥトークのフロー、カスタムのモデレーションや検証手順を扱う場合です。
+上位の SDK 層では、`sendMessage()` と `addImage()` がデフォルトで応答をトリガーします。手動での応答制御は、元のトランスポートイベント、プッシュツートークのフロー、カスタムのモデレーションや検証ステップを扱う場合に重要です。
 
 <Code lang="typescript" code={transportEventsExample} />
 
-一般的なケースは 2 つあります。
+よくあるケースは次の 2 つです。
 
-1. `audio.input.turnDetection = null` で VAD を完全に無効にした場合は、音声ターンをコミットしてから `response.create` を送信する処理を自分で行う必要があります。
-2. VAD を有効にしたまま、`turnDetection.interruptResponse = false` と `turnDetection.createResponse = false` を設定した場合、API は引き続きターンを検出しますが、応答の作成は自分で制御します。
+1. `audio.input.turnDetection = null` で VAD を完全に無効にした場合は、音声ターンをコミットしてから `response.create` を送信する必要があります。
+2. VAD を有効にしたまま `turnDetection.interruptResponse = false` と `turnDetection.createResponse = false` を設定すると、API は引き続きターンを検出しますが、応答の作成は自分で行う必要があります。
 
-VAD を有効にしたまま、`turnDetection.interruptResponse` と `turnDetection.createResponse` の両方を `false` に設定すると、モデルが応答する前にユーザー入力を検査したり、モデレーションしたりしたい場合に役立ちます。この設定は、公式の [Realtime 会話における自動応答の無効化に関するガイダンス](https://developers.openai.com/api/docs/guides/realtime-conversations/#keep-vad-but-disable-automatic-responses)に沿ったものです。
+VAD を有効にしたまま、`turnDetection.interruptResponse` と `turnDetection.createResponse` の両方を `false` に設定する方法は、モデルが応答する前にユーザー入力を検査したり、モデレーションを行ったりする場合に役立ちます。この設定は、公式の [Realtime 会話での自動応答の無効化に関するガイダンス](https://developers.openai.com/api/docs/guides/realtime-conversations/#keep-vad-but-disable-automatic-responses)に沿っています。
 
 ## エージェントの機能
 
 ### ハンドオフ
 
-通常のエージェントと同様に、ハンドオフを使用してエージェントを複数のエージェントに分割し、それらの間で処理を調整することで、パフォーマンスを向上させ、問題の範囲をより適切に絞り込むことができます。
+通常のエージェントと同様に、ハンドオフを使用してエージェントを複数のエージェントに分割し、それらをオーケストレーションすることで、性能を向上させ、各エージェントが扱う問題の範囲をより適切に絞り込めます。
 
 <Code lang="typescript" code={multiAgentsExample} />
 
-音声エージェントのハンドオフは、通常のエージェントとは動作が少し異なります。ハンドオフが行われると、進行中のセッションが、その場で新しいエージェントの設定に更新されます。このため、新しいエージェントは進行中の会話履歴に自動的にアクセスでき、現時点では入力フィルターは適用されません。
+音声エージェントでは、ハンドオフの動作が通常のエージェントとは少し異なります。ハンドオフが実行されると、進行中のセッションに新しいエージェントの設定がそのまま適用されます。このため、新しいエージェントは進行中の会話履歴に自動的にアクセスでき、現時点では入力フィルターは適用されません。
 
-セッションは維持されるため、ハンドオフ中にそのセッションのモデルが変わることはありません。音声の変更には、基盤となるRealtime APIのルールが適用されます。つまり、セッションが音声出力を生成する前にのみ変更できます。Realtime のハンドオフは、主に同じセッション上で `RealtimeAgent` の設定を切り替えるためのものです。`gpt-5.4` のような推論モデルなど、別のモデルを使用する必要がある場合や、リアルタイムではないバックエンドエージェントに委譲する場合は、[ツールを通じた委譲](#delegation-through-tools)を使用してください。
+セッションは接続されたまま維持されるため、ハンドオフ中にそのセッションのモデルが変わることはありません。ボイスの変更は、基盤となる Realtime API のルールに従います。変更できるのは、セッションが音声を出力する前だけです。Realtime のハンドオフは主に、同じセッション上で `RealtimeAgent` の設定を切り替えるためのものです。`gpt-6.2-sol` のような推論モデルなど、別のモデルを使用する必要がある場合や、リアルタイムではないバックエンドエージェントに委譲する場合は、[ツールを通じた委譲](#delegation-through-tools)を使用してください。
 
 ### ツール
 
-通常のエージェントと同様に、音声エージェントもツールを呼び出してアクションを実行できます。Realtime は、 **関数ツール** （ローカルで実行）と **ホスト型MCPツール** （Realtime APIによってリモートで実行）に対応しています。関数ツールは、通常のエージェントと同じ `tool()` ヘルパーを使用して定義できます。
+通常のエージェントと同様に、音声エージェントはツールを呼び出してアクションを実行できます。Realtime は、 **関数ツール** （ローカルで実行）と **ホスト型 MCP ツール** （Realtime API によってリモートで実行）をサポートします。関数ツールは、通常のエージェントで使うものと同じ `tool()` ヘルパーで定義できます。
 
-Responses 専用のツールオプションは、音声エージェントには引き継がれません。関数ツールの `outputSchema` と、`'programmatic'` を含む `allowedCallers` の値は拒否されます。ホスト型MCPツールのプログラムによる呼び出し元も同様です。Realtime セッションでは直接呼び出せる関数ツールまたはホスト型MCPツールを使用するか、Programmatic Tool Calling が必要な処理を Responses エージェントに委譲してください。
+Responses 専用のツールオプションは、音声エージェントには引き継がれません。関数ツールの `outputSchema` と、`'programmatic'` を含む `allowedCallers` の値は拒否されます。ホスト型 MCP ツールのプログラムによる呼び出し元も同様に拒否されます。Realtime セッションでは、直接呼び出せる関数ツールまたはホスト型 MCP ツールを使用するか、Programmatic Tool Calling が必要な処理を Responses エージェントに委譲してください。
 
 <Code lang="typescript" code={defineToolExample} />
 
 #### 関数ツール
 
-関数ツールは、`RealtimeSession` と同じ環境で実行されます。つまり、セッションをブラウザーで実行している場合、ツールもブラウザーで実行されます。機密性の高い操作を行う必要がある場合は、ツール内からバックエンドを呼び出し、権限が必要な処理はサーバーに任せてください。
+関数ツールは、`RealtimeSession` と同じ環境で実行されます。つまり、セッションをブラウザーで実行している場合、ツールもブラウザーで実行されます。機密性の高いアクションを実行する必要がある場合は、ツール内からバックエンドを呼び出し、特権を必要とする処理はサーバーに任せてください。
 
-これにより、ブラウザー側のツールを、サーバー側のロジックにつながる薄いバックチャネルとして機能させることができます。たとえば、[`examples/realtime-next`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-next) では、ブラウザー内に `refundBackchannel` ツールを定義しています。このツールは、リクエストと現在の会話履歴をサーバー上の `handleRefundRequest(...)` に転送します。サーバーでは、別の `Runner` が異なるエージェントやモデルを使用して返金を評価してから、結果を音声セッションに返すことができます。
+これにより、ブラウザー側のツールを、サーバー側のロジックにつなぐ軽量なバックチャネルとして使用できます。たとえば、コード例の [`examples/realtime-next`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-next) では、ブラウザー内に `refundBackchannel` ツールを定義し、リクエストと現在の会話履歴をサーバー上の `handleRefundRequest(...)` に転送します。サーバー側では、別の `Runner` が異なるエージェントやモデルを使って返金の可否を評価してから、結果を音声セッションに返すことができます。
 
-#### ホスト型MCPツール
+#### ホスト型 MCP ツール
 
-ホスト型MCPツールは `hostedMcpTool` で設定でき、リモートで実行されます。MCPツールの利用可能な状態が変わると、セッションは `mcp_tools_changed` を発行します。MCPツールの呼び出し完了後に、セッションがモデルの応答を自動的にトリガーしないようにするには、`automaticallyTriggerResponseForMcpToolCalls: false` を設定してください。
+ホスト型 MCP ツールは `hostedMcpTool` で設定でき、リモートで実行されます。MCP ツールの利用可否が変わると、セッションは `mcp_tools_changed` を発行します。MCP ツール呼び出しの完了後に、セッションがモデルの応答を自動的にトリガーしないようにするには、`automaticallyTriggerResponseForMcpToolCalls: false` を設定してください。
 
-フィルター適用後の現在のMCPツール一覧は、`session.availableMcpTools` からも取得できます。このプロパティと `mcp_tools_changed` イベントのどちらにも、エージェント設定の `allowed_tools` フィルターを適用したうえで、アクティブなエージェントで有効になっているホスト型MCPサーバーのみが反映されます。
+現在のフィルター適用後の MCP ツール一覧は、`session.availableMcpTools` でも取得できます。このプロパティと `mcp_tools_changed` イベントはどちらも、エージェント構成の `allowed_tools` フィルターを適用したうえで、アクティブなエージェントで有効になっているホスト型 MCP サーバーのみを反映します。
 
-ホスト型MCPのセットアップは、安全なサーバーの選択、ヘッダー、承認を接続前の設定として扱うと、理解しやすくなります。`RealtimeSession.connect()` がトランスポートを開く前に、SDK はアクティブなエージェントのホスト型MCPツール定義を解決し、対応しているMCPフィールドを、Realtime APIに送信する初期セッション設定に含めます。
+ホスト型 MCP のセットアップは、セキュリティ上重要なサーバーの選択、ヘッダー、承認を、接続前の設定として扱うと理解しやすくなります。`RealtimeSession.connect()` がトランスポートを開く前に、SDK はアクティブなエージェントのホスト型 MCP ツール定義を解決し、対応する MCP フィールドを、Realtime API に送信する初期セッション構成に含めます。
 
-`connect()` の前に安全なホスト型MCP設定を指定することは、ブラウザーの WebRTC アプリで特に重要です。一時的なクライアントシークレットは必ずサーバーで発行するため、秘密にしておく必要があるホスト型MCPの認証情報やカスタム `headers` は、サーバー側の `POST /v1/realtime/client_secrets` リクエストで、初期 `session` ペイロードの一部として付加してください。長期間有効な認証情報をブラウザーコードに含め、`connect()` の開始後に追加する設計にはしないでください。
+`connect()` の前に安全なホスト型 MCP 構成を用意することは、ブラウザーの WebRTC アプリで特に重要です。一時的なクライアントシークレットは常にサーバーで発行されるため、秘密にしておく必要があるホスト型 MCP の認証情報やカスタム `headers` は、そのサーバー側の `POST /v1/realtime/client_secrets` リクエストで、初期 `session` ペイロードの一部として付加してください。長期間有効な認証情報をブラウザーのコードに含め、`connect()` の開始後に追加する設計にしないでください。
 
-Realtime APIのレベルでは、後続の `session.update` 呼び出しでもツールやその他の変更可能なセッションフィールドを変更できます。また、アクティブなエージェントが変わると、SDK 自体も `session.update` を送信します。ただし、ブラウザーアプリでは、安全なホスト型MCPの初期化をサーバー側の接続前の処理として扱い、ブラウザー側の `RealtimeSession` 設定を、サーバーで発行した内容と一致させてください。
+Realtime API レベルでは、後続の `session.update` 呼び出しでツールやその他の変更可能なセッションフィールドを引き続き変更でき、SDK 自体もアクティブなエージェントが変わると `session.update` を送信します。ただし、ブラウザーアプリでは、安全なホスト型 MCP の初期化をサーバー側で接続前に行う処理として扱い、ブラウザー側の `RealtimeSession` 構成を、サーバーでの発行時の構成と一致させてください。
 
-#### バックグラウンドの結果
+#### バックグラウンドでの結果返却
 
-ツールの実行中、エージェントはユーザーからの新しいリクエストを処理できません。体験を改善する方法の 1 つは、ツールを実行する直前にその旨を伝えたり、特定のフレーズを話してツールの実行時間を確保したりするよう、エージェントに指示することです。
+ツールの実行中、エージェントはユーザーからの新しいリクエストを処理できません。体験を改善する方法の 1 つは、ツールを実行する直前にその旨を伝えるようエージェントに指示することです。また、特定のフレーズを発話させることで、ツールの実行時間を確保する方法もあります。
 
-関数ツールの完了直後に次のモデル応答をトリガーしたくない場合は、`@openai/agents/realtime` の `backgroundResult(output)` を返してください。これにより、応答をトリガーするタイミングを自分で制御しながら、ツールの出力をセッションに返すことができます。
+関数ツールの完了直後に、モデルの次の応答をトリガーしたくない場合は、`@openai/agents/realtime` の `backgroundResult(output)` を返してください。これにより、応答をトリガーするタイミングを自分で制御したまま、ツール出力をセッションに返せます。
 
 #### タイムアウト
 
-関数ツールのタイムアウトオプション（`timeoutMs`、`timeoutBehavior`、`timeoutErrorFunction`）は、Realtime セッションでも同じように動作します。デフォルトの `error_as_result` では、タイムアウトメッセージがツールの出力として送信されます。`raise_exception` では、セッションが [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror) を伴う `error` イベントを発行し、その呼び出しのツール出力は送信しません。
+関数ツールのタイムアウトオプション（`timeoutMs`、`timeoutBehavior`、`timeoutErrorFunction`）は、Realtime セッションでも同じように動作します。デフォルトの `error_as_result` では、タイムアウトメッセージがツール出力として送信されます。`raise_exception` では、セッションは [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror) を含む `error` イベントを発行し、その呼び出しのツール出力は送信しません。
 
 #### 会話履歴へのアクセス
 
-エージェントが特定のツールを呼び出す際に渡した引数に加えて、Realtime セッションが追跡している現在の会話履歴のスナップショットにもアクセスできます。これは、会話の現在の状態に基づいてより複雑なアクションを実行する必要がある場合や、[ツールを使用した委譲](#delegation-through-tools)を計画している場合に役立ちます。
+エージェントが特定のツールを呼び出す際に使用した引数に加えて、Realtime セッションが追跡する現在の会話履歴のスナップショットにもアクセスできます。これは、会話の現在の状態に基づいてより複雑なアクションを実行する必要がある場合や、[ツールを通じた委譲](#delegation-through-tools)を予定している場合に役立ちます。
 
 <Code lang="typescript" code={toolHistoryExample} />
 
 <Aside type="note">
-  渡される履歴は、ツール呼び出し時点の履歴のスナップショットです。
-  ユーザーの直近の発話の文字起こしは、まだ利用できない 可能性があります。
+  渡される履歴は、ツール呼び出し時点の履歴の
+  スナップショットです。ユーザーの最後の発話の文字起こしは、まだ
+  利用できない場合があります。
 </Aside>
 
 #### ツール実行前の承認
 
-ツールを `needsApproval: true` で定義すると、エージェントはツールを実行する前に `tool_approval_requested` イベントを発行します。
+`needsApproval: true` を指定してツールを定義すると、エージェントはツールを実行する前に `tool_approval_requested` イベントを発行します。
 
-このイベントを監視することで、ツール呼び出しを承認または拒否する UI をユーザーに表示できます。
+このイベントをリッスンすることで、ツール呼び出しを承認または拒否するための UI をユーザーに表示できます。
 
-リクエストは、`await session.approve(request.approvalItem)` または `await session.reject(request.approvalItem)` で解決します。関数ツールでは、`{ alwaysApprove: true }` または `{ alwaysReject: true }` を渡すと、セッションの残りの間、繰り返される呼び出しに同じ判断を再利用できます。また、`session.reject(request.approvalItem, { message: '...' })` を使用すると、その呼び出しについてカスタムの拒否メッセージをモデルに返せます。ホスト型MCPの承認では、承認や拒否の判断を継続して適用することはできません。代わりに、ホスト型MCPの `allowedTools` 設定でツールを制限してください。
+リクエストは、`await session.approve(request.approvalItem)` または `await session.reject(request.approvalItem)` で解決します。関数ツールでは、`{ alwaysApprove: true }` または `{ alwaysReject: true }` を渡すことで、セッションの残りの期間中、繰り返される呼び出しに同じ判断を再利用できます。また、`session.reject(request.approvalItem, { message: '...' })` を使用すると、その呼び出しに対するカスタムの拒否メッセージをモデルに返せます。ホスト型 MCP の承認では、承認や拒否の判断の継続適用はサポートされていません。代わりに、ホスト型 MCP の `allowedTools` 設定でこれらのツールを制限してください。
 
-呼び出しごとの拒否 `message` を渡さない場合、セッションは `toolErrorFormatter`（設定されている場合）を使用し、それもなければ SDK のデフォルトの拒否テキストを使用します。
+呼び出しごとの拒否 `message` を渡さない場合、セッションは `toolErrorFormatter`（設定されている場合）にフォールバックし、それもなければ SDK のデフォルトの拒否テキストを使用します。
 
-デフォルトでは、関数ツールの入力ガードレールは承認後、ツールの実行直前に実行されます。`new RealtimeSession(...)` に `toolExecution: { preApprovalInputGuardrails: true }` を渡すと、ローカルの関数ツールの入力ガードレールは、セッションが `tool_approval_requested` を発行する前にも実行されます。ガードレールが呼び出しを拒否した場合は、拒否メッセージをツール出力として返し、承認イベントはスキップします。ガードレールが呼び出しを許可した場合は、引き続き承認イベントが発行され、`session.approve(...)` の後、実行前にガードレールが再び実行されます。
+デフォルトでは、関数ツールの入力ガードレールは承認後、ツールの実行直前に実行されます。`new RealtimeSession(...)` に `toolExecution: { preApprovalInputGuardrails: true }` を渡すと、ローカルの関数ツールの入力ガードレールは、セッションが `tool_approval_requested` を発行する前にも実行されます。ガードレールが呼び出しを拒否すると、拒否メッセージがツール出力として返され、承認イベントはスキップされます。ガードレールが呼び出しを許可した場合は、通常どおり承認イベントが発行され、`session.approve(...)` の後、実行前にガードレールが再度実行されます。
 
 <Code lang="typescript" code={toolApprovalEventExample} />
 
 <Aside type="note">
   音声エージェントがツール呼び出しの承認を待っている間は、
-  ユーザーからの新しいリクエストを 処理できません。
+  ユーザーからの新しいリクエストを処理できません。
 </Aside>
 
 ### ガードレール
 
-ガードレールは、エージェントが発言した内容が一連のルールに違反していないかを監視し、応答を即座に打ち切る方法を提供します。これらのチェックは、エージェントの応答の出力ストリームに対して実行されます。テキストのみのセッションでは、SDK は出力テキストの差分を評価します。音声セッションでは、出力音声の文字起こしとその差分を使用するため、重要な前提条件は、別個のテキスト出力モダリティではなく、文字起こしが利用可能であることです。
+ガードレールは、エージェントの発話が一連のルールに違反していないかを監視し、応答を即座に打ち切るための仕組みです。これらのチェックは、エージェントの応答の出力ストリームに対して実行されます。テキストのみのセッションでは、SDK は出力テキストの差分を評価します。音声セッションでは、出力音声の文字起こしとその差分を使用するため、重要な前提条件は、個別のテキスト出力モダリティではなく、文字起こしが利用可能であることです。
 
-指定したガードレールは、モデルの応答が返されるのと並行して非同期に実行されます。これにより、たとえば「特定の禁止語に言及している」といった、事前定義した分類トリガーに基づいて応答を打ち切ることができます。
+設定したガードレールは、モデルの応答が返されるのに合わせて非同期で実行されます。これにより、たとえば「特定の禁止語に言及している」といった、あらかじめ定義された分類トリガーに基づいて応答を打ち切れます。
 
 ガードレールが作動すると、セッションは `guardrail_tripped` イベントを発行します。このイベントには、ガードレールを作動させた `itemId` を含む `details` オブジェクトも含まれます。
 
 <Code lang="typescript" code={guardrailsExample} />
 
-デフォルトでは、ガードレールは 100 文字ごとに実行され、最終的な文字起こしが利用可能になった時点でも再度実行されます。通常、テキストを話すには文字起こしを生成するよりも時間がかかるため、多くの場合、ユーザーが聞く前にガードレールが安全でない出力を打ち切ることができます。
+デフォルトでは、ガードレールは 100 文字ごとに実行され、最終的な文字起こしが利用可能になったときにも再度実行されます。通常、テキストを音声で読み上げるには、文字起こしの生成よりも時間がかかるため、ユーザーが聞く前に、ガードレールで安全でない出力を打ち切れることが多くなります。
 
-この動作を変更したい場合は、セッションに `outputGuardrailSettings` オブジェクトを渡します。
+この動作を変更したい場合は、セッションに `outputGuardrailSettings` オブジェクトを渡せます。
 
-応答の最後に、完全に生成された文字起こしを一度だけ評価したい場合は、`debounceTextLength: -1` を設定してください。
+応答の最後に、生成が完了した文字起こしを一度だけ評価したい場合は、`debounceTextLength: -1` を設定してください。
 
 <Code lang="typescript" code={guardrailSettingsExample} />
 
@@ -370,27 +374,27 @@ Realtime APIのレベルでは、後続の `session.update` 呼び出しでも�
 
 ### 会話履歴の管理
 
-`RealtimeSession` は、ユーザーメッセージ、アシスタントの出力、ツール呼び出し、切り詰めの状態を追跡するローカルの `history` スナップショットを自動的に維持します。これを UI に表示したり、ツール内で確認したり、項目の修正や削除が必要なときに更新したりできます。
+`RealtimeSession` は、ユーザーメッセージ、アシスタント出力、ツール呼び出し、切り詰め状態を追跡するローカルの `history` スナップショットを自動的に維持します。これを UI に表示したり、ツール内で調べたり、項目を修正または削除する必要があるときに更新したりできます。
 
-会話が変化すると、セッションは `history_updated` を発行します。履歴の変更をリクエストする必要がある場合は、`updateHistory()` を使用してください。これはトランスポートに対して、現在の履歴との差分を取り、必要な削除・作成イベントを送信するよう求めます。対応する会話イベントが返されると、ローカルの `session.history` の内容が更新されます。
+会話が変化すると、セッションは `history_updated` を発行します。履歴の変更をリクエストするには、`updateHistory()` を使用します。このメソッドは、現在の履歴との差分を計算し、必要な削除・作成イベントを送信するようトランスポートに依頼します。ローカルの `session.history` の内容は、対応する会話イベントが返ってきたときに更新されます。
 
 <Code lang="typescript" code={updateHistoryExample} />
 
 #### 制限事項
 
-1. 現時点では、関数ツールの呼び出しを事後に編集することはできません。
+1. 現時点では、関数ツール呼び出しを事後に編集することはできません。
 2. 履歴内のアシスタントのテキストは、`output_audio.transcript` を含む、利用可能な文字起こしに依存します。
-3. 割り込みによって切り詰められた応答には、最終的な文字起こしが保持されません。
-4. 入力音声の文字起こしは、モデルが音声をどのように解釈したかを正確に写したものではなく、ユーザーの発言内容のおおよその目安として扱うのが適切です。
+3. 割り込みによって切り詰められた応答には、最終的な文字起こしは保持されません。
+4. 入力音声の文字起こしは、モデルが音声をどう解釈したかを正確に再現したものではなく、ユーザーの発話内容を把握するためのおおまかな目安として扱うのが適切です。
 
 ### ツールを通じた委譲
 
 ![ツールを通じた委譲](https://cdn.openai.com/API/docs/diagram-speech-to-speech-agent-tools.png)
 
-会話履歴とツール呼び出しを組み合わせることで、会話を別のバックエンドエージェントに委譲し、より複雑なアクションを実行してから、その結果をユーザーに返すことができます。
+会話履歴とツール呼び出しを組み合わせることで、会話を別のバックエンドエージェントに委譲して、より複雑なアクションを実行し、その結果をユーザーに返せます。
 
 <Code lang="typescript" code={delegationAgentExample} />
 
-続いて、以下のコードがサーバー上で実行されます。この例では、Next.js の Server Action を使用しています。
+その後、以下のコードがサーバーで実行されます。この例では、Next.js の Server Action を通じて実行されます。
 
 <Code lang="typescript" code={serverAgentExample} />
