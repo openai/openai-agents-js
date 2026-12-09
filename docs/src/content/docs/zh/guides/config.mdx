@@ -46,19 +46,19 @@ import setTracingDisabledExample from '../../../../../../examples/docs/config/se
 import getLoggerExample from '../../../../../../examples/docs/config/getLogger.ts?raw';
 import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/docs/config/setSensitiveDataLoggingEnabled.ts?raw';
 
-本页介绍通常在应用启动时一次性设置的 **SDK 级默认设置**，例如默认 OpenAI 客户端、传输机制、追踪导出密钥和调试日志行为。这些设置默认作用于整个进程，因此适合用于通用配置，而非针对单个智能体或单次运行的调整。
+本页介绍通常在应用启动时一次性设置的 **SDK 全局默认设置**，例如默认 OpenAI 客户端、传输机制、追踪导出密钥以及调试日志行为。这些设置默认作用于整个进程，因此适合用于通用配置，而非针对单个智能体或单次运行的调优。
 
-如果需要配置特定的 `Agent`、`Runner` 或 `run()` 调用，请参阅：
+如果您需要配置特定的 `Agent`、`Runner` 或 `run()` 调用，请参阅：
 
 - [运行智能体](/openai-agents-js/zh/guides/running-agents)，了解 `Runner` 和单次运行的选项。
 - [模型](/openai-agents-js/zh/guides/models)，了解智能体级和 Runner 级的模型设置。
-- [追踪](/openai-agents-js/zh/guides/tracing)，了解针对单次运行的追踪配置和导出器行为。
+- [追踪](/openai-agents-js/zh/guides/tracing)，了解特定运行的追踪配置和导出器行为。
 
 ## OpenAI 客户端与传输机制
 
 ### API 密钥与客户端
 
-默认情况下，SDK 仅在需要创建 OpenAI 客户端时才读取 `OPENAI_API_KEY`。如果无法设置环境变量，请手动调用 `setDefaultOpenAIKey()`。
+默认 OpenAI 模型提供程序在创建客户端时会读取 `OPENAI_API_KEY`。要在代码中配置其密钥，请在使用该提供程序之前调用 `setDefaultOpenAIKey()`。
 
 <Code
   lang="typescript"
@@ -66,7 +66,7 @@ import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/do
   title="设置默认 OpenAI 密钥"
 />
 
-你也可以传入自己的 `OpenAI` 客户端实例。否则，SDK 会使用默认密钥自动创建一个实例。
+您也可以使用 `setDefaultOpenAIClient()` 设置 SDK 全局的 `OpenAI` 客户端。
 
 <Code
   lang="typescript"
@@ -74,15 +74,17 @@ import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/do
   title="设置默认 OpenAI 客户端"
 />
 
+如果您在代码中配置密钥，还需要将 OpenAI 客户端传递给 [`OpenAIResponsesCompactionSession`](/openai-agents-js/zh/guides/sessions#compact-openai-responses-history-automatically)，或通过 `setDefaultOpenAIClient()` 设置客户端。压缩会话不会使用 `setDefaultOpenAIKey()`。
+
 ### API 选择
 
-最后，你可以在 Responses API 和 Chat Completions API 之间切换。
+最后，您可以在 Responses API 和 Chat Completions API 之间切换。
 
 <Code lang="typescript" code={setOpenAIAPIExample} title="设置 OpenAI API" />
 
 ### Responses 传输机制
 
-如果使用 Responses API，你还可以选择 OpenAI 提供方的传输机制。默认使用 HTTP。
+如果您使用 Responses API，还可以选择 OpenAI 提供程序的传输机制。默认使用 HTTP。
 
 <Code
   lang="typescript"
@@ -90,9 +92,9 @@ import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/do
   title="设置 Responses 传输机制"
 />
 
-使用 `setOpenAIResponsesTransport('websocket')` 启用 WebSocket 传输，使用 `setOpenAIResponsesTransport('http')` 切换回 HTTP。如果通过代理或网关转发 WebSocket 流量，请设置 `OPENAI_WEBSOCKET_BASE_URL`（或在 `OpenAIProvider` 上配置 `websocketBaseURL`）。
+使用 `setOpenAIResponsesTransport('websocket')` 启用 WebSocket 传输，使用 `setOpenAIResponsesTransport('http')` 切换回 HTTP。如果您通过代理或网关路由 WebSocket 流量，请设置 `OPENAI_WEBSOCKET_BASE_URL`（或在 `OpenAIProvider` 上配置 `websocketBaseURL`）。
 
-此进程级默认设置仅影响之后通过默认 OpenAI 提供方解析的模型。如果传入具体的 `Model` 实例或自定义 `modelProvider`，请改为在其中配置传输机制。请参阅[模型](/openai-agents-js/zh/guides/models#responses-websocket-transport)。
+此进程级默认设置仅影响之后通过默认 OpenAI 提供程序解析的模型。如果您传入具体的 `Model` 实例或自定义 `modelProvider`，请在其中配置传输机制。请参阅[模型](/openai-agents-js/zh/guides/models#responses-websocket-transport)。
 
 ## 可观测性与调试
 
@@ -100,7 +102,7 @@ import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/do
 
 在受支持的服务器运行时中，追踪默认启用。在浏览器中以及 `NODE_ENV=test` 时，追踪默认禁用。
 
-默认情况下，追踪导出使用与上一节相同的 OpenAI 密钥。
+默认情况下，追踪导出使用 `OPENAI_API_KEY`。
 
 可以通过 `setTracingExportApiKey()` 设置单独的密钥：
 
@@ -114,7 +116,7 @@ import setSensitiveDataLoggingEnabledExample from '../../../../../../examples/do
 
 <Code lang="typescript" code={setTracingDisabledExample} title="禁用追踪" />
 
-如果想进一步了解追踪功能，请参阅[追踪](/openai-agents-js/zh/guides/tracing)。
+如果您想进一步了解追踪功能，请参阅[追踪](/openai-agents-js/zh/guides/tracing)。
 
 ### 调试日志
 
@@ -126,13 +128,13 @@ export DEBUG=openai-agents*
 
 要记录会话持久化活动，请设置 `OPENAI_AGENTS__DEBUG_SAVE_SESSION=1`。
 
-你可以使用 `@openai/agents` 中的 `getLogger(namespace)`，为自己的模块获取带命名空间的日志记录器。
+您可以使用 `@openai/agents` 中的 `getLogger(namespace)`，为自己的模块获取带命名空间的日志记录器。
 
 <Code lang="typescript" code={getLoggerExample} title="获取日志记录器" />
 
 #### 日志中的敏感数据
 
-默认情况下，日志不包含模型和工具数据，包括相关错误对象和详细信息。如果调试时需要这些详细信息，可以为当前进程显式启用敏感数据日志记录：
+默认情况下，日志不包含模型和工具数据，也不包含相关的错误对象及详细信息。如果您在调试时需要这些详细信息，可以为该进程显式启用敏感数据日志记录：
 
 <Code
   lang="typescript"
@@ -140,13 +142,13 @@ export DEBUG=openai-agents*
   title="启用敏感数据日志记录"
 />
 
-仅在能够安全处理日志的环境中启用此功能。通过代码进行的设置同时控制模型和工具数据，并且优先于下方的环境变量。调用 `setSensitiveDataLoggingEnabled(false)` 可再次禁用敏感数据日志记录。
+仅在日志得到安全处理的环境中启用此功能。通过代码设置的选项同时控制模型和工具数据的日志记录，并且优先于以下环境变量。调用 `setSensitiveDataLoggingEnabled(false)` 可再次禁用敏感数据日志记录。
 
-你也可以通过环境变量分别启用模型和工具数据的日志记录。将对应的 `OPENAI_AGENTS_DONT_LOG_*` 变量设置为 `0` 或 `false`：
+您也可以通过环境变量分别启用模型和工具数据的日志记录。将相应的 `OPENAI_AGENTS_DONT_LOG_*` 变量设置为 `0` 或 `false`：
 
 ```bash
 export OPENAI_AGENTS_DONT_LOG_MODEL_DATA=0
 export OPENAI_AGENTS_DONT_LOG_TOOL_DATA=0
 ```
 
-将任一变量设置为 `1` 或 `true` 会继续隐去对应的数据及相关错误详细信息。未设置变量或其值无法识别时，也会采用安全的默认设置，不将敏感数据写入日志。
+将任一变量设置为 `1` 或 `true`，会继续对相应数据及相关错误详细信息进行脱敏。未设置或无法识别的值也会采用安全的默认行为，不在日志中记录敏感数据。

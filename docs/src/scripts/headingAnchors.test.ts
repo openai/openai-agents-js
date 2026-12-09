@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -14,7 +15,7 @@ import {
   refreshLocalizedHeadingIds,
   writeCanonicalHeadingCopy,
 } from './headingAnchors';
-import { translateFile } from './translate';
+import { translateFile, translateSingleSourceFile } from './translate';
 
 const runTranslation = vi.hoisted(() => vi.fn());
 vi.mock('@openai/agents', () => ({
@@ -855,4 +856,64 @@ canonicalHeadingIds:
       }
     }
   }, 60_000);
+});
+
+test('resumes each locale independently and leaves local changes untouched', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'translate-resume-'));
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+  const doc = (body: string) =>
+    `---\ntitle: Test\n---\n\n## Heading\n\n${body}\n`;
+  const source = path.join(root, 'test.md');
+  const target = (lang: string) => path.join(root, lang, 'test.md');
+  const read = (lang: string) => fs.readFile(target(lang), 'utf8');
+  try {
+    git('init', '-q');
+    for (const lang of ['ja', 'ko', 'zh']) {
+      await fs.mkdir(path.join(root, lang));
+    }
+    await fs.writeFile(source, doc('Current source'));
+    await fs.writeFile(target('ja'), doc('Current Japanese'));
+    await fs.writeFile(target('ko'), doc('Current Korean'));
+    git('add', '.');
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit',
+      '--no-gpg-sign',
+      '-qm',
+      'fixture',
+    );
+    await fs.writeFile(target('ko'), doc('Staged Korean'));
+    git('add', 'ko');
+    // The source has no description, so the translator uses its offline copy path.
+    await translateSingleSourceFile(root, source, {
+      mode: 'only-changes',
+      resume: true,
+    });
+    expect(await read('ja')).toContain('Current Japanese');
+    expect(await read('ja')).toContain('canonicalHeadingIds:');
+    expect(await read('ko')).toBe(doc('Staged Korean'));
+    expect(await read('zh')).toContain('Current source');
+
+    await fs.writeFile(target('zh'), doc('Untracked Chinese'));
+    await translateSingleSourceFile(root, source, {
+      mode: 'full',
+      resume: true,
+    });
+    expect(await read('ja')).toContain('Current Japanese');
+    expect(await read('ko')).toBe(doc('Staged Korean'));
+    expect(await read('zh')).toBe(doc('Untracked Chinese'));
+    expect(log).toHaveBeenCalledWith(
+      `Preserving local changes in ${target('ko')}`,
+    );
+  } finally {
+    log.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
