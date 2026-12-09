@@ -28,7 +28,7 @@ The [OpenAI Agents SDK for TypeScript](https://github.com/openai/openai-agents-j
 - **Agents as tools and handoffs**, which allow agents to delegate to other agents for specific tasks
 - **Guardrails**, which enable the inputs to agents to be validated
 
-In combination with TypeScript, these primitives are powerful enough to express complex relationships between tools and agents, give agents a real workspace when they need one, and allow you to build real-world applications without a steep learning curve. In addition, the SDK comes with built-in **tracing** that lets you visualize and debug your agentic flows, as well as evaluate them and even fine-tune models for your application.
+In combination with TypeScript, these primitives are powerful enough to express complex relationships between tools and agents, give agents a real workspace when they need one, and allow you to build real-world applications without a steep learning curve. Use built-in [tracing](/openai-agents-js/guides/tracing) to diagnose failures in individual runs and turn them into repeatable [evaluations](https://developers.openai.com/api/docs/guides/agent-evals).
 
 ## Why use the Agents SDK
 
@@ -49,7 +49,7 @@ Here are the main features of the SDK:
 - **MCP server tool calling**: Built-in integration that exposes tools from MCP servers to agents alongside function tools.
 - **Sessions**: A persistent memory layer for maintaining working context within an agent loop.
 - **Human in the loop**: Built-in mechanisms for involving humans across agent runs.
-- **Tracing**: Built-in tracing for visualizing, debugging, and monitoring workflows, with support for the OpenAI suite of evaluation, fine-tuning, and distillation tools.
+- **Tracing** records model calls, tool calls, guardrails, and handoffs so you can inspect each step of a workflow.
 
 ## Installation
 
