@@ -26,7 +26,7 @@ describe('hosted MCP approval snapshots', () => {
               id: 'approval-1',
               server_label: 'lookup',
               name: 'lookup_record',
-              arguments: '{"record":"example"}',
+              arguments: '{"record": "example"}',
             },
           },
         ],
@@ -38,6 +38,7 @@ describe('hosted MCP approval snapshots', () => {
         : await runner.run(agent, 'Look up a record');
       if ('completed' in first) await first.completed;
       expect(first.interruptions).toHaveLength(1);
+      expect(first.interruptions[0].arguments).toBe('{"record": "example"}');
 
       const snapshot = first.state.toJSON();
       expect(
@@ -84,6 +85,7 @@ describe('hosted MCP approval snapshots', () => {
         first.state.toString(),
       );
       const approval = restored.getInterruptions()[0];
+      expect(approval.arguments).toBe('{"record": "example"}');
       expect(approval.rawItem).toEqual(first.interruptions[0].rawItem);
       expect(
         restored._lastProcessedResponse?.mcpApprovalRequests[0].mcpTool,

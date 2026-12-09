@@ -4,6 +4,7 @@ import { toSmartString } from './utils/smartString';
 import * as protocol from './types/protocol';
 import {
   getFunctionToolStateKeyForCall,
+  getHostedMcpApprovalRequestIdentity,
   getToolCallQualifiedName,
 } from './toolIdentity';
 import type { ToolOutputCustomData } from './utils/customData';
@@ -296,9 +297,16 @@ export class RunToolApprovalItem extends RunItemBase {
   }
 
   /**
-   * Returns the arguments if the raw item has an arguments property otherwise this will be undefined.
+   * Returns the tool arguments, including hosted MCP approval arguments, when available.
    */
   get arguments(): string | undefined {
+    const args = this.rawItem.providerData?.arguments;
+    if (
+      typeof args === 'string' &&
+      getHostedMcpApprovalRequestIdentity(this.rawItem)
+    ) {
+      return args;
+    }
     return 'arguments' in this.rawItem ? this.rawItem.arguments : undefined;
   }
 

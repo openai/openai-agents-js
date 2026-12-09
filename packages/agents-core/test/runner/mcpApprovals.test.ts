@@ -66,7 +66,7 @@ describe('handleHostedMcpApprovals', () => {
     const onApproval = vi
       .fn()
       .mockResolvedValue({ approve: true, reason: 'ok' });
-    const approvalRequest = buildApprovalRequest();
+    const approvalRequest = buildApprovalRequest('mcpr_1', '{"path":"docs"}');
     approvalRequest.requestItem.rawItem.id = 'raw-request';
     approvalRequest.mcpTool = hostedMcpTool({
       serverLabel: 'stub',
@@ -83,6 +83,7 @@ describe('handleHostedMcpApprovals', () => {
     });
 
     expect(onApproval).toHaveBeenCalledTimes(1);
+    expect(onApproval.mock.calls[0][1].arguments).toBe('{"path":"docs"}');
     expect(functionResults).toHaveLength(0);
     expect(newItems).toHaveLength(1);
     const response = newItems[0] as RunToolCallItem;
