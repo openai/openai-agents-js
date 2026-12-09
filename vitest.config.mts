@@ -6,12 +6,12 @@ import {
   assertReviewOptionalFilesExist,
   isReviewTestProfile,
   reviewOptionalFilesForRoot,
-} from './helpers/vitest/reviewTestProfile';
-import { recommendedTestWorkers } from './helpers/vitest/testConcurrency';
+} from './helpers/vitest/reviewTestProfile.mts';
+import { recommendedTestWorkers } from './helpers/vitest/testConcurrency.mts';
 import {
   createWorkspacePackageAliases,
   readWorkspacePackages,
-} from './helpers/vitest/workspacePackageAliases';
+} from './helpers/vitest/workspacePackageAliases.mts';
 
 const rootDir = dirname(fileURLToPath(import.meta.url));
 const packagesDir = resolve(rootDir, 'packages');

@@ -8,7 +8,7 @@ import {
   REVIEW_TEST_PROFILE_ENV,
   reviewOptionalFilesForRoot,
   reviewOptionalTestFiles,
-} from './reviewTestProfile';
+} from './reviewTestProfile.mts';
 
 const rootDir = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -81,7 +81,7 @@ describe('review test profile', () => {
     );
 
     const vitestConfig = readFileSync(
-      resolve(rootDir, 'vitest.config.ts'),
+      resolve(rootDir, 'vitest.config.mts'),
       'utf8',
     );
     expect(vitestConfig).toContain(
