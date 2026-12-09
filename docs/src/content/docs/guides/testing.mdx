@@ -364,6 +364,10 @@ Pass normalized output items directly for reasoning, hosted tools, images, audio
 
 Use `ScriptedModel` when the test should exercise the SDK run loop, tools, handoffs, guardrails, sessions, retries, or streaming without depending on a model provider.
 
+For example, replace the refund tool with a stub that records the order ID and moves no money. Script a fixed tool call with `ScriptedModel` to check that the stub receives the expected ID. You chose the call, so this test can't tell you when the model would issue a refund.
+
+To evaluate that decision, keep the stub and run a real model on two requests about a fictional order. For "Is order A123 eligible for a refund?", check that the agent leaves the refund tool unused. For "Please refund order A123", check that the agent calls the tool with `A123` once all required checks and approvals pass. You can run these cases with [Promptfoo's OpenAI Agents provider](https://www.promptfoo.dev/docs/providers/openai-agents/).
+
 Use `scriptedSandboxSession()` with `ScriptedModel` when the test should exercise `SandboxAgent` capabilities and orchestration without starting a sandbox provider. Keep provider creation, process execution, filesystem fidelity, persistence, and isolation checks in integration tests against the real provider.
 
 Use `ScriptedRealtimeTransport` when the test should exercise `RealtimeSession` behavior or `RealtimeAgent` tool and handoff orchestration without opening a WebRTC or WebSocket connection. Keep agent business logic in tools, handoffs, and guardrails attached to the `RealtimeAgent`; keep connection, history, audio, and interruption assertions at the session and transport boundary.

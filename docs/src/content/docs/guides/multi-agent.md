@@ -43,7 +43,9 @@ This pattern is great when the task is open-ended and you want to rely on the in
 2. Monitor your app and iterate on it. See where things go wrong, and iterate on your prompts.
 3. Allow the agent to introspect and improve. For example, run it in a loop, and let it critique itself; or, provide error messages and let it improve.
 4. Have specialized agents that excel in one task, rather than having a general purpose agent that is expected to be good at anything.
-5. Invest in [evals](https://platform.openai.com/docs/guides/evals). This lets you train your agents to improve and get better at tasks.
+5. [Evaluate your agent workflow](https://developers.openai.com/api/docs/guides/agent-evals). When you find a failure in a [trace](/openai-agents-js/guides/tracing), add a case with a sanitized input and the expected behavior to your evaluation set. Run the same cases before and after a change. Compare the final answer, which tools the agent selected, the arguments it passed, and which agent received each completed handoff.
+
+To check where a handoff went, look for items of type `handoff_output_item` in `result.newItems` and inspect each item's `targetAgent`. If a handoff input filter removes these items, check the handoff spans in the trace. A handoff call shows only what the model requested. See [evaluation best practices](https://developers.openai.com/api/docs/guides/evaluation-best-practices) for help choosing cases and [Testing](/openai-agents-js/guides/testing#choose-the-correct-boundary) for when to use a real model.
 
 If you want the SDK primitives behind this style of orchestration, start with [tools](/openai-agents-js/guides/tools), [handoffs](/openai-agents-js/guides/handoffs), and [running agents](/openai-agents-js/guides/running-agents).
 
