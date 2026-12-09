@@ -199,6 +199,7 @@ Output guardrails impose a stricter boundary when an approved function-tool resu
 | `underlyingSession` | `Session` | Backing session store to clear/rewrite with compacted items. Defaults to an in-memory session for demos and must not be `OpenAIConversationsSession`. |
 | `model` | `OpenAI.ResponsesModel` | Model used for compaction requests. Defaults to the SDK's current default OpenAI model. |
 | `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | Controls whether compaction uses server response chaining or local input items. |
+| `maxRollbackItems` | `number` | Maximum number of stored items in a rollback snapshot. Omit for unlimited snapshots. Use a positive integer smaller than `Number.MAX_SAFE_INTEGER`. |
 | `shouldTriggerCompaction` | `(context) => boolean \| Promise<boolean>` | Custom trigger hook based on `responseId`, `compactionMode`, candidate items, and current session items. |
 
 `compactionMode: 'previous_response_id'` is useful when you are already chaining turns with Responses API response IDs. `compactionMode: 'input'` rebuilds compaction requests from the current session items instead, which is helpful when the response chain is unavailable or you want the underlying session contents to be the source of truth.
@@ -210,7 +211,7 @@ Output guardrails impose a stricter boundary when an approved function-tool resu
 | `responseId` | `string` | Latest Responses API response id for `previous_response_id` mode. |
 | `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | Optional per-call override of the configured mode. |
 | `store` | `boolean` | Indicates whether the last run stored server state. |
-| `force` | `boolean` | Bypass `shouldTriggerCompaction` and compact immediately. |
+| `force` | `boolean` | Bypass `shouldTriggerCompaction`. History safety checks still apply. |
 
 `OpenAIResponsesCompactionSession` serializes mutations issued through the same wrapper instance. Calls to `runCompaction()`, `addItems()`, `popItem()`, and `clearSession()` run in invocation order, and the queue continues after a rejected operation, so later wrapper mutations do not interleave with replacement or rollback. A successful replacement or rollback keeps the wrapper's cached history aligned with the underlying session. If both replacement and restoration fail, recover the underlying session before continuing. This ordering guarantee does not coordinate a different wrapper instance or direct mutation of `underlyingSession`; coordinate those access paths in your application.
 
@@ -226,4 +227,8 @@ Compaction clears and rewrites the underlying session, so the SDK waits for it b
   title="Disable auto-compaction and compact between turns"
 />
 
-You can call `runCompaction({ force: true })` at any time to shrink history before archiving or handoff. Enable debug logs with `DEBUG=openai-agents:openai:compaction` to trace compaction decisions.
+Use `runCompaction({ force: true })` to request compaction before archiving or handing off a conversation. If the session detects that manual compaction in `input` mode would omit stored items, it throws a `UserError` and leaves history intact. Retry the call. If the error persists, make sure the backing session returns the full history when `getItems()` is called without a limit.
+
+`maxRollbackItems` limits how many items the session can save for recovery if replacing history fails. It does not truncate stored history or model input. The session checks the limit before calling the compaction API and again before replacing history. If a snapshot exceeds the limit, even a forced call throws a `UserError` and leaves stored history intact.
+
+Enable debug logs with `DEBUG=openai-agents:openai:compaction` to trace compaction decisions.
