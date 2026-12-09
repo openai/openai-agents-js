@@ -5,7 +5,7 @@ import {
   createWorkspacePackageAliases,
   readWorkspacePackages,
   type WorkspacePackage,
-} from './workspacePackageAliases';
+} from './workspacePackageAliases.mts';
 
 const rootDir = fileURLToPath(new URL('../..', import.meta.url));
 const workspacePackages = readWorkspacePackages(resolve(rootDir, 'packages'));

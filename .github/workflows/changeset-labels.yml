@@ -129,7 +129,7 @@ jobs:
               'tsconfig.examples.json',
               'tsconfig.json',
               'tsconfig.test.json',
-              'vitest.config.ts',
+              'vitest.config.mts',
               'vitest.integration.config.ts',
             ]);
             const projectConfigPrefixes = [

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { recommendedTestWorkers } from './testConcurrency';
+import { recommendedTestWorkers } from './testConcurrency.mts';
 
 describe('test concurrency', () => {
   it.each([

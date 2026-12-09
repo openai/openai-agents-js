@@ -118,7 +118,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 
 ### Overview
 
-See [CONTRIBUTING.md#repository-structure](CONTRIBUTING.md#repository-structure) for package/directory roles, [README.md](README.md) for installation and overview, and [package.json](package.json) for commands. Packages have their own `package.json`, `src/`, `test/`, and build scripts; examples have their own package/start scripts. Workspace membership lives in `pnpm-workspace.yaml`; TypeScript, Vitest, and ESLint settings live in `tsconfig.json`/`tsc-multi.json`, `vitest.config.ts`, and `eslint.config.mjs`. Shared test utilities are in `helpers/tests/`. Root `pnpm dev` runs package watchers and docs together; `scripts/embedMeta.mts` generates package `src/metadata.ts` before builds.
+See [CONTRIBUTING.md#repository-structure](CONTRIBUTING.md#repository-structure) for package/directory roles, [README.md](README.md) for installation and overview, and [package.json](package.json) for commands. Packages have their own `package.json`, `src/`, `test/`, and build scripts; examples have their own package/start scripts. Workspace membership lives in `pnpm-workspace.yaml`; TypeScript, Vitest, and ESLint settings live in `tsconfig.json`/`tsc-multi.json`, `vitest.config.mts`, and `eslint.config.mjs`. Shared test utilities are in `helpers/tests/`. Root `pnpm dev` runs package watchers and docs together; `scripts/embedMeta.mts` generates package `src/metadata.ts` before builds.
 
 ### Repo Structure & Important Files
 
