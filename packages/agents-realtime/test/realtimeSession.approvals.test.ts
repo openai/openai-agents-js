@@ -1891,6 +1891,7 @@ describe('RealtimeSession', () => {
 
     const [, , payload] = await approvalRequest;
     expect(payload.type).toBe('mcp_approval_request');
+    expect(payload.approvalItem.arguments).toBe('{"foo":"bar"}');
     expect(payload.approvalItem.rawItem.type).toBe('hosted_tool_call');
     expect(payload.approvalItem.rawItem.providerData).toMatchObject({
       itemId: 'item-3',
