@@ -2388,6 +2388,69 @@ describe('retry policies', () => {
     });
   });
 
+  it.each(['headers', 'responseHeaders', 'response'] as const)(
+    'reads retry delays from a different Fetch implementation in %s',
+    async (source) => {
+      const headers = {
+        [Symbol.toStringTag]: 'Headers',
+        values: new Headers(
+          source === 'headers'
+            ? { 'Retry-After': '0' }
+            : { 'retry-after': '1', 'retry-after-ms': '0' },
+        ),
+        get(key: string) {
+          return this.values.get(key);
+        },
+      };
+      const error = errorWith('rate limited', {
+        [source]: source === 'response' ? { headers } : headers,
+      });
+      const model = new ScriptedModel([
+        modelError(error),
+        textResponse('Recovered'),
+      ]);
+      const policy = vi.fn(retryPolicies.retryAfter());
+      const agent = new Agent({
+        name: 'CustomFetchAgent',
+        model,
+        modelSettings: { retry: { maxRetries: 1, policy } },
+      });
+
+      await expect(run(agent, 'hello')).resolves.toMatchObject({
+        finalOutput: 'Recovered',
+      });
+      expect(policy.mock.calls[0][0].normalized.retryAfterMs).toBe(0);
+      expect(model.calls).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    new Map([['retry-after', '0']]),
+    { [Symbol.toStringTag]: 'Headers', get: () => 0 },
+    {
+      [Symbol.toStringTag]: 'Headers',
+      get() {
+        throw new Error('cannot read header');
+      },
+    },
+  ])(
+    'preserves the original error without a valid Fetch retry delay (%#)',
+    async (headers) => {
+      const error = errorWith('rate limited', { headers });
+      const model = new ScriptedModel([modelError(error)]);
+      const agent = new Agent({
+        name: 'CustomFetchAgent',
+        model,
+        modelSettings: {
+          retry: { maxRetries: 1, policy: retryPolicies.retryAfter() },
+        },
+      });
+
+      await expect(run(agent, 'hello')).rejects.toBe(error);
+      expect(model.calls).toHaveLength(1);
+    },
+  );
+
   it('retries when responseHeaders is a Headers instance', async () => {
     const model = new ScriptedModel([
       modelError(

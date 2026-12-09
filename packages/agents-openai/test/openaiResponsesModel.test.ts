@@ -1912,6 +1912,41 @@ describe('OpenAIResponsesModel', () => {
     });
   });
 
+  it.each([
+    ['false', { suggested: false }],
+    ['true', { suggested: true, replaySafety: 'safe' }],
+    [null, undefined],
+  ] as const)(
+    'reads custom Fetch retry advice (%s) before fallback headers',
+    (value, expected) => {
+      const model = new OpenAIResponsesModel({} as OpenAI, 'gpt-test');
+      const advice = model.getRetryAdvice({
+        error: {
+          status: 429,
+          headers: {
+            [Symbol.toStringTag]: 'Headers',
+            get: (key: string) => (key === 'x-should-retry' ? value : null),
+          },
+          responseHeaders: {
+            'x-should-retry': value === 'true' ? 'false' : 'true',
+          },
+        },
+        request: {
+          input: 'hello',
+          modelSettings: {},
+          previousResponseId: 'previous',
+          tools: [],
+          outputType: 'text',
+          handoffs: [],
+          tracing: false,
+        },
+        stream: false,
+        attempt: 1,
+      });
+      expect(advice).toEqual(expected);
+    },
+  );
+
   it('getRetryAdvice honors x-should-retry=false', () => {
     const fakeClient = {
       responses: { create: vi.fn() },
