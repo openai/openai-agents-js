@@ -793,7 +793,7 @@ export class OpenAIChatCompletionsModel implements Model {
       requestData.response_format = responseFormat;
     }
 
-    if (logger.dontLogModelData) {
+    if (logger.dontLogModelData || logger.dontLogToolData) {
       logger.debug('Calling LLM');
     } else {
       logger.debug(
@@ -860,7 +860,7 @@ export class OpenAIChatCompletionsModel implements Model {
         (await completionPromise) as OpenAI.Chat.Completions.ChatCompletion;
     }
 
-    if (logger.dontLogModelData) {
+    if (logger.dontLogModelData || logger.dontLogToolData) {
       logger.debug('Response received');
     } else {
       logger.debug(`Response received: ${JSON.stringify(completion, null, 2)}`);

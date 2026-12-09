@@ -1701,7 +1701,7 @@ export class OpenAIResponsesModel implements Model {
       }
     }
 
-    if (logger.dontLogModelData) {
+    if (logger.dontLogModelData || logger.dontLogToolData) {
       logger.debug('Response received');
     } else {
       logger.debug(`Response received: ${JSON.stringify(response, null, 2)}`);
@@ -1867,7 +1867,7 @@ export class OpenAIResponsesModel implements Model {
       transportExtraQuery: transportOverrides.extraQuery,
     };
 
-    if (logger.dontLogModelData) {
+    if (logger.dontLogModelData || logger.dontLogToolData) {
       logger.debug('Calling LLM');
     } else {
       logger.debug(

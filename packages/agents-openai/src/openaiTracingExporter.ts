@@ -395,11 +395,16 @@ export class OpenAITracingExporter implements TracingExporter {
                 );
               } else {
                 try {
-                  logger.error(
-                    `[non-fatal] Tracing client error ${
-                      response.status
-                    }: ${await response.text()}`,
-                  );
+                  const body = await response.text();
+                  if (logger.dontLogModelData || logger.dontLogToolData) {
+                    logger.error(
+                      `[non-fatal] Tracing client error ${response.status}. Response data is redacted.`,
+                    );
+                  } else {
+                    logger.error(
+                      `[non-fatal] Tracing client error ${response.status}: ${body}`,
+                    );
+                  }
                 } catch {
                   logger.error(
                     `[non-fatal] Tracing client error ${response.status}. Response data could not be read.`,

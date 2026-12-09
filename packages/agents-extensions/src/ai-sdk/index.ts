@@ -1038,7 +1038,7 @@ export class AiSdkModel implements Model {
 
         recordOfferedTools(span, request.tracing, aiSdkRequest.tools);
 
-        if (this.#logger.dontLogModelData) {
+        if (this.#logger.dontLogModelData || this.#logger.dontLogToolData) {
           this.#logger.debug('Request sent');
         } else {
           this.#logger.debug('Request:', JSON.stringify(aiSdkRequest, null, 2));
@@ -1214,7 +1214,7 @@ export class AiSdkModel implements Model {
           span.spanData.usage = toTracingUsage(usage);
         }
 
-        if (this.#logger.dontLogModelData) {
+        if (this.#logger.dontLogModelData || this.#logger.dontLogToolData) {
           this.#logger.debug('Response ready');
         } else {
           this.#logger.debug('Response:', JSON.stringify(response, null, 2));
@@ -1333,7 +1333,7 @@ export class AiSdkModel implements Model {
 
       recordOfferedTools(span, request.tracing, aiSdkRequest.tools);
 
-      if (this.#logger.dontLogModelData) {
+      if (this.#logger.dontLogModelData || this.#logger.dontLogToolData) {
         this.#logger.debug('Request received (streamed)');
       } else {
         this.#logger.debug(
@@ -1729,7 +1729,7 @@ export class AiSdkModel implements Model {
         });
       }
 
-      if (this.#logger.dontLogModelData) {
+      if (this.#logger.dontLogModelData || this.#logger.dontLogToolData) {
         this.#logger.debug('Response ready (streamed)');
       } else {
         this.#logger.debug(
