@@ -26,7 +26,7 @@ async function main(verbose: boolean, stream: boolean): Promise<void> {
   // 'always' | 'never' | { never, always }
   const requireApproval = {
     never: { toolNames: ['read_wiki_structure', 'read_wiki_contents'] },
-    always: { toolNames: ['ask_question'] },
+    always: { toolNames: ['ask_wiki_question'] },
   };
   const agent = new Agent({
     name: 'MCP Assistant',
