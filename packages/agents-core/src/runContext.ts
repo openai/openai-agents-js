@@ -529,33 +529,27 @@ export class RunContext<TContext = UnknownContext> {
     }
   }
 
-  /** @internal A retained child approval must not override the parent's rejection. */
-  _applyParentMcpRejection(
-    parent: RunContext<TContext>,
+  /** @internal Only a rejection of this exact pending MCP call can follow it across contexts. */
+  _getMcpRejection(
     item: RunToolApprovalItem,
-  ): void {
+  ): { message: string | undefined } | undefined {
     const { agent, rawItem } = item;
     const binding = mcpApprovalRequests.get(item);
     if (!binding || rawItem.type !== 'function_call') return;
     const { callId } = rawItem;
-    if (
-      parent._mcpApprovalCalls(agent)?.get(callId)?.binding !== binding ||
-      this._mcpApprovalCalls(agent)?.get(callId)?.liveDecision !== true
-    ) {
-      return;
-    }
-    const rejection = parent.#resolveToolInvocationApprovalEntries(
+    if (this._mcpApprovalCalls(agent)?.get(callId)?.binding !== binding) return;
+    const rejection = this.#resolveToolInvocationApprovalEntries(
       agent,
       this.#getApprovalItemToolName(item),
       rawItem,
     );
     if (rejection?.exact && rejection.decision === false) {
-      this.rejectTool(item, {
-        message: parent.#getRejectionMessageForRejectedCall(
+      return {
+        message: this.#getRejectionMessageForRejectedCall(
           rejection.entries,
           callId,
         ),
-      });
+      };
     }
   }
 

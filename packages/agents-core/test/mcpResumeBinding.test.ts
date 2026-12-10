@@ -675,7 +675,10 @@ describe('local MCP tool approval', () => {
     expect(booking.callTool).toHaveBeenCalledOnce();
   });
 
-  function nestedBooking(context?: RunContext | { nested: boolean }) {
+  function nestedBooking(
+    context?: RunContext | { nested: boolean },
+    contextStrategy?: 'merge' | 'replace' | 'preferSerialized',
+  ) {
     const booking = server('booking');
     const child = agent([]).clone({
       name: 'Booking',
@@ -688,6 +691,7 @@ describe('local MCP tool approval', () => {
           toolName: 'lookup',
           toolDescription: 'Search',
           runOptions: { context },
+          resumeState: { contextStrategy },
         }),
       ],
       [[{ ...call('lookup', 'parent'), arguments: '{"input":"find"}' }]],
@@ -740,18 +744,69 @@ describe('local MCP tool approval', () => {
     },
   );
 
-  it('honors the parent rejection over a retained child approval after restore', async () => {
+  it.each(['merge', 'replace', 'preferSerialized'] as const)(
+    'honors a parent rejection over a child approval after restore with %s',
+    async (strategy) => {
+      const context = new RunContext();
+      const { booking, parent } = nestedBooking(context, strategy);
+      const paused = await execute(parent, 'book', false);
+      const [item] = paused.interruptions;
+      context.approveTool(item);
+      paused.state.reject(item, { message: 'declined' });
+
+      const state = await RunState.fromString(parent, paused.state.toString());
+      const resumed = await execute(parent, state, false);
+      expect(booking.callTool).not.toHaveBeenCalled();
+      expect(resumed.interruptions).toHaveLength(0);
+      expect(resumed.finalOutput).toBe('declined');
+    },
+  );
+
+  it.each(['replace', 'preferSerialized'] as const)(
+    'does not forward a parent grant to a separate child context with %s',
+    async (strategy) => {
+      const { booking, parent } = nestedBooking(new RunContext(), strategy);
+      const paused = await execute(parent, 'book', false);
+      paused.state.approve(paused.interruptions[0]);
+      const pending = await execute(parent, paused.state, false);
+      expect(pending.interruptions).toHaveLength(1);
+      expect(booking.callTool).not.toHaveBeenCalled();
+
+      pending.state.reject(pending.interruptions[0], { message: 'declined' });
+      const resumed = await execute(parent, pending.state, false);
+      expect(booking.callTool).not.toHaveBeenCalled();
+      expect(resumed.interruptions).toHaveLength(0);
+      expect(resumed.finalOutput).toBe('declined');
+    },
+  );
+
+  it('refuses to lose a pending MCP rejection when restoring the parent with another context', async () => {
     const context = new RunContext();
-    const { booking, parent } = nestedBooking(context);
+    const { booking, child, parent } = nestedBooking(context);
     const paused = await execute(parent, 'book', false);
     const [item] = paused.interruptions;
     context.approveTool(item);
     paused.state.reject(item, { message: 'declined' });
+    const saved = paused.state.toString();
 
-    const state = await RunState.fromString(parent, paused.state.toString());
-    const resumed = await execute(parent, state, false);
+    const worker = new RunContext();
+    await expect(
+      RunState.fromStringWithContext(parent, saved, worker, {
+        contextStrategy: 'replace',
+      }),
+    ).rejects.toThrow(/pending MCP rejection/);
+    await expect(
+      RunState.fromStringWithContext(parent, saved, context),
+    ).rejects.toThrow(/pending MCP rejection/);
+    const lookup = { agent: child, toolName: 'search', callId: 'lookup' };
+    expect(worker.isToolApproved(lookup)).toBeUndefined();
+    expect(context.isToolApproved(lookup)).toBe(true);
     expect(booking.callTool).not.toHaveBeenCalled();
-    expect(resumed.finalOutput).toBe('declined');
+
+    const restored = await RunState.fromString(parent, saved);
+    restored.approve(restored.getInterruptions()[0]);
+    await execute(parent, restored, false);
+    expect(booking.callTool).toHaveBeenCalledOnce();
   });
 
   it('stops invalid policies and callback failures before invoking the server', async () => {

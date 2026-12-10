@@ -3957,7 +3957,9 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   /**
    * Restores a trusted snapshot with an existing context. The same trust
    * requirements as {@link RunState.fromString} apply even when replacing the
-   * context. A matching live approval in the supplied context still applies.
+   * context. A matching live approval still applies unless it would override
+   * a pending local MCP rejection. If the supplied context would discard that
+   * rejection, restore with fromString() and decide on the restored request.
    */
   static async fromStringWithContext<TContext, TAgent extends Agent<any, any>>(
     initialAgent: TAgent,
@@ -6756,6 +6758,30 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   if (contextOverride) {
     const commitCandidate = contextOverride._cloneForRunStateDeserialization();
     commitCandidate._mergeApprovalState(context);
+    // A replacement context can discard a saved denial even if it contains
+    // no grants of its own. A nested agent can retain a separate live grant.
+    for (const item of interruptions) {
+      const { agent, rawItem, functionToolStateKey } = item;
+      if (
+        rawItem.type !== 'function_call' ||
+        !functionToolStateKey ||
+        !savedMcpCalls.get(agent)?.has(rawItem.callId)
+      ) {
+        continue;
+      }
+      const rejected = stateJson.context.functionApprovals?.find(
+        (entry) => agentMap.get(entry.agentIdentity) === agent,
+      )?.approvals[functionToolStateKey]?.rejected;
+      if (
+        Array.isArray(rejected) &&
+        rejected.includes(rawItem.callId) &&
+        !commitCandidate._getMcpRejection(item)
+      ) {
+        throw new UserError(
+          'Cannot discard a pending MCP rejection. Restore the run with RunState.fromString() and decide on the restored request.',
+        );
+      }
+    }
     contextOverride._replaceApprovalState(commitCandidate);
     if (
       contextStrategy === 'merge' &&

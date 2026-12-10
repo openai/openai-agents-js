@@ -403,6 +403,9 @@ export interface AgentConfiguration<
      * policy, server connections and accounts. Then approve one call at a time
      * and pass that state directly to the runner. Restoring a saved run keeps
      * rejections but requires fresh approval for pending local MCP calls.
+     * A parent rejection stops the matching call under every nested resume
+     * strategy. Use the default merge strategy to pass approvals to a child
+     * with its own context.
      *
      * @example
      * ```ts
@@ -942,11 +945,13 @@ export class Agent<
               details.resumeState,
             );
           } else {
-            const parentContext =
-              resumeContextStrategy === 'merge' && resumeContext !== context
-                ? context
-                : undefined;
-            if (parentContext) resumeContext._mergeApprovalState(parentContext);
+            if (
+              resumeContextStrategy === 'merge' &&
+              context &&
+              resumeContext !== context
+            ) {
+              resumeContext._mergeApprovalState(context);
+            }
             runInput = await RunState.fromStringWithContext<TContext, TAgent>(
               this,
               details.resumeState,
@@ -956,10 +961,11 @@ export class Agent<
                   resumeContextStrategy === 'replace' ? 'replace' : 'merge',
               },
             );
-            if (parentContext) {
-              for (const item of runInput.getInterruptions()) {
-                resumeContext._applyParentMcpRejection(parentContext, item);
-              }
+          }
+          if (context && runInput._context !== context) {
+            for (const item of runInput.getInterruptions()) {
+              const rejection = context._getMcpRejection(item);
+              if (rejection) runInput._context.rejectTool(item, rejection);
             }
           }
         }
