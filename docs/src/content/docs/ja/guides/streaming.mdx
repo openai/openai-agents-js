@@ -15,6 +15,7 @@ canonicalHeadingIds:
     aliases:
       - '全イベントの監視'
       - 'すべてのイベントの監視'
+      - 'すべてのイベントのリッスン'
   - depth: 3
     id: 'responses-websocket-transport-optional'
     aliases:
@@ -37,6 +38,7 @@ canonicalHeadingIds:
     id: 'human-in-the-loop-while-streaming'
     aliases:
       - 'ストリーミング中の-human-in-the-loop-人間の介入'
+      - 'ストリーミング中の人間の介入hitl'
   - depth: 2
     id: 'stop-a-stream-and-continue-the-same-turn'
     aliases:
@@ -58,11 +60,11 @@ import openaiResponsesRawModelStreamEventExample from '../../../../../../example
 import runItemStreamEventExample from '../../../../../../examples/docs/streaming/runItemStreamEvent.ts?raw';
 import runAgentUpdatedStreamEventExample from '../../../../../../examples/docs/streaming/runAgentUpdatedStreamEvent.ts?raw';
 
-Agents SDK は、モデルやその他の実行ステップからの出力を逐次配信できます。ストリーミングを使うと、UI の応答性を保ち、最終的な実行結果がすべて揃うのを待たずにユーザーに最新の情報を届けられます。
+Agents SDK は、モデルやその他の実行ステップからの出力を逐次配信できます。ストリーミングを使うと、UI の応答性を維持し、最終的な実行結果がすべて揃うのを待たずにユーザーへの表示を更新できます。
 
 ## ストリーミングの有効化
 
-`Runner.run()` に `{ stream: true }` オプションを渡すと、完全な実行結果ではなくストリーミングオブジェクトを取得できます。
+`Runner.run()` に `{ stream: true }` オプションを渡すと、完全な実行結果の代わりにストリーミングオブジェクトを取得できます。
 
 <Code
   lang="typescript"
@@ -70,11 +72,11 @@ Agents SDK は、モデルやその他の実行ステップからの出力を逐
   title="ストリーミングの有効化"
 />
 
-ストリーミングを有効にすると、返される `stream` は `AsyncIterable` インターフェイスを実装します。各イベントは、実行中に何が起きたかを表すオブジェクトです。ストリームは 3 種類のイベントのいずれかを生成し、それぞれがエージェントの実行の異なる部分を表します。ただし、ほとんどのアプリケーションで必要なのはモデルのテキストだけなので、ストリームにはヘルパーが用意されています。
+ストリーミングが有効な場合、返される `stream` は `AsyncIterable` インターフェースを実装しています。ストリームから取得される各イベントは、実行中に起きたことを表すオブジェクトです。ストリームは 3 種類のイベントのいずれかを生成し、それぞれがエージェントの実行の異なる部分を表します。ただし、ほとんどのアプリケーションではモデルのテキストだけが必要なため、ストリームにはヘルパーが用意されています。
 
 ### テキスト出力の取得
 
-`stream.toTextStream()` を呼び出すと、出力されたテキストのストリームを取得できます。`compatibleWithNodeStreams` が `true` の場合、戻り値は通常の Node.js の `Readable` です。これを `process.stdout` や別の出力先に直接パイプできます。
+`stream.toTextStream()` を呼び出すと、出力されるテキストのストリームを取得できます。`compatibleWithNodeStreams` が `true` の場合、戻り値は通常の Node.js の `Readable` です。これを `process.stdout` や別の出力先に直接パイプできます。
 
 <Code
   lang="typescript"
@@ -83,18 +85,18 @@ Agents SDK は、モデルやその他の実行ステップからの出力を逐
   meta={`{13-17}`}
 />
 
-Promise `stream.completed` は、実行と保留中のすべてのコールバックが完了すると解決されます。これ以上出力がないことを確認したい場合は、必ずこれを await してください。これには、最後のテキストトークンが到着した後に完了する、セッションの永続化や履歴圧縮フックなどの後処理も含まれます。
+最後のトークンが到着した後でも、必ず `stream.completed` を await してください。SDK がまだセッションを保存していたり、履歴を圧縮していたりする可能性があります。どちらかのステップが失敗すると、`stream.completed` が reject されることがあります。
 
-`toTextStream()` はアシスタントのテキストのみを出力します。ツール呼び出し、ハンドオフ、承認、その他のランタイムイベントは、完全なイベントストリームから取得できます。
+`toTextStream()` が出力するのはアシスタントのテキストだけです。ツール呼び出し、ハンドオフ、承認、その他のランタイムイベントは、完全なイベントストリームから取得できます。
 
-### すべてのイベントの監視
+### すべてのイベントのリッスン
 
-`for await` ループを使うと、各イベントが到着するたびにその内容を確認できます。低レベルのモデルイベント、エージェントの切り替え、SDK 固有の実行情報などの有用な情報が含まれています。
+`for await` ループを使うと、各イベントが到着するたびに内容を確認できます。低レベルのモデルイベント、エージェントの切り替え、SDK 固有の実行情報など、有用な情報を取得できます。
 
 <Code
   lang="typescript"
   code={handleAllEventsExample}
-  title="すべてのイベントの監視"
+  title="すべてのイベントのリッスン"
 />
 
 プレーンテキストのストリームと元のイベントストリームの両方を出力する完全なスクリプトについては、[ストリーミングのコード例](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/streamed.ts)を参照してください。
@@ -105,19 +107,19 @@ Promise `stream.completed` は、実行と保留中のすべてのコールバ�
 
 `setOpenAIResponsesTransport('websocket')` でグローバルに有効にするか、`useResponsesWebSocket: true` を設定した独自の `OpenAIProvider` を使用してください。
 
-WebSocket 経由でストリーミングするだけであれば、`withResponsesWebSocketSession(...)` やカスタムの `OpenAIProvider` は必要ありません。実行間での再接続が許容される場合は、トランスポートを有効にした後も `run()` / `Runner.run(..., { stream: true })` をそのまま使用できます。
+WebSocket 経由でストリーミングするだけなら、`withResponsesWebSocketSession(...)` やカスタムの `OpenAIProvider` は必要ありません。実行のたびに再接続しても問題ない場合は、トランスポートを有効にした後も `run()` / `Runner.run(..., { stream: true })` をそのまま使用できます。
 
 接続を再利用し、プロバイダーのライフサイクルをより明示的に制御したい場合は、`withResponsesWebSocketSession(...)` またはカスタムの `OpenAIProvider` / `Runner` を使用してください。
 
-`previousResponseId` による継続は、HTTP トランスポートと同じセマンティクスを使用します。異なるのはトランスポートと接続のライフサイクルだけです。
+`previousResponseId` による継続は、HTTP トランスポートと同じセマンティクスに従います。違いはトランスポートと接続のライフサイクルだけです。
 
-プロバイダーを自分で構築する場合は、終了時に忘れずに `await provider.close()` を呼び出してください。WebSocket を使用するモデルラッパーは、デフォルトで再利用のためにキャッシュされており、プロバイダーを閉じるとそれらの接続が解放されます。`withResponsesWebSocketSession(...)` でも同じように再利用できますが、クリーンアップの範囲が単一のコールバック内に自動的に限定されます。
+プロバイダーを自分で構築する場合は、終了時に必ず `await provider.close()` を呼び出してください。WebSocket を使用するモデルラッパーは、デフォルトで再利用のためにキャッシュされます。プロバイダーを閉じると、それらの接続が解放されます。`withResponsesWebSocketSession(...)` でも同じように再利用できますが、クリーンアップの範囲が単一のコールバックに自動的に限定されます。
 
 ストリーミング、ツール呼び出し、承認、`previousResponseId` を含む完全なコード例については、[`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts) を参照してください。
 
 ## イベントの種類
 
-ストリームは、次の 3 種類のイベントを生成します。
+ストリームは 3 種類のイベントを生成します。
 
 ### raw_model_stream_event
 
@@ -139,7 +141,7 @@ WebSocket 経由でストリーミングするだけであれば、`withResponse
 }
 ```
 
-OpenAI プロバイダーを使用している場合、`@openai/agents-openai` と `@openai/agents` はどちらも、`agents-core` の汎用的な `RunRawModelStreamEvent` の契約を変更せずに、元の OpenAI ペイロードの型を絞り込むヘルパーをエクスポートしています。
+OpenAI プロバイダーを使用している場合、`@openai/agents-openai` と `@openai/agents` の両方が、`agents-core` の汎用的な `RunRawModelStreamEvent` の契約を変更せずに、OpenAI の元のペイロードの型を絞り込むヘルパーをエクスポートしています。
 
 <Code
   lang="typescript"
@@ -149,14 +151,14 @@ OpenAI プロバイダーを使用している場合、`@openai/agents-openai` �
 
 トランスポートに依存しないストリーミングコードだけが必要な場合は、引き続き `event.type === 'raw_model_stream_event'` のチェックだけで十分です。
 
-OpenAI モデルを使用しており、手動でキャストせずにプロバイダー固有のペイロードを確認したい場合に備えて、SDK は型を絞り込むヘルパーもエクスポートしています。
+OpenAI モデルを使用していて、手動でキャストせずにプロバイダー固有のペイロードを調べたい場合に備えて、SDK は型を絞り込むヘルパーもエクスポートしています。
 
-- `isOpenAIResponsesRawModelStreamEvent(event)`：Responses の元のイベント用です。
-- `isOpenAIChatCompletionsRawModelStreamEvent(event)`：Chat Completions のチャンク用です。
+- Responses の元のイベント用の `isOpenAIResponsesRawModelStreamEvent(event)`
+- Chat Completions のチャンク用の `isOpenAIChatCompletionsRawModelStreamEvent(event)`
 
 これらの OpenAI モデルイベントでは、`RunRawModelStreamEvent.source` にも `'openai-responses'` または `'openai-chat-completions'` が設定されます。
 
-これは、`response.reasoning_summary_text.delta`、`response.output_item.done`、MCP の引数の差分など、Responses 固有のイベントを確認しつつ、TypeScript が基となるイベントの構造を認識できるようにしたい場合に特に便利です。
+これは、元のイベントの構造を TypeScript に認識させたまま、`response.reasoning_summary_text.delta`、`response.output_item.done`、MCP の引数の差分など、Responses 固有のイベントを調べたい場合に特に便利です。
 
 OpenAI 固有のストリーミングパターンのより詳しいコード例については、[`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts)、[`examples/tools/code-interpreter.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/tools/code-interpreter.ts)、[`examples/connectors/index.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/connectors) を参照してください。
 
@@ -168,21 +170,21 @@ OpenAI 固有のストリーミングパターンのより詳しいコード例�
   title="RunItemStreamEvent"
 />
 
-`name` は、生成されたアイテムの種類を示します。
+`name` は、生成された項目の種類を示します。
 
 | `name` | 意味 |
 | --- | --- |
-| `message_output_created` | メッセージ出力アイテムが作成されました。 |
+| `message_output_created` | メッセージ出力項目が作成されました。 |
 | `handoff_requested` | モデルがハンドオフを要求しました。 |
 | `handoff_occurred` | ランタイムが別のエージェントへのハンドオフを完了しました。 |
-| `tool_search_called` | `tool_search_call` アイテムが出力されました。 |
-| `tool_search_output_created` | 読み込まれたツール定義を含む `tool_search_output` アイテムが出力されました。 |
-| `tool_called` | ツール呼び出しアイテムが出力されました。 |
-| `tool_output` | ツールの実行結果アイテムが出力されました。 |
-| `reasoning_item_created` | 推論アイテムが出力されました。 |
+| `tool_search_called` | `tool_search_call` 項目が出力されました。 |
+| `tool_search_output_created` | 読み込まれたツール定義を含む `tool_search_output` 項目が出力されました。 |
+| `tool_called` | ツール呼び出し項目が出力されました。 |
+| `tool_output` | ツールの結果項目が出力されました。 |
+| `reasoning_item_created` | 推論項目が出力されました。 |
 | `tool_approval_requested` | ツール呼び出しが人間の承認を待つために一時停止しました。 |
 
-`tool_search_*` イベントは、`toolSearchTool()` を使って実行中に遅延読み込みのツールを読み込む Responses の実行でのみ発生します。
+`tool_search_*` イベントは、実行中に `toolSearchTool()` を使って遅延読み込みのツールを読み込む Responses の実行でのみ発生します。
 
 ハンドオフのペイロードの例：
 
@@ -218,9 +220,9 @@ OpenAI 固有のストリーミングパターンのより詳しいコード例�
 }
 ```
 
-## ストリーミング中の Human in the loop (人間の介入)
+## ストリーミング中の人間の介入（HITL）
 
-ストリーミングは、実行を一時停止するハンドオフにも対応しています（たとえば、ツールに承認が必要な場合）。ストリームオブジェクトの `interruptions` フィールドには保留中の承認が格納されており、それぞれに対して `state.approve()` または `state.reject()` を呼び出すことで実行を続行できます。ストリームが一時停止すると、`stream.completed` が解決され、`stream.interruptions` に処理すべき承認が格納されます。`{ stream: true }` を指定して再実行すると、ストリーミング出力が再開されます。
+ストリーミングは、実行を一時停止するハンドオフ（たとえば、ツールが承認を必要とする場合）にも対応しています。ストリームオブジェクトの `interruptions` フィールドから承認待ちの項目を取得でき、それぞれに対して `state.approve()` または `state.reject()` を呼び出すことで実行を継続できます。ストリームが一時停止すると、`stream.completed` が resolve され、`stream.interruptions` に処理すべき承認項目が格納されます。`{ stream: true }` を指定して再度実行すると、ストリーミング出力が再開されます。
 
 <Code
   lang="typescript"
@@ -228,22 +230,24 @@ OpenAI 固有のストリーミングパターンのより詳しいコード例�
   title="ストリーミング中の人間による承認の処理"
 />
 
-ユーザーとやり取りする、より詳しいコード例は [`human-in-the-loop-stream.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/human-in-the-loop-stream.ts) にあります。
+ユーザーとのやり取りを含む、より詳しいコード例は [`human-in-the-loop-stream.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/human-in-the-loop-stream.ts) です。
 
-## ストリームの停止と同じターンの続行
+## ストリームの停止と同じターンの継続
 
-ストリーミング実行を途中で停止するには、`run()` に渡した `signal` を中断するか、`stream.toStream()` から作成したリーダーをキャンセルします。どちらの場合も、実行が終了したと見なす前に、必ず `stream.completed` を await してください。コードがイベントの受信を停止した後も、SDK が現在のターンの入力を永続化したり、その他のクリーンアップを完了したりしている場合があります。
+実行を停止するには、`run()` に渡した `signal` を中断するか、`stream.toStream()` から取得したリーダーをキャンセルします。SDK がクリーンアップを完了できるように、`stream.completed` を await してください。キャンセル後は `stream.cancelled` が `true` になり、`stream.finalOutput` は `undefined` になることがあります。
 
-ストリームをキャンセルすると、`stream.cancelled` が `true` になり、現在のターンが完了していないため、`stream.finalOutput` は多くの場合 `undefined` のままです。その未完了のターンを後で続行したい場合は、新しいユーザーメッセージを追加するのではなく、`stream.state` を使って同じエージェントを再実行してください。これにより、ターン数のカウントが正しく保たれ、`RunState` にすでに保存されている `conversationId` や `previousResponseId` が再利用されます。
+最初のモデルイベントが発生する前に OpenAI リクエストを中断すると、`stream.completed` が `openai` パッケージの `APIUserAbortError` で reject されることがあります。これは、`run()` を呼び出した時点ですでにシグナルが中断されていた場合にも起こり得ます。タイムアウトでも同じエラーが発生することがあります。アプリに停止ボタンがある場合は、ユーザーによるキャンセルとして処理する前に、そのボタンによって中断されたことを確認してください。それ以外のエラーは再スローしてください。
 
-セッションの永続化も使用している場合は、再開時の `run()` 呼び出しで同じ `session` を再度渡し、会話が同じ保存先に引き続き書き込まれるようにしてください。
+キャンセル後に `stream.completed` が resolve された場合は、未完了のターンを継続できます。早い段階で `APIUserAbortError` が発生した後では、再開が別のターンとしてカウントされることがあります。`maxTurns: 1` の場合、ランナーは次のリクエストを送信する前に `MaxTurnsExceededError` をスローする可能性があります。
 
-承認による一時停止にも同じルールが適用されます。`stream.interruptions` を解決してから、新しいターンを開始するのではなく、`stream.state` から再開してください。
+再開する前に、副作用を確認してください。サーバーが最初のリクエストを受信済みの可能性があり、再開すると別のリクエストが送信されることがあります。
+
+再開するには、同じエージェントと、使用している場合は同じ `session` を指定して、`stream.state` を `run()` に渡します。ユーザーメッセージを再度追加しないでください。状態には、設定されている `conversationId` や `previousResponseId` が保持されます。
 
 ## ヒント
 
 - すべての出力がフラッシュされたことを確認するため、終了する前に必ず `stream.completed` を待ってください。
 - 最初の `{ stream: true }` オプションは、それを指定した呼び出しにのみ適用されます。`RunState` を使って再実行する場合は、このオプションを再度指定する必要があります。
-- アプリケーションがテキストの実行結果だけを必要とする場合は、個々のイベントオブジェクトを処理せずに済むよう、`toTextStream()` を優先して使用してください。
+- アプリケーションでテキストの実行結果だけが必要な場合は、個々のイベントオブジェクトを扱わずに済むよう、`toTextStream()` を優先して使用してください。
 
-ストリーミングとイベントシステムを使うと、チャットインターフェイス、ターミナルアプリケーションなど、逐次更新がユーザーにとって役立つあらゆる場所にエージェントを組み込めます。
+ストリーミングとイベントシステムを使うと、チャットインターフェース、ターミナルアプリケーションなど、逐次的な更新がユーザーにとって役立つあらゆる場面にエージェントを組み込めます。
