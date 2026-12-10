@@ -5697,7 +5697,7 @@ export function registerRunStateToolSearchTests(): void {
       ).toBe('runtime');
     });
 
-    it.each([CURRENT_SCHEMA_VERSION, '1.15'] as const)(
+    it.each([CURRENT_SCHEMA_VERSION, '1.26', '1.15'] as const)(
       'round trips a deferred runtime tool selected by a legacy bare call in schema %s',
       async (schemaVersion) => {
         const deferredLookup = tool({
@@ -5771,6 +5771,9 @@ export function registerRunStateToolSearchTests(): void {
 
         const serialized = state.toJSON() as any;
         serialized.$schemaVersion = schemaVersion;
+        if (schemaVersion === '1.27') {
+          serialized.mcpApprovalAgents = [];
+        }
         if (schemaVersion === '1.15') {
           delete serialized.currentStep.data.interruptions[0]
             .functionToolStateKey;
@@ -5912,7 +5915,7 @@ export function registerRunStateToolSearchTests(): void {
       ).toBe('deferred');
     });
 
-    it.each([CURRENT_SCHEMA_VERSION, '1.15'] as const)(
+    it.each([CURRENT_SCHEMA_VERSION, '1.26', '1.15'] as const)(
       'rejects a configured deferred bare fallback hidden by a handoff in schema %s',
       async (schemaVersion) => {
         const deferredLookup = tool({
@@ -5965,6 +5968,9 @@ export function registerRunStateToolSearchTests(): void {
 
         const serialized = state.toJSON() as any;
         serialized.$schemaVersion = schemaVersion;
+        if (schemaVersion === '1.27') {
+          serialized.mcpApprovalAgents = [];
+        }
         if (schemaVersion === '1.15') {
           delete serialized.currentStep.data.interruptions[0]
             .functionToolStateKey;
@@ -8491,7 +8497,7 @@ export function registerRunStateApprovalTests(): void {
         'server-a',
         'lookup_account',
       ]);
-      expect(serialized.$schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
+      expect(serialized.$schemaVersion).toBe('1.26');
       expect(serialized.context.hostedMcpApprovals).toEqual({
         [approvalKey]: {
           approved: ['request-a'],

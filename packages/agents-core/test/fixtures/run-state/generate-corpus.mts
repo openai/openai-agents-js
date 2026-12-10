@@ -591,6 +591,14 @@ if (schemaVersion === '1.25') {
   const paused = await new sdk.Runner({ tracingDisabled: true }).run(callbackAgent, 'hello', { context: { fixture: 'minimal' }, maxTurns: 3 });
   minimalState = paused.state;
 }
+if (schemaVersion === '1.26') {
+  // The released writer emits 1.26 for a tool default with an exact decision.
+  const request = new sdk.RunToolApprovalItem(
+    functionCall('historical_lookup', 'historical-call'),
+    minimalAgent,
+  );
+  minimalState.approve(request, { alwaysApprove: true });
+}
 outputs.minimal = JSON.parse(minimalState.toString());
 
 if (schemaVersion === '1.1') {

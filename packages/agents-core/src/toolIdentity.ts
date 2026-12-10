@@ -9,7 +9,14 @@ export type McpToolBinding = Readonly<{
   serverName: string;
   toolName: string;
   serverIndex: number | null;
+  approvalPerCall?: true;
 }>;
+
+// A CJS agent and ESM runner have separate WeakMaps. Carry only explicitly
+// opted-in bindings across that boundary, on the SDK-created invoke function.
+const MCP_APPROVAL_BINDING = Symbol.for(
+  'openai.agents.core.mcpApprovalBinding',
+);
 
 // Key by the invocation function so supported namespace/preparation copies retain identity.
 const mcpToolBindings = new WeakMap<FunctionTool['invoke'], McpToolBinding>();
@@ -19,7 +26,13 @@ export function bindMcpTool<T extends FunctionTool<any, any, any>>(
   tool: T,
   binding: McpToolBinding,
 ): T {
-  mcpToolBindings.set(tool.invoke, Object.freeze({ ...binding }));
+  const snapshot = Object.freeze({ ...binding });
+  mcpToolBindings.set(tool.invoke, snapshot);
+  if (snapshot.approvalPerCall) {
+    Object.defineProperty(tool.invoke, MCP_APPROVAL_BINDING, {
+      value: snapshot,
+    });
+  }
   return tool;
 }
 
@@ -27,7 +40,20 @@ export function bindMcpTool<T extends FunctionTool<any, any, any>>(
 export function getMcpToolBinding(
   tool: FunctionTool<any, any, any>,
 ): McpToolBinding | null {
-  return mcpToolBindings.get(tool.invoke) ?? null;
+  const invoke = tool.invoke;
+  if (typeof invoke !== 'function') return null;
+  return (
+    mcpToolBindings.get(invoke) ??
+    Object.getOwnPropertyDescriptor(invoke, MCP_APPROVAL_BINDING)?.value ??
+    null
+  );
+}
+
+/** @internal */
+export function isMcpToolApprovalRequiredPerCall(tool: {
+  name: string;
+}): boolean {
+  return getMcpToolBinding(tool as FunctionTool)?.approvalPerCall === true;
 }
 
 /** @internal Missing historical provenance is never inferred from current configuration. */
@@ -42,6 +68,7 @@ export function matchesFunctionToolRecipient(
   if (original === 'unknown') return false;
   if (original === null || current === null) return original === current;
   return (
+    (!original.approvalPerCall || current.approvalPerCall === true) &&
     original.serverName === current.serverName &&
     original.toolName === current.toolName &&
     original.serverIndex === current.serverIndex

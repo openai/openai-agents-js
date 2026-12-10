@@ -119,7 +119,7 @@ export {
   getAllMcpTools,
   invalidateServerToolsCache,
   mcpToFunctionTool,
-  setMcpToolApprovalPolicy,
+  mcpToolApproval,
   MCPCallToolOptions,
   MCPBlobResourceContent,
   CallToolResult,

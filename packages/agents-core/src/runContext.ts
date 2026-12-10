@@ -1,3 +1,4 @@
+import { randomUUID } from '@openai/agents-core/_shims';
 import type { Agent } from './agent';
 import { ModelBehaviorError, UserError } from './errors';
 import { RunToolApprovalItem } from './items';
@@ -77,7 +78,12 @@ type SerializedApprovalInvocations = Array<{
   approvals: Record<string, ApprovalRecord>;
 }>;
 
+// A caller may have two pending requests with identical names, IDs and arguments.
+// Keep the issuing run on SDK snapshots without adding data to the public item.
+const mcpApprovalRequests = new WeakMap<RunToolApprovalItem, string>();
+
 type FunctionApprovalState = {
+  mcpCalls: Map<Agent<any, any>, Map<string, string>>;
   approvalsByAgent: Map<Agent<any, any>, Map<string, ApprovalRecord>>;
   legacyApprovals: Map<string, ApprovalRecord>;
 };
@@ -287,6 +293,7 @@ export class RunContext<TContext = UnknownContext> {
     this.#approvals = new Map();
     this.#hostedMcpApprovals = new Map();
     this.#functionApprovalState = {
+      mcpCalls: new Map(),
       approvalsByAgent: new Map(),
       legacyApprovals: new Map(),
     };
@@ -332,6 +339,7 @@ export class RunContext<TContext = UnknownContext> {
     clone.#approvals = cloneApprovalMap(this.#approvals);
     clone.#hostedMcpApprovals = cloneApprovalMap(this.#hostedMcpApprovals);
     clone.#functionApprovalState = {
+      mcpCalls: new Map(),
       approvalsByAgent: cloneAgentApprovalMap(
         this.#functionApprovalState.approvalsByAgent,
       ),
@@ -339,6 +347,7 @@ export class RunContext<TContext = UnknownContext> {
         this.#functionApprovalState.legacyApprovals,
       ),
     };
+    clone.#mergeMcpCalls(this);
     clone.#approvalInvocations = new Map(
       [...this.#approvalInvocations].map(([agent, invocations]) => [
         agent,
@@ -363,6 +372,10 @@ export class RunContext<TContext = UnknownContext> {
     this.#hostedMcpApprovals.clear();
     for (const [stateKey, approval] of source.#hostedMcpApprovals) {
       this.#hostedMcpApprovals.set(stateKey, cloneApprovalRecord(approval));
+    }
+    this.#functionApprovalState.mcpCalls.clear();
+    for (const [agent, calls] of source.#functionApprovalState.mcpCalls) {
+      this.#functionApprovalState.mcpCalls.set(agent, new Map(calls));
     }
     this.#functionApprovalState.approvalsByAgent.clear();
     for (const [agent, approvals] of source.#functionApprovalState
@@ -482,6 +495,72 @@ export class RunContext<TContext = UnknownContext> {
       if (approvalItem.rawItem.type !== 'function_call') {
         this.#copyPerCallToolApproval(approvalItem.agent, toolName, callId);
       }
+    }
+  }
+
+  /** @internal Bind a newly issued request or preserve its original owner on a snapshot. */
+  _bindMcpApprovalRequest(
+    item: RunToolApprovalItem,
+    source?: RunToolApprovalItem,
+  ): RunToolApprovalItem {
+    if (item.rawItem.type === 'function_call') {
+      // Never infer the owner of an older interruption from a reused call ID.
+      const binding = source
+        ? mcpApprovalRequests.get(source)
+        : this._mcpApprovalCalls(item.agent)?.get(item.rawItem.callId);
+      if (binding) mcpApprovalRequests.set(item, binding);
+    }
+    return item;
+  }
+
+  /** @internal Reuse the binding only when restoring the same approval. */
+  _mcpApprovalCalls(
+    agent: Agent<any, any>,
+  ): ReadonlyMap<string, string> | undefined {
+    return this.#functionApprovalState.mcpCalls.get(agent);
+  }
+
+  /** @internal An unrelated context can contain the same agent, call ID and arguments. */
+  _registerFunctionCall(
+    agent: Agent<any, any>,
+    callId: string,
+    perCall: boolean,
+    binding?: string,
+  ): void {
+    const calls = this.#functionApprovalState.mcpCalls;
+    const current = calls.get(agent)?.get(callId);
+    if (current !== undefined && current === binding) return;
+    if (
+      current !== undefined ||
+      (perCall && this.#approvalInvocations.get(agent)?.has(callId))
+    ) {
+      throw new ModelBehaviorError(
+        'A local MCP approval requires a fresh tool call ID.',
+      );
+    }
+    if (!perCall) return;
+    if (!calls.has(agent)) calls.set(agent, new Map());
+    calls.get(agent)!.set(callId, binding ?? randomUUID());
+  }
+
+  #mergeMcpCalls(source: RunContext<TContext>): void {
+    for (const [agent, invocations] of source.#approvalInvocations) {
+      const current = this._mcpApprovalCalls(agent);
+      if (!current) continue;
+      for (const callId of invocations.keys()) {
+        if (
+          current.has(callId) &&
+          !source._mcpApprovalCalls(agent)?.has(callId)
+        ) {
+          throw new ModelBehaviorError(
+            'A local MCP approval requires a fresh tool call ID.',
+          );
+        }
+      }
+    }
+    for (const [agent, calls] of source.#functionApprovalState.mcpCalls) {
+      for (const [callId, binding] of calls)
+        this._registerFunctionCall(agent, callId, true, binding);
     }
   }
 
@@ -752,6 +831,7 @@ export class RunContext<TContext = UnknownContext> {
    * @internal
    */
   _mergeApprovalState(source: RunContext<TContext>): void {
+    this.#mergeMcpCalls(source);
     this.#mergeLiveApprovalInvocations(source.#approvalInvocations);
     this.#mergeLiveToolApprovals(source.#toolApprovalsByAgent);
     for (const [toolName, incoming] of source.#approvals) {
@@ -781,6 +861,7 @@ export class RunContext<TContext = UnknownContext> {
     source: RunContext<TContext>,
     exactToolNames: ReadonlySet<string>,
   ): void {
+    this.#mergeMcpCalls(source);
     this.#mergeLiveApprovalInvocations(source.#approvalInvocations);
     this.#mergeLiveToolApprovals(source.#toolApprovalsByAgent);
     for (const [toolName, incoming] of source.#approvals) {
@@ -1246,11 +1327,15 @@ export class RunContext<TContext = UnknownContext> {
     approvalEntryGroups: readonly (readonly ApprovalRecord[])[],
     callId: string,
     includeExactDecisions = true,
+    perCall = false,
   ):
     | { decision: boolean; entries: readonly ApprovalRecord[]; exact: boolean }
     | undefined {
     if (includeExactDecisions) {
-      for (const entries of approvalEntryGroups) {
+      // Legacy records have no issuing agent or MCP invocation binding.
+      for (const entries of perCall
+        ? approvalEntryGroups.slice(0, 1)
+        : approvalEntryGroups) {
         const decision = this.#resolveExactApprovalEntries(entries, callId);
         if (decision !== undefined) {
           return { decision, entries, exact: true };
@@ -1258,6 +1343,13 @@ export class RunContext<TContext = UnknownContext> {
       }
     }
     for (const entries of approvalEntryGroups) {
+      if (perCall) {
+        // Never inherit a blanket grant. Still honor a standing rejection.
+        if (entries.some((entry) => getApprovalDefault(entry) === false)) {
+          return { decision: false, entries, exact: false };
+        }
+        continue;
+      }
       const decision = this.#resolveStickyApprovalEntries(entries);
       if (decision !== undefined) {
         return { decision, entries, exact: false };
@@ -1273,6 +1365,7 @@ export class RunContext<TContext = UnknownContext> {
     includeExactDecisions = true,
     includeFunctionAliases = false,
   ) {
+    const perCall = this._mcpApprovalCalls(agent)?.has(callId);
     return this.#resolveApprovalEntryGroups(
       [
         this.#getFunctionApprovalEntries(
@@ -1283,7 +1376,10 @@ export class RunContext<TContext = UnknownContext> {
         this.#getLegacyFunctionApprovalEntries(toolName),
       ],
       callId,
-      includeExactDecisions,
+      includeExactDecisions &&
+        (!perCall ||
+          this.#approvalInvocations.get(agent)?.has(callId) === true),
+      perCall,
     );
   }
 
@@ -1715,6 +1811,23 @@ export class RunContext<TContext = UnknownContext> {
     approvalItem: RunToolApprovalItem,
     persistent: boolean,
   ): string {
+    const issued = mcpApprovalRequests.get(approvalItem);
+    const current =
+      approvalItem.rawItem.type === 'function_call'
+        ? this._mcpApprovalCalls(approvalItem.agent)?.get(
+            approvalItem.rawItem.callId,
+          )
+        : undefined;
+    if (persistent && (current || issued)) {
+      throw new UserError(
+        'This MCP tool requires a per-call decision. Omit alwaysApprove and alwaysReject.',
+      );
+    }
+    if (issued !== current) {
+      throw new UserError(
+        'Use the per-call MCP approval request from the current run.',
+      );
+    }
     const hostedIdentity = getHostedMcpApprovalRequestIdentity(approvalItem);
     if (!hostedIdentity) {
       if (approvalItem.rawItem.type === 'hosted_tool_call' && persistent) {

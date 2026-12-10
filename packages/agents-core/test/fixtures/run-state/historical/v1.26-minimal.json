@@ -1,0 +1,61 @@
+{
+  "$schemaVersion": "1.26",
+  "currentTurn": 0,
+  "currentAgent": {
+    "name": "HistoricalAgent"
+  },
+  "originalInput": "hello",
+  "modelResponses": [],
+  "context": {
+    "usage": {
+      "requests": 0,
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "inputTokensDetails": [],
+      "outputTokensDetails": []
+    },
+    "approvals": {},
+    "functionApprovals": [
+      {
+        "agentIdentity": "HistoricalAgent",
+        "approvals": {
+          "[\"bare\",\"historical_lookup\"]": {
+            "approved": ["historical-call"],
+            "rejected": [],
+            "defaultDecision": true
+          }
+        }
+      }
+    ],
+    "approvalInvocations": [
+      {
+        "agentIdentity": "HistoricalAgent",
+        "invocations": {
+          "historical-call": "{\"caller\":{\"type\":\"direct\"},\"payload\":{\"format\":\"json\",\"value\":{}},\"toolName\":\"[\\\"bare\\\",\\\"historical_lookup\\\"]\",\"type\":\"function_call\"}"
+        },
+        "approvals": {}
+      }
+    ],
+    "context": {
+      "fixture": "minimal"
+    }
+  },
+  "toolUseTracker": {},
+  "maxTurns": 3,
+  "noActiveAgentRun": true,
+  "inputGuardrailResults": [],
+  "initialInputGuardrailsCompleted": false,
+  "outputGuardrailResults": [],
+  "toolInputGuardrailResults": [],
+  "toolOutputGuardrailResults": [],
+  "currentTurnInProgress": false,
+  "generatedItems": [],
+  "pendingAgentToolRuns": {},
+  "pendingAgentToolRunAliases": {},
+  "currentTurnPersistedItemCount": 0,
+  "completedToolInvocations": [],
+  "completedToolInvocationEvidence": [],
+  "ambiguousToolInvocationCallIds": [],
+  "trace": null
+}

@@ -4,6 +4,7 @@ import {
   Agent,
   RunContext,
   RunState,
+  RunToolApprovalItem,
   Runner,
   tool,
   toolNamespace,
@@ -11,7 +12,7 @@ import {
 import {
   getAllMcpTools,
   mcpToFunctionTool,
-  setMcpToolApprovalPolicy,
+  mcpToolApproval,
   MCPServerStdio,
   MCPServerStreamableHttp,
   MCPServerSSE,
@@ -106,31 +107,36 @@ async function execute(
 
 describe('local MCP tool approval', () => {
   it.each([false, true])(
-    'applies the policy to the original name and fresh hints (strict=%s)',
+    'applies the agent policy to the original name and fresh hints (strict=%s)',
     async (strict) => {
       const context = new RunContext({ role: 'guest' });
       const booking = new MCPServerStdio({ command: 'booking' });
-      setMcpToolApprovalPolicy(booking, async (ctx, { name, annotations }) => {
-        expect(ctx).toBe(context);
-        const ask =
-          name !== 'list_open_dates' || annotations?.readOnlyHint !== true;
-        if (annotations) annotations.readOnlyHint = false;
-        return ask;
-      });
-      const read = mcpToFunctionTool(
+      vi.spyOn(booking, 'listTools').mockResolvedValue([
         {
           ...definition('list_open_dates'),
           annotations: { readOnlyHint: true },
         },
-        booking,
-        strict,
-        { toolNameOverride: 'booking_list_open_dates' },
-      );
-      const write = mcpToFunctionTool(
         definition('place_hold'),
-        booking,
-        strict,
-      );
+      ]);
+      const current = agent([]).clone({
+        mcpServers: [booking],
+        mcpConfig: {
+          convertSchemasToStrict: strict,
+          includeServerInToolNames: true,
+          ...mcpToolApproval(async (ctx, { server, name, annotations }) => {
+            expect(server).toBe(booking);
+            expect(ctx).toBe(context);
+            const ask =
+              name !== 'list_open_dates' || annotations?.readOnlyHint !== true;
+            if (annotations) annotations.readOnlyHint = false;
+            return ask;
+          }),
+        },
+      });
+      const [read, write] = await current.getMcpTools(context);
+      if (read.type !== 'function' || write.type !== 'function')
+        throw new Error('Expected functions');
+      expect(read.name).not.toBe('list_open_dates');
       expect(read.strict).toBe(strict);
       expect(await read.needsApproval(context, {}, 'a')).toBe(false);
       expect(await read.needsApproval(context, {}, 'b')).toBe(false);
@@ -140,76 +146,367 @@ describe('local MCP tool approval', () => {
   );
 
   it.each([false, true])(
-    'pauses before a call and honors approval or rejection after restore (stream=%s)',
+    'keeps a request pending until a per-call decision across restore (stream=%s)',
     async (stream) => {
-      function setup() {
+      function setup(readOnlyHint: boolean) {
         const booking = new MCPServerStreamableHttp({
           name: 'booking',
           url: 'https://example.invalid/mcp',
         });
-        setMcpToolApprovalPolicy(booking, true);
         vi.spyOn(booking, 'listTools').mockResolvedValue([
-          definition('place_hold'),
+          { ...definition('place_hold'), annotations: { readOnlyHint } },
         ]);
         const invoke = vi
           .spyOn(booking, 'callTool')
           .mockResolvedValue([{ type: 'text', text: 'held' }]);
         const current = agent([], [[call('place_hold')]]).clone({
           mcpServers: [booking],
-          mcpConfig: { convertSchemasToStrict: stream },
+          mcpConfig: {
+            convertSchemasToStrict: stream,
+            ...mcpToolApproval(
+              (_, tool) => tool.annotations?.readOnlyHint !== true,
+            ),
+          },
         });
         return { current, invoke };
       }
-      const original = setup();
+      const original = setup(false);
       const first = await execute(original.current, 'book', stream);
-      expect(first.interruptions).toHaveLength(1);
+      const item = first.interruptions[0];
+      expect(() => first.state.approve(item, { alwaysApprove: true })).toThrow(
+        /per-call/,
+      );
+      expect(() => first.state.reject(item, { alwaysReject: true })).toThrow(
+        /per-call/,
+      );
       const saved = first.state.toString();
-      const { current, invoke } = setup();
+      expect(JSON.parse(saved).$schemaVersion).toBe('1.27');
+      expect(JSON.stringify(first.state)).toBe(saved);
+      expect(JSON.parse(JSON.stringify({ state: first.state })).state).toEqual(
+        JSON.parse(saved),
+      );
+      expect(() => first.state.toJSON()).toThrow(/state\.toString/);
+      expect(saved).not.toContain('readOnlyHint');
+      const { current, invoke } = setup(true);
+      await expect(
+        RunState.fromString(current.clone({ mcpConfig: {} }), saved),
+      ).rejects.toThrow(/MCP approval policy/);
       const pending = await RunState.fromString(current, saved);
       expect(
         (await execute(current, pending, stream)).interruptions,
       ).toHaveLength(1);
       const declined = await RunState.fromString(current, saved);
-      declined.reject(declined.getInterruptions()[0], { message: 'declined' });
+      const request = declined.getInterruptions()[0];
+      const context = declined._context;
+      expect(() =>
+        context.approveTool(request, { alwaysApprove: true }),
+      ).toThrow(/per-call/);
+      expect(() => context.rejectTool(request, { alwaysReject: true })).toThrow(
+        /per-call/,
+      );
+      declined.reject(request, { message: 'declined' });
       await execute(current, declined, stream);
       expect(invoke).not.toHaveBeenCalled();
       const approved = await RunState.fromString(current, saved);
       approved.approve(approved.getInterruptions()[0]);
-      await execute(current, approved, stream);
+      await execute(
+        current,
+        await RunState.fromString(current, approved.toString()),
+        stream,
+      );
       expect(invoke).toHaveBeenCalledTimes(1);
       expect(original.invoke).not.toHaveBeenCalled();
     },
   );
 
-  it('checks newly discovered tools after cache invalidation', async () => {
+  it('keeps policies on the agent when two agents share a server and refresh the list', async () => {
     const booking = new MCPServerStdio({
       command: 'booking',
       cacheToolsList: true,
     });
-    setMcpToolApprovalPolicy(booking, (_, tool) => tool.name !== 'search');
     vi.spyOn(booking, 'listTools')
-      .mockResolvedValueOnce([
-        { ...definition(), annotations: { readOnlyHint: true } },
-      ])
+      .mockResolvedValueOnce([definition()])
       .mockResolvedValue([definition('release_hold')]);
-    const a = agent([], [[call('release_hold')]]).clone({
+    const gated = agent([], [[call('release_hold')]]).clone({
       mcpServers: [booking],
+      mcpConfig: mcpToolApproval((_, tool) => tool.name !== 'search'),
+    });
+    const ungated = gated.clone({
+      mcpConfig: {},
+      model: new ScriptedModel([[call('release_hold')]]),
     });
     const invoke = vi.spyOn(booking, 'callTool').mockResolvedValue([]);
-    const [read] = await a.getAllTools(new RunContext());
+    const [read] = await gated.getAllTools(new RunContext());
     expect(read.name).toBe('search');
     await booking.invalidateToolsCache();
-    const result = await execute(a, 'release', false);
+    await execute(ungated, 'release', false);
+    expect(invoke).toHaveBeenCalledOnce();
+    const result = await execute(gated.clone({}), 'release', false);
     expect(result.interruptions).toHaveLength(1);
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    'keeps existing function decisions separate (approved=%s)',
+    async (approve) => {
+      const booking = server('booking');
+      const current = agent([], [[call('search', 'second')]]).clone({
+        mcpServers: [booking],
+        mcpConfig: mcpToolApproval(true),
+      });
+      const context = new RunContext();
+      const ordinary = new RunToolApprovalItem(
+        call('search', 'first'),
+        current,
+        'search',
+      );
+      if (approve) context.approveTool(ordinary, { alwaysApprove: true });
+      else context.rejectTool(ordinary, { alwaysReject: true });
+      const next = await new Runner({ tracingDisabled: true }).run(
+        current,
+        'search',
+        { context },
+      );
+      expect(booking.callTool).not.toHaveBeenCalled();
+      expect(next.interruptions).toHaveLength(approve ? 1 : 0);
+      if (approve) {
+        const restored = await RunState.fromString(
+          current,
+          next.state.toString(),
+        );
+        const again = await execute(current, restored, false);
+        expect(again.interruptions).toHaveLength(1);
+        expect(booking.callTool).not.toHaveBeenCalled();
+        again.state.approve(again.interruptions[0]);
+        await execute(current, again.state, false);
+        expect(booking.callTool).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it('keeps the restriction across copied requests and removed configuration', async () => {
+    const booking = server('booking');
+    const current = agent([]).clone({
+      mcpServers: [booking],
+      mcpConfig: mcpToolApproval(true),
+    });
+    const first = await execute(current, 'book', false);
+    current.mcpConfig = {};
+    const saved = first.state.toString();
+    expect(JSON.parse(saved).$schemaVersion).toBe('1.27');
+    await expect(RunState.fromString(current, saved)).rejects.toThrow(
+      /MCP approval policy/,
+    );
+    current.mcpConfig = mcpToolApproval(true);
+    const restored = await RunState.fromString(current, saved);
+    for (const state of [first.state, restored]) {
+      const request = state.getInterruptions()[0];
+      const copy = new RunToolApprovalItem({ ...request.rawItem }, current);
+      expect(() => state.approve(copy, { alwaysApprove: true })).toThrow(
+        /per-call/,
+      );
+      expect(() => state.reject(copy, { alwaysReject: true })).toThrow(
+        /per-call/,
+      );
+    }
+    expect(booking.callTool).not.toHaveBeenCalled();
+  });
+
+  it('does not transfer an exact decision to a new run that reuses the call ID', async () => {
+    const booking = server('booking');
+    const current = agent([], [[call()], [call()]]).clone({
+      mcpServers: [booking],
+      mcpConfig: mcpToolApproval(true),
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const context = new RunContext();
+    const first = await runner.run(current, 'book', { context });
+    first.state.approve(first.interruptions[0]);
+    await runner.run(current, first.state);
+    expect(booking.callTool).toHaveBeenCalledOnce();
+    await expect(runner.run(current, 'again', { context })).rejects.toThrow(
+      /fresh tool call ID/,
+    );
+    expect(booking.callTool).toHaveBeenCalledOnce();
+  });
+
+  it('refuses an unrelated approval when restoring with a shared context', async () => {
+    const booking = server('booking');
+    const current = agent([], [[call()], [call()]]).clone({
+      mcpServers: [booking],
+      mcpConfig: mcpToolApproval(true),
+    });
+    const first = await execute(current, 'book', false);
+    const other = await execute(current, 'another booking', false);
+    other.state.approve(other.interruptions[0]);
+    const saved = first.state.toString();
+    await expect(
+      RunState.fromStringWithContext(current, saved, other.state._context),
+    ).rejects.toThrow(/fresh tool call ID/);
+    const prior = new RunContext();
+    prior.approveTool(new RunToolApprovalItem(call(), current), {
+      alwaysApprove: true,
+    });
+    await expect(
+      RunState.fromStringWithContext(current, saved, prior),
+    ).rejects.toThrow(/fresh tool call ID/);
+    const incomplete = JSON.parse(saved);
+    delete incomplete.mcpApprovalAgents;
+    await expect(
+      RunState.fromString(current, JSON.stringify(incomplete)),
+    ).rejects.toThrow(/approval bindings/);
+    const restored = await RunState.fromStringWithContext(
+      current,
+      saved,
+      first.state._context,
+    );
+    expect(restored.getInterruptions()).toHaveLength(1);
+    expect(booking.callTool).not.toHaveBeenCalled();
+  });
+
+  it('refuses a request issued by a different run even with matching arguments and call ID', async () => {
+    const booking = server('booking');
+    const current = agent([], [[call()], [call()]]).clone({
+      mcpServers: [booking],
+      mcpConfig: mcpToolApproval(true),
+    });
+    const first = await execute(current, 'book', false);
+    const other = await execute(current, 'another booking', false);
+    expect(() => other.state.approve(first.interruptions[0])).toThrow(
+      /current run/,
+    );
+    expect(() => other.state.reject(first.interruptions[0])).toThrow(
+      /current run/,
+    );
+    expect(
+      (await execute(current, other.state, false)).interruptions,
+    ).toHaveLength(1);
+    expect(booking.callTool).not.toHaveBeenCalled();
+  });
+
+  it('refuses to import an ordinary approval over a live MCP request', async () => {
+    const booking = server('booking');
+    const local = tool({
+      name: 'search',
+      description: 'Local',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute: async () => 'done',
+    });
+    const current = agent([local], [[call()], [call()]]).clone({
+      mcpConfig: mcpToolApproval(true),
+    });
+    const ordinary = await execute(current, 'local', false);
+    const pending = ordinary.state.toString();
+    ordinary.state.approve(ordinary.interruptions[0]);
+    const approved = ordinary.state.toString();
+    current.tools = [];
+    current.mcpServers = [booking];
+    const live = await execute(current, 'mcp', false);
+    current.tools = [local];
+    current.mcpServers = [];
+    for (const saved of [pending, approved]) {
+      await expect(
+        RunState.fromStringWithContext(current, saved, live.state._context),
+      ).rejects.toThrow(/approval binding|fresh tool call ID/);
+    }
+    current.tools = [];
+    current.mcpServers = [booking];
+    expect(
+      (await execute(current, live.state, false)).interruptions,
+    ).toHaveLength(1);
+    expect(booking.callTool).not.toHaveBeenCalled();
+  });
+
+  it('keeps an earlier interruption separate when two runs share a context and call ID', async () => {
+    const booking = server('booking');
+    const invoke = vi.fn(async () => 'local');
+    const local = tool({
+      name: 'search',
+      description: 'Local',
+      parameters: z.object({}),
+      needsApproval: async () => true,
+      execute: invoke,
+    });
+    const current = agent([local], [[call()], [call()]]).clone({
+      mcpConfig: mcpToolApproval(true),
+    });
+    const context = new RunContext();
+    const runner = new Runner({ tracingDisabled: true });
+    const prior = await runner.run(current, 'local', { context });
+    current.tools = [];
+    current.mcpServers = [booking];
+    const live = await runner.run(current, 'book', { context });
+    // Read the first interruption only after the second request exists.
+    expect(() => prior.state.approve(prior.interruptions[0])).toThrow(
+      /current run/,
+    );
+    expect(booking.callTool).not.toHaveBeenCalled();
+    live.state.approve(live.interruptions[0]);
+    current.tools = [local];
+    current.mcpServers = [];
+    await expect(runner.run(current, prior.state)).rejects.toThrow(
+      /fresh tool call ID/,
+    );
     expect(invoke).not.toHaveBeenCalled();
+    expect(booking.callTool).not.toHaveBeenCalled();
+  });
+
+  it('accepts the issued stream item only for that MCP call', async () => {
+    const booking = server('booking');
+    const current = agent([]).clone({
+      mcpServers: [booking],
+      mcpConfig: mcpToolApproval(true),
+    });
+    const stream = await new Runner({ tracingDisabled: true }).run(
+      current,
+      'book',
+      { stream: true },
+    );
+    let request: RunToolApprovalItem | undefined;
+    for await (const event of stream) {
+      if (
+        event.type === 'run_item_stream_event' &&
+        event.item instanceof RunToolApprovalItem
+      )
+        request = event.item;
+    }
+    await stream.completed;
+    expect(request).toBeDefined();
+    expect(() =>
+      new RunContext().approveTool(request!, { alwaysApprove: true }),
+    ).toThrow(/per-call/);
+    stream.state.approve(request!);
+    await execute(current, stream.state, false);
+    expect(booking.callTool).toHaveBeenCalledOnce();
+  });
+
+  it('asks for each call across nested agent restore', async () => {
+    const booking = server('booking');
+    const child = agent([]).clone({
+      name: 'Booking',
+      mcpServers: [booking],
+      mcpConfig: mcpToolApproval(true),
+    });
+    const parent = agent(
+      [child.asTool({ toolName: 'lookup', toolDescription: 'Search' })],
+      [[{ ...call('lookup', 'parent'), arguments: '{"input":"find"}' }]],
+    );
+    const result = await execute(parent, 'book', false);
+    expect(result.interruptions).toHaveLength(1);
+    const state = await RunState.fromString(parent, result.state.toString());
+    const item = state.getInterruptions()[0];
+    expect(() => state.approve(item, { alwaysApprove: true })).toThrow(
+      /per-call/,
+    );
+    state.approve(item);
+    await execute(parent, state, false);
+    expect(booking.callTool).toHaveBeenCalledOnce();
   });
 
   it('stops invalid policies and callback failures before invoking the server', async () => {
-    const url = 'https://example.invalid/sse';
-    const booking = new MCPServerSSE({ url });
-    expect(() => setMcpToolApprovalPolicy(booking, 'always' as any)).toThrow(
-      /approval policy/,
-    );
+    const booking = new MCPServerSSE({ url: 'https://example.invalid/sse' });
+    expect(() => mcpToolApproval('always' as any)).toThrow(/approval policy/);
     vi.spyOn(booking, 'listTools').mockResolvedValue([definition()]);
     const invoke = vi.spyOn(booking, 'callTool').mockResolvedValue([]);
     for (const policy of [
@@ -218,35 +515,15 @@ describe('local MCP tool approval', () => {
         throw new Error('policy failed');
       },
     ]) {
-      setMcpToolApprovalPolicy(booking, policy);
-      await expect(
-        execute(agent([]).clone({ mcpServers: [booking] }), 'search', false),
-      ).rejects.toThrow(/approval policy|policy failed/);
+      const current = agent([]).clone({
+        mcpServers: [booking],
+        mcpConfig: mcpToolApproval(policy),
+      });
+      await expect(execute(current, 'search', false)).rejects.toThrow(
+        /approval policy|policy failed/,
+      );
       expect(invoke).not.toHaveBeenCalled();
     }
-  });
-
-  it('only changes future conversions of the configured server', async () => {
-    const appOption = vi.fn(() => true);
-    const options = {
-      url: 'https://example.invalid/mcp',
-      toolNeedsApproval: appOption,
-    };
-    const custom = new MCPServerSSE(options);
-    const other = Object.create(custom) as MCPServer;
-    const convert = (source: MCPServer) =>
-      mcpToFunctionTool(definition(), source, false);
-    const original = convert(custom);
-    setMcpToolApprovalPolicy(custom, true);
-    const gated = convert(custom);
-    const inherited = convert(other);
-    setMcpToolApprovalPolicy(custom, false);
-    const context = new RunContext();
-    expect(await original.needsApproval(context, {}, 'a')).toBe(false);
-    expect(await gated.needsApproval(context, {}, 'b')).toBe(true);
-    expect(await convert(custom).needsApproval(context, {}, 'c')).toBe(false);
-    expect(await inherited.needsApproval(context, {}, 'd')).toBe(false);
-    expect(appOption).not.toHaveBeenCalled();
   });
 });
 

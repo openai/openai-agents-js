@@ -3,6 +3,7 @@ import type { Agent } from './agent';
 import type { RunContext } from './runContext';
 import {
   getFunctionToolStateKey,
+  isMcpToolApprovalRequiredPerCall,
   getHostedMcpApprovalRequestIdentity,
   getHostedMcpApprovalStateKey,
 } from './toolIdentity';
@@ -105,6 +106,37 @@ export function validateHandoffToolInvocation(
     agent,
     getHandoffToolInvocationName(handoffName),
     toolCall,
+  );
+}
+
+// Realtime keeps a trusted copy and gives the application a separate item.
+export function bindMcpApprovalRequests(
+  context: RunContext<any>,
+  trusted: RunToolApprovalItem,
+  request: RunToolApprovalItem,
+): boolean {
+  if (
+    trusted.rawItem.type !== 'function_call' ||
+    !context._mcpApprovalCalls(trusted.agent)?.has(trusted.rawItem.callId)
+  ) {
+    return false;
+  }
+  context._bindMcpApprovalRequest(trusted);
+  context._bindMcpApprovalRequest(request);
+  return true;
+}
+
+// Called after duplicate suppression, and never when continuing a pending call.
+export function registerFunctionToolInvocation(
+  context: RunContext<any>,
+  agent: Agent<any, any>,
+  tool: { name: string },
+  callId: string,
+) {
+  context._registerFunctionCall(
+    agent,
+    callId,
+    isMcpToolApprovalRequiredPerCall(tool),
   );
 }
 

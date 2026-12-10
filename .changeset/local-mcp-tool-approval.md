@@ -1,5 +1,6 @@
 ---
 '@openai/agents-core': patch
+'@openai/agents-realtime': patch
 ---
 
-feat(mcp): Add `setMcpToolApprovalPolicy()` for local MCP servers. The runner can now ask for approval for all or selected tools, including newly discovered tools (#2903).
+feat(mcp): Use `mcpConfig: mcpToolApproval(true)` on an agent to ask for approval for each local MCP tool call. Pass a callback to select which calls need approval. For agents that opt in, restore saved runs on workers that support the policy (#2903).

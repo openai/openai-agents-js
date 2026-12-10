@@ -4,7 +4,10 @@ import { RealtimeAgent } from '../src/realtimeAgent';
 import { FakeTransport, TEST_TOOL } from './stubs';
 import {
   ModelBehaviorError,
+  MCPServerStdio,
+  mcpToolApproval,
   RunToolApprovalItem,
+  UserError,
   tool,
   ToolGuardrailFunctionOutputFactory,
 } from '@openai/agents-core';
@@ -22,6 +25,139 @@ describe('RealtimeSession', () => {
     const agent = new RealtimeAgent({ name: 'A', handoffs: [] });
     session = new RealtimeSession(agent, { transport });
     await session.connect({ apiKey: 'test' });
+  });
+
+  it.each(['approve', 'reject'] as const)(
+    'keeps opted-in local MCP %s decisions per call after a failed standing decision',
+    async (action) => {
+      const server = new MCPServerStdio({ command: 'unused', name: 'booking' });
+      vi.spyOn(server, 'listTools').mockResolvedValue([
+        {
+          name: 'place_hold',
+          inputSchema: {
+            type: 'object',
+            properties: {},
+            required: [],
+            additionalProperties: false,
+          },
+        },
+      ]);
+      const invoke = vi.spyOn(server, 'callTool').mockResolvedValue([]);
+      const agent = new RealtimeAgent({
+        name: 'Booking',
+        mcpServers: [server],
+        mcpConfig: mcpToolApproval(true),
+      });
+      const localTransport = new FakeTransport();
+      const localSession = new RealtimeSession(agent, {
+        transport: localTransport,
+      });
+      await localSession.connect({ apiKey: 'test' });
+      const request = waitForEvent<any[]>(
+        localSession,
+        'tool_approval_requested',
+      );
+      const call = {
+        type: 'function_call' as const,
+        name: 'place_hold',
+        arguments: '{}',
+        callId: 'local-first',
+        responseId: 'local-response',
+      };
+      localTransport.emit('function_call', call);
+      const [, , payload] = await request;
+      const options =
+        action === 'approve' ? { alwaysApprove: true } : { alwaysReject: true };
+      expect(() => {
+        if (action === 'approve')
+          localSession.context.approveTool(payload.approvalItem, options);
+        else localSession.context.rejectTool(payload.approvalItem, options);
+      }).toThrow(/per-call/);
+      const copy = new RunToolApprovalItem(
+        { ...payload.approvalItem.rawItem },
+        agent,
+      );
+      expect(() =>
+        localSession.context.approveTool(copy, { alwaysApprove: true }),
+      ).toThrow(/per-call/);
+      await expect(localSession[action](copy)).rejects.toThrow(/per-call/);
+      await expect(
+        localSession[action](payload.approvalItem, options),
+      ).rejects.toBeInstanceOf(UserError);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(0);
+      await localSession[action](payload.approvalItem);
+      expect(invoke).toHaveBeenCalledTimes(action === 'approve' ? 1 : 0);
+      expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(1);
+
+      const nextRequest = waitForEvent<any[]>(
+        localSession,
+        'tool_approval_requested',
+      );
+      localTransport.emit('function_call', { ...call, callId: 'local-second' });
+      await nextRequest;
+      expect(invoke).toHaveBeenCalledTimes(action === 'approve' ? 1 : 0);
+      expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(1);
+      localSession.close();
+    },
+  );
+
+  it('ignores inherited standing grants and preserves a one-off conditional MCP approval', async () => {
+    const server = new MCPServerStdio({ command: 'unused', name: 'booking' });
+    vi.spyOn(server, 'listTools').mockResolvedValue([
+      {
+        name: 'place_hold',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+          required: [],
+          additionalProperties: false,
+        },
+      },
+    ]);
+    const invoke = vi.spyOn(server, 'callTool').mockResolvedValue([]);
+    const policy = vi.fn(() => true);
+    const agent = new RealtimeAgent({
+      name: 'Booking',
+      mcpServers: [server],
+      mcpConfig: mcpToolApproval(policy),
+    });
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(agent, {
+      transport: localTransport,
+    });
+    const previous = new RunToolApprovalItem(
+      {
+        type: 'function_call',
+        name: 'place_hold',
+        arguments: '{}',
+        callId: 'previous',
+      },
+      agent,
+    );
+    localSession.context.approveTool(previous, { alwaysApprove: true });
+    await localSession.connect({ apiKey: 'test' });
+    const request = waitForEvent<any[]>(
+      localSession,
+      'tool_approval_requested',
+    );
+    localTransport.emit('function_call', {
+      type: 'function_call',
+      name: 'place_hold',
+      arguments: '{}',
+      callId: 'conditional',
+      responseId: 'conditional-response',
+    });
+    const [, , payload] = await request;
+    expect(invoke).not.toHaveBeenCalled();
+    expect(policy).toHaveBeenCalledOnce();
+    policy.mockImplementation(() => {
+      throw new Error('must not re-evaluate a decided call');
+    });
+    await localSession.approve(payload.approvalItem);
+    expect(policy).toHaveBeenCalledOnce();
+    expect(invoke).toHaveBeenCalledOnce();
+    localSession.close();
   });
 
   it('approve and reject work with tool and error without', async () => {

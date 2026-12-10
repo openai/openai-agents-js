@@ -391,7 +391,8 @@ export interface AgentConfiguration<
   mcpServers: MCPServer[];
 
   /**
-   * Configuration for MCP servers used by this agent.
+   * Configuration for MCP servers used by this agent. Use `mcpToolApproval(true)`
+   * to ask before every local MCP call, or spread its result alongside other settings.
    */
   mcpConfig: {
     /**
