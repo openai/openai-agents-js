@@ -8,6 +8,13 @@ export const PREPARE_TOOLS_LIST = Symbol.for(
 // owns the original wire definition and decides whether it is still current.
 export const LISTED_TOOL_KEY = Symbol.for('openai.agents.core.listedToolKey');
 export type WithListedToolKey = { [LISTED_TOOL_KEY]?: object };
+// Preserve the definition accepted by a callable filter across discovery copies.
+export const FILTERED_TOOL_DEFINITION = Symbol.for(
+  'openai.agents.core.filteredToolDefinition',
+);
+export type WithFilteredToolDefinition = {
+  [FILTERED_TOOL_DEFINITION]?: MCPTool;
+};
 export type PreparedToolsList = {
   tools: MCPTool[];
   publish?: (listedTools: MCPTool[], wrapperCachesTools?: boolean) => void;
@@ -20,6 +27,13 @@ export function snapshotMcpTools(tools: MCPTool[]): MCPTool[] {
     const key = (tool as WithListedToolKey)[LISTED_TOOL_KEY];
     if (key)
       Object.defineProperty(snapshot[index], LISTED_TOOL_KEY, { value: key });
+    const filteredDefinition = (tool as WithFilteredToolDefinition)[
+      FILTERED_TOOL_DEFINITION
+    ];
+    if (filteredDefinition)
+      Object.defineProperty(snapshot[index], FILTERED_TOOL_DEFINITION, {
+        value: structuredClone(filteredDefinition),
+      });
   });
   return snapshot;
 }

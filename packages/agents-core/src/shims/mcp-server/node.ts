@@ -13,6 +13,7 @@ import {
   type Transport,
 } from '@modelcontextprotocol/client';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 
 import {
   BaseMCPServerStdio,
@@ -24,10 +25,12 @@ import {
 import { UserError } from '../../errors';
 import {
   LISTED_TOOL_KEY,
+  FILTERED_TOOL_DEFINITION,
   PREPARE_TOOLS_LIST,
   snapshotMcpTools,
   type PreparedToolsList,
   type WithListedToolKey,
+  type WithFilteredToolDefinition,
   clearServerToolsCache,
   localToolsCache,
   markGeneratedName,
@@ -2249,6 +2252,20 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
       if (!this._toolsList.some((tool) => tool.name === toolName)) {
         throw new Error(
           `Tool "${toolName}" is not available in the recovered MCP session.`,
+        );
+      }
+      const filteredDefinition = (
+        options as WithFilteredToolDefinition | undefined
+      )?.[FILTERED_TOOL_DEFINITION];
+      const currentDefinition = this._toolsList.find(
+        (tool) => tool.name === toolName,
+      );
+      if (
+        filteredDefinition &&
+        !isDeepStrictEqual(filteredDefinition, currentDefinition)
+      ) {
+        throw new Error(
+          `Tool "${toolName}" definition changed in the recovered MCP session. Rediscover tools to apply the tool filter again.`,
         );
       }
     }
