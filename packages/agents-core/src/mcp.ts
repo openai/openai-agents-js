@@ -50,10 +50,12 @@ import {
 } from './mcpShared';
 import {
   LISTED_TOOL_KEY,
+  FILTERED_TOOL_DEFINITION,
   PREPARE_TOOLS_LIST,
   snapshotMcpTools,
   type PreparedToolsList,
   type WithListedToolKey,
+  type WithFilteredToolDefinition,
   beginServerToolsCacheListing,
   localToolsCache,
   inheritGeneratedName,
@@ -698,6 +700,15 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
               );
               continue;
             }
+            // Only Streamable HTTP renews sessions during a tool invocation.
+            if (TOOLS_CACHE_SESSION_ID in server) {
+              const [filteredTool] = snapshotMcpTools([tool]);
+              Object.defineProperty(filteredTool, FILTERED_TOOL_DEFINITION, {
+                value: structuredClone(tool),
+              });
+              filteredTools.push(filteredTool);
+              continue;
+            }
           } else {
             const allowedToolNames = filter.allowedToolNames ?? [];
             const blockedToolNames = filter.blockedToolNames ?? [];
@@ -1236,6 +1247,9 @@ export function mcpToFunctionTool(
 ) {
   const rawToolName = mcpTool.name;
   const listedToolKey = (mcpTool as WithListedToolKey)[LISTED_TOOL_KEY];
+  const filteredDefinition = (mcpTool as WithFilteredToolDefinition)[
+    FILTERED_TOOL_DEFINITION
+  ];
   const toolName = options.toolNameOverride ?? rawToolName;
   const binding = {
     serverName: getMcpServerExternalName(server.name),
@@ -1298,10 +1312,13 @@ export function mcpToFunctionTool(
       ? await resolveMcpToolMeta(server, runContext, rawToolName, args)
       : undefined;
     const callOptions =
-      listedToolKey || details?.signal
+      listedToolKey || filteredDefinition || details?.signal
         ? {
             ...(details?.signal && { signal: details.signal }),
             ...(listedToolKey && { [LISTED_TOOL_KEY]: listedToolKey }),
+            ...(filteredDefinition && {
+              [FILTERED_TOOL_DEFINITION]: filteredDefinition,
+            }),
           }
         : undefined;
     const useFullResult =

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { MCPServerStreamableHttp } from '../src/mcp';
+import { getAllMcpTools, MCPServerStreamableHttp } from '../src/mcp';
+import { Agent } from '../src/agent';
+import { RunContext } from '../src/runContext';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -23,6 +25,7 @@ function fixture(
     stateless?: boolean;
     url?: string;
     beforeList?: () => Promise<void>;
+    toolMetadata?: () => Record<string, unknown>;
   } = {},
 ) {
   let initializations = 0;
@@ -143,6 +146,7 @@ function fixture(
                 type: 'object',
                 properties: { ref: { type: 'string' } },
               },
+              ...options.toolMetadata?.(),
             },
           ],
         });
@@ -202,6 +206,94 @@ const call = (f: ReturnType<typeof fixture>, ref: string) =>
   f.server.callTool('record', { ref });
 
 describe('Streamable HTTP expired session recovery', () => {
+  it.each([false, true])(
+    'requires rediscovery of changed callable-filtered definitions (full result: %s)',
+    async (fullResult) => {
+      let readOnly = true;
+      const f = fixture({
+        toolMetadata: () => ({ annotations: { readOnlyHint: readOnly } }),
+      });
+      f.server.useStructuredContent = fullResult;
+      f.server.errorFunction = null;
+      f.server.toolFilter = async (_context, tool) =>
+        tool.annotations?.readOnlyHint === true;
+      const context = new RunContext({});
+      const agent = new Agent({ name: 'Reader' });
+      const discover = () =>
+        getAllMcpTools({ mcpServers: [f.server], runContext: context, agent });
+      await f.server.connect();
+      try {
+        const [oldTool] = await discover();
+        if (oldTool.type !== 'function')
+          throw new Error('Expected function tool');
+        f.expire = true;
+        await expect(f.server.listResources()).rejects.toMatchObject({
+          data: { status: 404 },
+        });
+        f.expire = false;
+        readOnly = false;
+        await expect(oldTool.invoke(context, '{}')).rejects.toThrow(
+          'definition changed',
+        );
+        expect(f.effects).toEqual([]);
+        expect(await discover()).toEqual([]);
+
+        f.server.toolFilter = async () => true;
+        const [freshTool] = await discover();
+        if (freshTool.type !== 'function')
+          throw new Error('Expected function tool');
+        await freshTool.invoke(context, JSON.stringify({ ref: 'fresh' }));
+        expect(f.effects).toEqual(['fresh']);
+      } finally {
+        await f.server.close();
+      }
+    },
+  );
+
+  it.each(['callable', 'static', 'unfiltered'] as const)(
+    'preserves %s wrapper recovery with supported metadata',
+    async (filter) => {
+      let renewed = false;
+      const f = fixture({
+        toolMetadata: () => ({
+          annotations:
+            filter === 'callable'
+              ? renewed
+                ? { title: 'Record', readOnlyHint: true }
+                : { readOnlyHint: true, title: 'Record' }
+              : { title: renewed ? 'New record' : 'Record' },
+        }),
+      });
+      f.server.errorFunction = null;
+      f.server.toolFilter =
+        filter === 'callable'
+          ? async (_context, tool) => tool.annotations?.readOnlyHint === true
+          : filter === 'static'
+            ? { allowedToolNames: ['record'] }
+            : undefined;
+      await f.server.connect();
+      try {
+        const context = new RunContext({});
+        const [tool] = await getAllMcpTools({
+          mcpServers: [f.server],
+          runContext: context,
+          agent: new Agent({ name: 'Reader' }),
+        });
+        if (tool.type !== 'function') throw new Error('Expected function tool');
+        f.expire = true;
+        await expect(f.server.listResources()).rejects.toMatchObject({
+          data: { status: 404 },
+        });
+        f.expire = false;
+        renewed = true;
+        await tool.invoke(context, JSON.stringify({ ref: 'recorded' }));
+        expect(f.effects).toEqual(['recorded']);
+      } finally {
+        await f.server.close();
+      }
+    },
+  );
+
   it('returns the original 404 without replay, then initializes without the stale id', async () => {
     const f = fixture();
     await f.server.connect();
