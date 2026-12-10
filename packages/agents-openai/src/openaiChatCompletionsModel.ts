@@ -1,6 +1,7 @@
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
+  ModelBehaviorError,
   NoopSpan,
   Usage,
   UserError,
@@ -85,6 +86,21 @@ type ChatCompletionStreamWithRequestId = PromiseLike<
     request_id: string | null;
   }>;
 };
+
+function reportChatCompletionFailureUsage(
+  request: ModelRequest,
+  error: ModelBehaviorError,
+  usage: CompletionUsage | undefined,
+  span: Span<GenerationSpanData> | undefined,
+): void {
+  const failureUsage = toResponseUsage(
+    usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  );
+  if (span) {
+    span.spanData.usage = failureUsage;
+  }
+  reportModelFailureUsage(request, error, new Usage(failureUsage));
+}
 
 function normalizeRequestId(requestId: unknown): string | undefined {
   return typeof requestId === 'string' && requestId.length > 0
@@ -173,6 +189,22 @@ export class OpenAIChatCompletionsModel implements Model {
             }
             throw error;
           });
+          if (request.outputType === 'text' && !rawResponse.choices?.[0]) {
+            const error = new ModelBehaviorError(
+              'Chat Completions response has no choices.',
+            );
+            Object.defineProperties(error, {
+              unsafeToReplay: { value: true },
+              responseStarted: { value: true },
+            });
+            reportChatCompletionFailureUsage(
+              request,
+              error,
+              rawResponse.usage,
+              span,
+            );
+            throw error;
+          }
           const rawUsage =
             request.modelSettings.preserveRawUsage === true
               ? snapshotRawUsage(rawResponse.usage)
@@ -247,17 +279,12 @@ export class OpenAIChatCompletionsModel implements Model {
             })
           ) {
             const error = createChatCompletionTruncationError();
-            const failureUsage = toResponseUsage(
-              response.usage ?? {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                total_tokens: 0,
-              },
+            reportChatCompletionFailureUsage(
+              request,
+              error,
+              response.usage,
+              span,
             );
-            if (span) {
-              span.spanData.usage = failureUsage;
-            }
-            reportModelFailureUsage(request, error, new Usage(failureUsage));
             throw error;
           }
           return { response, rawResponse, rawUsage, preservedUsage };
