@@ -2,6 +2,7 @@ import type {
   ModelRetryAdvice,
   ModelRetryAdviceRequest,
 } from '@openai/agents-core';
+import { getFetchHeaderReader } from '@openai/agents-core/utils/internal';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -26,9 +27,8 @@ function getHeaderValue(error: unknown, key: string): string | undefined {
       continue;
     }
 
-    if (typeof Headers !== 'undefined' && source instanceof Headers) {
-      return source.get(key) ?? undefined;
-    }
+    const read = getFetchHeaderReader(source);
+    if (read) return read(key);
 
     if (isRecord(source)) {
       const normalizedKey = key.toLowerCase();
