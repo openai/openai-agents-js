@@ -3,6 +3,7 @@ import { AgentHooks } from './lifecycle';
 import {
   getAllMcpTools,
   type MCPServer,
+  type MCPToolApprovalPolicy,
   type MCPToolErrorFunction,
 } from './mcp';
 import type { Model, ModelSettings, Prompt } from './model';
@@ -390,11 +391,27 @@ export interface AgentConfiguration<
    */
   mcpServers: MCPServer[];
 
-  /**
-   * Configuration for MCP servers used by this agent. Use `mcpToolApproval(true)`
-   * to ask before every local MCP call, or spread its result alongside other settings.
-   */
+  /** Configuration for MCP servers used by this agent. */
   mcpConfig: {
+    /**
+     * Ask for approval before running local MCP tools. Set this to true for
+     * every call, or return true from a callback to ask for a specific call.
+     * Defaults to false. Direct server.callTool() calls bypass the runner.
+     *
+     * Approve or reject one call at a time. Upgrade every worker before enabling
+     * this policy. Save runs with state.toString() or JSON.stringify(state).
+     * Restore them with the same policy, server connections and accounts.
+     *
+     * @example
+     * ```ts
+     * mcpConfig: {
+     *   includeServerInToolNames: true,
+     *   needsApproval: (_, tool) =>
+     *     tool.server !== booking || tool.name !== 'list_open_dates',
+     * }
+     * ```
+     */
+    needsApproval?: MCPToolApprovalPolicy;
     /**
      * Try to convert MCP tool schemas to strict JSON schema.
      */

@@ -99,45 +99,31 @@ export type MCPToolApprovalPolicy =
       tool: Pick<MCPTool, 'name' | 'annotations'> & { server: MCPServer },
     ) => boolean | Promise<boolean>);
 
-// Keep the opt-in explicit across CJS and ESM without interpreting app options.
-const TOOL_APPROVAL_POLICY = Symbol.for(
-  'openai.agents.core.mcpToolApprovalPolicy',
-);
-
-/**
- * Configure approval for tools this agent discovers from local MCP servers.
- * Pass true for every call or a callback for selected calls. The default is false.
- * Approve or reject one call at a time. Direct server.callTool() calls bypass the runner.
- * Save with state.toString() or JSON.stringify(state). The direct state.toJSON()
- * method supports only earlier checkpoint versions. Upgrade every worker before
- * enabling the policy. Restore with the same policy and trusted servers.
- *
- * @example
- * ```ts
- * const agent = new Agent({
- *   name: 'Booking',
- *   mcpServers: [booking],
- *   mcpConfig: mcpToolApproval((_, tool) => tool.name !== 'list_open_dates'),
- * });
- * ```
- */
-export function mcpToolApproval(
-  policy: MCPToolApprovalPolicy,
-): Agent['mcpConfig'] {
-  if (typeof policy !== 'boolean' && typeof policy !== 'function') {
-    throw new UserError(
-      'The MCP tool approval policy must be a boolean or a function.',
-    );
-  }
-  return { [TOOL_APPROVAL_POLICY]: policy } as Agent['mcpConfig'];
-}
-
 /** @internal */
 export function getMcpToolApprovalPolicy(agent?: Agent<any, any>) {
   const config = agent?.mcpConfig;
   if (!config) return undefined;
-  return Object.getOwnPropertyDescriptor(config, TOOL_APPROVAL_POLICY)
-    ?.value as MCPToolApprovalPolicy | undefined;
+  // A setting on Object.prototype must not opt every run into the new checkpoint format.
+  // Class getters on the supplied config still count as an explicit policy.
+  let owner: object | null = config;
+  while (
+    owner &&
+    !Object.prototype.hasOwnProperty.call(owner, 'needsApproval')
+  ) {
+    owner = Object.getPrototypeOf(owner);
+  }
+  if (owner === Object.prototype) return undefined;
+  const policy = config.needsApproval;
+  if (
+    policy !== undefined &&
+    typeof policy !== 'boolean' &&
+    typeof policy !== 'function'
+  ) {
+    throw new UserError(
+      'The MCP approval policy (mcpConfig.needsApproval) must be a boolean or a function.',
+    );
+  }
+  return policy;
 }
 
 export interface MCPCallToolOptions {

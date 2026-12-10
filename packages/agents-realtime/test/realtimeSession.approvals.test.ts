@@ -5,7 +5,6 @@ import { FakeTransport, TEST_TOOL } from './stubs';
 import {
   ModelBehaviorError,
   MCPServerStdio,
-  mcpToolApproval,
   RunToolApprovalItem,
   UserError,
   tool,
@@ -46,7 +45,7 @@ describe('RealtimeSession', () => {
       const agent = new RealtimeAgent({
         name: 'Booking',
         mcpServers: [server],
-        mcpConfig: mcpToolApproval(true),
+        mcpConfig: { needsApproval: true },
       });
       const localTransport = new FakeTransport();
       const localSession = new RealtimeSession(agent, {
@@ -120,7 +119,7 @@ describe('RealtimeSession', () => {
     const agent = new RealtimeAgent({
       name: 'Booking',
       mcpServers: [server],
-      mcpConfig: mcpToolApproval(policy),
+      mcpConfig: { needsApproval: policy },
     });
     const localTransport = new FakeTransport();
     const localSession = new RealtimeSession(agent, {
