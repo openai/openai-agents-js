@@ -942,13 +942,11 @@ export class Agent<
               details.resumeState,
             );
           } else {
-            if (
-              resumeContextStrategy === 'merge' &&
-              context &&
-              resumeContext !== context
-            ) {
-              resumeContext._mergeApprovalState(context);
-            }
+            const parentContext =
+              resumeContextStrategy === 'merge' && resumeContext !== context
+                ? context
+                : undefined;
+            if (parentContext) resumeContext._mergeApprovalState(parentContext);
             runInput = await RunState.fromStringWithContext<TContext, TAgent>(
               this,
               details.resumeState,
@@ -958,6 +956,11 @@ export class Agent<
                   resumeContextStrategy === 'replace' ? 'replace' : 'merge',
               },
             );
+            if (parentContext) {
+              for (const item of runInput.getInterruptions()) {
+                resumeContext._applyParentMcpRejection(parentContext, item);
+              }
+            }
           }
         }
         // Only flip to streaming mode when a handler is provided to avoid extra overhead for callers that do not need events.

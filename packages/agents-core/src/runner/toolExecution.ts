@@ -1654,7 +1654,10 @@ async function runApprovedFunctionTool<TContext>(
 
       if (nestedRunResult) {
         functionResult.agentRunResult = nestedRunResult;
-        if (saveNestedCheckpoint) {
+        if (saveNestedCheckpoint && nestedInterruptions) {
+          for (const item of nestedInterruptions) {
+            state._context._adoptMcpApprovalRequest(item);
+          }
           functionResult.interruptions = nestedInterruptions;
           saveNestedCheckpoint();
         } else {

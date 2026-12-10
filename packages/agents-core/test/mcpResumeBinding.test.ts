@@ -675,7 +675,7 @@ describe('local MCP tool approval', () => {
     expect(booking.callTool).toHaveBeenCalledOnce();
   });
 
-  it('asks for each call across nested agent restore', async () => {
+  function nestedBooking(context?: RunContext | { nested: boolean }) {
     const booking = server('booking');
     const child = agent([]).clone({
       name: 'Booking',
@@ -683,9 +683,20 @@ describe('local MCP tool approval', () => {
       mcpConfig: { needsApproval: true },
     });
     const parent = agent(
-      [child.asTool({ toolName: 'lookup', toolDescription: 'Search' })],
+      [
+        child.asTool({
+          toolName: 'lookup',
+          toolDescription: 'Search',
+          runOptions: { context },
+        }),
+      ],
       [[{ ...call('lookup', 'parent'), arguments: '{"input":"find"}' }]],
     );
+    return { booking, child, parent };
+  }
+
+  it('asks for each call across nested agent restore', async () => {
+    const { booking, parent } = nestedBooking();
     const result = await execute(parent, 'book', false);
     expect(result.interruptions).toHaveLength(1);
     const state = await RunState.fromString(parent, result.state.toString());
@@ -696,6 +707,51 @@ describe('local MCP tool approval', () => {
     state.approve(item);
     await execute(parent, state, false);
     expect(booking.callTool).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { restore: false, approve: true },
+    { restore: false, approve: false },
+    { restore: true, approve: true },
+    { restore: true, approve: false },
+  ])(
+    'decides a nested MCP call with a separate child context (restore=$restore, approve=$approve)',
+    async ({ restore, approve }) => {
+      const { booking, child, parent } = nestedBooking({ nested: true });
+      const paused = await execute(parent, 'book', false);
+      const state = restore
+        ? await RunState.fromString(parent, paused.state.toString())
+        : paused.state;
+      const [item] = state.getInterruptions();
+      expect(item.agent).toBe(child);
+      expect(booking.callTool).not.toHaveBeenCalled();
+      if (approve) state.approve(item);
+      else state.reject(item, { message: 'declined' });
+
+      const resumed = await execute(parent, state, false);
+      expect(resumed.interruptions).toHaveLength(0);
+      if (approve) {
+        expect(booking.callTool).toHaveBeenCalledOnce();
+        expect(vi.mocked(booking.callTool).mock.calls[0][0]).toBe('search');
+      } else {
+        expect(booking.callTool).not.toHaveBeenCalled();
+        expect(resumed.finalOutput).toBe('declined');
+      }
+    },
+  );
+
+  it('honors the parent rejection over a retained child approval after restore', async () => {
+    const context = new RunContext();
+    const { booking, parent } = nestedBooking(context);
+    const paused = await execute(parent, 'book', false);
+    const [item] = paused.interruptions;
+    context.approveTool(item);
+    paused.state.reject(item, { message: 'declined' });
+
+    const state = await RunState.fromString(parent, paused.state.toString());
+    const resumed = await execute(parent, state, false);
+    expect(booking.callTool).not.toHaveBeenCalled();
+    expect(resumed.finalOutput).toBe('declined');
   });
 
   it('stops invalid policies and callback failures before invoking the server', async () => {

@@ -520,6 +520,45 @@ export class RunContext<TContext = UnknownContext> {
     return item;
   }
 
+  /** @internal A child can issue a request in a separate runOptions.context. */
+  _adoptMcpApprovalRequest(item: RunToolApprovalItem): void {
+    const { agent, rawItem } = item;
+    const binding = mcpApprovalRequests.get(item);
+    if (binding && rawItem.type === 'function_call') {
+      this._registerFunctionCall(agent, rawItem.callId, true, binding);
+    }
+  }
+
+  /** @internal A retained child approval must not override the parent's rejection. */
+  _applyParentMcpRejection(
+    parent: RunContext<TContext>,
+    item: RunToolApprovalItem,
+  ): void {
+    const { agent, rawItem } = item;
+    const binding = mcpApprovalRequests.get(item);
+    if (!binding || rawItem.type !== 'function_call') return;
+    const { callId } = rawItem;
+    if (
+      parent._mcpApprovalCalls(agent)?.get(callId)?.binding !== binding ||
+      this._mcpApprovalCalls(agent)?.get(callId)?.liveDecision !== true
+    ) {
+      return;
+    }
+    const rejection = parent.#resolveToolInvocationApprovalEntries(
+      agent,
+      this.#getApprovalItemToolName(item),
+      rawItem,
+    );
+    if (rejection?.exact && rejection.decision === false) {
+      this.rejectTool(item, {
+        message: parent.#getRejectionMessageForRejectedCall(
+          rejection.entries,
+          callId,
+        ),
+      });
+    }
+  }
+
   /** @internal Reuse the binding only when restoring the same approval. */
   _mcpApprovalCalls(
     agent: Agent<any, any>,
