@@ -241,15 +241,177 @@ describe('local MCP tool approval', () => {
       expect(invoke).not.toHaveBeenCalled();
       const approved = await RunState.fromString(current, saved);
       approved.approve(approved.getInterruptions()[0]);
-      await execute(
-        current,
-        await RunState.fromString(current, approved.toString()),
-        stream,
-      );
+      const lookup = { toolName: 'place_hold', callId: 'lookup' };
+      expect(approved._context.isToolApproved(lookup)).toBe(true);
+      const loaded = await RunState.fromString(current, approved.toString());
+      expect(loaded._context.isToolApproved(lookup)).toBeUndefined();
+      expect(
+        loaded._context.toJSON().approvals.place_hold?.approved,
+      ).not.toContain('lookup');
+      const resumed = await execute(current, loaded, stream);
+      expect(resumed.interruptions).toHaveLength(1);
+      expect(invoke).not.toHaveBeenCalled();
+      resumed.state.approve(resumed.interruptions[0]);
+      await execute(current, resumed.state, stream);
       expect(invoke).toHaveBeenCalledTimes(1);
       expect(original.invoke).not.toHaveBeenCalled();
     },
   );
+
+  it('restores rejections and ordinary approvals without granting a pending MCP call', async () => {
+    const invoke = vi.fn(async () => 'checked');
+    const local = tool({
+      name: 'check',
+      description: 'Check availability',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute: invoke,
+    });
+    const booking = server('booking');
+    const current = agent(
+      [local],
+      [
+        [
+          call('check', 'local'),
+          call('search', 'allowed'),
+          call('search', 'denied'),
+        ],
+        [message()],
+      ],
+    ).clone({
+      mcpServers: [booking],
+      mcpConfig: { needsApproval: true },
+      toolUseBehavior: 'run_llm_again',
+    });
+    const paused = await execute(current, 'book', false);
+    expect(paused.interruptions).toHaveLength(3);
+    for (const item of paused.interruptions) {
+      if (
+        item.rawItem.type === 'function_call' &&
+        item.rawItem.callId === 'denied'
+      ) {
+        paused.state.reject(item);
+      } else {
+        paused.state.approve(item);
+      }
+    }
+
+    const restored = await RunState.fromStringWithContext(
+      current,
+      paused.state.toString(),
+      new RunContext(),
+    );
+    const resumed = await execute(current, restored, false);
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(booking.callTool).not.toHaveBeenCalled();
+    expect(resumed.interruptions.map((item) => item.rawItem)).toMatchObject([
+      { callId: 'allowed' },
+    ]);
+    resumed.state.approve(resumed.interruptions[0]);
+    await execute(current, resumed.state, false);
+    expect(booking.callTool).toHaveBeenCalledOnce();
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it.each(['1.16', '1.17'])(
+    'does not combine an unbound %s approval with a later MCP checkpoint',
+    async (version) => {
+      const local = tool({
+        name: 'search',
+        description: 'Local',
+        parameters: z.object({}),
+        needsApproval: true,
+        execute: async () => 'done',
+      });
+      const current = agent([local], [[call()], [message()], [call()]]);
+      const ordinary = await execute(current, 'local', false);
+      ordinary.state.approve(ordinary.interruptions[0]);
+      const done = await execute(current, ordinary.state, false);
+      const later = await new Runner({ tracingDisabled: true }).run(
+        current,
+        'next',
+        {
+          context: done.state._context,
+        },
+      );
+      // Older checkpoints kept earlier decisions without invocation fingerprints.
+      const legacy = JSON.parse(later.state.toString());
+      legacy.$schemaVersion = version;
+      delete legacy.context.approvalInvocations;
+      delete legacy.currentResponseGeneratedItemOwnership;
+      const shared = new RunContext();
+      await RunState.fromStringWithContext(
+        current,
+        JSON.stringify(legacy),
+        shared,
+      );
+
+      const booking = server('booking');
+      current.tools = [];
+      current.mcpServers = [booking];
+      current.mcpConfig = { needsApproval: true };
+      const paused = await execute(current, 'book', false);
+      paused.state.approve(paused.interruptions[0]);
+      const saved = paused.state.toString();
+      const restored = await RunState.fromStringWithContext(
+        current,
+        saved,
+        shared,
+      );
+      const resumed = await execute(current, restored, false);
+      expect(booking.callTool).not.toHaveBeenCalled();
+      expect(resumed.interruptions).toHaveLength(1);
+      expect(
+        shared.isToolApproved({ toolName: 'search', callId: 'lookup' }),
+      ).toBeUndefined();
+      resumed.state.approve(resumed.interruptions[0]);
+      await execute(current, resumed.state, false);
+      expect(booking.callTool).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('keeps a rejection when a shared context has a saved approval for the same call', async () => {
+    const booking = server('booking');
+    const current = agent([]).clone({
+      mcpServers: [booking],
+      mcpConfig: { needsApproval: true },
+    });
+    const paused = await execute(current, 'book', false);
+    const item = paused.interruptions[0];
+    paused.state.approve(item);
+    const approved = paused.state.toString();
+    paused.state.reject(item, { message: 'declined' });
+    const shared = new RunContext();
+    await RunState.fromStringWithContext(current, approved, shared);
+    const restored = await RunState.fromStringWithContext(
+      current,
+      paused.state.toString(),
+      shared,
+    );
+    const resumed = await execute(current, restored, false);
+    expect(booking.callTool).not.toHaveBeenCalled();
+    expect(resumed.interruptions).toHaveLength(0);
+    expect(shared.getRejectionMessage('search', 'lookup')).toBe('declined');
+  });
+
+  it('does not substitute a pending child run for an MCP approval request', async () => {
+    const booking = server('booking');
+    const current = agent([]).clone({
+      mcpServers: [booking],
+      mcpConfig: { needsApproval: true },
+    });
+    const paused = await execute(current, 'book', false);
+    paused.state.approve(paused.interruptions[0]);
+    paused.state.setPendingAgentToolRun('search', 'lookup', '{}');
+    const saved = JSON.parse(paused.state.toString());
+    saved.mcpApprovalAgents = [];
+    saved.currentStep.data.interruptions = [];
+    delete saved.currentResponseGeneratedItemOwnership;
+    await expect(
+      RunState.fromString(current, JSON.stringify(saved)),
+    ).rejects.toThrow(/per-call approval binding/);
+    expect(booking.callTool).not.toHaveBeenCalled();
+  });
 
   it('keeps policies on the agent when two agents share a server and refresh the list', async () => {
     const booking = new MCPServerStdio({

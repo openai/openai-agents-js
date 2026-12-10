@@ -82,8 +82,15 @@ type SerializedApprovalInvocations = Array<{
 // Keep the issuing run on SDK snapshots without adding data to the public item.
 const mcpApprovalRequests = new WeakMap<RunToolApprovalItem, string>();
 
+// Only the binding goes into a checkpoint. A saved approval record and a
+// matching invocation fingerprint can identify a call, but cannot grant it.
+type McpApprovalCall = Readonly<{
+  binding: string;
+  liveDecision: boolean | undefined;
+}>;
+
 type FunctionApprovalState = {
-  mcpCalls: Map<Agent<any, any>, Map<string, string>>;
+  mcpCalls: Map<Agent<any, any>, Map<string, McpApprovalCall>>;
   approvalsByAgent: Map<Agent<any, any>, Map<string, ApprovalRecord>>;
   legacyApprovals: Map<string, ApprovalRecord>;
 };
@@ -507,7 +514,7 @@ export class RunContext<TContext = UnknownContext> {
       // Never infer the owner of an older interruption from a reused call ID.
       const binding = source
         ? mcpApprovalRequests.get(source)
-        : this._mcpApprovalCalls(item.agent)?.get(item.rawItem.callId);
+        : this._mcpApprovalCalls(item.agent)?.get(item.rawItem.callId)?.binding;
       if (binding) mcpApprovalRequests.set(item, binding);
     }
     return item;
@@ -516,7 +523,7 @@ export class RunContext<TContext = UnknownContext> {
   /** @internal Reuse the binding only when restoring the same approval. */
   _mcpApprovalCalls(
     agent: Agent<any, any>,
-  ): ReadonlyMap<string, string> | undefined {
+  ): ReadonlyMap<string, McpApprovalCall> | undefined {
     return this.#functionApprovalState.mcpCalls.get(agent);
   }
 
@@ -529,7 +536,7 @@ export class RunContext<TContext = UnknownContext> {
   ): void {
     const calls = this.#functionApprovalState.mcpCalls;
     const current = calls.get(agent)?.get(callId);
-    if (current !== undefined && current === binding) return;
+    if (current && current.binding === binding) return;
     if (
       current !== undefined ||
       (perCall && this.#approvalInvocations.get(agent)?.has(callId))
@@ -540,7 +547,10 @@ export class RunContext<TContext = UnknownContext> {
     }
     if (!perCall) return;
     if (!calls.has(agent)) calls.set(agent, new Map());
-    calls.get(agent)!.set(callId, binding ?? randomUUID());
+    calls.get(agent)!.set(callId, {
+      binding: binding ?? randomUUID(),
+      liveDecision: undefined,
+    });
   }
 
   #mergeMcpCalls(source: RunContext<TContext>): void {
@@ -559,8 +569,16 @@ export class RunContext<TContext = UnknownContext> {
       }
     }
     for (const [agent, calls] of source.#functionApprovalState.mcpCalls) {
-      for (const [callId, binding] of calls)
-        this._registerFunctionCall(agent, callId, true, binding);
+      for (const [callId, call] of calls) {
+        this._registerFunctionCall(agent, callId, true, call.binding);
+        const target = this.#functionApprovalState.mcpCalls.get(agent)!;
+        if (
+          call.liveDecision !== undefined &&
+          target.get(callId)?.liveDecision === undefined
+        ) {
+          target.set(callId, call);
+        }
+      }
     }
   }
 
@@ -1114,8 +1132,10 @@ export class RunContext<TContext = UnknownContext> {
             : incoming,
         );
       }
-      for (const approvalsByTool of this.#functionApprovalState.approvalsByAgent.values()) {
-        for (const [toolName, incoming] of approvalsByTool) {
+      for (const [owner, approvalsByTool] of this.#functionApprovalState
+        .approvalsByAgent) {
+        for (const [toolName, record] of approvalsByTool) {
+          const incoming = this.#effectiveFunctionApproval(owner, record);
           const publicToolName =
             getFunctionToolLegacyStateKeyFromStateKey(toolName) ?? toolName;
           const current = approvals.get(publicToolName);
@@ -1488,7 +1508,9 @@ export class RunContext<TContext = UnknownContext> {
     }
 
     this.#recordPerCallApproval(approvals, approvalKey, callId, true);
-    if (!isFunctionCall) {
+    if (isFunctionCall) {
+      this.#recordMcpDecision(approvalItem.agent, callId, true);
+    } else {
       const scopedApprovals = this.#getToolApprovalMap(approvalItem.agent);
       const scopedKey = this.#getApprovalStorageKey(
         toolName,
@@ -1556,7 +1578,9 @@ export class RunContext<TContext = UnknownContext> {
     }
 
     this.#recordPerCallApproval(approvals, approvalKey, callId, false, message);
-    if (!isFunctionCall) {
+    if (isFunctionCall) {
+      this.#recordMcpDecision(approvalItem.agent, callId, false);
+    } else {
       const scopedApprovals = this.#getToolApprovalMap(approvalItem.agent);
       const scopedKey = this.#getApprovalStorageKey(
         toolName,
@@ -1571,6 +1595,17 @@ export class RunContext<TContext = UnknownContext> {
         message,
       );
     }
+  }
+
+  #recordMcpDecision(
+    agent: Agent<any, any>,
+    callId: string,
+    liveDecision: boolean,
+  ): void {
+    const calls = this.#functionApprovalState.mcpCalls.get(agent);
+    if (!calls) return;
+    const current = calls.get(callId);
+    if (current) calls.set(callId, { binding: current.binding, liveDecision });
   }
 
   #recordPerCallApproval(
@@ -1751,6 +1786,23 @@ export class RunContext<TContext = UnknownContext> {
     }
   }
 
+  // Check at lookup time. An older checkpoint may have added an approval
+  // before a later restore registered an MCP binding for the same call ID.
+  #effectiveFunctionApproval(
+    owner: Agent<any, any>,
+    record: ApprovalRecord,
+  ): ApprovalRecord {
+    const calls = this._mcpApprovalCalls(owner);
+    if (!calls || !Array.isArray(record.approved)) return record;
+    return {
+      ...record,
+      approved: record.approved.filter((id) => {
+        const call = calls.get(id);
+        return !call || call.liveDecision === true;
+      }),
+    };
+  }
+
   #getFunctionApprovalEntries(
     toolName: string,
     includeFunctionAliases: boolean,
@@ -1760,18 +1812,16 @@ export class RunContext<TContext = UnknownContext> {
       toolName,
       includeFunctionAliases,
     );
-    const approvalMaps = agent
-      ? [this.#functionApprovalState.approvalsByAgent.get(agent)]
-      : [...this.#functionApprovalState.approvalsByAgent.values()];
-    return approvalMaps.flatMap((approvalsByTool) =>
-      approvalsByTool
-        ? candidates
-            .map((candidate) => approvalsByTool.get(candidate))
-            .filter(
-              (approval): approval is ApprovalRecord => approval !== undefined,
-            )
-        : [],
-    );
+    const byAgent = this.#functionApprovalState.approvalsByAgent;
+    const owners = agent ? [agent] : [...byAgent.keys()];
+    return owners.flatMap((owner) => {
+      const approvals = byAgent.get(owner);
+      if (!approvals) return [];
+      return candidates.flatMap((key) => {
+        const record = approvals.get(key);
+        return record ? [this.#effectiveFunctionApproval(owner, record)] : [];
+      });
+    });
   }
 
   #getLegacyFunctionApprovalEntries(toolName: string): ApprovalRecord[] {
@@ -1816,7 +1866,7 @@ export class RunContext<TContext = UnknownContext> {
       approvalItem.rawItem.type === 'function_call'
         ? this._mcpApprovalCalls(approvalItem.agent)?.get(
             approvalItem.rawItem.callId,
-          )
+          )?.binding
         : undefined;
     if (persistent && (current || issued)) {
       throw new UserError(
@@ -1870,10 +1920,15 @@ export class RunContext<TContext = UnknownContext> {
   ): void {
     const approvalsByTool = this.#getFunctionApprovalMap(agent);
     const current = approvalsByTool.get(toolName);
+    // Only an effective decision takes precedence over an incoming rejection.
     approvalsByTool.set(
       toolName,
       current
-        ? mergeApprovalRecords(current, incoming, { preserveCurrentDefault })
+        ? mergeApprovalRecords(
+            this.#effectiveFunctionApproval(agent, current),
+            incoming,
+            { preserveCurrentDefault },
+          )
         : incoming,
     );
   }

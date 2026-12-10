@@ -398,9 +398,11 @@ export interface AgentConfiguration<
      * every call, or return true from a callback to ask for a specific call.
      * Defaults to false. Direct server.callTool() calls bypass the runner.
      *
-     * Approve or reject one call at a time. Upgrade every worker before enabling
-     * this policy. Save runs with state.toString() or JSON.stringify(state).
-     * Restore them with the same policy, server connections and accounts.
+     * Upgrade every worker before enabling this policy. Save the pending run
+     * with state.toString() or JSON.stringify(state). Restore it with the same
+     * policy, server connections and accounts. Then approve one call at a time
+     * and pass that state directly to the runner. Restoring a saved run keeps
+     * rejections but requires fresh approval for pending local MCP calls.
      *
      * @example
      * ```ts

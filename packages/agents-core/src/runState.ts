@@ -3682,7 +3682,15 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       ([agentIdentity, agent]) => {
         const calls = this._context._mcpApprovalCalls(agent);
         return calls || getMcpToolApprovalPolicy(agent)
-          ? [{ agentIdentity, calls: [...(calls ?? [])] }]
+          ? [
+              {
+                agentIdentity,
+                calls: Array.from(
+                  calls ?? [],
+                  ([id, call]): [string, string] => [id, call.binding],
+                ),
+              },
+            ]
           : [];
       },
     );
@@ -3923,10 +3931,16 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   }
 
   /**
-   * Deserializes a run state from a string.
+   * Restores a run saved with `state.toString()`.
    *
-   * This method is used to deserialize a run state from a string that was serialized using the
-   * `toString` method.
+   * Only restore [trusted snapshots](https://openai.github.io/openai-agents-js/guides/human-in-the-loop/#keep-approval-state-on-the-server).
+   * The SDK does not authenticate the snapshot. Keep it on the server or verify
+   * its integrity, ownership and freshness before calling this method.
+   *
+   * For local MCP tools that use `mcpConfig.needsApproval`, approve pending
+   * calls after restoring the run. Saved approvals cannot authorize those calls.
+   * Rejections and decisions for other tools survive the restore.
+   *
    * Pending function calls from snapshots without recipient provenance cannot execute;
    * start a new run instead. Rejected and completed calls remain non-executing.
    * MCP calls require the original server names, list positions, and raw tool names.
@@ -3940,6 +3954,11 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     return buildRunStateFromString(initialAgent, str);
   }
 
+  /**
+   * Restores a trusted snapshot with an existing context. The same trust
+   * requirements as {@link RunState.fromString} apply even when replacing the
+   * context. A matching live approval in the supplied context still applies.
+   */
   static async fromStringWithContext<TContext, TAgent extends Agent<any, any>>(
     initialAgent: TAgent,
     str: string,
@@ -6709,6 +6728,19 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         toolRun.availableFunctionTools ?? [toolRun.tool],
       ).some((key) => state.hasPendingAgentToolRun(key, call.callId));
     if (!isPending) continue;
+    // Both interruptions and suspended child runs can mark a call as pending.
+    // Check its binding before allowing it to skip registration on resume.
+    const original = toolRun.mcpToolBinding;
+    const perCall =
+      isMcpToolApprovalRequiredPerCall(toolRun.tool) ||
+      (original && original !== 'unknown' && original.approvalPerCall === true);
+    if (
+      Boolean(perCall) !== Boolean(savedMcpCalls.get(owner)?.has(call.callId))
+    ) {
+      throw new UserError(
+        'Cannot resume this MCP call without its original per-call approval binding.',
+      );
+    }
     const invocation = getToolInvocationFingerprint(
       getFunctionToolQualifiedName(toolRun.tool) ?? toolRun.tool.name,
       call,
@@ -7428,25 +7460,6 @@ function rebindInterruptionFunctionToolStateKeys<TContext>(
     if (interruption.agent === processedAgent) {
       const run = functionsByCallId.get(interruption.rawItem.callId);
       stateKey = getFunctionToolStateKey(run?.tool);
-      const original = run?.mcpToolBinding;
-      const perCall =
-        (original &&
-          original !== 'unknown' &&
-          original.approvalPerCall === true) ||
-        (run && isMcpToolApprovalRequiredPerCall(run.tool));
-      if (
-        run &&
-        Boolean(perCall) !==
-          Boolean(
-            state._context
-              ._mcpApprovalCalls(processedAgent)
-              ?.has(interruption.rawItem.callId),
-          )
-      ) {
-        throw new UserError(
-          'Cannot resume this MCP call without its original per-call approval binding.',
-        );
-      }
     } else {
       stateKey = findNestedInterruptionFunctionToolStateKey(
         state,
