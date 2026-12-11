@@ -17,9 +17,10 @@ import {
 } from './headingAnchors';
 import { translateFile, translateSingleSourceFile } from './translate';
 
+const translationAgent = vi.hoisted(() => vi.fn());
 const runTranslation = vi.hoisted(() => vi.fn());
 vi.mock('@openai/agents', () => ({
-  Agent: vi.fn(),
+  Agent: translationAgent,
   Runner: class {
     run = runTranslation;
   },
@@ -856,6 +857,51 @@ canonicalHeadingIds:
       }
     }
   }, 60_000);
+});
+
+test('uses the Korean glossary and prose rules for title and body translation', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'translate-ko-'));
+  const source = path.join(root, 'source.md');
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  translationAgent.mockClear();
+  runTranslation.mockReset();
+  try {
+    const body =
+      'The runner uses `Runner` and a command executor named `executor`. ' +
+      'Handle `interruption` on the first interruption and resume after each interruption.';
+    await fs.writeFile(
+      source,
+      `---\ntitle: Hosted tools\ndescription: English\n---\n\n${body}\n`,
+    );
+    runTranslation
+      .mockResolvedValueOnce({ finalOutput: 'Hosted tools' })
+      .mockResolvedValueOnce({ finalOutput: body });
+    await translateFile(source, path.join(root, 'ko.md'), 'ko');
+
+    expect(translationAgent).toHaveBeenCalledTimes(2);
+    for (const [{ instructions }] of translationAgent.mock.calls) {
+      expect(instructions).toContain(
+        'OAI hosted tools -> OpenAI가 호스팅하는 도구',
+      );
+      expect(instructions).toContain('Hosted tool -> 호스티드 도구');
+      expect(instructions).toContain(
+        'Hosted MCP server tools -> 호스티드 MCP 서버 도구',
+      );
+      expect(instructions).toMatch(/^\* interruption -> 인터럽션$/m);
+      expect(instructions).toContain('runner -> 러너');
+      expect(instructions).toContain("except for 'OAI hosted tools'");
+      expect(instructions).toMatch(
+        /인터럽션\(중단 처리\).*only.*first.*prose.*each page/,
+      );
+      expect(instructions).toMatch(/실행기.*command executor/);
+      expect(instructions).toMatch(
+        /Preserve code identifiers.*`Runner`.*`executor`.*`interruption`/,
+      );
+    }
+  } finally {
+    log.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test('resumes each locale independently and leaves local changes untouched', async () => {
