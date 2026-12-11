@@ -87,6 +87,25 @@ type ChatCompletionStreamWithRequestId = PromiseLike<
   }>;
 };
 
+function chatCompletionUsageForTracing(
+  usage: UsageInput,
+  tracing: ModelRequest['tracing'],
+): GenerationSpanData['usage'] {
+  if (tracing !== 'enabled_without_data') {
+    return usage;
+  }
+  // Provider-owned counters may contain text. Filter only the trace copy.
+  const numericValues = (values: object): Record<string, number> =>
+    Object.fromEntries(
+      Object.entries(values).filter(([, value]) => typeof value === 'number'),
+    );
+  return {
+    ...numericValues(usage),
+    input_tokens_details: numericValues(usage.input_tokens_details ?? {}),
+    output_tokens_details: numericValues(usage.output_tokens_details ?? {}),
+  };
+}
+
 function reportChatCompletionFailureUsage(
   request: ModelRequest,
   error: ModelBehaviorError,
@@ -97,7 +116,10 @@ function reportChatCompletionFailureUsage(
     usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   );
   if (span) {
-    span.spanData.usage = failureUsage;
+    span.spanData.usage = chatCompletionUsageForTracing(
+      failureUsage,
+      request.tracing,
+    );
   }
   reportModelFailureUsage(request, error, new Usage(failureUsage));
 }
@@ -540,12 +562,15 @@ export class OpenAIChatCompletionsModel implements Model {
           if (request.tracing === true) {
             span.spanData.output = [truncatedResponse];
           }
-          span.spanData.usage = toResponseUsage(
-            truncatedResponse.usage ?? {
-              prompt_tokens: 0,
-              completion_tokens: 0,
-              total_tokens: 0,
-            },
+          span.spanData.usage = chatCompletionUsageForTracing(
+            toResponseUsage(
+              truncatedResponse.usage ?? {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+              },
+            ),
+            request.tracing,
           );
         }
         span.setError({
