@@ -197,6 +197,13 @@ export class SandboxRuntimeManager<TContext> {
     if (existingIdentityRegistry) {
       this.agentKeys = existingIdentityRegistry.agentKeys;
       this.agentsByKey = existingIdentityRegistry.agentsByKey;
+    } else if (
+      !args.sandboxConfig &&
+      !getSerializedSandboxState(args.runState)
+    ) {
+      // Keep empty maps local so a later configured run can index its starting graph.
+      this.agentKeys = new Map();
+      this.agentsByKey = new Map();
     } else {
       this.agentKeys = allocateAgentKeys(args.startingAgent);
       this.agentsByKey = indexAgentsByKey(args.startingAgent, this.agentKeys);

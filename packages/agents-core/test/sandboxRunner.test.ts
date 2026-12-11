@@ -49,6 +49,7 @@ import {
   type CallModelInputFilterArgs,
 } from '../src';
 import { SandboxRuntimeManager } from '../src/sandbox/runtime';
+import * as sandboxAgentKeys from '../src/sandbox/runtime/agentKeys';
 import {
   captureLiveMountCredentialAuthority,
   liveMountCredentialAuthorityMatches,
@@ -121,6 +122,7 @@ import { ScriptedModelProvider, FakeShell, fakeModelMessage } from './stubs';
 import { AsyncLocalStorage as BrowserAsyncLocalStorage } from '../src/shims/shims-browser';
 import {
   ScriptedModel,
+  functionCall,
   modelResponder,
   modelResponse,
   modelStreamResponder,
@@ -4151,6 +4153,51 @@ describe('sandbox runner integration', () => {
     setTracingContextStorage(undefined);
   });
 
+  it.each([false, true])(
+    'skips sandbox identity indexing across a plain approval and resume (stream=%s)',
+    async (stream) => {
+      const approvalTool = tool({
+        name: 'confirm',
+        description: 'Confirm the request.',
+        parameters: z.object({}).strict(),
+        needsApproval: true,
+        execute: async () => 'approved',
+      });
+      const agent = new Agent({
+        name: 'Router',
+        model: new ScriptedModel([
+          [functionCall(approvalTool.name, {}, { callId: 'confirm-1' })],
+        ]),
+        tools: [approvalTool],
+        toolUseBehavior: 'stop_on_first_tool',
+        handoffs: [new SandboxAgent({ name: 'UnusedWorker' })],
+      });
+      const allocate = vi.spyOn(sandboxAgentKeys, 'allocateAgentKeys');
+      const index = vi.spyOn(sandboxAgentKeys, 'indexAgentsByKey');
+      try {
+        const pending = stream
+          ? await run(agent, 'Hello', { stream: true })
+          : await run(agent, 'Hello');
+        if ('completed' in pending) await pending.completed;
+        expect(pending.interruptions).toHaveLength(1);
+        pending.state.approve(pending.interruptions[0]!);
+
+        const result = stream
+          ? await run(agent, pending.state, { stream: true })
+          : await run(agent, pending.state);
+        if ('completed' in result) await result.completed;
+        expect(result.finalOutput).toBe('approved');
+        expect(result.lastAgent).toBe(agent);
+        expect(result.state._sandbox).toBeUndefined();
+        expect(allocate).not.toHaveBeenCalled();
+        expect(index).not.toHaveBeenCalled();
+      } finally {
+        allocate.mockRestore();
+        index.mockRestore();
+      }
+    },
+  );
+
   it('requires RunConfig.sandbox when execution reaches a SandboxAgent', async () => {
     const sandboxModel = new RecordingModel([
       modelResponse({
@@ -4189,7 +4236,7 @@ describe('sandbox runner integration', () => {
     );
   });
 
-  it('hands off from a plain agent to a sandbox agent and prepares sandbox instructions', async () => {
+  it('hands off to a same-name sandbox agent with its own key and sandbox instructions', async () => {
     const client = new FakeSandboxClient();
     const sandboxModel = new RecordingModel([
       modelResponse({
@@ -4219,7 +4266,7 @@ describe('sandbox runner integration', () => {
       }),
     ]);
     const rootAgent = new Agent({
-      name: 'RootAgent',
+      name: sandboxAgent.name,
       model: rootModel,
       handoffs: [handoffToSandbox],
     });
@@ -4231,6 +4278,11 @@ describe('sandbox runner integration', () => {
     });
 
     expect(result.finalOutput).toBe('sandbox done');
+    expect(result.lastAgent).toBe(sandboxAgent);
+    expect(result.state._sandbox?.currentAgentKey).toBe('SandboxWorker_2');
+    expect(result.state._sandbox?.sessionsByAgent).toHaveProperty(
+      'SandboxWorker_2',
+    );
     expect(client.createCalls).toHaveLength(1);
     expect(rootModel.requests[0]?.systemInstructions).toBe('');
     expect(sandboxModel.requests[0]?.systemInstructions).toContain(
