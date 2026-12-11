@@ -37,6 +37,7 @@ export {
 } from '../logger';
 export {
   bindMcpApprovalRequests,
+  clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
   getToolInvocationApproval,

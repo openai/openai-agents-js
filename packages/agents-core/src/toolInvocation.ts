@@ -133,11 +133,18 @@ export function registerFunctionToolInvocation(
   tool: { name: string },
   callId: string,
 ) {
-  context._registerFunctionCall(
+  return context._registerFunctionCall(
     agent,
     callId,
     isMcpToolApprovalRequiredPerCall(tool),
   );
+}
+
+export function clearMcpApprovalCalls(
+  context: RunContext<any>,
+  bindings: ReadonlyMap<string, string>,
+) {
+  context._clearMcpApprovalCalls(bindings);
 }
 
 export function getToolInvocationApproval(

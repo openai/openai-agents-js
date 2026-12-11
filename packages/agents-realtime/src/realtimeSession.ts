@@ -23,6 +23,7 @@ import {
   type FunctionToolPreparedInput,
   getSafeErrorType,
   bindMcpApprovalRequests,
+  clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
   hasDynamicFunctionToolApprovalPolicy,
@@ -398,6 +399,8 @@ export class RealtimeSession<
     RunToolApprovalItem,
     IssuedRealtimeApproval<TBaseContext>
   >();
+  // Only the bindings issued here belong to this connection.
+  #localMcpBindings = new Map<string, string>();
   #mcpApprovalInvocations = new Map<
     SessionRealtimeAgent<TBaseContext>,
     Map<string, IssuedRealtimeApproval<TBaseContext>>
@@ -1065,12 +1068,28 @@ export class RealtimeSession<
     return calls;
   }
 
+  #registerFunctionToolInvocation(
+    agent: SessionRealtimeAgent<TBaseContext>,
+    tool: RealtimeFunctionTool<TBaseContext>,
+    invocation: CanonicalRealtimeToolInvocation,
+  ): void {
+    const binding = registerFunctionToolInvocation(
+      this.#context,
+      agent,
+      tool,
+      invocation.callId,
+    );
+    if (binding) this.#localMcpBindings.set(binding, invocation.fingerprint);
+  }
+
   #resetToolInvocationState(): void {
     for (const calls of this.#activeToolCalls.values()) {
       for (const active of calls.values()) {
         active.resolve(undefined);
       }
     }
+    clearMcpApprovalCalls(this.#context, this.#localMcpBindings);
+    this.#localMcpBindings.clear();
     this.#pendingFunctionCalls.clear();
     this.#mcpApprovalInvocations.clear();
     this.#completedToolCalls.clear();
@@ -1522,11 +1541,10 @@ export class RealtimeSession<
 
         const functionTool = functionToolMap.get(toolCall.name);
         if (functionTool) {
-          registerFunctionToolInvocation(
-            this.#context,
+          this.#registerFunctionToolInvocation(
             filteredSnapshot.agent,
             functionTool,
-            toolCall.callId,
+            invocation,
           );
           await this.#executeFunctionToolCall(
             toolCall,
@@ -2324,7 +2342,7 @@ export class RealtimeSession<
       ...validateToolInvocationApproval(this.#context, agent, tool, toolCall),
       connectionGeneration: this.#connectionGeneration,
     };
-    registerFunctionToolInvocation(this.#context, agent, tool, toolCall.callId);
+    this.#registerFunctionToolInvocation(agent, tool, invocation);
     return {
       toolCall,
       tool,

@@ -179,6 +179,20 @@ function mergeStickyRejectMessage(
   return current.stickyRejectMessage ?? incoming.stickyRejectMessage;
 }
 
+function omitCallDecisions(
+  record: ReturnType<typeof normalizeApprovalRecord>,
+  ids: ReadonlySet<string>,
+): void {
+  record.approved = record.approved.filter((id) => !ids.has(id));
+  record.rejected = record.rejected.filter((id) => !ids.has(id));
+  if (record.messages) {
+    record.messages = Object.fromEntries(
+      Object.entries(record.messages).filter(([id]) => !ids.has(id)),
+    );
+    if (!Object.keys(record.messages).length) delete record.messages;
+  }
+}
+
 function mergeApprovalRecords(
   current: ApprovalRecord,
   incoming: ApprovalRecord,
@@ -193,19 +207,7 @@ function mergeApprovalRecords(
       ...currentRecord.approved,
       ...currentRecord.rejected,
     ]);
-    incomingRecord.approved = incomingRecord.approved.filter(
-      (id) => !currentIds.has(id),
-    );
-    incomingRecord.rejected = incomingRecord.rejected.filter(
-      (id) => !currentIds.has(id),
-    );
-    if (incomingRecord.messages) {
-      incomingRecord.messages = Object.fromEntries(
-        Object.entries(incomingRecord.messages).filter(
-          ([id]) => !currentIds.has(id),
-        ),
-      );
-    }
+    omitCallDecisions(incomingRecord, currentIds);
   }
   if (preserveCurrentDefault && currentRecord.defaultDecision !== undefined) {
     incomingRecord.defaultDecision = currentRecord.defaultDecision;
@@ -566,7 +568,7 @@ export class RunContext<TContext = UnknownContext> {
     callId: string,
     perCall: boolean,
     binding?: string,
-  ): void {
+  ): string | undefined {
     const calls = this.#functionApprovalState.mcpCalls;
     const current = calls.get(agent)?.get(callId);
     if (current && current.binding === binding) return;
@@ -580,10 +582,54 @@ export class RunContext<TContext = UnknownContext> {
     }
     if (!perCall) return;
     if (!calls.has(agent)) calls.set(agent, new Map());
-    calls.get(agent)!.set(callId, {
-      binding: binding ?? randomUUID(),
-      liveDecision: undefined,
-    });
+    const token = binding ?? randomUUID();
+    calls.get(agent)!.set(callId, { binding: token, liveDecision: undefined });
+    return token;
+  }
+
+  /** @internal Realtime keeps the context, but call IDs belong to one connection. */
+  _clearMcpApprovalCalls(bindings: ReadonlyMap<string, string>): void {
+    if (!bindings.size) return;
+    const { mcpCalls, approvalsByAgent } = this.#functionApprovalState;
+    for (const [agent, calls] of mcpCalls) {
+      const invocations = this.#approvalInvocations.get(agent);
+      const decided = new Set<string>();
+      for (const [id, call] of calls) {
+        const fingerprint = bindings.get(call.binding);
+        if (fingerprint === undefined) continue;
+        calls.delete(id);
+        // A pending call can share an ID with a non-function decision.
+        if (invocations?.get(id) === fingerprint) {
+          invocations.delete(id);
+          decided.add(id);
+        }
+      }
+      if (!calls.size) mcpCalls.delete(agent);
+      if (!decided.size) continue;
+      if (invocations?.size === 0) this.#approvalInvocations.delete(agent);
+      const approvals = approvalsByAgent.get(agent);
+      if (!approvals) continue;
+      for (const [key, entry] of approvals) {
+        const record = normalizeApprovalRecord(entry);
+        if (
+          !record.approved.some((id) => decided.has(id)) &&
+          !record.rejected.some((id) => decided.has(id))
+        ) {
+          continue;
+        }
+        omitCallDecisions(record, decided);
+        if (
+          !record.approved.length &&
+          !record.rejected.length &&
+          record.defaultDecision === undefined
+        ) {
+          approvals.delete(key);
+        } else {
+          approvals.set(key, record);
+        }
+      }
+      if (!approvals.size) approvalsByAgent.delete(agent);
+    }
   }
 
   #mergeMcpCalls(source: RunContext<TContext>): void {

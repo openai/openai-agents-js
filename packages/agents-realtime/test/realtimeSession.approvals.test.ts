@@ -255,6 +255,97 @@ describe('RealtimeSession', () => {
     },
   );
 
+  it.each(['pending', 'approved', 'rejected'] as const)(
+    'requests a fresh local MCP approval after reconnecting (previous call was %s)',
+    async (previous) => {
+      const server = new MCPServerStdio({ command: 'unused', name: 'booking' });
+      vi.spyOn(server, 'listTools').mockResolvedValue([
+        {
+          name: 'place_hold',
+          inputSchema: {
+            type: 'object',
+            properties: { slot: { type: 'string' } },
+            required: ['slot'],
+            additionalProperties: false,
+          },
+        },
+      ]);
+      const invoke = vi.spyOn(server, 'callTool').mockResolvedValue([]);
+      const agent = new RealtimeAgent({
+        name: 'Booking',
+        mcpServers: [server],
+        mcpConfig: { toolNeedsApproval: true },
+      });
+      const localTransport = new FakeTransport();
+      const localSession = new RealtimeSession(agent, {
+        transport: localTransport,
+      });
+      const request = async (responseId: string) => {
+        const approval = waitForEvent<any[]>(
+          localSession,
+          'tool_approval_requested',
+        );
+        localTransport.emit('function_call', {
+          type: 'function_call',
+          name: 'place_hold',
+          callId: 'reused',
+          arguments: JSON.stringify({ slot: responseId }),
+          responseId,
+        });
+        const [, , payload] = await approval;
+        return payload.approvalItem;
+      };
+
+      await localSession.connect({ apiKey: 'test' });
+      const context = localSession.context;
+      context.rejectTool(
+        new RunToolApprovalItem(
+          {
+            type: 'function_call',
+            name: 'place_hold',
+            callId: 'other',
+            arguments: '{"slot":"other"}',
+          },
+          agent,
+        ),
+        { message: 'Other decision' },
+      );
+      const stale = await request('first');
+      if (previous === 'approved') {
+        await localSession.approve(stale);
+      } else if (previous === 'rejected') {
+        await localSession.reject(stale, { message: 'Denied' });
+      }
+      localSession.close();
+      await localSession.connect({ apiKey: 'test' });
+
+      expect(localSession.context).toBe(context);
+      expect(context.getRejectionMessage('place_hold', 'other')).toBe(
+        'Other decision',
+      );
+      expect(
+        context.isToolApproved({ toolName: 'place_hold', callId: 'reused' }),
+      ).toBeUndefined();
+      expect(
+        context.getRejectionMessage('place_hold', 'reused'),
+      ).toBeUndefined();
+      const fresh = await request('second');
+      await expect(localSession.approve(stale)).rejects.toBeInstanceOf(
+        ModelBehaviorError,
+      );
+      await expect(localSession.reject(stale)).rejects.toBeInstanceOf(
+        ModelBehaviorError,
+      );
+      expect(() => localSession.context.approveTool(stale)).toThrow(UserError);
+      const earlierCalls = previous === 'approved' ? 1 : 0;
+      expect(invoke).toHaveBeenCalledTimes(earlierCalls);
+      await localSession.approve(fresh);
+      await localSession.approve(fresh);
+      expect(invoke).toHaveBeenCalledTimes(earlierCalls + 1);
+      localSession.close();
+    },
+  );
+
   it('rejects mutated ownership on an SDK-issued function approval', async () => {
     const execute = vi.fn(async () => 'unexpected');
     const approvalTool = tool({
