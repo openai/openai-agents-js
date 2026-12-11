@@ -9,6 +9,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  dir,
+  file,
+  localFile,
   skills,
   type Entry,
   Manifest,
@@ -19,6 +22,11 @@ import { localDirLazySkillSource } from '../src/sandbox/local';
 import { scriptedSandboxSession } from '../src/testing';
 
 describe('Skills', () => {
+  const review = dir({
+    description: 'Review changes',
+    children: { 'SKILL.md': file({ content: 'Review the diff.' }) },
+  });
+
   it('requires exactly one source', () => {
     expect(() => skills({})).toThrow(SandboxSkillsConfigError);
     expect(() => skills({})).toThrow(
@@ -136,10 +144,7 @@ describe('Skills', () => {
             type: 'dir',
             description: 'z description',
             children: {
-              'SKILL.md': {
-                type: 'file',
-                content: 'z',
-              },
+              './SKILL.md': localFile({ src: 'z.md' }),
             },
           },
           'a-skill': {
@@ -152,6 +157,9 @@ describe('Skills', () => {
               },
             },
           },
+          docs: dir({ children: { 'README.md': file({ content: 'Notes' }) } }),
+          empty: dir(),
+          wrong: dir({ children: { 'SKILL.md': dir() } }),
         },
       },
     });
@@ -164,6 +172,9 @@ describe('Skills', () => {
     expect(instructions).toContain(
       '- z-skill: z description (file: .agents/z-skill)',
     );
+    expect(instructions).not.toContain('.agents/docs');
+    expect(instructions).not.toContain('.agents/empty');
+    expect(instructions).not.toContain('.agents/wrong');
     expect(instructions!.indexOf('- a-skill: a description')).toBeLessThan(
       instructions!.indexOf('- z-skill: z description'),
     );
@@ -580,7 +591,7 @@ describe('Skills', () => {
   });
 
   it('ignores missing skill directories while preserving access failures', async () => {
-    const capability = skills({ from: { type: 'dir', children: {} } });
+    const capability = skills({ from: dir({ children: { review } }) });
     const denied = Object.assign(new Error('Permission denied'), {
       code: 'EACCES',
     });
@@ -589,14 +600,17 @@ describe('Skills', () => {
         method: 'listDir',
         error: new SandboxWorkspaceReadNotFoundError('missing skill directory'),
       },
+      { method: 'listDir', result: [] },
       { method: 'listDir', error: denied },
     ]);
     session.readFile = async () => 'unused';
     capability.bind(session);
 
-    await expect(capability.instructions(new Manifest())).resolves.toContain(
-      '.agents',
-    );
+    for (const reason of ['missing root', 'empty root']) {
+      const instructions = await capability.instructions(new Manifest());
+      expect(instructions, reason).toContain('### Skill source');
+      expect(instructions, reason).not.toContain('.agents/review');
+    }
 
     await expect(capability.instructions(new Manifest())).rejects.toBe(denied);
     session.assertComplete();
@@ -613,21 +627,132 @@ describe('Skills', () => {
       type: 'dir' as const,
     };
     const session = scriptedSandboxSession([
-      { method: 'listDir', result: [directory] },
+      {
+        method: 'listDir',
+        result: [directory, { name: 'ok', path: '.agents/ok', type: 'dir' }],
+      },
       {
         method: 'readFile',
         error: new SandboxWorkspaceReadNotFoundError('missing skill file'),
       },
+      { method: 'readFile', result: '' },
       { method: 'listDir', result: [directory] },
       { method: 'readFile', error: denied },
     ]);
     capability.bind(session);
 
-    await expect(capability.instructions(new Manifest())).resolves.toContain(
-      '.agents',
+    const instructions = await capability.instructions(new Manifest());
+    expect(instructions).toContain(
+      '- ok: No description provided. (file: .agents/ok)',
     );
+    expect(instructions).not.toContain('.agents/blocked');
 
     await expect(capability.instructions(new Manifest())).rejects.toBe(denied);
+    session.assertComplete();
+  });
+
+  it('checks declared files as the bound user when listing is unavailable', async () => {
+    const denied = Object.assign(new Error('Permission denied'), {
+      code: 'EACCES',
+    });
+    const session = scriptedSandboxSession([
+      { method: 'pathExists', result: true },
+      { method: 'pathExists', result: false },
+      { method: 'pathExists', error: denied },
+    ]);
+    const capability = skills({
+      from: dir({
+        children: {
+          review: dir({ description: 'Review changes' }),
+          './review/SKILL.md': file({ content: 'Review the diff.' }),
+          empty: dir(),
+        },
+      }),
+      skillsPath: 'tools',
+    });
+
+    await expect(capability.instructions(new Manifest())).resolves.toContain(
+      '- review: Review changes (file: tools/review)',
+    );
+    capability.bind(session).bindRunAs('worker');
+    await expect(capability.instructions(new Manifest())).resolves.toContain(
+      '- review: Review changes (file: tools/review)',
+    );
+    await expect(capability.instructions(new Manifest())).resolves.toContain(
+      '### Skill source',
+    );
+    await expect(capability.instructions(new Manifest())).rejects.toBe(denied);
+    expect(session.calls[0].args).toEqual(['tools/review/SKILL.md', 'worker']);
+    session.assertComplete();
+  });
+
+  it('checks only declared paths beyond a shallow listing', async () => {
+    const session = scriptedSandboxSession([
+      {
+        method: 'listDir',
+        result: [{ name: 'team', path: '.agents/team', type: 'dir' }],
+      },
+      {
+        method: 'readFile',
+        error: new SandboxWorkspaceReadNotFoundError('missing'),
+      },
+      { method: 'pathExists', result: true },
+    ]);
+    const capability = skills({
+      from: dir({
+        children: {
+          team: review,
+          'team/review': review,
+          'gone/review': review,
+        },
+      }),
+    }).bind(session);
+
+    const instructions = await capability.instructions(new Manifest());
+    expect(instructions).toContain(
+      '- team/review: Review changes (file: .agents/team/review)',
+    );
+    expect(instructions).not.toContain('- team:');
+    expect(instructions).not.toContain('gone/review');
+    expect(session.calls[2].args[0]).toBe('.agents/team/review/SKILL.md');
+    session.assertComplete();
+  });
+
+  it('keeps manual indexes but omits unverified automatic names without session I/O', async () => {
+    const from = dir({ children: { review } });
+    const session = scriptedSandboxSession();
+    const automatic = skills({ from, skillsPath: '.' }).bind(session);
+    const manual = skills({
+      from,
+      index: [{ name: 'manual', description: 'Known' }],
+    }).bind(session);
+
+    await expect(automatic.instructions(new Manifest())).resolves.toContain(
+      'Skills are materialized under .\n',
+    );
+    await expect(manual.instructions(new Manifest())).resolves.toContain(
+      '- manual: Known (file: .agents/manual)',
+    );
+  });
+
+  it('keeps the derived lazy catalog available before materialization', async () => {
+    const session = scriptedSandboxSession([
+      { method: 'pathExists', result: false },
+      { method: 'materializeEntry', result: undefined },
+    ]);
+    const capability = skills({
+      lazyFrom: { source: dir({ children: { review } }) },
+    }).bind(session);
+    await expect(capability.instructions(new Manifest())).resolves.toContain(
+      '- review: Review changes (file: .agents/review)',
+    );
+    const [load] = capability.tools();
+    await expect(
+      (load as any).invoke(undefined, JSON.stringify({ skill_name: 'review' })),
+    ).resolves.toMatchObject({
+      status: 'loaded',
+      path: '.agents/review',
+    });
     session.assertComplete();
   });
 
