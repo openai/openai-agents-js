@@ -483,6 +483,7 @@ function resolveSkillsMetadata(
 
 /**
  * Read string metadata, including wrapped plain values and folded/literal blocks.
+ * Plain descriptions can start on an indented line below the key.
  * Block indentation/chomping indicators and header comments are accepted, but
  * outer block whitespace is trimmed for the skill index regardless of chomping.
  * This is not a YAML loader: tags, aliases, collections, multiline quoted values,
@@ -567,16 +568,35 @@ export function parseSkillFrontmatter(
       ).trim();
     } else if (/^["']/.test(rawValue)) {
       metadata[key] = unquoteFrontmatterValue(rawValue);
+    } else if (
+      rawValue ||
+      (key === 'description' && startsWithPlainScalar(body))
+    ) {
+      metadata[key] = foldFrontmatterLines([
+        rawValue,
+        ...body.map((line) => line.trim()),
+      ]);
     } else {
-      // Empty values can introduce mappings; consume their children without
-      // interpreting them as either root fields or a plain string.
-      metadata[key] = rawValue
-        ? foldFrontmatterLines([rawValue, ...body.map((line) => line.trim())])
-        : '';
+      metadata[key] = '';
     }
   }
 
   return metadata;
+}
+
+function startsWithPlainScalar(body: string[]): boolean {
+  const first = body.find((line) => line.trim())?.trim();
+  if (!first) {
+    return false;
+  }
+
+  // Ignore inline comments when checking for mapping keys, but keep them in the index.
+  const [value] = first.split(/[ \t]#/, 1);
+  return (
+    !/^[[\]{},#&*!|>'"%@`]/.test(value) &&
+    !/^[-?](?:[ \t]|$)/.test(value) &&
+    !/:(?:[ \t]|$)/.test(value)
+  );
 }
 
 function frontmatterIndent(line: string): number {
