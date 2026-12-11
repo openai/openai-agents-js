@@ -14,6 +14,7 @@ import type {
 import { ModelTimeoutError, UserError } from '../errors';
 import type { StreamEvent } from '../types/protocol';
 import { RequestUsage, Usage } from '../usage';
+import { getFetchHeaderReader } from '../utils/retryHeaders';
 import {
   attachModelFailureUsage,
   consumeModelFailureUsage,
@@ -455,67 +456,33 @@ function isNetworkLikeError(error: unknown): boolean {
   return cause ? isNetworkLikeError(cause) : false;
 }
 
-function extractHeaders(
+function extractHeaderReader(
   value: unknown,
-): Headers | Record<string, string> | undefined {
-  if (!value) {
-    return undefined;
-  }
+): ((key: string) => string | undefined) | undefined {
+  if (!isRecord(value)) return undefined;
 
-  if (typeof Headers !== 'undefined' && value instanceof Headers) {
-    return value;
+  const read =
+    getFetchHeaderReader(value) ??
+    getFetchHeaderReader(value.headers) ??
+    getFetchHeaderReader(value.responseHeaders);
+  if (read) return read;
+  if (isRecord(value.responseHeaders)) {
+    const entries = Object.entries(value.responseHeaders);
+    return (key) => {
+      for (const [name, header] of entries) {
+        if (name.toLowerCase() === key && typeof header === 'string')
+          return header;
+      }
+      return undefined;
+    };
   }
-
-  if (isRecord(value)) {
-    if (typeof Headers !== 'undefined' && value.headers instanceof Headers) {
-      return value.headers;
-    }
-    if (
-      typeof Headers !== 'undefined' &&
-      value.responseHeaders instanceof Headers
-    ) {
-      return value.responseHeaders;
-    }
-    if (value.responseHeaders && isRecord(value.responseHeaders)) {
-      return Object.fromEntries(
-        Object.entries(value.responseHeaders).flatMap(([key, headerValue]) =>
-          typeof headerValue === 'string' ? [[key, headerValue]] : [],
-        ),
-      );
-    }
-    if (
-      value.response &&
-      isRecord(value.response) &&
-      value.response.headers instanceof Headers
-    ) {
-      return value.response.headers;
-    }
+  if (isRecord(value.response)) {
+    const readResponse = getFetchHeaderReader(value.response.headers);
+    if (readResponse) return readResponse;
   }
 
   const cause = getNestedError(value);
-  return cause ? extractHeaders(cause) : undefined;
-}
-
-function getHeaderValue(
-  headers: Headers | Record<string, string> | undefined,
-  key: string,
-): string | undefined {
-  if (!headers) {
-    return undefined;
-  }
-
-  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-    return headers.get(key) ?? undefined;
-  }
-
-  const normalizedKey = key.toLowerCase();
-  for (const [headerName, headerValue] of Object.entries(headers)) {
-    if (headerName.toLowerCase() === normalizedKey) {
-      return headerValue;
-    }
-  }
-
-  return undefined;
+  return cause ? extractHeaderReader(cause) : undefined;
 }
 
 function parseRetryAfterDateOrSeconds(value: string): number | undefined {
@@ -533,10 +500,10 @@ function parseRetryAfterDateOrSeconds(value: string): number | undefined {
   return undefined;
 }
 
-function getRetryAfterMs(
-  headers: Headers | Record<string, string> | undefined,
-): number | undefined {
-  const retryAfterMs = getHeaderValue(headers, RETRY_AFTER_MS_HEADER);
+function getRetryAfterMs(error: unknown): number | undefined {
+  const read = extractHeaderReader(error);
+  if (!read) return undefined;
+  const retryAfterMs = read(RETRY_AFTER_MS_HEADER);
   if (retryAfterMs !== undefined) {
     const parsedMs = Number(retryAfterMs);
     if (Number.isFinite(parsedMs) && parsedMs >= 0) {
@@ -544,7 +511,7 @@ function getRetryAfterMs(
     }
   }
 
-  const retryAfter = getHeaderValue(headers, RETRY_AFTER_HEADER);
+  const retryAfter = read(RETRY_AFTER_HEADER);
   if (!retryAfter) {
     return undefined;
   }
@@ -558,10 +525,9 @@ function normalizeRetryError(
   providerAdvice?: ModelRetryAdvice,
 ): ModelRetryNormalizedError {
   const isModelTimeout = error instanceof ModelTimeoutError;
-  const headers = extractHeaders(error);
   const normalized: ModelRetryNormalizedError = {
     statusCode: getStatusCode(error),
-    retryAfterMs: getRetryAfterMs(headers),
+    retryAfterMs: getRetryAfterMs(error),
     errorCode: getErrorCode(error),
     isNetworkError: isNetworkLikeError(error),
     isAbort:

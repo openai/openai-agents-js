@@ -12,6 +12,33 @@ import {
 } from '../../src/runner/usageTracking';
 
 describe('runner usage tracking', () => {
+  it('records failed attempts from a separately loaded adapter until the scope closes', async () => {
+    // A CommonJS adapter and an ESM runner load separate copies of core.
+    vi.resetModules();
+    const adapter = await import('../../src/runner/usageTracking');
+    expect(adapter.reportModelFailureUsage).not.toBe(reportModelFailureUsage);
+
+    const recorder = vi.fn();
+    const scope = createModelFailureUsageScope({ _internal: {} }, recorder);
+    const request = scope.request;
+    Object.freeze(request._internal);
+    const usage = new Usage({ requests: 1, totalTokens: 14 });
+    const error = new Error('failed response');
+    try {
+      adapter.reportModelFailureUsage(request, error, usage);
+      expect(recorder).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ requests: 1, totalTokens: 14 }),
+      );
+      expect(adapter.consumeModelFailureUsage(error)).toBeUndefined();
+      expect(structuredClone(request)).toEqual({ _internal: {} });
+    } finally {
+      scope.close();
+    }
+    adapter.reportModelFailureUsage(request, error, usage);
+    expect(recorder).toHaveBeenCalledOnce();
+    expect(adapter.consumeModelFailureUsage(error)?.totalTokens).toBe(14);
+  });
+
   it('isolates request scopes and falls back to errors after scope cleanup', () => {
     const request = Object.freeze({ _internal: { runnerManagedRetry: true } });
     const firstRecorder = vi.fn();

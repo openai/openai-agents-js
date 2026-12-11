@@ -7,8 +7,10 @@ const TOOL_USAGE_RECORDER_SYMBOL = Symbol.for(
 );
 const runnerParentUsageRecorders = new WeakMap<object, UsageRecorder>();
 const runStateUsageRecorders = new WeakMap<object, UsageRecorder>();
-const modelFailureUsageRecorders = new WeakMap<object, UsageRecorder>();
-
+// An ESM runner and a CommonJS model can use separate copies of core.
+const MODEL_FAILURE_USAGE_RECORDER = Symbol.for(
+  'openai.agents.core.modelFailureUsageRecorder',
+);
 const modelFailureUsageByError = new WeakMap<object, Usage>();
 
 function cloneUsage(usage: Usage): Usage {
@@ -95,10 +97,19 @@ export function createModelFailureUsageScope<T extends { _internal?: object }>(
   recorder: UsageRecorder,
 ): { request: T; close: () => void } {
   const internal = { ...request._internal };
-  modelFailureUsageRecorders.set(internal, recorder);
+  let active: UsageRecorder | undefined = recorder;
+  Object.defineProperty(internal, MODEL_FAILURE_USAGE_RECORDER, {
+    value(usage: Usage) {
+      if (!active) return false;
+      active(cloneUsage(usage));
+      return true;
+    },
+  });
   return {
     request: { ...request, _internal: internal },
-    close: () => modelFailureUsageRecorders.delete(internal),
+    close: () => {
+      active = undefined;
+    },
   };
 }
 
@@ -108,10 +119,11 @@ export function reportModelFailureUsage(
   usage: Usage,
 ): void {
   const internal = (request as { _internal?: object })._internal;
-  const recorder = internal && modelFailureUsageRecorders.get(internal);
-  if (recorder) {
-    recorder(cloneUsage(usage));
-  } else {
+  const record =
+    internal &&
+    Object.getOwnPropertyDescriptor(internal, MODEL_FAILURE_USAGE_RECORDER)
+      ?.value;
+  if (typeof record !== 'function' || !record(usage)) {
     attachModelFailureUsage(error, usage);
   }
 }

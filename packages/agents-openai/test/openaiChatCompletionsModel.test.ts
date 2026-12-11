@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import OpenAI from 'openai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   Agent,
   ModelBehaviorError,
   UserError,
   Runner,
+  RunContext,
   Span,
   Trace,
   setTraceProcessors,
@@ -177,7 +179,10 @@ describe('OpenAIChatCompletionsModel', () => {
     setTraceProcessors([processor]);
     setTracingDisabled(false);
     const client = new FakeClient();
-    client.chat.completions.create.mockResolvedValue({ id: 'r', choices: [] });
+    client.chat.completions.create.mockResolvedValue({
+      id: 'r',
+      choices: [{ message: { role: 'assistant', content: 'hi' } }],
+    });
     const model = new OpenAIChatCompletionsModel(client as any, 'gpt');
     const override = [{ type: 'function', function: { name: 'replacement' } }];
     for (const tools of [override, []]) {
@@ -219,7 +224,7 @@ describe('OpenAIChatCompletionsModel', () => {
       };
       client.chat.completions.create.mockResolvedValueOnce({
         id: 'r',
-        choices: [],
+        choices: [{ message: { role: 'assistant', content: 'hi' } }],
       });
       await callModel(model, request, mode);
       client.chat.completions.create.mockImplementation(async (params) => {
@@ -830,6 +835,150 @@ describe('OpenAIChatCompletionsModel', () => {
     expect(result.usage.outputTokens).toBe(7);
     expect(result.usage.totalTokens).toBe(18);
   });
+
+  // Use the real client to exercise HTTP 200 payload conversion at the provider boundary.
+  it.each([
+    [
+      'missing',
+      { error: { message: 'private provider diagnostic', code: 502 } },
+      0,
+      0,
+    ],
+    [
+      'empty',
+      {
+        id: 'r',
+        choices: [],
+        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+      },
+      11,
+      7,
+    ],
+  ])(
+    'rejects %s choices once and retains known usage despite a retry policy',
+    async (_label, payload, inputTokens, outputTokens) => {
+      const processor = new RecordingProcessor();
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
+      const fetch = vi.fn(
+        async () =>
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      );
+      const model = new OpenAIChatCompletionsModel(
+        new OpenAI({ apiKey: 'test-key', fetch }),
+        'gpt',
+      );
+      const policy = vi.fn((_context: RetryPolicyContext) => true);
+      const runner = new Runner({
+        model,
+        traceIncludeSensitiveData: false,
+        modelSettings: {
+          retry: {
+            maxRetries: 1,
+            policy,
+            backoff: { initialDelayMs: 0, jitter: false },
+          },
+        },
+      });
+      const context = new RunContext();
+
+      const error = await runner
+        .run(new Agent({ name: 'Test' }), 'hello', {
+          maxTurns: 3,
+          context,
+        })
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(ModelBehaviorError);
+      expect(error).toMatchObject({
+        message: 'Chat Completions response has no choices.',
+        unsafeToReplay: true,
+        responseStarted: true,
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(policy).toHaveBeenCalledTimes(1);
+      expect(policy.mock.calls[0]?.[0]).toMatchObject({
+        replaySafety: 'unsafe',
+        responseStarted: true,
+      });
+      expect(context.usage).toMatchObject({
+        requests: 1,
+        inputTokens,
+        outputTokens,
+        totalTokens: inputTokens + outputTokens,
+      });
+      const generation = processor.spansEnded.find(
+        (span) => span.spanData.type === 'generation',
+      );
+      expect(generation?.spanData.usage).toMatchObject({
+        requests: 1,
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        total_tokens: inputTokens + outputTokens,
+      });
+      expect(generation?.spanData).not.toHaveProperty('output');
+      expect(generation?.error?.message).toBe(
+        'Chat Completions response has no choices.',
+      );
+    },
+  );
+
+  it.each([true, false])(
+    'preserves structured empty-choice recovery (handler: %s)',
+    async (useHandler) => {
+      const client = new FakeClient();
+      client.chat.completions.create.mockResolvedValueOnce({
+        id: 'empty',
+        choices: [],
+        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+      });
+      client.chat.completions.create.mockResolvedValueOnce({
+        id: 'valid',
+        choices: [{ message: { content: '{"summary":"model recovered"}' } }],
+        usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+      });
+      const handler = vi.fn(({ context, runData }: any) => {
+        expect(context.usage.totalTokens).toBe(18);
+        expect(runData.rawResponses).toHaveLength(1);
+        expect(runData.rawResponses[0]).toMatchObject({
+          responseId: 'empty',
+          output: [],
+        });
+        return { finalOutput: { summary: 'handler recovered' } };
+      });
+      const context = new RunContext();
+      const runner = new Runner({
+        model: new OpenAIChatCompletionsModel(client as any, 'gpt'),
+      });
+
+      const result = await runner.run(
+        new Agent({
+          name: 'Test',
+          outputType: z.object({ summary: z.string() }),
+        }),
+        'hello',
+        {
+          context,
+          maxTurns: 2,
+          ...(useHandler
+            ? { errorHandlers: { invalidFinalOutput: handler } }
+            : {}),
+        },
+      );
+
+      expect(result.finalOutput).toEqual({
+        summary: useHandler ? 'handler recovered' : 'model recovered',
+      });
+      expect(handler).toHaveBeenCalledTimes(useHandler ? 1 : 0);
+      expect(client.chat.completions.create).toHaveBeenCalledTimes(
+        useHandler ? 1 : 2,
+      );
+      expect(context.usage.totalTokens).toBe(useHandler ? 18 : 23);
+    },
+  );
 
   it('outputs message when content is empty string', async () => {
     const client = new FakeClient();
