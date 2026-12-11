@@ -399,6 +399,9 @@ open('/workspace/swaps-done', 'w').write(str(count))
       }).create(new Manifest());
       const cid = session.state.containerId;
       cleanupContainerIds.add(cid);
+      const demo = join(session.state.workspaceRootPath, '.agents/demo');
+      const target = join(demo, 'protected.txt');
+      let hostOwnsFixture = false;
       try {
         expect(
           spawnSync('docker', [
@@ -411,10 +414,12 @@ open('/workspace/swaps-done', 'w').write(str(count))
             "import os;os.makedirs('/workspace/.agents/demo',exist_ok=True);open('/workspace/.agents/demo/protected.txt','w').write('Protected');os.chmod('/workspace/.agents/demo',0o755);os.chmod('/workspace/.agents/demo/protected.txt',0o644)",
           ]).status,
         ).toBe(0);
-        const target = join(
-          session.state.workspaceRootPath,
-          '.agents/demo/protected.txt',
-        );
+        // Docker Desktop can map root-created bind mount files to the host user.
+        hostOwnsFixture = (await stat(target)).uid === process.getuid?.();
+        if (hostOwnsFixture) {
+          await chmod(target, 0o444);
+          await chmod(demo, 0o555);
+        }
         await expect(writeFile(target, 'SDK write')).rejects.toMatchObject({
           code: 'EACCES',
         });
@@ -445,23 +450,27 @@ open('/workspace/swaps-done', 'w').write(str(count))
         );
         expect(result).not.toMatchObject({ status: 'loaded' });
         expect(await readFile(target, 'utf8')).toBe('Protected');
-        await expect(
-          stat(join(session.state.workspaceRootPath, '.agents/demo/SKILL.md')),
-        ).rejects.toMatchObject({ code: 'ENOENT' });
+        await expect(stat(join(demo, 'SKILL.md'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
         expect(session.state.manifest).toBe(previousManifest);
       } finally {
-        expect(
-          spawnSync('docker', [
-            'exec',
-            '-u',
-            '0',
-            cid,
-            'chown',
-            '-R',
-            session.state.defaultUser!,
-            '/workspace',
-          ]).status,
-        ).toBe(0);
+        if (hostOwnsFixture) {
+          await chmod(demo, 0o755);
+        } else {
+          expect(
+            spawnSync('docker', [
+              'exec',
+              '-u',
+              '0',
+              cid,
+              'chown',
+              '-R',
+              session.state.defaultUser!,
+              '/workspace',
+            ]).status,
+          ).toBe(0);
+        }
         await session.close();
         cleanupContainerIds.delete(cid);
       }
@@ -680,7 +689,12 @@ open('/workspace/swaps-done', 'w').write(str(count))
             },
           },
         });
-        expect((await stat(destination)).mode & 0o777).toBe(0o400);
+        // Docker Desktop can report different bind mount modes on the host.
+        const mode = await session.exec({
+          cmd: 'stat -c %a /workspace/locked',
+        });
+        expect(mode.exitCode).toBe(0);
+        expect(mode.stdout?.trim()).toBe('400');
         await chmod(destination, 0o700);
         expect((await stat(join(destination, 'value'))).mode & 0o777).toBe(
           0o600,
