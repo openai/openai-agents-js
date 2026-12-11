@@ -9,7 +9,9 @@ export type McpToolBinding = Readonly<{
   serverName: string;
   toolName: string;
   serverIndex: number | null;
-  approvalPerCall?: true;
+  // Only tools with a per-call approval policy carry a definition digest.
+  // A child agent can rediscover tools while resuming a pending parent call.
+  approvalDefinitionHash?: string;
 }>;
 
 // A CJS agent and ESM runner have separate WeakMaps. Carry only explicitly
@@ -28,7 +30,7 @@ export function bindMcpTool<T extends FunctionTool<any, any, any>>(
 ): T {
   const snapshot = Object.freeze({ ...binding });
   mcpToolBindings.set(tool.invoke, snapshot);
-  if (snapshot.approvalPerCall) {
+  if (snapshot.approvalDefinitionHash) {
     Object.defineProperty(tool.invoke, MCP_APPROVAL_BINDING, {
       value: snapshot,
     });
@@ -53,7 +55,10 @@ export function getMcpToolBinding(
 export function isMcpToolApprovalRequiredPerCall(tool: {
   name: string;
 }): boolean {
-  return getMcpToolBinding(tool as FunctionTool)?.approvalPerCall === true;
+  return (
+    getMcpToolBinding(tool as FunctionTool)?.approvalDefinitionHash !==
+    undefined
+  );
 }
 
 /** @internal Missing historical provenance is never inferred from current configuration. */
@@ -68,7 +73,7 @@ export function matchesFunctionToolRecipient(
   if (original === 'unknown') return false;
   if (original === null || current === null) return original === current;
   return (
-    (!original.approvalPerCall || current.approvalPerCall === true) &&
+    original.approvalDefinitionHash === current.approvalDefinitionHash &&
     original.serverName === current.serverName &&
     original.toolName === current.toolName &&
     original.serverIndex === current.serverIndex

@@ -398,6 +398,10 @@ export interface AgentConfiguration<
      * every call, or return true from a callback to ask for a specific call.
      * Defaults to false. Direct server.callTool() calls bypass the runner.
      *
+     * The built-in transports check the listed tool definition before sending
+     * a call. If it changes, start a new run with the updated tools. A custom
+     * server must check its own listing before sending the call.
+     *
      * Upgrade every worker before enabling this policy. Save the pending run
      * with state.toString() or JSON.stringify(state). Restore it with the same
      * policy, server connections and accounts. Then approve one call at a time
@@ -411,12 +415,12 @@ export interface AgentConfiguration<
      * ```ts
      * mcpConfig: {
      *   includeServerInToolNames: true,
-     *   needsApproval: (_, tool) =>
+     *   toolNeedsApproval: (_, tool) =>
      *     tool.server !== booking || tool.name !== 'list_open_dates',
      * }
      * ```
      */
-    needsApproval?: MCPToolApprovalPolicy;
+    toolNeedsApproval?: MCPToolApprovalPolicy;
     /**
      * Try to convert MCP tool schemas to strict JSON schema.
      */

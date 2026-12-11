@@ -312,7 +312,8 @@ function canonicalizeJsonNumber(value: string): string {
   return `${negative ? '-' : ''}${digits}e${exponent}`;
 }
 
-function stableStringify(value: unknown): string {
+/** @internal Canonical key order for JSON invocations and MCP definitions. */
+export function stableStringify(value: unknown): string {
   return JSON.stringify(value, (_key, currentValue) => {
     if (
       !currentValue ||

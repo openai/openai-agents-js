@@ -24,6 +24,8 @@ import {
 } from '../../mcpShared';
 import { UserError } from '../../errors';
 import {
+  APPROVAL_TOOL_DEFINITION,
+  type WithApprovalToolDefinition,
   LISTED_TOOL_KEY,
   FILTERED_TOOL_DEFINITION,
   PREPARE_TOOLS_LIST,
@@ -212,12 +214,24 @@ function getNegotiatedModernCapabilities(client: Client) {
     : undefined;
 }
 
-function getListedToolForCall(tools: readonly MCPTool[], toolName: string) {
+function getListedToolForCall(
+  tools: readonly MCPTool[],
+  toolName: string,
+  options?: MCPCallToolOptions,
+) {
   const tool = tools.find((tool) => tool.name === toolName) as
     | (MCPTool & {
         execution?: { taskSupport?: 'forbidden' | 'optional' | 'required' };
       })
     | undefined;
+  const expected = (options as WithApprovalToolDefinition | undefined)?.[
+    APPROVAL_TOOL_DEFINITION
+  ];
+  if (expected && !isDeepStrictEqual(expected, tool)) {
+    throw new Error(
+      'The MCP tool definition changed or is no longer available. Rediscover tools before requesting a new call.',
+    );
+  }
   if (tool?.execution?.taskSupport === 'required') {
     throw new ProtocolError(
       ProtocolErrorCode.InvalidRequest,
@@ -840,7 +854,11 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
             timeout: this.timeout,
             signal: requestSignal,
           }),
-          toolDefinition: getListedToolForCall(this._toolsList, toolName),
+          toolDefinition: getListedToolForCall(
+            this._toolsList,
+            toolName,
+            options,
+          ),
         }),
     );
     const result = attachParsedCallToolResultMetadata(
@@ -1139,7 +1157,11 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
               timeout: this.timeout,
               signal: requestSignal,
             }),
-            toolDefinition: getListedToolForCall(this._toolsList, toolName),
+            toolDefinition: getListedToolForCall(
+              this._toolsList,
+              toolName,
+              options,
+            ),
           }),
         ),
       options?.signal,
@@ -1726,7 +1748,7 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
 
   #toolForCall(toolName: string, options?: MCPCallToolOptions) {
     // A current task-only tool must still reject before sending a normal call.
-    const current = getListedToolForCall(this._toolsList, toolName);
+    const current = getListedToolForCall(this._toolsList, toolName, options);
     const key = (options as WithListedToolKey | undefined)?.[LISTED_TOOL_KEY];
     const bindings = this.#bindings;
     const bound = key && bindings?.tools.get(key);

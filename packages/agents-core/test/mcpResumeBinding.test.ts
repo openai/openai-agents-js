@@ -105,11 +105,45 @@ async function execute(
 }
 
 describe('local MCP tool approval', () => {
+  it('ignores an application needsApproval field on a shared settings object', async () => {
+    const settings = {
+      convertSchemasToStrict: true,
+      needsApproval: 'ask-before-write',
+    };
+    const booking = server('shared-settings');
+    const current = agent([]).clone({
+      mcpServers: [booking],
+      mcpConfig: settings,
+    });
+    const result = await execute(current, 'lookup', false);
+    expect(booking.callTool).toHaveBeenCalledOnce();
+    expect(result.state.toJSON().$schemaVersion).toBe('1.23');
+  });
+
+  it('applies the policy to the configured server when cache keys match', async () => {
+    const first = server('shared-name', [
+      { ...definition(), annotations: { readOnlyHint: true } },
+    ]);
+    const second = server('shared-name', [
+      { ...definition(), annotations: { readOnlyHint: false } },
+    ]);
+    await getAllMcpTools([first]);
+    const current = agent([]).clone({
+      mcpServers: [second],
+      mcpConfig: {
+        toolNeedsApproval: (_, tool) => tool.annotations?.readOnlyHint !== true,
+      },
+    });
+    const result = await execute(current, 'lookup', false);
+    expect(result.interruptions).toHaveLength(1);
+    expect(second.callTool).not.toHaveBeenCalled();
+  });
+
   it('keeps the approval gate when an app copies config entries', async () => {
     const booking = server('copy-config', [definition('place_hold')]);
     const config: Agent['mcpConfig'] = {
       convertSchemasToStrict: true,
-      needsApproval: (_, tool) =>
+      toolNeedsApproval: (_, tool) =>
         tool.server === booking && tool.name === 'place_hold',
     };
     const current = agent([], [[call('place_hold')]]).clone({
@@ -126,7 +160,7 @@ describe('local MCP tool approval', () => {
 
   it('reads a policy getter on the supplied configuration', async () => {
     class ApprovalConfig {
-      get needsApproval() {
+      get toolNeedsApproval() {
         return true;
       }
     }
@@ -157,7 +191,7 @@ describe('local MCP tool approval', () => {
         mcpConfig: {
           convertSchemasToStrict: strict,
           includeServerInToolNames: true,
-          needsApproval: async (ctx, { server, name, annotations }) => {
+          toolNeedsApproval: async (ctx, { server, name, annotations }) => {
             expect(server).toBe(booking);
             expect(ctx).toBe(context);
             const ask =
@@ -197,7 +231,8 @@ describe('local MCP tool approval', () => {
           mcpServers: [booking],
           mcpConfig: {
             convertSchemasToStrict: stream,
-            needsApproval: (_, tool) => tool.annotations?.readOnlyHint !== true,
+            toolNeedsApproval: (_, tool) =>
+              tool.annotations?.readOnlyHint !== true,
           },
         });
         return { current, invoke };
@@ -219,7 +254,15 @@ describe('local MCP tool approval', () => {
       );
       expect(() => first.state.toJSON()).toThrow(/state\.toString/);
       expect(saved).not.toContain('readOnlyHint');
-      const { current, invoke } = setup(true);
+      const changed = setup(true);
+      const outdated = await RunState.fromString(changed.current, saved);
+      outdated.approve(outdated.getInterruptions()[0]);
+      await expect(execute(changed.current, outdated, stream)).rejects.toThrow(
+        /recipient binding/,
+      );
+      expect(changed.invoke).not.toHaveBeenCalled();
+
+      const { current, invoke } = setup(false);
       await expect(
         RunState.fromString(current.clone({ mcpConfig: {} }), saved),
       ).rejects.toThrow(/MCP approval policy/);
@@ -227,7 +270,7 @@ describe('local MCP tool approval', () => {
       expect(
         (await execute(current, pending, stream)).interruptions,
       ).toHaveLength(1);
-      const declined = await RunState.fromString(current, saved);
+      const declined = await RunState.fromString(changed.current, saved);
       const request = declined.getInterruptions()[0];
       const context = declined._context;
       expect(() =>
@@ -237,8 +280,8 @@ describe('local MCP tool approval', () => {
         /per-call/,
       );
       declined.reject(request, { message: 'declined' });
-      await execute(current, declined, stream);
-      expect(invoke).not.toHaveBeenCalled();
+      await execute(changed.current, declined, stream);
+      expect(changed.invoke).not.toHaveBeenCalled();
       const approved = await RunState.fromString(current, saved);
       approved.approve(approved.getInterruptions()[0]);
       const lookup = { toolName: 'place_hold', callId: 'lookup' };
@@ -280,7 +323,7 @@ describe('local MCP tool approval', () => {
       ],
     ).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
       toolUseBehavior: 'run_llm_again',
     });
     const paused = await execute(current, 'book', false);
@@ -349,7 +392,7 @@ describe('local MCP tool approval', () => {
       const booking = server('booking');
       current.tools = [];
       current.mcpServers = [booking];
-      current.mcpConfig = { needsApproval: true };
+      current.mcpConfig = { toolNeedsApproval: true };
       const paused = await execute(current, 'book', false);
       paused.state.approve(paused.interruptions[0]);
       const saved = paused.state.toString();
@@ -374,7 +417,7 @@ describe('local MCP tool approval', () => {
     const booking = server('booking');
     const current = agent([]).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const paused = await execute(current, 'book', false);
     const item = paused.interruptions[0];
@@ -398,7 +441,7 @@ describe('local MCP tool approval', () => {
     const booking = server('booking');
     const current = agent([]).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const paused = await execute(current, 'book', false);
     paused.state.approve(paused.interruptions[0]);
@@ -423,7 +466,7 @@ describe('local MCP tool approval', () => {
       .mockResolvedValue([definition('release_hold')]);
     const gated = agent([], [[call('release_hold')]]).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: (_, tool) => tool.name !== 'search' },
+      mcpConfig: { toolNeedsApproval: (_, tool) => tool.name !== 'search' },
     });
     const ungated = gated.clone({
       mcpConfig: {},
@@ -446,7 +489,7 @@ describe('local MCP tool approval', () => {
       const booking = server('booking');
       const current = agent([], [[call('search', 'second')]]).clone({
         mcpServers: [booking],
-        mcpConfig: { needsApproval: true },
+        mcpConfig: { toolNeedsApproval: true },
       });
       const context = new RunContext();
       const ordinary = new RunToolApprovalItem(
@@ -482,7 +525,7 @@ describe('local MCP tool approval', () => {
     const booking = server('booking');
     const current = agent([]).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const first = await execute(current, 'book', false);
     current.mcpConfig = {};
@@ -491,7 +534,7 @@ describe('local MCP tool approval', () => {
     await expect(RunState.fromString(current, saved)).rejects.toThrow(
       /MCP approval policy/,
     );
-    current.mcpConfig = { needsApproval: true };
+    current.mcpConfig = { toolNeedsApproval: true };
     const restored = await RunState.fromString(current, saved);
     for (const state of [first.state, restored]) {
       const request = state.getInterruptions()[0];
@@ -510,7 +553,7 @@ describe('local MCP tool approval', () => {
     const booking = server('booking');
     const current = agent([], [[call()], [call()]]).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const runner = new Runner({ tracingDisabled: true });
     const context = new RunContext();
@@ -528,7 +571,7 @@ describe('local MCP tool approval', () => {
     const booking = server('booking');
     const current = agent([], [[call()], [call()]]).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const first = await execute(current, 'book', false);
     const other = await execute(current, 'another booking', false);
@@ -562,7 +605,7 @@ describe('local MCP tool approval', () => {
     const booking = server('booking');
     const current = agent([], [[call()], [call()]]).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const first = await execute(current, 'book', false);
     const other = await execute(current, 'another booking', false);
@@ -588,7 +631,7 @@ describe('local MCP tool approval', () => {
       execute: async () => 'done',
     });
     const current = agent([local], [[call()], [call()]]).clone({
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const ordinary = await execute(current, 'local', false);
     const pending = ordinary.state.toString();
@@ -623,7 +666,7 @@ describe('local MCP tool approval', () => {
       execute: invoke,
     });
     const current = agent([local], [[call()], [call()]]).clone({
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const context = new RunContext();
     const runner = new Runner({ tracingDisabled: true });
@@ -650,7 +693,7 @@ describe('local MCP tool approval', () => {
     const booking = server('booking');
     const current = agent([]).clone({
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const stream = await new Runner({ tracingDisabled: true }).run(
       current,
@@ -683,7 +726,7 @@ describe('local MCP tool approval', () => {
     const child = agent([]).clone({
       name: 'Booking',
       mcpServers: [booking],
-      mcpConfig: { needsApproval: true },
+      mcpConfig: { toolNeedsApproval: true },
     });
     const parent = agent(
       [
@@ -698,6 +741,23 @@ describe('local MCP tool approval', () => {
     );
     return { booking, child, parent };
   }
+
+  it.each([false, true])(
+    'keeps a nested approval tied to the original definition (restore=%s)',
+    async (restore) => {
+      const { booking, parent } = nestedBooking();
+      const paused = await execute(parent, 'book', false);
+      const state = restore
+        ? await RunState.fromString(parent, paused.state.toString())
+        : paused.state;
+      state.approve(state.getInterruptions()[0]);
+      vi.mocked(booking.listTools).mockResolvedValue([
+        { ...definition(), annotations: { readOnlyHint: false } },
+      ]);
+      await execute(parent, state, false);
+      expect(booking.callTool).not.toHaveBeenCalled();
+    },
+  );
 
   it('asks for each call across nested agent restore', async () => {
     const { booking, parent } = nestedBooking();
@@ -823,7 +883,7 @@ describe('local MCP tool approval', () => {
     ]) {
       const current = agent([]).clone({
         mcpServers: [booking],
-        mcpConfig: { needsApproval: policy },
+        mcpConfig: { toolNeedsApproval: policy },
       });
       await expect(execute(current, 'search', false)).rejects.toThrow(
         /approval policy|policy failed/,

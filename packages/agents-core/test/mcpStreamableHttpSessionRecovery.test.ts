@@ -250,6 +250,51 @@ describe('Streamable HTTP expired session recovery', () => {
     },
   );
 
+  it.each([false, true])(
+    'checks the definition used by the approval policy after recovery (changed=%s)',
+    async (changed) => {
+      let readOnly = true;
+      const f = fixture({
+        toolMetadata: () => ({ annotations: { readOnlyHint: readOnly } }),
+      });
+      f.server.errorFunction = null;
+      const context = new RunContext({});
+      const agent = new Agent({
+        name: 'Reader',
+        mcpServers: [f.server],
+        mcpConfig: {
+          toolNeedsApproval: (_, tool) =>
+            tool.annotations?.readOnlyHint !== true,
+        },
+      });
+      await f.server.connect();
+      try {
+        const [tool] = await agent.getMcpTools(context);
+        if (tool.type !== 'function') throw new Error('Expected function tool');
+        expect(await tool.needsApproval(context, {}, 'read')).toBe(false);
+        f.expire = true;
+        await expect(f.server.listResources()).rejects.toMatchObject({
+          data: { status: 404 },
+        });
+        f.expire = false;
+        readOnly = !changed;
+        const result = tool.invoke(
+          context,
+          JSON.stringify({ ref: 'recorded' }),
+        );
+        if (changed) {
+          await expect(result).rejects.toThrow('definition changed');
+          expect(f.effects).toEqual([]);
+        } else {
+          await result;
+          expect(f.effects).toEqual(['recorded']);
+        }
+      } finally {
+        await f.server.close();
+      }
+    },
+  );
+
   it.each(['callable', 'static', 'unfiltered'] as const)(
     'preserves %s wrapper recovery with supported metadata',
     async (filter) => {

@@ -45,7 +45,7 @@ describe('RealtimeSession', () => {
       const agent = new RealtimeAgent({
         name: 'Booking',
         mcpServers: [server],
-        mcpConfig: { needsApproval: true },
+        mcpConfig: { toolNeedsApproval: true },
       });
       const localTransport = new FakeTransport();
       const localSession = new RealtimeSession(agent, {
@@ -119,7 +119,7 @@ describe('RealtimeSession', () => {
     const agent = new RealtimeAgent({
       name: 'Booking',
       mcpServers: [server],
-      mcpConfig: { needsApproval: policy },
+      mcpConfig: { toolNeedsApproval: policy },
     });
     const localTransport = new FakeTransport();
     const localSession = new RealtimeSession(agent, {

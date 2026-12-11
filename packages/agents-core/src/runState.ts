@@ -1888,7 +1888,10 @@ const serializedProcessedResponseSchema = z.object({
             serverName: z.string(),
             toolName: z.string(),
             serverIndex: z.number().int().nonnegative().nullable(),
-            approvalPerCall: z.literal(true).optional(),
+            approvalDefinitionHash: z
+              .string()
+              .regex(/^[a-f0-9]{64}$/)
+              .optional(),
           }),
           z.null(),
           z.literal('unknown'),
@@ -3937,7 +3940,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * The SDK does not authenticate the snapshot. Keep it on the server or verify
    * its integrity, ownership and freshness before calling this method.
    *
-   * For local MCP tools that use `mcpConfig.needsApproval`, approve pending
+   * For local MCP tools that use `mcpConfig.toolNeedsApproval`, approve pending
    * calls after restoring the run. Saved approvals cannot authorize those calls.
    * Rejections and decisions for other tools survive the restore.
    *
@@ -6735,7 +6738,9 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     const original = toolRun.mcpToolBinding;
     const perCall =
       isMcpToolApprovalRequiredPerCall(toolRun.tool) ||
-      (original && original !== 'unknown' && original.approvalPerCall === true);
+      (original &&
+        original !== 'unknown' &&
+        original.approvalDefinitionHash !== undefined);
     if (
       Boolean(perCall) !== Boolean(savedMcpCalls.get(owner)?.has(call.callId))
     ) {
