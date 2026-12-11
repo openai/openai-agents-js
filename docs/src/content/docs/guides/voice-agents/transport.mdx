@@ -97,7 +97,7 @@ On the WebSocket path, `session.connect()` resolves once the socket is open and 
 
 <Code lang="typescript" code={websocketSessionExample} />
 
-Use any recording/playback library to handle the raw PCM16 audio bytes.
+Use a recording and playback library to handle the raw PCM16 audio. When the session emits `audio_interrupted`, stop local playback and discard queued audio for that response. [Interrupting a response](/openai-agents-js/guides/voice-agents/build#interruptions) does not stop a running function tool.
 
 For advanced integrations, `OpenAIRealtimeWebSocket` accepts `createWebSocket()` so you can supply your own socket implementation, and `skipOpenEventListeners` when that custom connector is responsible for transitioning the socket into the connected state. The Cloudflare transport in `@openai/agents-extensions` is built on these hooks.
 

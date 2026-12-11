@@ -121,15 +121,19 @@ Set `audio.input.turnDetection` to `null` if you want to manage turn boundaries 
 
 ### Interruptions
 
-When VAD is enabled, speaking over the agent can interrupt the current response. On the WebSocket transport, the SDK listens for `input_audio_buffer.speech_started`, truncates the assistant audio to what the user actually heard, and emits an `audio_interrupted` event. That event is especially useful when you manage playback yourself in WebSocket setups.
+When VAD is enabled, speaking over the agent can interrupt the current response. If your app plays audio from a WebSocket session, stop playback and discard queued audio for the interrupted response when the session emits `audio_interrupted`.
 
 <Code lang="typescript" code={audioInterruptedExample} />
 
-If you want to expose a manual stop button, call `interrupt()` yourself:
+To add a stop button, call `session.interrupt()` to request cancellation of the active response. This example assumes your app is already playing audio from a WebSocket session.
 
 <Code lang="typescript" code={sessionInterruptExample} />
 
-WebRTC and WebSocket both stop the in-progress response, but the low-level mechanics differ by transport. WebRTC clears buffered output audio for you. In WebSocket setups you still need to stop local playback yourself, and the local history updates when the corresponding truncation and conversation events come back from the transport.
+WebRTC clears buffered output audio for you. On WebSocket, the SDK uses elapsed time to estimate where to truncate the audio when it receives `input_audio_buffer.speech_started` or you call `session.interrupt()`. Local history updates when the corresponding events arrive. If you call `session.interrupt()` before any audio arrives, the SDK can request cancellation without emitting `audio_interrupted`.
+
+**Interrupting a response does not cancel a running function tool or undo its effects.**
+
+For example, assign each refund an operation ID before submitting it. If the user asks to stop a refund, acknowledge the request and use the ID to check the refund's status with your backend. Even if the backend has no record yet, the tool could still submit the refund. Wait until you know the outcome before reporting it or retrying.
 
 ### Text input
 
