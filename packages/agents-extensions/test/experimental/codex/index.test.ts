@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import {
   Agent,
   BatchTraceProcessor,
@@ -21,12 +22,14 @@ import { codexTool } from '../../../src/experimental/codex';
 type AnySpan = Span<any>;
 
 const codexMockState: {
+  turnInputs: unknown[];
   events: any[];
   threadId: string | null;
   lastTurnOptions?: any;
   afterEvent?: () => void;
   streamError?: Error;
 } = {
+  turnInputs: [],
   events: [],
   threadId: 'thread-1',
 };
@@ -44,9 +47,10 @@ vi.mock('@openai/codex-sdk', () => {
     id: string | null = null;
 
     async runStreamed(
-      _input?: unknown,
+      input?: unknown,
       turnOptions?: unknown,
     ): Promise<{ events: AsyncGenerator<any> }> {
+      codexMockState.turnInputs.push(input);
       codexMockState.lastTurnOptions = turnOptions;
       this.id = codexMockState.threadId;
       async function* eventStream(events: any[]) {
@@ -113,6 +117,7 @@ describe('codexTool', () => {
     codexMockState.streamError = undefined;
     setTracingDisabled(false);
     setTraceProcessors([processor]);
+    codexMockState.turnInputs = [];
     codexMockState.events = [];
     codexMockState.threadId = 'thread-1';
     codexMockState.lastTurnOptions = undefined;
@@ -1043,6 +1048,136 @@ describe('codexTool', () => {
       }),
     ).toThrow('Codex output schema must be a Zod object');
   });
+
+  test('denies local images by default before creating a Codex client', async () => {
+    const onStream = vi.fn();
+    const tool = codexTool({ onStream });
+    const context = new RunContext();
+    const result = await tool.invoke(
+      context,
+      JSON.stringify({
+        inputs: [{ type: 'local_image', path: resolve('/assets/chart.png') }],
+      }),
+    );
+
+    expect(result).toBe('An error occurred while running the tool.');
+    expect(codexConstructorState.instance).toBeUndefined();
+    expect(onStream).not.toHaveBeenCalled();
+    expect(context.usage.requests).toBe(0);
+  });
+
+  test.each(['relative.png', resolve('/assets/one,two.png')])(
+    'rejects invalid image attachment paths at construction (%s)',
+    (path) => {
+      expect(() => codexTool({ imageAttachments: { chart: path } })).toThrow(
+        /^Image attachments must use absolute host paths without commas\.$/,
+      );
+    },
+  );
+
+  test('resolves only the original image grants on each turn of a persisted thread', async () => {
+    const path = resolve('/assets/chart.png');
+    const imageAttachments = { diagram: path };
+    const tool = codexTool({ imageAttachments, persistSession: true });
+    imageAttachments.diagram = resolve('/assets/other.png');
+    const context = new RunContext();
+    const image = { type: 'local_image', path: 'diagram' };
+    const text = { type: 'text', text: 'Describe this.' };
+    const invoke = (inputs: unknown[]) =>
+      tool.invoke(context, JSON.stringify({ inputs }));
+
+    expect(JSON.stringify(tool.parameters)).not.toContain('chart.png');
+    expect(tool.description).not.toContain('chart.png');
+    await invoke([{ ...text, text: ' Describe this. ' }, image]);
+    expect(await invoke([{ ...image, path: 'constructor' }])).toBe(
+      'An error occurred while running the tool.',
+    );
+    await invoke([image]);
+
+    const resolvedImage = { type: 'local_image', path };
+    expect(codexMockState.turnInputs).toEqual([
+      [text, resolvedImage],
+      [resolvedImage],
+    ]);
+    expect(codexConstructorState.instance?.startThread).toHaveBeenCalledTimes(
+      1,
+    );
+  });
+
+  test('rejects the entire custom input before resuming a thread if any image is ungranted', async () => {
+    const path = resolve('/assets/chart.png');
+    const tool = codexTool({
+      useRunContextThreadId: true,
+      imageAttachments: { diagram: path },
+      parameters: z
+        .object({
+          inputs: z.array(
+            z.union([
+              z.object({ type: z.literal('text'), text: z.string() }).strict(),
+              z
+                .object({ type: z.literal('local_image'), path: z.string() })
+                .strict(),
+            ]),
+          ),
+        })
+        .strict(),
+    });
+    const context = new RunContext({ codexThreadId: 'existing' });
+    const result = await tool.invoke(
+      context,
+      JSON.stringify({
+        inputs: [
+          { type: 'local_image', path: 'diagram' },
+          { type: 'local_image', path },
+        ],
+      }),
+    );
+
+    expect(result).toBe('An error occurred while running the tool.');
+    expect(codexConstructorState.instance).toBeUndefined();
+    expect(context.context.codexThreadId).toBe('existing');
+  });
+
+  test.each([true, false])(
+    'keeps resolved image paths out of tool calls and traces (sensitive data=%s)',
+    async (traceIncludeSensitiveData) => {
+      const path = resolve('/assets/chart.png');
+      const onStream = vi.fn();
+      const tool = codexTool({
+        imageAttachments: { diagram: path },
+        useRunContextThreadId: true,
+        onStream,
+      });
+      const args = { inputs: [{ type: 'local_image', path: 'diagram' }] };
+      const agent = new Agent({
+        name: 'Chart reader',
+        tools: [tool],
+        toolUseBehavior: 'stop_on_first_tool',
+        model: new ScriptedModel([
+          [functionCall(tool.name, args, { callId: 'image-call' })],
+        ]),
+      });
+      codexMockState.events = [
+        { type: 'thread.started', thread_id: 'existing' },
+      ];
+      await new Runner({ traceIncludeSensitiveData }).run(agent, 'Read.', {
+        context: { codexThreadId: 'existing' },
+      });
+
+      expect(codexMockState.turnInputs).toEqual([
+        [{ type: 'local_image', path }],
+      ]);
+      expect(JSON.parse(onStream.mock.calls[0][0].toolCall.arguments)).toEqual(
+        args,
+      );
+      expect(JSON.stringify(tool.parameters)).not.toContain('chart.png');
+      const traces = JSON.stringify(
+        processor.spans.map((span) => span.toJSON()),
+      );
+      expect(traces.includes('diagram')).toBe(traceIncludeSensitiveData);
+      expect(traces).not.toContain('chart.png');
+    },
+  );
 
   test('reuses the same thread when persistSession is enabled', async () => {
     codexMockState.events = [
