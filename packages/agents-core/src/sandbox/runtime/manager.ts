@@ -24,6 +24,7 @@ import {
 } from '../manifest';
 import {
   captureLiveMountCredentialAuthorityIfAbsent,
+  assertNoDockerInContainerMounts,
   assertSandboxSessionStateUsable,
   isSandboxSessionStateUnsafe,
   liveMountCredentialAuthorityMatches,
@@ -726,12 +727,25 @@ export class SandboxRuntimeManager<TContext> {
       );
     }
 
+    // Validate the whole Docker handoff before adopting any session. Partial
+    // adoption would drop unprocessed live handles when cleanup saves the run.
+    const isDocker = client.backendId === 'docker';
     const preservedEntries = Object.entries(
       getPreviousSerializedSessionsByAgent(sandboxState, client),
-    ).filter(([, entry]) => entry.preservedOwnedSession);
+    )
+      .filter(
+        ([key, entry]) =>
+          entry.preservedOwnedSession && !this.sessionsByAgentKey.has(key),
+      )
+      .map(([agentKey]) => ({
+        agentKey,
+        dockerManifest: isDocker
+          ? this.resolveTrustedManifestForAgentKey(agentKey)
+          : undefined,
+      }));
     let resumedSession = false;
 
-    for (const [agentKey] of preservedEntries) {
+    for (const { agentKey, dockerManifest } of preservedEntries) {
       if (this.sessionsByAgentKey.has(agentKey)) {
         continue;
       }
@@ -743,7 +757,9 @@ export class SandboxRuntimeManager<TContext> {
         continue;
       }
       assertSessionStateEnvelope(client, entry.sessionState);
-      const trustedManifest = this.resolveTrustedManifestForAgentKey(agentKey);
+      const trustedManifest = isDocker
+        ? dockerManifest
+        : this.resolveTrustedManifestForAgentKey(agentKey);
       const clientPreparesEnvironment =
         client.environmentPreparation === 'client';
       const resumeTrustedManifest = clientPreparesEnvironment
@@ -2158,6 +2174,10 @@ export class SandboxRuntimeManager<TContext> {
       (manifest, capability) => capability.processManifest(manifest),
       manifestWithIdentity,
     );
+    // Reject unsupported storage before choosing a replacement or resolving its environment.
+    if (this.sandboxConfig?.client?.backendId === 'docker') {
+      assertNoDockerInContainerMounts(configuredManifest);
+    }
     // Passing a truly default manifest to providers can override their natural root
     // defaults, so create() receives a manifest only when configuration changed it.
     return {

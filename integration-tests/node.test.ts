@@ -88,7 +88,7 @@ describe('Node.js', () => {
   );
 
   test(
-    'sandbox storage mounts should run against local emulators',
+    'Docker should reject in-container storage and share files through a host bind',
     { timeout: 300_000 },
     async (context) => {
       if (process.env.OPENAI_AGENTS_RUN_STORAGE_MOUNT_INTEGRATION !== '1') {
@@ -103,10 +103,10 @@ describe('Node.js', () => {
 
       const { stdout } = await execa`npm run start:sandbox:storage-mounts`;
       expect(stdout).toContain(
-        '[STORAGE_MOUNT_RESPONSE]azure:ok[/STORAGE_MOUNT_RESPONSE]',
+        '[STORAGE_MOUNT_RESPONSE]in-container:rejected[/STORAGE_MOUNT_RESPONSE]',
       );
       expect(stdout).toContain(
-        '[STORAGE_MOUNT_RESPONSE]s3:ok[/STORAGE_MOUNT_RESPONSE]',
+        '[STORAGE_MOUNT_RESPONSE]bind:ok[/STORAGE_MOUNT_RESPONSE]',
       );
     },
   );

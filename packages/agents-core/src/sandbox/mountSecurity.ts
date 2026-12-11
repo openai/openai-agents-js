@@ -519,6 +519,16 @@ export function manifestHasInContainerMounts(manifest: Manifest): boolean {
     );
 }
 
+export function assertNoDockerInContainerMounts(manifest: Manifest): void {
+  if (manifestHasInContainerMounts(manifest)) {
+    throw new SandboxMountError(
+      'Docker does not support in-container storage mounts. Create a fresh session with dockerVolumeMountStrategy() and a compatible driver, or expose storage mounted on the host through a trusted bind or path grant.',
+      undefined,
+      'mount_config_invalid',
+    );
+  }
+}
+
 export function manifestHasNonResumableMountAuthority(
   manifest: Manifest,
 ): boolean {
