@@ -2,7 +2,18 @@ import { _tracingFieldProcessingTestUtils } from '../src/tracingFieldProcessing'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { OpenAITracingExporter } from '../src/openaiTracingExporter';
 import { HEADERS } from '../src/defaults';
+import { z } from 'zod';
 import {
+  ScriptedModel,
+  assistantMessage,
+  functionCall,
+} from '@openai/agents-core/testing';
+import {
+  Agent,
+  Runner,
+  setTraceProcessors,
+  setTracingDisabled,
+  tool,
   BatchTraceProcessor,
   createCustomSpan,
   MultiTracingProcessor,
@@ -34,6 +45,67 @@ describe('OpenAITracingExporter', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('keeps opted-in function call IDs out of hosted trace payloads', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal('fetch', fetchMock);
+    const callId = 'synthetic-call-id';
+    const onFunctionToolCallId = vi.fn();
+    const exporter = new OpenAITracingExporter({ apiKey: 'synthetic' });
+    const batch = new BatchTraceProcessor(exporter);
+    setTracingDisabled(false);
+    setTraceProcessors([
+      batch,
+      {
+        async onSpanStart() {},
+        async onSpanEnd() {},
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+        onFunctionToolCallId,
+      },
+    ]);
+    try {
+      const agent = new Agent({
+        name: 'Lookup',
+        model: new ScriptedModel([
+          [functionCall('lookup', {}, { callId })],
+          [assistantMessage('done')],
+        ]),
+        tools: [
+          tool({
+            name: 'lookup',
+            description: 'Look up a value.',
+            parameters: z.object({}),
+            execute: () => 'ok',
+          }),
+        ],
+      });
+      await new Runner({ traceIncludeSensitiveData: true }).run(agent, 'go');
+      await batch.forceFlush();
+      expect(onFunctionToolCallId).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Span),
+        callId,
+      );
+      const [span] = onFunctionToolCallId.mock.calls[0];
+      const items = fetchMock.mock.calls.flatMap(
+        ([, init]) => JSON.parse(init.body).data,
+      );
+      const exported = items.find((item) => item.id === span.spanId);
+      expect(exported.span_data).toEqual({
+        type: 'function',
+        name: 'lookup',
+        input: '{}',
+        output: 'ok',
+      });
+      expect(JSON.stringify(exported)).not.toContain(callId);
+    } finally {
+      setTraceProcessors([]);
+      setTracingDisabled(true);
+      vi.unstubAllGlobals();
+    }
   });
 
   it('skips export when no apiKey', async () => {

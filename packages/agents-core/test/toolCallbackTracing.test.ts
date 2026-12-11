@@ -9,15 +9,18 @@ import type { Span } from '../src/tracing/spans';
 import { FakeComputer } from './stubs';
 
 let spans: Span<any>[];
+const onFunctionToolCallId = vi.fn();
 
 beforeEach(() => {
   spans = [];
+  onFunctionToolCallId.mockClear();
   setTracingDisabled(false);
   setTraceProcessors([
     {
       async onTraceStart() {},
       async onTraceEnd() {},
       async onSpanStart() {},
+      onFunctionToolCallId,
       async onSpanEnd(span) {
         spans.push(span);
       },
@@ -95,6 +98,7 @@ it.each([
       (span) => span.spanData.type === 'function',
     );
     expect(functionSpans).toHaveLength(1);
+    expect(onFunctionToolCallId).not.toHaveBeenCalled();
     expect(functionSpans[0].endedAt).not.toBeNull();
     if (sensitive) {
       expect(functionSpans[0].error).toEqual({

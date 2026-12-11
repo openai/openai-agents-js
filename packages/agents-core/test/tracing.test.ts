@@ -18,10 +18,14 @@ import {
   NOOP_TRACE_OR_SPAN_ID,
 } from '../src/tracing/utils';
 
+import { z } from 'zod';
+import { tool } from '../src/tool';
+import { defineToolInputGuardrail } from '../src/toolGuardrail';
 import { Trace, NoopTrace } from '../src/tracing/traces';
 
 import {
   Span,
+  type FunctionSpanData,
   CustomSpanData,
   ResponseSpanData,
   NoopSpan,
@@ -48,6 +52,7 @@ import {
   dispatchSpanEnd,
   dispatchSpanStart,
   dispatchTrace,
+  addTraceProcessor,
   setTraceProcessors,
   setTracingDisabled,
   setTracingIdGenerator,
@@ -61,6 +66,7 @@ import type {
 } from '../src/tracing';
 
 import {
+  withFunctionSpan,
   withAgentSpan,
   createAgentSpan,
   withCustomSpan,
@@ -78,7 +84,13 @@ import { Usage } from '../src/usage';
 import { setDefaultModelProvider } from '../src/providers';
 import { AsyncLocalStorage as BrowserAsyncLocalStorage } from '../src/shims/shims-browser';
 import { supportsProcessLifecycleEvents as workerdSupportsProcessLifecycleEvents } from '../src/shims/shims-workerd';
-import { ScriptedModel, modelResponse, modelStream } from '../src/testing';
+import {
+  ScriptedModel,
+  assistantMessage,
+  functionCall,
+  modelResponse,
+  modelStream,
+} from '../src/testing';
 import type { StreamEvent } from '../src/types/protocol';
 
 const ALS_SYMBOL = Symbol.for('openai.agents.core.asyncLocalStorage');
@@ -655,6 +667,323 @@ describe('Runner tracing configuration', () => {
   afterEach(() => {
     setTraceProcessors([defaultProcessor()]);
     setTracingDisabled(true);
+  });
+
+  class CallIdProcessor extends TestProcessor {
+    onFunctionToolCallId =
+      vi.fn<NonNullable<TracingProcessor['onFunctionToolCallId']>>();
+  }
+
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  it.each([false, true])(
+    'associates each function tool call ID with its own span (stream=%s)',
+    async (stream) => {
+      const ordinary = new TestProcessor();
+      const observer = new CallIdProcessor();
+      const associated = new Map<string, Span<FunctionSpanData>>();
+      const order: string[] = [];
+      setTraceProcessors([ordinary, observer]);
+      observer.onFunctionToolCallId.mockImplementation((span, callId) => {
+        if (
+          observer.spansStarted.includes(span) &&
+          !observer.spansEnded.includes(span)
+        ) {
+          order.push(callId);
+        }
+        associated.set(callId, span);
+      });
+      const invoked: string[] = [];
+      const matches: boolean[] = [];
+      const second = gate();
+      const lookup = tool({
+        name: 'lookup',
+        description: 'Look up a value.',
+        parameters: z.object({}),
+        inputGuardrails: [
+          defineToolInputGuardrail({
+            name: 'block',
+            run: async ({ toolCall }) => ({
+              behavior:
+                toolCall.callId === 'private-blocked'
+                  ? { type: 'rejectContent', message: 'blocked' }
+                  : { type: 'allow' },
+            }),
+          }),
+        ],
+        execute: async (_input, _context, details) => {
+          const id = details!.toolCall!.callId;
+          matches.push(associated.get(id) === getCurrentSpan());
+          if (id === 'private-first') await second.promise;
+          else second.resolve();
+          invoked.push(id);
+          return 'secret output';
+        },
+      });
+      const ids = ['private-first', 'private-second', 'private-blocked'];
+      const agent = new Agent({
+        name: 'Concurrent calls',
+        tools: [lookup],
+        model: new ScriptedModel([
+          ids.map((callId, index) =>
+            functionCall('lookup', {}, { id: 'item-' + index, callId }),
+          ),
+          [assistantMessage('done')],
+        ]),
+      });
+      const runner = new Runner({ traceIncludeSensitiveData: false });
+      const result = stream
+        ? await runner.run(agent, 'go', { stream: true })
+        : await runner.run(agent, 'go');
+      if ('completed' in result) {
+        for await (const _event of result) {
+          // Drain the stream before inspecting ended spans.
+        }
+        await result.completed;
+      }
+      expect(result.finalOutput).toBe('done');
+      expect(order.sort()).toEqual([...ids].sort());
+      expect(invoked).toEqual(['private-second', 'private-first']);
+      expect(matches).toEqual([true, true]);
+      const spans = ordinary.spansEnded.filter(
+        (span) => span.spanData.type === 'function',
+      );
+      expect(spans).toHaveLength(3);
+      for (const span of spans) {
+        expect([...associated.values()]).toContain(span);
+        expect(observer.spansEnded).toContain(span);
+        expect(span.spanData).toEqual({
+          type: 'function',
+          name: 'lookup',
+          input: '',
+          output: '',
+        });
+        expect(JSON.stringify(span)).not.toContain('private-');
+      }
+    },
+  );
+
+  function lookupAgent(
+    callId: string,
+    execute = vi.fn(async () => 'ok'),
+    needsApproval = false,
+    input = '{}',
+  ) {
+    return new Agent({
+      name: 'Lookup',
+      tools: [
+        tool({
+          name: 'lookup',
+          description: 'Look up a value.',
+          parameters: z.object({}),
+          execute,
+          needsApproval,
+        }),
+      ],
+      model: new ScriptedModel([
+        [functionCall('lookup', input, { callId })],
+        [assistantMessage('done')],
+      ]),
+    });
+  }
+
+  it('waits for span start only for opted-in calls and isolates hook failures', async () => {
+    const started = gate();
+    const release = gate();
+    const late = new CallIdProcessor();
+    const slow = new TestProcessor();
+    slow.onSpanStart = async (span) => {
+      if (span.spanData.type === 'function') {
+        started.resolve();
+        await release.promise;
+      }
+    };
+    const runner = new Runner();
+    const first = new CallIdProcessor();
+    const second = new CallIdProcessor();
+    const last = new CallIdProcessor();
+    const error = vi.spyOn(coreLogger, 'error').mockImplementation(() => {});
+    const execute = vi.fn(async () => 'ok');
+    const callId = 'synthetic-private-id';
+    first.onFunctionToolCallId.mockImplementation(() => {
+      throw new Error(callId);
+    });
+    second.onFunctionToolCallId.mockRejectedValue(new Error(callId));
+    setTraceProcessors([slow, first, second, last]);
+    try {
+      const run = runner.run(lookupAgent(callId, execute), 'go');
+      await started.promise;
+      expect(first.onFunctionToolCallId).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      addTraceProcessor(late);
+      release.resolve();
+      expect((await run).finalOutput).toBe('done');
+      expect(execute).toHaveBeenCalledOnce();
+      const span = last.spansEnded.find((s) => s.spanData.type === 'function');
+      expect(last.onFunctionToolCallId).toHaveBeenCalledWith(span, callId);
+      expect(span?.error).toBeNull();
+      expect(late.onFunctionToolCallId).not.toHaveBeenCalled();
+      expect(error.mock.calls).toEqual([
+        ['Tracing processor failed during onFunctionToolCallId'],
+        ['Tracing processor failed during onFunctionToolCallId'],
+      ]);
+    } finally {
+      release.resolve();
+      error.mockRestore();
+    }
+  });
+
+  it('does not wait for span starts without an opted-in processor', async () => {
+    const release = gate();
+    const plain = new TestProcessor();
+    plain.onSpanStart = async (span) => {
+      if (span.spanData.type === 'function') await release.promise;
+    };
+    setTraceProcessors([
+      Object.assign(plain, { onFunctionToolCallId: undefined }),
+    ]);
+    try {
+      expect(
+        (await new Runner().run(lookupAgent('ordinary'), 'go')).finalOutput,
+      ).toBe('done');
+    } finally {
+      release.resolve();
+    }
+  });
+
+  it.each(['start', 'notification'])(
+    'skips stale and new recipients on replacement during %s',
+    async (phase) => {
+      const first = new CallIdProcessor();
+      const retired = new CallIdProcessor();
+      const replacement = new CallIdProcessor();
+      const replace = () => setTraceProcessors([replacement]);
+      if (phase === 'start') {
+        first.onSpanStart = async (span) => {
+          if (span.spanData.type === 'function') replace();
+        };
+      } else {
+        first.onFunctionToolCallId.mockImplementation(async () => {
+          await Promise.resolve();
+          replace();
+        });
+      }
+      setTraceProcessors([first, retired]);
+      const runner = new Runner();
+      await runner.run(lookupAgent('before'), 'go');
+      await runner.run(lookupAgent('after'), 'go');
+      expect(first.onFunctionToolCallId).toHaveBeenCalledTimes(
+        phase === 'start' ? 0 : 1,
+      );
+      expect(retired.onFunctionToolCallId).not.toHaveBeenCalled();
+      expect(
+        replacement.onFunctionToolCallId.mock.calls.map(([, id]) => id),
+      ).toEqual(['after']);
+    },
+  );
+
+  it('does not start a tool cancelled during the notification', async () => {
+    const controller = new AbortController();
+    const processor = new CallIdProcessor();
+    processor.onFunctionToolCallId.mockImplementation(async () => {
+      await Promise.resolve();
+      controller.abort();
+    });
+    setTraceProcessors([processor]);
+    const execute = vi.fn(async () => 'ok');
+    await expect(
+      new Runner().run(lookupAgent('cancelled', execute), 'go', {
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(processor.onFunctionToolCallId).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+    expect(processor.spansEnded).toContain(
+      processor.onFunctionToolCallId.mock.calls[0][0],
+    );
+  });
+
+  it.each(['approve', 'reject', 'disabled'] as const)(
+    'associates only an actual approval resume span (%s)',
+    async (decision) => {
+      const processor = new CallIdProcessor();
+      setTraceProcessors([processor]);
+      const execute = vi.fn(async () => 'ok');
+      const agent = lookupAgent('pending', execute, true);
+      const first = await new Runner().run(agent, 'go');
+      expect(processor.onFunctionToolCallId).not.toHaveBeenCalled();
+      const state = await RunState.fromString(agent, first.state.toString());
+      const approval = state.getInterruptions()[0];
+      if (decision === 'reject') state.reject(approval);
+      else state.approve(approval);
+      const resumed = new CallIdProcessor();
+      setTraceProcessors([resumed]);
+      const runner = new Runner({ tracingDisabled: decision === 'disabled' });
+      expect((await runner.run(agent, state)).finalOutput).toBe('done');
+      expect(processor.onFunctionToolCallId).not.toHaveBeenCalled();
+      expect(execute).toHaveBeenCalledTimes(decision === 'reject' ? 0 : 1);
+      if (decision === 'disabled') {
+        expect(resumed.onFunctionToolCallId).not.toHaveBeenCalled();
+      } else {
+        const span = resumed.spansEnded.find(
+          (s) => s.spanData.type === 'function',
+        );
+        expect(resumed.onFunctionToolCallId).toHaveBeenCalledExactlyOnceWith(
+          span,
+          'pending',
+        );
+        expect(span?.parentId).toBe(
+          resumed.spansEnded.find((s) => s.spanData.type === 'turn')?.spanId,
+        );
+      }
+    },
+  );
+
+  it('skips disabled runs, manual spans and replayed spans', async () => {
+    const processor = new CallIdProcessor();
+    setTraceProcessors([processor]);
+    await withTrace('outer', async () => {
+      await new Runner({ tracingDisabled: true }).run(
+        lookupAgent('disabled'),
+        'go',
+      );
+      await withFunctionSpan(
+        async (span) => {
+          await dispatchSpan(span);
+        },
+        { data: { name: 'lookup' } },
+      );
+    });
+    setTracingDisabled(true);
+    await new Runner().run(lookupAgent('noop'), 'go');
+    expect(processor.onFunctionToolCallId).not.toHaveBeenCalled();
+  });
+
+  it('associates a parse failure without exposing the input or invoking the tool', async () => {
+    const processor = new CallIdProcessor();
+    setTraceProcessors([processor]);
+    const execute = vi.fn(async () => 'ok');
+    const agent = lookupAgent('parse-error-id', execute, false, '{"private":');
+    const result = await new Runner({ traceIncludeSensitiveData: false }).run(
+      agent,
+      'go',
+    );
+    expect(result.finalOutput).toBe('done');
+    expect(execute).not.toHaveBeenCalled();
+    const span = processor.spansEnded.find(
+      (s) => s.spanData.type === 'function',
+    );
+    expect(processor.onFunctionToolCallId).toHaveBeenCalledExactlyOnceWith(
+      span,
+      'parse-error-id',
+    );
+    expect(JSON.stringify(span)).not.toMatch(/private|parse-error-id/);
   });
 
   it('uses per-run tracing api key when creating trace', async () => {
