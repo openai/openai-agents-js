@@ -152,6 +152,10 @@ describe('Twilio SIP example logging', () => {
       const response = await incoming(app);
       expect(response.statusCode).toBe(200);
       expect(response.json()).toEqual({ ok: true });
+      expect(mocks.sessions).toHaveLength(1);
+      expect(mocks.connect).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ callId: 'call-test' }),
+      );
       const session = mocks.sessions[0];
       session.emit('history_added', {
         itemId: 'user-message',
@@ -343,6 +347,10 @@ describe('Twilio SIP example logging', () => {
       const gone = await incoming(app);
       expect(gone.statusCode).toBe(200);
       expect(gone.json()).toEqual({ ok: true });
+      await flushTasks();
+      expect(mocks.sessions).toHaveLength(0);
+      expect(mocks.connect).not.toHaveBeenCalled();
+      expect(mocks.sendEvent).not.toHaveBeenCalled();
       expect(logs).toContainEqual([
         'Call call-test no longer exists when attempting accept. Skipping.',
       ]);

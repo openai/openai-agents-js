@@ -59,7 +59,7 @@ async function main() {
     },
   };
 
-  async function acceptCall(callId: string): Promise<void> {
+  async function acceptCall(callId: string): Promise<boolean> {
     try {
       // Build the initial session config using the agent data and session options
       const initialConfig = await OpenAIRealtimeSIP.buildInitialConfig(
@@ -68,12 +68,13 @@ async function main() {
       );
       await openai.realtime.calls.accept(callId, initialConfig);
       console.info(`Accepted call ${callId}`);
+      return true;
     } catch (error) {
       if (error instanceof APIError && error.status === 404) {
         console.warn(
           `Call ${callId} no longer exists when attempting accept. Skipping.`,
         );
-        return;
+        return false;
       }
       throw error;
     }
@@ -172,11 +173,17 @@ async function main() {
 
     if (event.type === 'realtime.call.incoming') {
       const callId = event.data.call_id;
+      let accepted: boolean;
       try {
-        await acceptCall(callId);
+        accepted = await acceptCall(callId);
       } catch {
         console.error(`Failed to accept call ${callId}.`);
         reply.status(500).send({ error: 'Failed to accept call.' });
+        return;
+      }
+
+      if (!accepted) {
+        reply.status(200).send({ ok: true });
         return;
       }
 
