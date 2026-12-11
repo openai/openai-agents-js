@@ -173,6 +173,10 @@ Constructor options:
 
 The constructor also accepts additional MCP TypeScript‑SDK options such as `authProvider`, `requestInit`, `fetch`, `reconnectionOptions`, and `sessionId`. See the [MCP TypeScript SDK repository](https://github.com/modelcontextprotocol/typescript-sdk) and its documents for details.
 
+**Credentials across handoffs.** A handoff does not change how a shared `MCPServerStreamableHttp` instance authenticates requests. If two agents share an instance that uses only a fixed `Authorization` header in `requestInit.headers`, the MCP server receives the same credential before and after the handoff. If you configure an `authProvider`, the provider can supply a different token for each request.
+
+If the MCP server needs to distinguish the agents, give each agent a separate `MCPServerStreamableHttp` instance in its `mcpServers` list. The instances can use the same URL, but each needs a distinct credential the server can verify. For each call, the server must verify the credential and check whether the caller can use the tool on the requested resource. Never grant access based on an agent name or other unverified data the client supplies in `_meta` through `toolMetaResolver`.
+
 `toolInputGuardrails` and `toolOutputGuardrails` use the SDK's local function-tool guardrail pipeline. They apply to every tool converted from this server in streaming and non-streaming runs. They do not apply to hosted MCP tools, which the Responses API executes remotely. See [Tool guardrails](/openai-agents-js/guides/guardrails#tool-guardrails) for rejection behavior and approval ordering.
 
 ## 3. Stdio MCP servers
