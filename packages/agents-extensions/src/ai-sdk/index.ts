@@ -29,6 +29,7 @@ import {
 } from '@openai/agents';
 import { randomUUID } from '@openai/agents-core/_shims';
 import { snapshotRawUsage } from '@openai/agents-core/utils/internal';
+import { setCompletedReasoningId } from './reasoningIdentity';
 import { isZodObject } from '@openai/agents/utils';
 import { recordOfferedTools } from './tracing';
 import { extractUsage, toTracingUsage } from './usage';
@@ -1387,6 +1388,7 @@ export class AiSdkModel implements Model {
         string,
         {
           text: string;
+          outputId?: string;
           providerMetadata?: Record<string, any>;
         }
       >();
@@ -1465,6 +1467,13 @@ export class AiSdkModel implements Model {
           type: 'model',
           event: part,
         };
+        if (part.type === 'reasoning-end') {
+          const block = reasoningBlocks.get(part.id);
+          if (part.id !== 'default' && block?.text) {
+            block.outputId ??= randomUUID();
+            setCompletedReasoningId(rawEvent, block.outputId);
+          }
+        }
         if (part.type === 'tool-input-start') {
           const tool = requestedToolsByName.get(part.toolName);
           if (
@@ -1637,7 +1646,9 @@ export class AiSdkModel implements Model {
           // completed block its own ID so replay can deduplicate copies across turns.
           outputs.push({
             type: 'reasoning',
-            id: entry.reasoningId !== 'default' ? randomUUID() : undefined,
+            id:
+              reasoningBlock.outputId ??
+              (entry.reasoningId !== 'default' ? randomUUID() : undefined),
             content: [{ type: 'input_text', text: reasoningBlock.text }],
             rawContent: [{ type: 'reasoning_text', text: reasoningBlock.text }],
             // Preserve provider-specific metadata (including signature for Anthropic extended thinking)
