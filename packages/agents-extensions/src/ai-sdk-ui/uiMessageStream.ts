@@ -18,6 +18,7 @@ import {
   takePendingToolSearchCallId,
 } from '@openai/agents-core/utils';
 import type { UIMessageChunk } from 'ai';
+import { getCompletedReasoningId } from '../ai-sdk/reasoningIdentity';
 import { createUIMessageStreamResponse } from 'ai';
 
 export type AiSdkUiMessageStreamSource =
@@ -28,6 +29,20 @@ export type AiSdkUiMessageStreamSource =
 
 export type AiSdkUiMessageStreamHeaders =
   Headers | Record<string, string> | Array<[string, string]>;
+
+export type AiSdkUiMessageStreamOptions = {
+  /**
+   * By default, the UI waits for the final reasoning item. Set `before-tool`
+   * to show a completed summary before the next function preview, even if the
+   * run later stops or fails. Tool input never waits for a summary.
+   *
+   * To hide summaries in this mode, filter both raw reasoning events and final
+   * reasoning items. Copying or serializing the AI SDK event data can prevent
+   * the helper from matching a summary to its final item. In that case, the UI
+   * waits for the final item.
+   */
+  reasoningOrder?: 'completed' | 'before-tool';
+};
 
 export type AiSdkUiMessageStreamResponseOptions = {
   headers?: AiSdkUiMessageStreamHeaders;
@@ -253,14 +268,9 @@ function takeQueuedToolSearchResultCallId(
   );
 }
 
-function extractReasoningText(item: RunReasoningItem): string {
-  return item.rawItem.content
-    .map((entry) => (entry.type === 'input_text' ? entry.text : ''))
-    .join('');
-}
-
 async function* buildUiMessageStream(
   events: AsyncIterable<RunStreamEvent>,
+  showReasoningBeforeTool: boolean,
 ): AsyncIterable<UIMessageChunk> {
   let messageId: string | null = null;
   let stepOpen = false;
@@ -274,6 +284,9 @@ async function* buildUiMessageStream(
   const streamedTextItemIds = new Set<string>();
   const startedToolCalls = new Set<string>();
   const emittedToolOutputs = new Set<string>();
+  const emittedReasoningIds = new Set<string>();
+  const pendingReasoning = new Map<string, string>();
+  const aiSdkReasoning = new Map<string, string>();
   // FIFO fallback for tool_search outputs that do not carry an explicit call_id.
   const pendingToolSearchCallIds: string[] = [];
   const pendingServerToolSearchCallIds: string[] = [];
@@ -317,12 +330,29 @@ async function* buildUiMessageStream(
     }
   };
 
+  const emitReasoning = function* (
+    item: RunReasoningItem['rawItem'],
+  ): Generator<UIMessageChunk, void, void> {
+    yield* ensureMessageStart();
+    const id = createId('reasoning');
+    const text = item.content
+      .map((entry) => (entry.type === 'input_text' ? entry.text : ''))
+      .join('');
+    if (!text) return;
+    yield { type: 'reasoning-start', id };
+    yield { type: 'reasoning-delta', id, delta: text };
+    yield { type: 'reasoning-end', id };
+  };
+
   for await (const event of events) {
     if (event.type === 'agent_updated_stream_event') {
       // Call IDs belong to an agent; the handoff target can reuse them.
       yield* finishStep();
       startedToolCalls.clear();
       emittedToolOutputs.clear();
+      emittedReasoningIds.clear();
+      pendingReasoning.clear();
+      aiSdkReasoning.clear();
     }
 
     if (event.type === 'raw_model_stream_event') {
@@ -335,6 +365,9 @@ async function* buildUiMessageStream(
         responseHasText = false;
         responseHasUnkeyedText = false;
         streamedTextItemIds.clear();
+        emittedReasoningIds.clear();
+        pendingReasoning.clear();
+        aiSdkReasoning.clear();
         currentTextId = '';
         yield* ensureStepStart();
       }
@@ -366,12 +399,67 @@ async function* buildUiMessageStream(
         };
       }
 
+      if (showReasoningBeforeTool && data.type === 'model') {
+        const raw = data.event;
+        if (raw && typeof raw === 'object') {
+          if (event.source === 'openai-responses') {
+            if (
+              raw.type === 'response.output_item.done' &&
+              !('agent' in raw) &&
+              raw.item?.type === 'reasoning' &&
+              !('agent' in raw.item) &&
+              (raw.item.status === undefined ||
+                raw.item.status === 'completed') &&
+              typeof raw.item.id === 'string' &&
+              Array.isArray(raw.item.summary)
+            ) {
+              const text = raw.item.summary
+                .filter(
+                  (part: any) =>
+                    part?.type === 'summary_text' &&
+                    typeof part.text === 'string',
+                )
+                .map((part: any) => part.text)
+                .join('');
+              if (text) pendingReasoning.set(raw.item.id, text);
+            }
+          } else if (typeof raw.id === 'string') {
+            if (raw.type === 'reasoning-start') {
+              if (!aiSdkReasoning.has(raw.id)) aiSdkReasoning.set(raw.id, '');
+            } else if (
+              raw.type === 'reasoning-delta' &&
+              typeof raw.delta === 'string'
+            ) {
+              aiSdkReasoning.set(
+                raw.id,
+                (aiSdkReasoning.get(raw.id) ?? '') + raw.delta,
+              );
+            } else if (raw.type === 'reasoning-end') {
+              const id = getCompletedReasoningId(data);
+              const text = aiSdkReasoning.get(raw.id);
+              if (id && text) pendingReasoning.set(id, text);
+              aiSdkReasoning.delete(raw.id);
+            }
+          }
+        }
+      }
+
       if (data.type === 'model' && data.toolInput) {
         const input = data.toolInput;
         if (input.type === 'start') {
           yield* ensureMessageStart();
           yield* ensureStepStart();
           stepHasStreamedToolInput = true;
+          for (const [id, text] of pendingReasoning) {
+            if (emittedReasoningIds.has(id)) continue;
+            emittedReasoningIds.add(id);
+            yield* emitReasoning({
+              type: 'reasoning',
+              id,
+              content: [{ type: 'input_text', text }],
+            });
+          }
+          pendingReasoning.clear();
           yield* ensureToolInputStart(input.callId, input.name);
         } else if (startedToolCalls.has(input.callId)) {
           yield {
@@ -548,18 +636,10 @@ async function* buildUiMessageStream(
 
       if (event.name === 'reasoning_item_created') {
         yield* ensureMessageStart();
-        const reasoningId = createId('reasoning');
-        const reasoningText = extractReasoningText(
-          event.item as RunReasoningItem,
-        );
-        if (reasoningText) {
-          yield { type: 'reasoning-start', id: reasoningId };
-          yield {
-            type: 'reasoning-delta',
-            id: reasoningId,
-            delta: reasoningText,
-          };
-          yield { type: 'reasoning-end', id: reasoningId };
+        const item = (event.item as RunReasoningItem).rawItem;
+        if (item.id) pendingReasoning.delete(item.id);
+        if (!item.id || !emittedReasoningIds.has(item.id)) {
+          yield* emitReasoning(item);
         }
       }
     }
@@ -577,12 +657,25 @@ async function* buildUiMessageStream(
 
 /**
  * Creates a UI message stream compatible with the AI SDK data stream protocol.
+ * To return an HTTP response with custom ordering, pass this stream to
+ * `createUIMessageStreamResponse` from `ai`.
  */
 export function createAiSdkUiMessageStream(
   source: AiSdkUiMessageStreamSource,
+  options: AiSdkUiMessageStreamOptions,
+): ReadableStream<UIMessageChunk>;
+export function createAiSdkUiMessageStream(
+  source: AiSdkUiMessageStreamSource,
+): ReadableStream<UIMessageChunk>;
+export function createAiSdkUiMessageStream(
+  source: AiSdkUiMessageStreamSource,
+  options: AiSdkUiMessageStreamOptions = {},
 ): ReadableStream<UIMessageChunk> {
+  const showReasoningBeforeTool = options?.reasoningOrder === 'before-tool';
   const { events, cancel } = resolveEventSource(source);
-  const iterator = buildUiMessageStream(events)[Symbol.asyncIterator]();
+  const iterator = buildUiMessageStream(events, showReasoningBeforeTool)[
+    Symbol.asyncIterator
+  ]();
   let cancelled = false;
 
   return new ReadableStream<UIMessageChunk>({
