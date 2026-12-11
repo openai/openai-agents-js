@@ -1,4 +1,4 @@
-import { Span as TSpan } from './spans';
+import type { FunctionSpanData, Span as TSpan } from './spans';
 import { Trace } from './traces';
 import logger, { logModelAndToolActionError } from '../logger';
 import {
@@ -44,6 +44,22 @@ export interface TracingProcessor {
    * Called when a span is started
    */
   onSpanStart(span: Span): Promise<void>;
+
+  /**
+   * Receive the call ID for a runner function tool after span start. The
+   * runner awaits this hook before processing the call, so return promptly.
+   * A guardrail or approval can prevent execution. Match by span since a
+   * resumed call can have another span with the same ID. Hook failures
+   * do not fail the run.
+   *
+   * Opting in exposes untrusted, potentially sensitive IDs even when
+   * traceIncludeSensitiveData is false. This hook adds nothing to the span
+   * or its export. Disabled tracing and manual spans never trigger it.
+   */
+  onFunctionToolCallId?(
+    span: TSpan<FunctionSpanData>,
+    callId: string,
+  ): void | Promise<void>;
 
   /**
    * Called when a span is ended
@@ -388,7 +404,37 @@ export class MultiTracingProcessor implements TracingProcessor {
     for (const processor of this.#processors) {
       processor.shutdown();
     }
-    this.#processors = processors;
+    // A replacement has a new identity even if the caller reuses the array.
+    this.#processors = processors.slice();
+  }
+
+  /** @internal Capture the recipients before any start handler can replace them. */
+  _captureFunctionToolCallId(span: Span) {
+    const processors = this.#processors;
+    const recipients = processors.flatMap((processor) => {
+      try {
+        const callback = processor.onFunctionToolCallId;
+        return callback ? [callback.bind(processor)] : [];
+      } catch {
+        logger.error(
+          'Tracing processor failed to provide onFunctionToolCallId',
+        );
+        return [];
+      }
+    });
+    if (!recipients.length) return;
+
+    return async (callId: string) => {
+      for (const notify of recipients) {
+        if (processors !== this.#processors) return;
+        try {
+          await notify(span, callId);
+        } catch {
+          // The exception itself may contain the call ID.
+          logger.error('Tracing processor failed during onFunctionToolCallId');
+        }
+      }
+    };
   }
 
   async onTraceStart(trace: Trace): Promise<void> {

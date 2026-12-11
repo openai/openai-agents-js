@@ -1,5 +1,5 @@
 import logger, { logModelAndToolActionError } from '../logger';
-import { TracingProcessor } from './processor';
+import { MultiTracingProcessor, type TracingProcessor } from './processor';
 import {
   generateSpanId,
   NOOP_TRACE_OR_SPAN_ID,
@@ -186,6 +186,7 @@ export class Span<TData extends SpanData> {
   #parentId: string | null;
   #traceMetadata: Record<string, any> | undefined;
   #processor: TracingProcessor;
+  #notifyCallId?: (callId: string) => Promise<void>;
   #startedAt: string | null;
   #endedAt: string | null;
   #error: SpanError | null;
@@ -241,7 +242,20 @@ export class Span<TData extends SpanData> {
     }
 
     this.#startedAt = timeIso();
-    void this.#processor.onSpanStart(this).catch((error) => {
+    const notify =
+      this.#data.type === 'function' &&
+      this.#processor instanceof MultiTracingProcessor
+        ? this.#processor._captureFunctionToolCallId(this)
+        : undefined;
+    const started = this.#processor.onSpanStart(this);
+    if (notify) {
+      this.#notifyCallId = (id) =>
+        started.then(
+          () => notify(id),
+          () => {},
+        );
+    }
+    void started.catch((error) => {
       logModelAndToolActionError(
         logger,
         'Tracing processor failed during span start',
@@ -250,7 +264,15 @@ export class Span<TData extends SpanData> {
     });
   }
 
+  /** @internal Only the runner associates a call with its started span. */
+  _notifyFunctionToolCallId(callId: string) {
+    const notify = this.#notifyCallId;
+    this.#notifyCallId = undefined;
+    return notify?.(callId);
+  }
+
   end() {
+    this.#notifyCallId = undefined;
     if (this.#endedAt) {
       if (logger.dontLogModelData || logger.dontLogToolData) {
         logger.debug('Span already finished. Span data is redacted.');

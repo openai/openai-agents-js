@@ -857,8 +857,7 @@ async function buildParseErrorResult<TContext>(
   toolRun: ToolRunFunction<TContext>,
   failure: InvalidToolInputFailure,
 ): Promise<FunctionToolResult<TContext>> {
-  const traceToolName = getFunctionToolTraceName(toolRun);
-  return withRunStateToolFunctionSpan(deps, traceToolName, async (span) => {
+  return withTracedFunctionTool(deps, toolRun, async (span, traceToolName) => {
     refreshInvalidToolInputFailure(failure);
     if (
       span &&
@@ -913,8 +912,7 @@ async function buildApprovalRejectionResult<TContext>(
   const { runner, state, toolErrorFormatter } = deps;
   const toolName = getFunctionToolIdentity(toolRun);
   const approvalToolNames = [getFunctionToolApprovalStateKey(toolRun)];
-  const traceToolName = getFunctionToolTraceName(toolRun);
-  return withRunStateToolFunctionSpan(deps, traceToolName, async (span) => {
+  return withTracedFunctionTool(deps, toolRun, async (span, traceToolName) => {
     const response = await resolveApprovalRejectionMessage({
       runContext: state._context,
       toolType: 'function',
@@ -1234,8 +1232,7 @@ async function runApprovedFunctionTool<TContext>(
   const { agent, runner, state, agentToolParentRunConfig, signal } = deps;
   const toolName = getFunctionToolIdentity(toolRun);
   const stateKeys = getFunctionToolPendingStateKeys(toolRun);
-  const traceToolName = getFunctionToolTraceName(toolRun);
-  return withRunStateToolFunctionSpan(deps, traceToolName, async (span) => {
+  return withTracedFunctionTool(deps, toolRun, async (span, traceToolName) => {
     let preservedLifecycleError: unknown;
     const refreshRedaction = () => {
       const redacted = invalidInputFailure
@@ -1831,15 +1828,28 @@ async function withToolFunctionSpan<T>(
   );
 }
 
-async function withRunStateToolFunctionSpan<TContext, T>(
+async function withTracedFunctionTool<TContext>(
   deps: FunctionToolCallDeps<TContext>,
-  toolName: string,
-  fn: (span?: Span<FunctionSpanData>) => Promise<T>,
-): Promise<T> {
+  toolRun: ToolRunFunction<TContext>,
+  fn: (
+    span: Span<FunctionSpanData> | undefined,
+    toolName: string,
+  ) => Promise<FunctionToolResult<TContext>>,
+): Promise<FunctionToolResult<TContext>> {
+  const toolName = getFunctionToolTraceName(toolRun);
+  const { callId } = toolRun.toolCall;
   return withToolFunctionSpan(
     deps.runner,
     toolName,
-    fn,
+    (span) => {
+      const pending = span?._notifyFunctionToolCallId?.(callId);
+      if (!pending) return fn(span, toolName);
+      return pending.then(() =>
+        deps.signal?.aborted
+          ? buildFunctionCancellationResult(deps, toolRun)
+          : fn(span, toolName),
+      );
+    },
     getRunStateTurnSpanParent(deps.state) ?? deps.state._currentAgentSpan,
   );
 }
