@@ -1506,22 +1506,23 @@ async function runApprovedFunctionTool<TContext>(
       let customDataFailed = false;
       let customDataError: unknown;
       try {
-        customData = await maybeExtractToolOutputCustomData(
-          toolRun.tool.customDataExtractor,
-          {
-            runContext: state._context,
-            tool: toolRun.tool,
-            toolCall: cloneForCustomDataContext(
-              getFunctionToolCallbackToolCall(
-                toolRun.toolCall,
-                redactedBeforeCustomData,
+        const extractor = toolRun.tool.customDataExtractor;
+        // Keep the await before rechecking redaction and sibling cancellation.
+        customData = await (extractor
+          ? maybeExtractToolOutputCustomData(extractor, {
+              runContext: state._context,
+              tool: toolRun.tool,
+              toolCall: cloneForCustomDataContext(
+                getFunctionToolCallbackToolCall(
+                  toolRun.toolCall,
+                  redactedBeforeCustomData,
+                ),
               ),
-            ),
-            input: cloneForCustomDataContext(executedInput),
-            output: cloneForCustomDataContext(toolOutput),
-            rawItem: cloneForCustomDataContext(rawItem),
-          } satisfies FunctionToolCustomDataContext<TContext>,
-        );
+              input: cloneForCustomDataContext(executedInput),
+              output: cloneForCustomDataContext(toolOutput),
+              rawItem: cloneForCustomDataContext(rawItem),
+            } satisfies FunctionToolCustomDataContext<TContext>)
+          : undefined);
       } catch (error) {
         customDataFailed = true;
         customDataError = error;

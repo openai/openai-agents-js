@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
 import { Agent } from '../src/agent';
@@ -18,7 +18,7 @@ import * as protocol from '../src/types/protocol';
 import { ToolCallError, UserError } from '../src/errors';
 import { Usage } from '../src/usage';
 import { FakeComputer, FakeEditor, fakeModelMessage } from './stubs';
-import { ScriptedModel, modelResponse } from '../src/testing';
+import { ScriptedModel, functionCall, modelResponse } from '../src/testing';
 
 class RecordingModel extends ScriptedModel {
   get requests(): readonly Readonly<ModelRequest>[] {
@@ -35,6 +35,67 @@ function toolOutputItem(items: unknown[]): RunToolCallOutputItem {
 }
 
 describe('tool output customData', () => {
+  it.each([false, true])(
+    'copies function tool results only for a configured extractor (configured=%s)',
+    async (configured) => {
+      const callId = 'call_text';
+      const model = new RecordingModel([
+        [functionCall('get_text', {}, { callId })],
+        [fakeModelMessage('done')],
+      ]);
+      const blocks = [{ type: 'text', text: 'original' }];
+      let extractions = 0;
+      const getText = tool({
+        name: 'get_text',
+        description: 'Return text blocks.',
+        parameters: z.object({}),
+        execute: () => blocks,
+        customDataExtractor: configured
+          ? ({ output, rawItem }) => {
+              extractions++;
+              (output as typeof blocks)[0].text = 'changed by extractor';
+              (rawItem.output as protocol.InputText[])[0].text =
+                'changed for replay';
+              return { label: 'visible' };
+            }
+          : undefined,
+      });
+      const agent = new Agent({ name: 'TextAgent', model, tools: [getText] });
+      const runner = new Runner({ tracingDisabled: true });
+      const clone = vi.spyOn(globalThis, 'structuredClone');
+      let copied: unknown[] = [];
+      try {
+        // The next model turn also copies the raw item for replay.
+        runner.on('agent_tool_end', () => {
+          copied = clone.mock.calls.map(([value]) => value);
+        });
+        const result = await runner.run(agent, 'start');
+        const item = toolOutputItem(result.newItems);
+        expect(copied.includes(blocks)).toBe(configured);
+        expect(copied.includes(item.rawItem)).toBe(configured);
+        expect(extractions).toBe(configured ? 1 : 0);
+        expect(item.customData).toEqual(
+          configured ? { label: 'visible' } : undefined,
+        );
+        expect(item.output).toBe(blocks);
+        expect(blocks).toEqual([{ type: 'text', text: 'original' }]);
+        const expected = {
+          type: 'function_call_result',
+          callId,
+          output: [{ type: 'input_text', text: 'original' }],
+        };
+        expect(item.rawItem).toMatchObject(expected);
+        const replay = model.requests[1].input;
+        expect(replay).toContainEqual(expect.objectContaining(expected));
+        expect(JSON.stringify([result.history, replay])).not.toContain(
+          'visible',
+        );
+      } finally {
+        clone.mockRestore();
+      }
+    },
+  );
+
   it('attaches function tool customData without replaying it to the model', async () => {
     const model = new RecordingModel([
       modelResponse({
