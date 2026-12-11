@@ -75,6 +75,22 @@ describe('Skills discovery', () => {
           description: 'Review issues and suggest next steps.',
         },
         {
+          label: 'plain description starting on the next line',
+          frontmatter:
+            'description:\n  Review issues\n  and suggest next steps.',
+          description: 'Review issues and suggest next steps.',
+        },
+        {
+          label: 'plain description below a comment with a paragraph break',
+          frontmatter: 'description:\n\n  # note\n  First\n\n  Last',
+          description: 'First\nLast',
+        },
+        {
+          label: 'plain description with a colon in an inline comment',
+          frontmatter: 'description:\n  triage # note: nightly',
+          description: 'triage # note: nightly',
+        },
+        {
           label: 'folded description',
           frontmatter:
             'description: >\n  Review issues.\n  Suggest next steps.',
@@ -182,6 +198,22 @@ describe('Skills discovery', () => {
           );
         },
       );
+
+      it.each([
+        '# comment only',
+        'nested: value',
+        'triage#tag: nightly',
+        '"nested": "value"',
+        '- entry',
+        '[review, triage]',
+        '!custom text',
+        '&details\n    nested: value',
+        '*details',
+        '>\n    first\n    second',
+      ])('keeps the description empty for %j below the key', async (body) => {
+        const markdown = `---\ndescription:\n  ${body}\nname: issue-review\n---\n`;
+        await expectDiscoveredSkillIndex(mode, markdown, 'issue-review', '');
+      });
 
       it.each([
         {
