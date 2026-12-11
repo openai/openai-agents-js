@@ -46,7 +46,7 @@ Memory can become stale. Agents are instructed to treat memories as guidance onl
 
 ## Generate memory
 
-After a run finishes, the sandbox runtime appends that run segment to a conversation file. Accumulated conversation files are processed when the sandbox session closes. These conversation files can include user input, assistant and tool items, interruptions, and final outputs, so use an appropriate memory store and retention policy for sensitive workloads.
+With memory generation enabled, the sandbox runtime appends each run segment to a conversation file. The SDK processes these files during sandbox cleanup, which can happen before the session closes. These files can include user input, assistant and tool items, interruptions, and final outputs, so use an appropriate memory store and retention policy for sensitive workloads.
 
 Memory generation has two phases:
 
@@ -89,20 +89,24 @@ For multi-turn sandbox chats, use the normal SDK `Session` together with the sam
   title="Use one SDK session with one sandbox session"
 />
 
-Both runs append to one memory conversation file because they pass the same SDK conversation session and therefore share the same session id. This is different from the sandbox, which identifies the live workspace and is not used as the memory conversation ID. Phase 1 sees the accumulated conversation when the sandbox session closes, so it can extract memory from the whole exchange instead of two isolated turns.
+In this example, both runs use the same SDK session ID and append to `sessions/workspace-review.jsonl`. The sandbox session identifies the workspace. During cleanup of the second run, Phase 1 can extract memory from both turns.
 
-If you want multiple `run(...)` calls to become one memory conversation, pass a stable identifier across those calls. When memory associates a run with a conversation, it resolves in this order:
+Runs with the same rollout ID share a transcript within a memory layout. The SDK selects the ID for `<rollout-id>.jsonl` in the following order, skipping only `null` and `undefined`.
 
-1. `conversationId`, when you pass one to `run(...)`.
-2. the SDK `session` id, when you pass an SDK `Session`.
-3. `groupId`, when neither of the above is present.
-4. a generated per-run ID, when no stable identifier is present.
+1. The run's `conversationId`.
+2. The SDK session ID returned by `session.getSessionId()`.
+3. The `groupId` configured on the `Runner`.
+4. A UUID generated for this run.
+
+The SDK trims surrounding whitespace from the selected ID. The result must be 1 to 128 ASCII characters long, start with a letter or digit, and contain only letters, digits, `.`, `_`, and `-`.
+
+If the selected ID is invalid, the SDK logs a warning and skips saving that run for memory generation. The run itself can still succeed. For example, if the SDK selects a session ID containing only spaces, it does not fall back to `groupId`.
+
+On case-insensitive storage, IDs such as `team-A` and `team-a` can lead to mixed transcripts in `sessionsDir` or overwritten raw memories in `memoriesDir`. Give each new conversation a unique ID, such as a lowercase UUID, and reuse it across turns.
 
 ## Use different layouts to isolate memory for different agents
 
-Memory isolation is based on `MemoryLayoutConfig`, not on agent name. Agents with the same layout and the same memory conversation ID share one memory conversation and one consolidated memory. Agents with different layouts keep separate rollout files, raw memories, `MEMORY.md`, and `memory_summary.md`, even when they share the same sandbox workspace.
-
-Use separate layouts when multiple agents share one sandbox but should not share memory:
+Phase 2 can combine lessons from separate transcripts in the same layout, even when agents have different names. To keep memory separate in a shared sandbox, use `MemoryLayoutConfig` to give each group of agents its own physical directories for both `sessionsDir` and `memoriesDir`.
 
 <Code
   lang="typescript"
@@ -110,4 +114,4 @@ Use separate layouts when multiple agents share one sandbox but should not share
   title="Use separate memory layouts"
 />
 
-This prevents one domain's analysis from being consolidated into another domain's memory, and vice versa.
+Set workspace permissions separately to control who can read or write the files.
