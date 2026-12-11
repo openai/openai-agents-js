@@ -2083,6 +2083,35 @@ describe('CloudflareSandboxClient', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
+  test('rejects a late symlink parent before uploading a workspace archive', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.resume({
+      manifest: new Manifest(),
+      workerUrl: 'https://worker.example.com',
+      sandboxId: 'cf_test',
+      environment: {},
+    });
+    vi.mocked(global.fetch).mockClear();
+
+    await expect(
+      session.hydrateWorkspace(
+        makeTarArchive([
+          { name: 'link/child.txt' },
+          { name: 'link', type: '2', linkName: 'safe' },
+        ]),
+      ),
+    ).rejects.toMatchObject({
+      code: 'archive_error',
+      details: {
+        member: 'link/child.txt',
+        reason: 'archive path descends through non-directory: link',
+      },
+    });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
   test('rejects ephemeral paths before hydrating workspace archives', async () => {
     const client = new CloudflareSandboxClient({
       workerUrl: 'https://worker.example.com',

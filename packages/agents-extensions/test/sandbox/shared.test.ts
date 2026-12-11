@@ -2836,6 +2836,78 @@ describe('remote sandbox path helpers', () => {
     ).not.toThrow();
   });
 
+  test.each(['x', 'L'] as const)(
+    'bounds path lookup work for extended tar names (%s)',
+    (type) => {
+      const path = 'fixture-dir/'.repeat(64) + 'file.txt';
+      const archive = makeTarArchive([
+        {
+          name: 'extended-name',
+          type,
+          content: type === 'x' ? makePaxRecord('path', path) : `${path}\0`,
+        },
+        { name: 'fallback.txt' },
+      ]);
+
+      // Count only fixture key lengths during synchronous validation, independent of timing.
+      let lookupChars = 0;
+      const get = Map.prototype.get;
+      try {
+        Map.prototype.get = function (key: unknown) {
+          if (typeof key === 'string' && key.startsWith('fixture-dir')) {
+            lookupChars += key.length;
+          }
+          return get.call(this, key);
+        };
+        validateWorkspaceTarArchive(archive, {
+          archiveLimits: { maxMembers: 1, maxExtractedBytes: 1 },
+        });
+      } finally {
+        Map.prototype.get = get;
+      }
+      expect(lookupChars).toBeLessThanOrEqual(8 * path.length);
+      expect(() =>
+        validateWorkspaceTarArchive(archive, { rejectRelPaths: [path] }),
+      ).toThrow(`archive member overlaps protected path: ${path}`);
+    },
+  );
+
+  test.each([
+    ['0', '0'],
+    ['0', '5'],
+    ['5', '0'],
+  ] as const)(
+    'rejects duplicate normalized tar paths (%s then %s)',
+    (first, second) => {
+      const archive = makeTarArchive([
+        { name: 'nested', type: first },
+        { name: 'nested/file.txt' },
+        { name: './nested', type: second },
+      ]);
+      // Duplicate errors precede the deferred check for non-directory parents.
+      expect(() => validateWorkspaceTarArchive(archive)).toThrow(
+        'Unsafe tar member "./nested": duplicate archive path: nested',
+      );
+    },
+  );
+
+  test('reports the first descendant of a late non-directory in archive order', () => {
+    const archive = makeTarArchive([
+      { name: './nested/sub/first.txt' },
+      { name: 'nested/second.txt' },
+      { name: 'nested/sub' },
+      { name: 'nested' },
+    ]);
+    expect(() => validateWorkspaceTarArchive(archive)).toThrow(
+      expect.objectContaining({
+        details: {
+          member: './nested/sub/first.txt',
+          reason: 'archive path descends through non-directory: nested',
+        },
+      }),
+    );
+  });
+
   test('validates tar root members, PAX paths, and long names', () => {
     expect(() =>
       validateWorkspaceTarArchive(makeTarArchive([{ name: '.', type: '5' }])),
@@ -3223,9 +3295,13 @@ describe('remote sandbox path helpers', () => {
     },
   );
 
-  test('hydrates tar archives without ephemeral manifest paths', async () => {
+  test('hydrates unprotected files with late and repeated tar directories', async () => {
     const archive = makeTarArchive([
       { name: 'src/index.ts', content: 'export {};' },
+      { name: 'src', type: '5' },
+      { name: './src/', type: '5' },
+      { name: 'src/second.ts' },
+      { name: 'other/index.ts' },
     ]);
     const writeFile = vi.fn();
     const runCommand = vi.fn(async (command: string) => ({
