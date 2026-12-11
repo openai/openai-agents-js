@@ -7,6 +7,7 @@ import {
   withTrace,
 } from '@openai/agents-core';
 import { z } from 'zod';
+import OpenAI from 'openai';
 import * as AgentsCore from '@openai/agents-core';
 import { OpenAIChatCompletionsModel } from '../src/openaiChatCompletionsModel';
 import { CHAT_COMPLETIONS_EMPTY_TRUNCATION_ERROR } from '../src/openaiChatCompletionsTruncation';
@@ -275,6 +276,141 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
       outputTokensDetails: { reasoning_tokens: 6 },
     });
   });
+
+  it.each([false, true])(
+    'handles a filtered choice without a message or delta in one request (stream=%s)',
+    async (stream) => {
+      // Exercise the actual client parser with a compatible endpoint's wire format.
+      const choices = [{ index: 0, finish_reason: 'content_filter: OTHER' }];
+      const usage = {
+        prompt_tokens: 14,
+        completion_tokens: 0,
+        total_tokens: 14,
+      };
+      const fetch = vi.fn(async () => {
+        const headers = { 'x-request-id': 'req-filter' };
+        if (!stream) return Response.json({ choices, usage }, { headers });
+        return new Response(
+          [{ choices }, { choices: [], usage }]
+            .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+            .join('') + 'data: [DONE]\n\n',
+          { headers: { ...headers, 'content-type': 'text/event-stream' } },
+        );
+      });
+      const client = new OpenAI({
+        apiKey: 'test',
+        baseURL: 'https://example.test/v1',
+        fetch,
+      });
+      const model = new OpenAIChatCompletionsModel(client, 'gemini', {
+        recognizeExtendedContentFilter: true,
+      });
+      const agent = new Agent({ name: 'Filtered', model });
+      const modelRefusal = vi.fn(() => ({ finalOutput: 'fallback' }));
+      const options = { maxTurns: 2, errorHandlers: { modelRefusal } };
+      const runner = new Runner();
+      const result = stream
+        ? await runner.run(agent, 'hello', { ...options, stream: true })
+        : await runner.run(agent, 'hello', options);
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('fallback');
+      expect(modelRefusal).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          error: expect.objectContaining({
+            refusal:
+              "Response withheld by the provider's content filter (OTHER).",
+          }),
+        }),
+      );
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(result.rawResponses).toMatchObject([
+        {
+          requestId: 'req-filter',
+          usage: { requests: 1, inputTokens: 14 },
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    [undefined, 'content_filter: OTHER'],
+    [false, 'content_filter: OTHER'],
+    [true, 'content_filtered'],
+  ] as const)(
+    'leaves unrecognized finishes alone (opt-in=%s, reason=%s)',
+    async (enabled, finish_reason) => {
+      const choice = {
+        index: 0,
+        finish_reason,
+        message: { content: null },
+        delta: {},
+      };
+      const completion = { choices: [choice] };
+      const create = vi
+        .fn()
+        .mockResolvedValueOnce(completion)
+        .mockResolvedValueOnce([completion]);
+      const model = new OpenAIChatCompletionsModel(
+        { chat: { completions: { create } } } as any,
+        'example',
+        enabled === undefined
+          ? {}
+          : { recognizeExtendedContentFilter: enabled },
+      );
+      const result = await withTrace('unrecognized', () =>
+        model.getResponse(streamedRequest),
+      );
+      expect(result.output).toEqual([]);
+      expect(result.providerData).toBe(completion);
+      const events = [];
+      for await (const event of model.getStreamedResponse(streamedRequest)) {
+        events.push(event);
+      }
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: 'model', event: completion }),
+      );
+      expect(events.at(-1)).toMatchObject({
+        type: 'response_done',
+        response: { output: [] },
+      });
+    },
+  );
+
+  it.each([
+    [
+      'content_filter',
+      undefined,
+      "Response withheld by the provider's content filter.",
+    ],
+    [
+      'content_filter:SAFETY',
+      { content: '' },
+      "Response withheld by the provider's content filter (SAFETY).",
+    ],
+    [
+      'content_filter: OTHER',
+      { content: '', refusal: 'provider refusal' },
+      'provider refusal',
+    ],
+  ] as const)(
+    'raises the original or safe refusal for %s',
+    async (finish_reason, message, refusal) => {
+      const create = vi
+        .fn()
+        .mockResolvedValue({ choices: [{ index: 0, finish_reason, message }] });
+      const model = new OpenAIChatCompletionsModel(
+        { chat: { completions: { create } } } as any,
+        'example',
+        { recognizeExtendedContentFilter: true },
+      );
+      const agent = new Agent({ name: 'Filtered', model });
+      await expect(new Runner().run(agent, 'hello')).rejects.toMatchObject({
+        name: 'ModelRefusalError',
+        refusal,
+      });
+      expect(create).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('surfaces an empty content-filter terminal to the runner as a refusal', async () => {
     const create = vi.fn().mockImplementation(async () => ({

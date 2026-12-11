@@ -11,8 +11,8 @@ import { FAKE_ID } from './openaiItemIds';
 import { OPENAI_CHAT_COMPLETIONS_RAW_MODEL_EVENT_SOURCE } from './rawModelEvents';
 import logger from './logger';
 import {
-  CONTENT_FILTER_REFUSAL_MESSAGE,
-  shouldSynthesizeContentFilterRefusal,
+  contentFilterRefusal,
+  redactContentFilterReasons,
 } from './openaiChatCompletionsContentFilter';
 import {
   createChatCompletionTruncationError,
@@ -160,6 +160,7 @@ export async function* convertChatCompletionsStreamToResponses(
   stream: Stream<ChatCompletionChunk>,
   options: {
     strictFeatureValidation?: boolean;
+    recognizeExtendedContentFilter?: boolean;
     preserveRawUsage?: boolean;
     requireFinishReason?: boolean;
     signal?: AbortSignal;
@@ -182,7 +183,12 @@ export async function* convertChatCompletionsStreamToResponses(
   };
   const strictFeatureValidation = options.strictFeatureValidation ?? false;
 
-  for await (const chunk of stream) {
+  const recognizeExtended = options.recognizeExtendedContentFilter === true;
+  let filterRefusal: string | undefined;
+  for await (const rawChunk of stream) {
+    const chunk = recognizeExtended
+      ? redactContentFilterReasons(rawChunk)
+      : rawChunk;
     // Usage is not always reported on the final chunk: some OpenAI-compatible
     // providers or gateways may emit a later chunk without usage after
     // reporting usage, so only overwrite it when the current chunk actually
@@ -200,9 +206,17 @@ export async function* convertChatCompletionsStreamToResponses(
       response.id = chunk.id;
     }
 
-    const primaryChoice = chunk.choices?.find((choice) => choice.index === 0);
+    const primaryChoice = rawChunk.choices?.find(
+      (choice) => choice.index === 0,
+    );
     if (primaryChoice?.finish_reason) {
-      state.finishReason = primaryChoice.finish_reason;
+      filterRefusal = contentFilterRefusal(
+        primaryChoice.finish_reason,
+        recognizeExtended,
+      );
+      state.finishReason = filterRefusal
+        ? 'content_filter'
+        : primaryChoice.finish_reason;
     }
     const audioDelta = primaryChoice?.delta;
     if (
@@ -406,20 +420,16 @@ export async function* convertChatCompletionsStreamToResponses(
   const outputItemId = response.id || FAKE_ID;
 
   if (
-    shouldSynthesizeContentFilterRefusal({
-      finishReason: state.finishReason,
-      hasOutput: Boolean(
-        state.text_content?.text ||
-        state.audio !== null ||
-        state.refusal_content?.refusal ||
-        Object.keys(state.function_calls).length > 0 ||
-        state.ignored_tool_call_indexes.size > 0,
-      ),
-    })
+    filterRefusal &&
+    !state.text_content?.text &&
+    state.audio === null &&
+    !state.refusal_content?.refusal &&
+    Object.keys(state.function_calls).length === 0 &&
+    state.ignored_tool_call_indexes.size === 0
   ) {
     state.refusal_content = {
       type: 'refusal',
-      refusal: CONTENT_FILTER_REFUSAL_MESSAGE,
+      refusal: filterRefusal,
     };
   }
 

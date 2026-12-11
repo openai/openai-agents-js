@@ -1388,6 +1388,66 @@ describe('OpenAIChatCompletionsModel', () => {
     expect(result.output).toEqual([]);
   });
 
+  it('keeps untrusted filter reasons out of logs, traces and handler data', async () => {
+    const processor = new RecordingProcessor();
+    setTraceProcessors([processor]);
+    setTracingDisabled(false);
+    const client = new FakeClient();
+    const reason = 'content_filter: SAFETY\nprivate-detail';
+    const response = {
+      choices: [
+        { index: 0, finish_reason: reason },
+        { index: 1, finish_reason: 'content_filter: private-detail' },
+      ],
+    };
+    client.chat.completions.create.mockResolvedValue(response);
+    const model = new OpenAIChatCompletionsModel(client as any, 'example', {
+      recognizeExtendedContentFilter: true,
+    });
+    const debug = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    try {
+      const result = await new Runner({ traceIncludeSensitiveData: true }).run(
+        new Agent({ name: 'Filtered', model }),
+        'hello',
+        {
+          errorHandlers: {
+            modelRefusal: ({ error, runData }) => {
+              expect(error).toMatchObject({
+                refusal: "Response withheld by the provider's content filter.",
+              });
+              expect(
+                JSON.stringify([error.message, runData.rawResponses]),
+              ).not.toContain('private-detail');
+              return { finalOutput: 'fallback' };
+            },
+          },
+        },
+      );
+      expect(result.finalOutput).toBe('fallback');
+      expect(result.rawResponses[0].providerData?.choices).toEqual([
+        { index: 0, finish_reason: 'content_filter' },
+        { index: 1, finish_reason: 'content_filter' },
+      ]);
+      expect(response.choices[0]).toEqual({ index: 0, finish_reason: reason });
+      expect(
+        client.chat.completions.create.mock.calls[0][0],
+      ).not.toHaveProperty('recognizeExtendedContentFilter');
+      const span = processor.spansEnded.find(
+        (s) => s.spanData.type === 'generation',
+      );
+      expect(span?.spanData.output).toBeDefined();
+      expect(
+        JSON.stringify([
+          result.history,
+          span?.spanData.output,
+          debug.mock.calls,
+        ]),
+      ).not.toContain('private-detail');
+    } finally {
+      debug.mockRestore();
+    }
+  });
+
   it('traces the synthesized refusal without mutating raw provider data', async () => {
     const processor = new RecordingProcessor();
     setTraceProcessors([processor]);
