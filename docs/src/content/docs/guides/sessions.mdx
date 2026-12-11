@@ -147,15 +147,19 @@ Implement `RunContextAwareSession<TContext>` and set `acceptsRunContext` to `tru
 
 ### Control how history and new items merge
 
-When you pass an array of `AgentInputItem`s as the run input, provide a `sessionInputCallback` to merge them with stored history deterministically. The runner loads the existing history, calls your callback **before the model invocation**, and hands the returned array to the model as the turn’s complete input. This hook is ideal for trimming old items, deduplicating tool results, or highlighting only the context you want the model to see.
+By default, the runner prepends session history to the new input. To customize the merge, pass `sessionInputCallback`. The callback receives the history and the new input as separate arrays. If you pass a string, the runner converts it to a user message before calling the callback. Any `callModelInputFilter` runs after the merge.
+
+A fixed item count can split a turn. For example, the model could receive a tool result without the call that produced it. When replaying a function call with a reasoning model, keep the associated [reasoning items](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context), call, and result together in their original order.
+
+Use this example when your application saves complete turns and can omit older exchanges. The callback keeps the last four turns only if every turn contains one user message followed by one completed assistant reply, each with a single text part. Otherwise, it keeps the full history it received.
 
 <Code
   lang="typescript"
   code={sessionInputCallback}
-  title="Truncate history with sessionInputCallback"
+  title="Keep the last four text exchanges with sessionInputCallback"
 />
 
-For string inputs the runner merges history automatically, so the callback is optional. The callback only runs when your turn input is already an item array.
+The callback selects context after the runner loads the history. Omitting older messages from the model input does not delete them from the session.
 
 If you are also using `conversationId` or `previousResponseId`, keep at least one new item from the current turn in the callback result. Those server-managed APIs depend on the current-turn delta. If the callback drops every new item, the SDK restores the original new inputs and logs a warning instead of sending an empty delta.
 

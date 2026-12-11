@@ -1,29 +1,39 @@
-import { Agent, OpenAIConversationsSession, run } from '@openai/agents';
-import type { AgentInputItem } from '@openai/agents-core';
+import { Agent, OpenAIConversationsSession, run, user } from '@openai/agents';
 
-const agent = new Agent({
-  name: 'Planner',
-  instructions: 'Track outstanding tasks before responding.',
-});
-
-// Any Session implementation can be passed here; customize storage as needed.
+const agent = new Agent({ name: 'Travel planner' });
 const session = new OpenAIConversationsSession();
+const turnsToKeep = 4;
 
-const todoUpdate: AgentInputItem[] = [
-  {
-    type: 'message',
-    role: 'user',
-    content: [
-      { type: 'input_text', text: 'Add booking a hotel to my todo list.' },
-    ],
-  },
-];
-
-await run(agent, todoUpdate, {
+await run(agent, [user('Where should I stay in Kyoto?')], {
   session,
-  // function that combines session history with new input items before the model call
   sessionInputCallback: (history, newItems) => {
-    const recentHistory = history.slice(-8);
-    return [...recentHistory, ...newItems];
+    // Only trim complete pairs of text messages.
+    const hasOnlyTextPairs =
+      history.length % 2 === 0 &&
+      history.every((item, index) => {
+        if (
+          item.type !== 'message' ||
+          !Array.isArray(item.content) ||
+          item.content.length !== 1
+        ) {
+          return false;
+        }
+
+        const part = item.content[0];
+        if (index % 2 === 0) {
+          return item.role === 'user' && part.type === 'input_text';
+        }
+        return (
+          item.role === 'assistant' &&
+          item.status === 'completed' &&
+          item.phase !== 'commentary' &&
+          part.type === 'output_text'
+        );
+      });
+
+    const context = hasOnlyTextPairs
+      ? history.slice(-2 * turnsToKeep)
+      : history;
+    return [...context, ...newItems];
   },
 });
