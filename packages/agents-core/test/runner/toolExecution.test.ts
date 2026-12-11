@@ -4458,7 +4458,9 @@ describe('executeShellActions', () => {
           phase === 'formatter' ? 0 : 1,
         );
         expect(rejectedToolExecute).not.toHaveBeenCalled();
-        expect(rejectedToolSpan?.error).toBeNull();
+        expect(rejectedToolSpan?.error).toEqual({
+          message: 'Function span cancelled',
+        });
         expect(rejectedToolSpan?.spanData.output).toBe('');
       },
     );
@@ -5686,7 +5688,9 @@ describe('executeShellActions', () => {
             message: endHookError.message,
           });
         } else {
-          expect(slowToolSpan?.error).toBeNull();
+          expect(slowToolSpan?.error).toEqual({
+            message: 'Function span cancelled',
+          });
         }
         expect(slowToolSpan?.spanData.output).toBe('aborted');
       },
@@ -5984,8 +5988,12 @@ describe('executeShellActions', () => {
         expect((error as ToolCallError).error).toBe(primaryError);
         expect(invalidToolEndCalls).toHaveLength(1);
         expect(invalidToolEndCalls[0]?.[3]).toBe('aborted');
-        expect(invalidToolSpan?.error).toMatchObject({
+        expect(invalidToolSpan?.error).toEqual({
           message: 'Error running tool (non-fatal)',
+          data: {
+            tool_name: 'invalid_input_custom_data',
+            error: 'InvalidToolInputError: Invalid JSON input for tool',
+          },
         });
         expect(invalidToolSpan?.spanData.output).toBe('aborted');
         expect(JSON.stringify(error)).not.toContain(secret);
@@ -6109,7 +6117,9 @@ describe('executeShellActions', () => {
         expect(customDataExtractor).not.toHaveBeenCalled();
         expect(guardedToolEndCalls).toHaveLength(1);
         expect(guardedToolEndCalls[0]?.[3]).toBe('aborted');
-        expect(guardedToolSpan?.error).toBeNull();
+        expect(guardedToolSpan?.error).toEqual({
+          message: 'Function span cancelled',
+        });
         expect(guardedToolSpan?.spanData.output).toBe('aborted');
       },
     );
@@ -7019,7 +7029,9 @@ describe('executeShellActions', () => {
       expect((error as ToolCallError).error).toBe(primaryError);
       expect(guardedExecute).not.toHaveBeenCalled();
       expect(guardedToolEndCalls).toHaveLength(0);
-      expect(guardedToolSpan?.error).toBeNull();
+      expect(guardedToolSpan?.error).toEqual({
+        message: 'Function span cancelled',
+      });
     });
 
     it('rejects input guardrail messages for Zod output schemas without a fallback', async () => {

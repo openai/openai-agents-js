@@ -904,9 +904,25 @@ describe('Runner tracing configuration', () => {
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(processor.onFunctionToolCallId).toHaveBeenCalledOnce();
     expect(execute).not.toHaveBeenCalled();
-    expect(processor.spansEnded).toContain(
-      processor.onFunctionToolCallId.mock.calls[0][0],
+    const span = processor.onFunctionToolCallId.mock.calls[0][0];
+    expect(processor.spansEnded).toContain(span);
+    expect(span.error).toEqual({ message: 'Function span cancelled' });
+  });
+
+  it('keeps a successful tool returning the word aborted error-free', async () => {
+    const processor = new TestProcessor();
+    setTraceProcessors([processor]);
+    const agent = lookupAgent(
+      'completed',
+      vi.fn(async () => 'aborted'),
     );
+    await new Runner().run(agent, 'go');
+    const spans = processor.spansEnded.filter(
+      (span) => span.spanData.type === 'function',
+    );
+    expect(spans).toHaveLength(1);
+    expect(spans[0].spanData.output).toBe('aborted');
+    expect(spans[0].error).toBeNull();
   });
 
   it.each(['approve', 'reject', 'disabled'] as const)(

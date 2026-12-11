@@ -4,6 +4,7 @@ import {
   beforeAll,
   beforeEach,
   afterEach,
+  onTestFinished,
   describe,
   expect,
   expectTypeOf,
@@ -35,6 +36,8 @@ import {
   withTrace,
   user,
   assistant,
+  type FunctionSpanData,
+  type Span,
   type ToolExecutionConfig,
   type CallModelInputFilterArgs,
   type ToolNameCollisionPolicy,
@@ -70,6 +73,7 @@ import {
   type HostedTool,
 } from '../src/tool';
 import logger from '../src/logger';
+import { defaultProcessor } from '../src/tracing/processor';
 import { getGlobalTraceProvider } from '../src/tracing/provider';
 import {
   fakeModelRefusal,
@@ -161,6 +165,28 @@ function createReasoningPolicyModel(options: {
       usage: new Usage(),
     }),
   ]);
+}
+
+function recordEndedFunctionSpans() {
+  const spans: Span<FunctionSpanData>[] = [];
+  setTracingDisabled(false);
+  setTraceProcessors([
+    {
+      async onTraceStart() {},
+      async onTraceEnd() {},
+      async onSpanStart() {},
+      async onSpanEnd(span) {
+        if (span.spanData.type === 'function') spans.push(span);
+      },
+      async shutdown() {},
+      async forceFlush() {},
+    },
+  ]);
+  onTestFinished(() => {
+    setTraceProcessors([defaultProcessor()]);
+    setTracingDisabled(true);
+  });
+  return spans;
 }
 
 describe('Runner.run', () => {
@@ -1965,7 +1991,9 @@ describe('Runner.run', () => {
         model,
         tools: [failingTool, slowTool, queuedTool, computer],
       });
+      const spans = recordEndedFunctionSpans();
       const runner = new Runner({
+        traceIncludeSensitiveData: false,
         toolExecution: { maxFunctionToolConcurrency: 2 },
       });
       const end = vi.fn();
@@ -1998,6 +2026,19 @@ describe('Runner.run', () => {
       expect(queuedToolExecute).not.toHaveBeenCalled();
       expect(computerEndCalls).toHaveLength(1);
       expect(computerEndCalls[0]?.[3]).toBe('aborted');
+      expect(spans.map((span) => span.spanData.name).sort()).toEqual([
+        'computer',
+        'failing_tool',
+        'slow_tool',
+      ]);
+      for (const name of ['slow_tool', 'computer']) {
+        const span = spans.find((span) => span.spanData.name === name)!;
+        expect(span.error).toEqual({ message: 'Function span cancelled' });
+        expect(span.toJSON()).toMatchObject({
+          span_data: { input: '', output: '' },
+          error: { message: 'Function span cancelled' },
+        });
+      }
     });
 
     it('reconciles later actions without starting them after cancellation', async () => {
@@ -2182,7 +2223,8 @@ describe('Runner.run', () => {
             applyPatchTool({ editor, ...approval }),
           ],
         });
-        const runner = new Runner();
+        const spans = recordEndedFunctionSpans();
+        const runner = new Runner({ traceIncludeSensitiveData: true });
         const events: string[] = [];
         runner.on('agent_tool_start', () => {
           events.push('start');
@@ -2215,6 +2257,18 @@ describe('Runner.run', () => {
         expect(events).toEqual(
           cancelAt === 'agent_tool_start' ? ['start', 'aborted'] : [],
         );
+        if (cancelAt === 'agent_tool_start') {
+          expect(spans).toHaveLength(1);
+          expect(spans[0].spanData).toMatchObject({
+            name: kind,
+            output: 'aborted',
+          });
+          expect(spans[0].error).toEqual({
+            message: 'Function span cancelled',
+          });
+        } else {
+          expect(spans).toHaveLength(0);
+        }
         expect(
           state.history.filter((item) => item.type === kind + '_call_output'),
         ).toMatchObject([

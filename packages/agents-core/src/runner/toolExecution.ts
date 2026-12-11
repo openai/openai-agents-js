@@ -782,7 +782,9 @@ function buildFunctionFailureResult<TContext>(
 function buildFunctionCancellationResult<TContext>(
   deps: FunctionToolCallDeps<TContext>,
   toolRun: ToolRunFunction<TContext>,
+  span?: Span<FunctionSpanData>,
 ): FunctionToolResult<TContext> {
+  markToolSpanCancelled(span);
   const output = 'aborted';
   const rawItem = buildFunctionAbortResult(toolRun.toolCall);
   return {
@@ -939,7 +941,7 @@ async function buildApprovalRejectionResult<TContext>(
       toolErrorFormatter,
     });
     if (isSiblingCancellationSignal(deps.signal)) {
-      return buildFunctionCancellationResult(deps, toolRun);
+      return buildFunctionCancellationResult(deps, toolRun, span);
     }
     const redactDetails = invalidInputFailure
       ? refreshInvalidToolInputFailure(invalidInputFailure)
@@ -969,7 +971,7 @@ async function buildApprovalRejectionResult<TContext>(
       rejectionFallbackError = error;
     }
     if (isSiblingCancellationSignal(deps.signal)) {
-      return buildFunctionCancellationResult(deps, toolRun);
+      return buildFunctionCancellationResult(deps, toolRun, span);
     }
     span?.setError({
       message: traceErrorMessage,
@@ -1302,7 +1304,7 @@ async function runApprovedFunctionTool<TContext>(
           true,
         );
       }
-      return buildFunctionCancellationResult(deps, toolRun);
+      return buildFunctionCancellationResult(deps, toolRun, span);
     };
 
     try {
@@ -1342,7 +1344,7 @@ async function runApprovedFunctionTool<TContext>(
         state._toolInputGuardrailResults.push(...inputGuardrailResults);
       }
       if (signal?.aborted) {
-        return buildFunctionCancellationResult(deps, toolRun);
+        return buildFunctionCancellationResult(deps, toolRun, span);
       }
       if (inputGuardrailFailed) {
         if (
@@ -1819,6 +1821,12 @@ function getTraceToolError(
   return traceIncludeSensitiveData ? errorMessage : REDACTED_TOOL_ERROR_MESSAGE;
 }
 
+function markToolSpanCancelled(span?: Span<FunctionSpanData>): void {
+  if (span?.error === null) {
+    span.setError({ message: 'Function span cancelled' });
+  }
+}
+
 async function withToolFunctionSpan<T>(
   runner: Runner,
   toolName: string,
@@ -1874,7 +1882,7 @@ async function withTracedFunctionTool<TContext>(
       if (!pending) return fn(span, toolName);
       return pending.then(() =>
         deps.signal?.aborted
-          ? buildFunctionCancellationResult(deps, toolRun)
+          ? buildFunctionCancellationResult(deps, toolRun, span)
           : fn(span, toolName),
       );
     },
@@ -2061,6 +2069,7 @@ function startLocalAction(
   span?: Span<FunctionSpanData>,
 ): boolean {
   if (signal?.aborted) {
+    markToolSpanCancelled(span);
     return false;
   }
   emitToolStart(runner, runContext, agent, tool, toolCall);
@@ -2070,6 +2079,7 @@ function startLocalAction(
       span.spanData.output = 'aborted';
     }
     emitToolEnd(runner, runContext, agent, tool, 'aborted', toolCall);
+    markToolSpanCancelled(span);
     return false;
   }
   return true;
@@ -2687,6 +2697,7 @@ export async function executeComputerActions(
         }
 
         if (signal?.aborted) {
+          markToolSpanCancelled(span);
           return buildComputerCancellationItem(agent, toolCall);
         }
 
@@ -2708,6 +2719,7 @@ export async function executeComputerActions(
             'aborted',
             toolCall,
           );
+          markToolSpanCancelled(span);
           return item;
         };
 
