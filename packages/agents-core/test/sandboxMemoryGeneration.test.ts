@@ -2032,13 +2032,93 @@ describe('Sandbox memory generation', () => {
     ).toBe(false);
   });
 
-  it('rebuilds phase two selection from newest raw memories and reports removals', async () => {
+  function storageWithRawMemories(
+    timestamps: Record<string, string | undefined>,
+  ) {
     const session = new MemorySession();
+    for (const [id, timestamp] of Object.entries(timestamps)) {
+      session.files.set(
+        `memories/raw_memories/${id}.md`,
+        [
+          `rollout_id: ${id}`,
+          `rollout_summary_file: rollout_summaries/${id}.md`,
+          timestamp === undefined ? '' : `updated_at: ${timestamp}`,
+          '',
+          `Memory ${id}.`,
+        ].join('\n'),
+      );
+    }
+    return new SandboxMemoryStorage({ session });
+  }
+
+  it('keeps fractional precision and breaks equal instants by descending rollout ID', async () => {
+    const storage = storageWithRawMemories({
+      newer: '2026-11-17T04:30:00.123456002Z',
+      older: '2026-11-17T04:30:00.123456001Z',
+      utc: '2026-11-17T04:30:00.100Z',
+      west: '2026-11-16T23:30:00.1-0500',
+      previous: '2026-11-17T03:30:00.1+0000',
+    });
+    const options = {
+      memoriesDir: 'memories',
+      maxRawMemoriesForConsolidation: 4,
+    };
+    const { selected } = await storage.buildPhaseTwoInputSelection(options);
+    expect(selected.map((item) => item.rolloutId)).toEqual([
+      'newer',
+      'older',
+      'west',
+      'utc',
+    ]);
+    expect(selected[2].updatedAt).toBe('2026-11-16T23:30:00.1-0500');
+
+    await storage.writePhaseTwoSelection({
+      memoriesDir: 'memories',
+      selectedItems: selected,
+    });
+    const next = await storage.buildPhaseTwoInputSelection({
+      memoriesDir: 'memories',
+      maxRawMemoriesForConsolidation: 3,
+    });
+    expect(next.retainedRolloutIds).toEqual(
+      new Set(['newer', 'older', 'west']),
+    );
+    expect(next.removed.map((item) => item.rolloutId)).toEqual(['utc']);
+  });
+
+  it('keeps legacy timestamps in lexical order with missing and unknown values last', async () => {
+    const storage = storageWithRawMemories({
+      x: 'unknown',
+      z: '',
+      y: undefined,
+      unzoned: '2026-01-01T00:00:00',
+      invalid: '2026-02-30T12:00:00Z',
+      valid: '2026-03-01T00:00:00Z',
+      text: 'legacy',
+    });
+    const { selected } = await storage.buildPhaseTwoInputSelection({
+      memoriesDir: 'memories',
+      maxRawMemoriesForConsolidation: 7,
+    });
+    expect(selected.map((item) => item.rolloutId)).toEqual([
+      'text',
+      'valid',
+      'invalid',
+      'unzoned',
+      'z',
+      'y',
+      'x',
+    ]);
+  });
+
+  it('selects the newest raw memory across UTC offsets and reports removals', async () => {
+    const session = new MemorySession();
+    const oldTimestamp = '2026-11-17T09:00:00.000+05:30';
     session.files.set(
       'memories/raw_memories/old-rollout.md',
       [
         'rollout_id: old-rollout',
-        'updated_at: 2000-01-01T00:00:00.000Z',
+        `updated_at: ${oldTimestamp}`,
         'rollout_path: sessions/old-rollout.jsonl',
         'rollout_summary_file: rollout_summaries/old-rollout_old.md',
         'terminal_state: completed',
@@ -2052,11 +2132,11 @@ describe('Sandbox memory generation', () => {
       `${JSON.stringify(
         {
           version: 1,
-          updated_at: '2000-01-01T00:00:00.000Z',
+          updated_at: oldTimestamp,
           selected: [
             {
               rollout_id: 'old-rollout',
-              updated_at: '2000-01-01T00:00:00.000Z',
+              updated_at: oldTimestamp,
               rollout_path: 'sessions/old-rollout.jsonl',
               rollout_summary_file: 'rollout_summaries/old-rollout_old.md',
               terminal_state: 'completed',
@@ -2108,14 +2188,28 @@ describe('Sandbox memory generation', () => {
       ],
     });
 
-    await run(agent, 'Remember the newest memory.', {
-      sandbox: { session },
+    // The previous rollout was updated at 03:30 UTC despite its later local clock.
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: new Date('2026-11-17T04:30:00.000Z'),
     });
-    await session.close();
+    try {
+      await run(agent, 'Remember the newest memory.', {
+        conversationId: 'new-rollout',
+        sandbox: { session },
+      });
+      await session.close();
+    } finally {
+      vi.useRealTimers();
+    }
 
     const selection = session.files.get('memories/phase_two_selection.json');
-    expect(selection).toContain('new-memory');
-    expect(selection).not.toContain('old-rollout');
+    expect(JSON.parse(selection!).selected).toMatchObject([
+      {
+        rollout_id: 'new-rollout',
+        updated_at: '2026-11-17T04:30:00.000+00:00',
+      },
+    ]);
     expect(session.files.get('memories/raw_memories.md')).toContain(
       'New memory should be selected.',
     );
