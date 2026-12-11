@@ -1,4 +1,6 @@
+import { isAbsolute } from 'node:path';
 import {
+  ModelBehaviorError,
   RunContext,
   Usage,
   UserError,
@@ -73,7 +75,8 @@ const CodexToolInputImageSchema = z
     path: z
       .string()
       .trim()
-      .min(1, 'Local image inputs must include a non-empty "path" field.'),
+      .min(1, 'Local image inputs must include a non-empty "path" field.')
+      .describe('Use an image reference provided by the application.'),
   })
   .strict();
 
@@ -253,6 +256,17 @@ export type CodexToolOptions = {
    */
   parameters?: CodexToolParametersSchema;
   /**
+   * Maps local image references to absolute host paths without commas.
+   * By default the tool rejects local images. For example, configure
+   * `{ diagram: '/app/chart.png' }` and tell the model to use `'diagram'`
+   * as the `path` of a `local_image` input.
+   *
+   * The tool copies the mapping at creation. Codex reads the files at run
+   * time with host permissions. Only grant files whose location and contents
+   * the application controls. Create a new tool to change the grants.
+   */
+  imageAttachments?: Readonly<Record<string, string>>;
+  /**
    * Optional descriptor or JSON schema used for Codex structured output.
    * This schema is applied to every Codex turn.
    */
@@ -416,6 +430,16 @@ export function codexTool(
   const resolvedParameters =
     parameters ??
     (useRunContextThreadId ? runContextParameters : defaultParameters);
+  const imageAttachments = new Map(
+    Object.entries(options.imageAttachments ?? {}),
+  );
+  for (const path of imageAttachments.values()) {
+    if (!isAbsolute(path) || path.includes(',')) {
+      throw new UserError(
+        'Image attachments must use absolute host paths without commas.',
+      );
+    }
+  }
 
   const resolvedCodexOptions = resolveCodexOptions(codexOptions);
   const resolveCodex = createCodexResolver(providedCodex, resolvedCodexOptions);
@@ -446,7 +470,10 @@ export function codexTool(
       const includeSensitiveData =
         getAgentToolParentRunConfigFromDetails(details)
           ?.traceIncludeSensitiveData ?? true;
-      const args = normalizeParameters(input as AnyCodexToolParameters);
+      const args = normalizeParameters(
+        input as AnyCodexToolParameters,
+        imageAttachments,
+      );
 
       if (useRunContextThreadId) {
         validateRunContextThreadIdContext(
@@ -581,12 +608,22 @@ function buildTurnOptions(
 
 function normalizeParameters(
   params: AnyCodexToolParameters,
+  imageAttachments: ReadonlyMap<string, string>,
 ): CodexToolCallArguments {
-  const inputs = params.inputs.map<UserInput>((item) =>
-    item.type === 'text'
-      ? { type: 'text', text: item.text.trim() }
-      : { type: 'local_image', path: item.path.trim() },
-  );
+  const inputs = params.inputs.map<UserInput>((item) => {
+    if (item.type === 'text') {
+      return { type: 'text', text: item.text.trim() };
+    }
+    const reference =
+      item.type === 'local_image' && typeof item.path === 'string'
+        ? item.path.trim()
+        : undefined;
+    const path = reference && imageAttachments.get(reference);
+    if (!path) {
+      throw new ModelBehaviorError('Image attachment is not authorized.');
+    }
+    return { type: 'local_image', path };
+  });
   const threadId =
     'threadId' in params ? normalizeThreadId(params.threadId) : undefined;
 
