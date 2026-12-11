@@ -1,4 +1,4 @@
-import { makeTarArchive } from './tarFixture';
+import { makePaxRecord, makeTarArchive } from './tarFixture';
 import {
   boxMount,
   Manifest,
@@ -161,6 +161,31 @@ describe('DaytonaSandboxClient', () => {
       expect(createMock).not.toHaveBeenCalled();
     },
   );
+
+  test('rejects a PAX path below a file before workspace upload', async () => {
+    const session = await new DaytonaSandboxClient().create();
+    const archive = makeTarArchive([
+      { name: 'nested' },
+      {
+        name: 'pax',
+        type: 'x',
+        content: makePaxRecord('path', './nested/file.txt'),
+      },
+      { name: 'fallback.txt' },
+    ]);
+    uploadFileMock.mockClear();
+    executeCommandMock.mockClear();
+
+    await expect(session.hydrateWorkspace(archive)).rejects.toMatchObject({
+      code: 'archive_error',
+      details: {
+        member: './nested/file.txt',
+        reason: 'archive path descends through non-directory: nested',
+      },
+    });
+    expect(uploadFileMock).not.toHaveBeenCalled();
+    expect(executeCommandMock).not.toHaveBeenCalled();
+  });
 
   test('rejects unsupported core create options instead of ignoring them', async () => {
     const client = new DaytonaSandboxClient();

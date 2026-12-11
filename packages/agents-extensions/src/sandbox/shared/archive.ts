@@ -226,8 +226,7 @@ export function validateWorkspaceTarArchive(
     normalizeTarRelPath,
   );
   checkArchiveInputBytes(bytes.byteLength, archiveLimits);
-  const membersByPath = new Map<string, TarMember>();
-  const symlinkPaths = new Set<string>();
+  const root: TarPathNode = {};
   const members: TarMember[] = [];
   let extractedBytes = 0;
   let pendingLongName: string | undefined;
@@ -333,38 +332,42 @@ export function validateWorkspaceTarArchive(
         checkArchiveExtractedBytes(extractedBytes, name, archiveLimits);
       }
 
-      const previous = membersByPath.get(member.path);
+      // Index one component at a time so deep names never require hashing every prefix.
+      let node: TarPathNode = root;
+      for (const part of member.path.split('/')) {
+        node.children ??= new Map();
+        let child = node.children.get(part);
+        if (!child) {
+          child = {};
+          node.children.set(part, child);
+        }
+        node = child;
+      }
+
+      const previous = node.member;
       if (
         previous &&
         !(previous.type === 'directory' && member.type === 'directory')
       ) {
         throw tarError(name, `duplicate archive path: ${member.path}`);
       }
-      membersByPath.set(member.path, member);
-
-      if (member.type === 'symlink') {
-        symlinkPaths.add(member.path);
-      }
+      node.member = member;
       members.push(member);
     }
 
-    // Remote providers often hand this archive to a plain tar extractor, so catch
-    // symlink-parent escapes here instead of relying on provider-specific safety flags.
+    // A file or symlink can follow its descendants. Check the completed tree
+    // in archive order before handing the bytes to a remote extractor.
     for (const member of members) {
-      for (const parent of parentPaths(member.path)) {
-        const parentMember = membersByPath.get(parent);
-        if (parentMember && parentMember.type !== 'directory') {
+      let node = root;
+      for (const part of member.path.split('/')) {
+        const parent = node.member;
+        if (parent && parent.type !== 'directory') {
           throw tarError(
             member.rawName,
-            `archive path descends through non-directory: ${parent}`,
+            `archive path descends through non-directory: ${parent.path}`,
           );
         }
-        if (symlinkPaths.has(parent)) {
-          throw tarError(
-            member.rawName,
-            `archive path descends through symlink: ${parent}`,
-          );
-        }
+        node = node.children!.get(part)!;
       }
     }
   } catch (error) {
@@ -407,6 +410,11 @@ export function workspaceTarProtectedPaths(manifest: Manifest): string[] {
 export function createEmptyWorkspaceTarArchive(): Uint8Array {
   return new Uint8Array(TAR_BLOCK_SIZE * 2);
 }
+
+type TarPathNode = {
+  children?: Map<string, TarPathNode>;
+  member?: TarMember;
+};
 
 type TarMember = {
   rawName: string;
@@ -659,15 +667,6 @@ function matchesNormalizedPath(
 function normalizeTarRelPath(path: string): string {
   const normalized = safeTarMemberRelPath(path);
   return normalized ?? '';
-}
-
-function parentPaths(path: string): string[] {
-  const parts = path.split('/');
-  const parents: string[] = [];
-  for (let index = 1; index < parts.length; index += 1) {
-    parents.push(parts.slice(0, index).join('/'));
-  }
-  return parents;
 }
 
 function parentPath(path: string): string {
