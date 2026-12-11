@@ -52,7 +52,6 @@ import { SandboxRuntimeManager } from '../src/sandbox/runtime';
 import {
   captureLiveMountCredentialAuthority,
   liveMountCredentialAuthorityMatches,
-  liveMountEnvironmentAuthorityMatches,
   markSandboxSessionStateUnsafe,
   NON_RESUMABLE_MOUNT_AUTHORITY_KEY,
   recordLiveMountCredentialAuthority,
@@ -847,39 +846,6 @@ class ManifestSelectiveFreshCreatingFakeSandboxClient extends FreshCreatingLiveS
 
 class DockerRevalidatingLiveProcessFakeSandboxClient extends RevalidatingLiveProcessFakeSandboxClient {
   override readonly backendId = 'docker';
-}
-
-class DockerMountEnvironmentRevalidatingFakeSandboxClient extends DockerRevalidatingLiveProcessFakeSandboxClient {
-  override makeSession(
-    state: FakeSandboxSessionState,
-  ): SandboxSessionLike<FakeSandboxSessionState> {
-    state.environment = Object.fromEntries(
-      Object.entries(state.manifest.environment).map(([key, value]) => [
-        key,
-        value.value,
-      ]),
-    );
-    return super.makeSession(state);
-  }
-
-  override canReusePreservedOwnedSession(
-    state: FakeSandboxSessionState,
-    options: {
-      clientOptions?: SandboxClientOptions;
-      revalidateManifestEntries?: boolean;
-      trustedManifest?: Manifest;
-    } = {},
-  ): boolean {
-    return (
-      super.canReusePreservedOwnedSession(state, options) &&
-      options.trustedManifest !== undefined &&
-      liveMountEnvironmentAuthorityMatches(
-        state.manifest,
-        options.trustedManifest,
-        state.environment ?? {},
-      )
-    );
-  }
 }
 
 class DockerRejectingManifestEntriesFakeSandboxClient extends DockerRevalidatingLiveProcessFakeSandboxClient {
@@ -12711,61 +12677,96 @@ describe('sandbox runner integration', () => {
     await secondManager.cleanup(state);
   });
 
-  it('preserves Docker mount environment authority across repeated live reuse', async () => {
-    const client = new DockerMountEnvironmentRevalidatingFakeSandboxClient();
-    const trustedManifest = new Manifest({
-      entries: {
-        remote: s3Mount({
-          bucket: 'private',
-          mountStrategy: inContainerMountStrategy(),
+  it.each(['live', 'serialized'])(
+    'preserves %s Docker sessions when a handoff agent requests unsupported storage',
+    async (mode) => {
+      // Track Docker session ownership and retries without requiring a daemon.
+      const client = new DockerRevalidatingLiveProcessFakeSandboxClient();
+      vi.spyOn(client, 'canReusePreservedOwnedSession').mockReturnValue(true);
+      const resolve = vi.fn(() => 'value');
+      const call = (name: string) =>
+        modelResponse({
+          output: [
+            {
+              type: 'function_call',
+              id: name,
+              callId: name,
+              name,
+              status: 'completed',
+              arguments: '{}',
+            },
+          ],
+          usage: new Usage(),
+        });
+      const worker = new SandboxAgent<unknown, AgentOutputType>({
+        name: 'Worker',
+        defaultManifest: new Manifest({
+          environment: { APP_MODE: resolve },
+          entries: {
+            remote: s3Mount({
+              bucket: 'fixture',
+              mountStrategy: inContainerMountStrategy(),
+            }),
+          },
         }),
-      },
-      environment: {
-        AWS_ACCESS_KEY_ID: 'ambient-access',
-        AWS_SECRET_ACCESS_KEY: 'ambient-secret',
-      },
-    }).withInContainerMountBroadCredentialExposureAcknowledged('remote');
-    const sandboxAgent = new SandboxAgent({
-      name: 'SandboxWorker',
-      model: new RecordingModel([]),
-    });
-    const state = new RunState<unknown, Agent<unknown, any>>(
-      new RunContext(),
-      'Hello',
-      sandboxAgent as Agent<unknown, any>,
-      1,
-    );
-    const firstManager = new SandboxRuntimeManager({
-      startingAgent: sandboxAgent as Agent<unknown, any>,
-      sandboxConfig: { client, manifest: trustedManifest },
-      runState: state,
-    });
-    await firstManager.prepareAgent({
-      currentAgent: sandboxAgent as Agent<unknown, any>,
-      turnInput: [],
-    });
-    await firstManager.cleanup(state, { preserveOwnedSessions: true });
+        tools: [
+          tool({
+            name: 'needs_approval',
+            description: 'Needs approval.',
+            parameters: z.object({}),
+            needsApproval: true,
+            execute: async () => 'approved',
+          }),
+        ],
+        model: new RecordingModel([
+          call('needs_approval'),
+          modelResponse({
+            output: [fakeModelMessage('done')],
+            usage: new Usage(),
+          }),
+        ]),
+      });
+      const transfer = handoff(worker);
+      const agent = new SandboxAgent<unknown, AgentOutputType>({
+        name: 'Start',
+        handoffs: [transfer],
+        model: new RecordingModel([call(transfer.toolName)]),
+      });
+      const runner = new Runner();
+      const sandbox = { client, manifest: new Manifest() };
+      const first = await runner.run(agent, 'Hello', { sandbox });
+      const state =
+        mode === 'live'
+          ? first.state
+          : await RunState.fromString<undefined, typeof agent>(
+              agent,
+              first.state.toString(),
+            );
+      state.approve(state.getInterruptions()[0]!);
+      const checkpoint = structuredClone(state._sandbox);
+      expect(Object.keys(checkpoint!.sessionsByAgent)).toEqual([
+        'Start',
+        'Worker',
+      ]);
 
-    const secondManager = new SandboxRuntimeManager({
-      startingAgent: sandboxAgent as Agent<unknown, any>,
-      sandboxConfig: { client, manifest: trustedManifest },
-      runState: state,
-    });
-    await secondManager.adoptPreservedOwnedSessions();
-    await secondManager.cleanup(state, { preserveOwnedSessions: true });
+      // Omitting the override exposes the second agent's unsupported default.
+      await expect(
+        runner.run(agent, state, { sandbox: { client } }),
+      ).rejects.toMatchObject({
+        code: 'mount_config_invalid',
+      });
+      expect(state._sandbox).toEqual(checkpoint);
+      expect(resolve).not.toHaveBeenCalled();
+      expect(client.closeCalls).toEqual([]);
+      expect(client.resumeCalls).toHaveLength(0);
 
-    const thirdManager = new SandboxRuntimeManager({
-      startingAgent: sandboxAgent as Agent<unknown, any>,
-      sandboxConfig: { client, manifest: trustedManifest },
-      runState: state,
-    });
-    await thirdManager.adoptPreservedOwnedSessions();
-
-    expect(client.createdSessions).toHaveLength(1);
-    expect(client.resumeCalls).toHaveLength(0);
-    expect(client.reuseChecks.length).toBeGreaterThanOrEqual(2);
-    await thirdManager.cleanup(state);
-  });
+      const result = await runner.run(agent, state, { sandbox });
+      expect(result.finalOutput).toBe('done');
+      expect(client.createCalls).toHaveLength(2);
+      expect(client.resumeCalls).toHaveLength(mode === 'live' ? 0 : 2);
+      expect(client.closeCalls.sort()).toEqual(['session-1', 'session-2']);
+    },
+  );
 
   it('recreates hookless live sessions when ambient mount authority changes', async () => {
     const client = new FakeSandboxClient();

@@ -17,19 +17,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { UserError } from '../../src/errors';
 import type { SandboxProcessResult } from '../../src/sandbox/sandboxes/shared/runProcess';
 import { rebindPersistedPathGrants } from '../../src/sandbox/sandboxes/shared/manifestPersistence';
 import {
   deserializeSandboxSessionStateEntry,
   toSessionStateEnvelope,
 } from '../../src/sandbox/runtime/sessionState';
-import {
-  liveMountCredentialAuthorityMatches,
-  rebindPersistedMountCredentials,
-} from '../../src/sandbox/internal';
+import { rebindPersistedMountCredentials } from '../../src/sandbox/internal';
 
-const dockerStdinWrites: Array<string | Uint8Array> = [];
 const dockerMountAuthorityFingerprintLabel =
   'openai-agents-sandbox.mount-authority-fingerprint';
 const dockerSessionIdentityLabel = 'openai-agents-sandbox.session-identity';
@@ -71,7 +66,6 @@ import {
   Manifest,
   NoopSnapshotSpec,
   registerEnvValueReference,
-  SandboxMountError,
   s3Mount,
   skills,
 } from '../../src/sandbox/local';
@@ -83,6 +77,8 @@ const success = (stdout = ''): SandboxProcessResult => ({
   stderr: '',
   timedOut: false,
 });
+
+const runningContainer = () => success('true\nfalse\nnull\n');
 
 const failure = (stderr: string): SandboxProcessResult => ({
   status: 1,
@@ -209,9 +205,7 @@ function dockerSpawnResult(args: {
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.stdin = Object.assign(new EventEmitter(), {
-    write: vi.fn((chunk: string | Uint8Array) => {
-      dockerStdinWrites.push(chunk);
-    }),
+    write: vi.fn(),
     end: vi.fn(),
   });
   const close = (status: number | null, signal: NodeJS.Signals | null) => {
@@ -244,7 +238,6 @@ describe('DockerSandboxClient unit behavior', () => {
 
   beforeEach(async () => {
     rootDir = await mkdtemp(join(tmpdir(), 'agents-core-docker-unit-test-'));
-    dockerStdinWrites.length = 0;
     processMocks.runSandboxProcess.mockReset();
     childProcessMocks.spawn.mockReset();
     // These tests isolate Docker command routing. The dedicated container file-I/O
@@ -331,7 +324,7 @@ describe('DockerSandboxClient unit behavior', () => {
         remote: {
           type: 's3_mount',
           bucket: 'private',
-          mountStrategy: inContainerMountStrategy(),
+          mountStrategy: dockerVolumeMountStrategy({ driver: 'rclone' }),
         },
       },
     });
@@ -881,28 +874,6 @@ describe('DockerSandboxClient unit behavior', () => {
   });
 
   it('rejects custom in-container command mounts before Docker effects', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      expect(args).toEqual(
-        expect.arrayContaining(['exec', '-i', '-w', '/', '-u', 'root']),
-      );
-      expect(args.join(' ')).toContain('OPENAI_AGENTS_MOUNT_PATH=');
-      expect(args.join(' ')).toContain('OPENAI_AGENTS_MOUNT_SOURCE=');
-      return dockerSpawnResult({ status: 0 });
-    });
     const client = new DockerSandboxClient({
       workspaceBaseDir: rootDir,
     });
@@ -926,355 +897,159 @@ describe('DockerSandboxClient unit behavior', () => {
     expect(childProcessMocks.spawn).not.toHaveBeenCalled();
   });
 
-  it('validates credential opt-ins against symlink-resolved mount paths', async () => {
-    await mkdir(join(rootDir, 'redirected'));
-    await symlink('redirected', join(rootDir, 'remote'));
-    const session = new DockerSandboxSession({
-      state: {
-        manifest: new Manifest({
-          entries: {
-            seed: {
-              type: 's3_mount',
-              bucket: 'seed',
-              mountStrategy: inContainerMountStrategy(),
-            },
-          },
-        }),
-        workspaceRootPath: rootDir,
-        workspaceRootOwned: false,
-        environment: {},
-        containerId: 'container-effective-path',
-        image: 'test:image',
-      },
-    });
-    const update = new Manifest({
+  it('rejects nested in-container storage before resolving the environment or starting Docker', async () => {
+    const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
+    const resolve = vi.fn(() => 'value');
+    const manifest = new Manifest({
       entries: {
-        remote: {
-          type: 's3_mount',
-          bucket: 'private',
-          accessKeyId: 'trusted-key',
-          secretAccessKey: 'trusted-secret',
-          mountStrategy: inContainerMountStrategy(),
+        data: {
+          type: 'dir',
+          children: {
+            remote: s3Mount({
+              bucket: 'fixture',
+              mountStrategy: inContainerMountStrategy(),
+            }),
+          },
         },
       },
-    }).withInContainerMountCredentialExposureAcknowledged('remote');
-
-    await expect(session.applyManifest(update)).rejects.toThrow(
-      /model-controlled sandbox/u,
-    );
+      environment: { APP_MODE: resolve },
+    });
+    await expect(client.create(manifest)).rejects.toMatchObject({
+      code: 'mount_config_invalid',
+      message: expect.stringMatching(/dockerVolumeMountStrategy.*host/u),
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
     expect(childProcessMocks.spawn).not.toHaveBeenCalled();
+    expect(await readdir(rootDir)).toEqual([]);
   });
 
-  it('revalidates effective mount paths before Docker credential effects', async () => {
-    const session = new DockerSandboxSession({
-      state: {
-        manifest: new Manifest({
-          entries: {
-            seed: {
-              type: 's3_mount',
-              bucket: 'seed',
-              mountStrategy: inContainerMountStrategy(),
-            },
-          },
-        }),
-        workspaceRootPath: rootDir,
-        workspaceRootOwned: false,
-        environment: {},
-        containerId: 'container-retargeted-mount',
-        image: 'test:image',
-      },
-    });
-    let mountPathResolutions = 0;
-    childProcessMocks.spawn.mockImplementation((_command, args) => {
-      const command = (args as string[]).join(' ');
-      if (command.includes('realpath -m -- /mnt/data')) {
-        return dockerSpawnResult({
-          stdout:
-            mountPathResolutions++ === 0 ? '/mnt/data\n' : '/mnt/redirected\n',
-        });
-      }
-      return dockerSpawnResult({ status: 0 });
-    });
-
-    await expect(
-      session.applyManifest(
-        new Manifest({
-          entries: {
-            data: {
-              type: 's3_mount',
-              bucket: 'private',
-              accessKeyId: 'trusted-key',
-              secretAccessKey: 'trusted-secret',
-              mountPath: '/mnt/data',
-              mountStrategy: inContainerMountStrategy(),
-            },
-          },
-        }).withInContainerMountCredentialExposureAcknowledged('/mnt/data'),
-      ),
-    ).rejects.toThrow(/model-controlled sandbox/u);
-
-    const commands = childProcessMocks.spawn.mock.calls.map(([, args]) =>
-      (args as string[]).join(' '),
-    );
-    expect(mountPathResolutions).toBe(2);
-    expect(commands.some((command) => command.includes('rclone mount'))).toBe(
-      false,
-    );
-    expect(dockerStdinWrites).toEqual([]);
-  });
-
-  it('mounts and retains authority for the trusted symlink-resolved path', async () => {
-    await mkdir(join(rootDir, 'redirected'));
-    await symlink('redirected', join(rootDir, 'remote'));
-    const session = new DockerSandboxSession({
-      state: {
-        manifest: new Manifest({
-          entries: {
-            seed: {
-              type: 's3_mount',
-              bucket: 'seed',
-              mountStrategy: inContainerMountStrategy(),
-            },
-          },
-        }),
-        workspaceRootPath: rootDir,
-        workspaceRootOwned: false,
-        environment: {},
-        containerId: 'container-effective-path',
-        image: 'test:image',
-      },
-    });
-    childProcessMocks.spawn.mockImplementation(() =>
-      dockerSpawnResult({ status: 0 }),
-    );
-    const update = new Manifest({
+  it('rejects acknowledged S3 Files storage even with a writable host grant', async () => {
+    const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
+    const manifest = new Manifest({
       entries: {
-        remote: {
-          type: 's3_mount',
-          bucket: 'private',
-          accessKeyId: 'trusted-key',
-          secretAccessKey: 'trusted-secret',
+        data: {
+          type: 's3_files_mount',
+          fileSystemId: 'fs-fixture',
           mountStrategy: inContainerMountStrategy(),
         },
       },
-    }).withInContainerMountCredentialExposureAcknowledged(
-      'remote',
-      'redirected',
-    );
+      extraPathGrants: [
+        { path: '/mnt/shared', hostPath: rootDir, readOnly: false },
+      ],
+    }).withInContainerMountBroadCredentialExposureAcknowledged('data');
 
-    await session.applyManifest(update);
-
-    const commands = childProcessMocks.spawn.mock.calls.map(([, args]) =>
-      (args as string[]).join(' '),
-    );
-    expect(
-      commands.some((command) => command.includes("'/workspace/redirected'")),
-    ).toBe(true);
-    expect(
-      commands.some((command) => command.includes("'/workspace/remote'")),
-    ).toBe(false);
-    expect(
-      liveMountCredentialAuthorityMatches(
-        session.state.manifest,
-        session.state.manifest,
-      ),
-    ).toBe(true);
-
-    const currentWithoutEffectivePathTrust = new Manifest({
-      entries: structuredClone(session.state.manifest.entries),
-    }).withInContainerMountCredentialExposureAcknowledged('remote');
-    expect(
-      liveMountCredentialAuthorityMatches(
-        session.state.manifest,
-        currentWithoutEffectivePathTrust,
-      ),
-    ).toBe(false);
+    await expect(client.create({ manifest })).rejects.toMatchObject({
+      code: 'mount_config_invalid',
+      message: expect.stringMatching(/Docker.*in-container/u),
+    });
+    expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
+    expect(await readdir(rootDir)).toEqual([]);
   });
 
-  it('routes filesystem reads in in-container mounts through Docker', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      if (command.includes('test -e')) {
-        return dockerSpawnResult({ status: 0 });
-      }
-      if (command.includes('base64 --')) {
-        return dockerSpawnResult({
-          stdout: Buffer.from('container-data').toString('base64'),
-          status: 0,
-        });
-      }
-      if (command.includes('find ')) {
-        return dockerSpawnResult({
-          stdout: 'f\0file.txt\0d\0nested\0l\0link\0',
-          status: 0,
-        });
-      }
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    const session = await client.create(
-      new Manifest({
+  it('refuses legacy in-container mounts on construction, explicit resume and live reuse', async () => {
+    const client = new DockerSandboxClient();
+    const state: DockerSandboxSessionState = {
+      image: 'python:3.14-slim',
+      containerId: 'legacy',
+      workspaceRootPath: rootDir,
+      workspaceRootOwned: false,
+      environment: {},
+      manifest: new Manifest({
         entries: {
-          mounted: s3Mount({
+          data: s3Mount({
             bucket: 'fixture',
-            accessKeyId: 'access-key',
-            secretAccessKey: 'secret-key',
             mountStrategy: inContainerMountStrategy(),
           }),
         },
-      }).withInContainerMountCredentialExposureAcknowledged('mounted'),
-    );
-
-    await expect(session.pathExists('mounted/file.txt')).resolves.toBe(true);
-    await expect(
-      session.readFile({ path: 'mounted/file.txt' }),
-    ).resolves.toEqual(Buffer.from('container-data'));
-    await expect(session.listDir({ path: 'mounted' })).resolves.toEqual([
-      { name: 'file.txt', path: 'mounted/file.txt', type: 'file' },
-      { name: 'nested', path: 'mounted/nested', type: 'dir' },
-      { name: 'link', path: 'mounted/link', type: 'other' },
-    ]);
-    await expect(
-      session.createEditor().createFile({
-        type: 'create_file',
-        path: 'mounted/host-only.txt',
-        diff: '+hidden\n',
       }),
-    ).rejects.toThrow(/read-only mount/);
-
-    const filesystemCommands = childProcessMocks.spawn.mock.calls
-      .map(([, args]) => (args as string[]).join(' '))
-      .filter(
-        (command) =>
-          command.includes('test -e') ||
-          command.includes('base64 --') ||
-          command.includes('find '),
-      );
-    expect(filesystemCommands).toHaveLength(3);
-    for (const command of filesystemCommands) {
-      expect(command).toContain('exec -i');
-      expect(command).toContain('container-123');
-    }
-
-    await session.close();
+    };
+    await expect(client.resume(state)).rejects.toMatchObject({
+      code: 'mount_config_invalid',
+    });
+    await expect(client.canReusePreservedOwnedSession(state)).resolves.toBe(
+      false,
+    );
+    expect(() => new DockerSandboxSession({ state })).toThrow(
+      /Docker.*in-container/u,
+    );
+    expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
+    expect(childProcessMocks.spawn).not.toHaveBeenCalled();
   });
 
-  it('removes the container and workspace when in-container mount application fails during create', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
+  it('rejects mount updates without applying other changes or invalidating the session', async () => {
+    const session = new DockerSandboxSession({
+      state: {
+        image: 'test:image',
+        containerId: 'active',
+        workspaceRootPath: rootDir,
+        workspaceRootOwned: false,
+        environment: {},
+        manifest: new Manifest(),
       },
-    );
-    childProcessMocks.spawn.mockImplementation(() =>
-      dockerSpawnResult({ stderr: 'MOUNT_SECRET_SENTINEL', status: 1 }),
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
     });
-
-    const error = await client
-      .create(
+    const original = session.state.manifest;
+    const entry = s3Mount({
+      bucket: 'fixture',
+      mountStrategy: inContainerMountStrategy(),
+    });
+    const nested = { type: 'dir' as const, children: { remote: entry } };
+    const resolve = vi.fn(() => 'changed');
+    await expect(
+      session.materializeEntry({ path: 'data', entry }),
+    ).rejects.toMatchObject({ code: 'mount_config_invalid' });
+    await expect(
+      session.materializeEntry({ path: 'data', entry: nested }),
+    ).rejects.toMatchObject({ code: 'mount_config_invalid' });
+    await expect(
+      session.applyManifest(
         new Manifest({
-          entries: {
-            mounted: {
-              ...s3Mount({
-                bucket: 'fixture',
-                accessKeyId: 'access-key',
-                secretAccessKey: 'secret-key',
-                mountStrategy: inContainerMountStrategy(),
-              }),
-            },
-          },
-        }).withInContainerMountCredentialExposureAcknowledged('mounted'),
-      )
-      .then(
-        () => undefined,
-        (caught: unknown) => caught,
-      );
-    expect(error).toBeInstanceOf(Error);
-    expect(String(error)).toMatch(/exit status 1/u);
-    expect(JSON.stringify(error)).not.toContain('MOUNT_SECRET_SENTINEL');
-
-    expect(processMocks.runSandboxProcess).toHaveBeenCalledWith(
-      'docker',
-      ['rm', '-f', 'container-123'],
-      { timeoutMs: 30_000 },
-    );
-    expect(
-      (await readdir(rootDir)).filter((name) =>
-        name.startsWith('openai-agents-docker-sandbox-'),
+          entries: { note: { type: 'file', content: 'extra' }, data: nested },
+          users: [{ name: 'sandbox-user' }],
+          environment: { APP_MODE: resolve },
+        }),
       ),
-    ).toEqual([]);
+    ).rejects.toMatchObject({ code: 'mount_config_invalid' });
+
+    expect(resolve).not.toHaveBeenCalled();
+    expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
+    expect(childProcessMocks.spawn).not.toHaveBeenCalled();
+    expect(session.state.manifest).toBe(original);
+    expect(session.state.environment).toEqual({});
+    expect(await readdir(rootDir)).toEqual([]);
+    await session.applyManifest(
+      new Manifest({ environment: { APP_MODE: 'ok' } }),
+    );
+    expect(session.state.environment.APP_MODE).toBe('ok');
   });
 
-  it('retries failed container cleanup before a later create', async () => {
-    let containerCount = 0;
-    let removeCount = 0;
+  it('cleans up storage and retries failed container removal after provisioning fails', async () => {
+    let failedRemoval = false;
     processMocks.runSandboxProcess.mockImplementation(
       async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
+        if (args[0] === 'version') return success();
+        if (args[0] === 'run') return success(failedRemoval ? 'next' : 'first');
+        if (args[0] === 'exec') return failure('account provisioning failed');
+        if (args[0] === 'rm' && !failedRemoval) {
+          failedRemoval = true;
+          return failure('container removal failed');
         }
-        if (args[0] === 'run') {
-          containerCount += 1;
-          return success(`container-${containerCount}\n`);
-        }
-        if (args[0] === 'rm') {
-          removeCount += 1;
-          return removeCount === 1
-            ? failure('container removal failed')
-            : success();
-        }
+        if (args[0] === 'rm' || args[0] === 'volume') return success();
         return failure('unexpected docker command');
       },
     );
-    childProcessMocks.spawn.mockImplementation(() =>
-      dockerSpawnResult({ stderr: 'mount failed', status: 1 }),
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
+    const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
     await expect(
       client.create(
         new Manifest({
+          users: [{ name: 'sandbox-user' }],
           entries: {
-            mounted: {
-              ...s3Mount({
-                bucket: 'fixture',
-                accessKeyId: 'access-key',
-                secretAccessKey: 'secret-key',
-                mountStrategy: inContainerMountStrategy(),
-              }),
-            },
+            data: s3Mount({
+              bucket: 'fixture',
+              mountStrategy: dockerVolumeMountStrategy({ driver: 'rclone' }),
+            }),
           },
-        }).withInContainerMountCredentialExposureAcknowledged('mounted'),
+        }),
       ),
     ).rejects.toThrow(
       'Docker sandbox creation failed and cleanup could not complete.',
@@ -1282,12 +1057,17 @@ describe('DockerSandboxClient unit behavior', () => {
 
     const session = await client.create(new Manifest());
     await session.close();
-
     expect(
       processMocks.runSandboxProcess.mock.calls
         .filter(([, args]) => args[0] === 'rm')
         .map(([, args]) => args[2]),
-    ).toEqual(['container-1', 'container-1', 'container-2']);
+    ).toEqual(['first', 'first', 'next']);
+    expect(processMocks.runSandboxProcess).toHaveBeenCalledWith(
+      'docker',
+      ['volume', 'rm', '-f', expect.stringContaining('data')],
+      expect.anything(),
+    );
+    expect(await readdir(rootDir)).toEqual([]);
   });
 
   it('retries failed restart cleanup before a later create', async () => {
@@ -1300,7 +1080,9 @@ describe('DockerSandboxClient unit behavior', () => {
           return success('Docker version test');
         }
         if (args[0] === 'inspect') {
-          return dockerInspectionResult(inspections, args) ?? success('true\n');
+          return (
+            dockerInspectionResult(inspections, args) ?? runningContainer()
+          );
         }
         if (args[0] === 'run') {
           containerCount += 1;
@@ -1352,380 +1134,6 @@ describe('DockerSandboxClient unit behavior', () => {
     ).toEqual(['container-1', 'container-2', 'container-2', 'container-3']);
   });
 
-  it('applies Azure Blob blobfuse options for Docker in-container mounts', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain('blobfuse2');
-      expect(command).toContain('--read-only');
-      expect(command).toContain('trap');
-      expect(command).toContain('rm -rf');
-      expect(command).not.toContain('account-key');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          azure: {
-            type: 'azure_blob_mount',
-            account: 'account-name',
-            container: 'container-name',
-            endpointUrl: 'https://blob.example.test',
-            accountKey: 'account-key',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'fuse',
-                cacheType: 'file_cache',
-                cachePath: 'cache/blobfuse',
-                cacheSizeMb: 123,
-                fileCacheTimeoutSec: 77,
-                attrCacheTimeoutSec: 42,
-                entryCacheTimeoutSec: 9,
-                negativeEntryCacheTimeoutSec: 3,
-                logLevel: 'log_warning',
-              },
-            }),
-          },
-        },
-      }).withInContainerMountCredentialExposureAcknowledged('azure'),
-    );
-
-    const configInput = dockerStdinWrites.join('\n');
-    expect(configInput).toContain('allow-other: true');
-    expect(configInput).toContain('- file_cache');
-    expect(configInput).toContain('level: log_warning');
-    expect(configInput).toContain('entry-expiration-sec: 9');
-    expect(configInput).toContain('negative-entry-expiration-sec: 3');
-    expect(configInput).toContain('timeout-sec: 42');
-    expect(configInput).toContain('path: /workspace/cache/blobfuse');
-    expect(configInput).toContain('timeout-sec: 77');
-    expect(configInput).toContain('max-size-mb: 123');
-    expect(configInput).toContain('account-name: account-name');
-    expect(configInput).toContain('container: container-name');
-    expect(configInput).toContain('endpoint: https://blob.example.test');
-    expect(configInput).toContain('auth-type: key');
-    expect(configInput).toContain('account-key: account-key');
-
-    const runCall = processMocks.runSandboxProcess.mock.calls.find(
-      ([, args]) => args[0] === 'run',
-    );
-    expect(runCall?.[1]).toEqual(
-      expect.arrayContaining([
-        '--device',
-        '/dev/fuse',
-        '--cap-add',
-        'SYS_ADMIN',
-        '--security-opt',
-        'apparmor:unconfined',
-      ]),
-    );
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-  });
-
-  it('rejects blobfuse cache paths inside the mount path', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await expect(
-      client.create(
-        new Manifest({
-          entries: {
-            azure: {
-              type: 'azure_blob_mount',
-              account: 'account-name',
-              container: 'container-name',
-              accountKey: 'account-key',
-              mountPath: 'azure',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'fuse',
-                  cachePath: 'azure/cache',
-                },
-              }),
-            },
-          },
-        }).withInContainerMountCredentialExposureAcknowledged('azure'),
-      ),
-    ).rejects.toThrow(/cachePath must be outside the mount path/);
-    expect(
-      childProcessMocks.spawn.mock.calls.every(([, args]) =>
-        (args as string[]).join(' ').includes('fusermount3'),
-      ),
-    ).toBe(true);
-  });
-
-  it('redacts thrown Docker mount command errors', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'exec') {
-          throw new Error('MOUNT_SECRET_SENTINEL');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    const error = await client
-      .create(
-        new Manifest({
-          entries: {
-            s3: {
-              type: 's3_mount',
-              bucket: 'agent-logs',
-              mountStrategy: inContainerMountStrategy(),
-            },
-          },
-        }),
-      )
-      .then(
-        () => undefined,
-        (caught: unknown) => caught,
-      );
-
-    expect(error).toBeInstanceOf(UserError);
-    expect(JSON.stringify(error)).not.toContain('MOUNT_SECRET_SENTINEL');
-  });
-
-  it('rejects blobfuse cache paths with parent segments', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await expect(
-      client.create(
-        new Manifest({
-          entries: {
-            azure: {
-              type: 'azure_blob_mount',
-              account: 'account-name',
-              container: 'container-name',
-              accountKey: 'account-key',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'fuse',
-                  cachePath: 'cache/..',
-                },
-              }),
-            },
-          },
-        }).withInContainerMountCredentialExposureAcknowledged('azure'),
-      ),
-    ).rejects.toThrow(/cachePath must be relative/);
-    expect(
-      childProcessMocks.spawn.mock.calls.every(([, args]) =>
-        (args as string[]).join(' ').includes('fusermount3'),
-      ),
-    ).toBe(true);
-  });
-
-  it('starts Docker with sysadmin privileges and applies S3 Files mounts', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain('mount');
-      expect(command).toContain('s3files');
-      expect(command).toContain('fs-123:/reports');
-      expect(command).toContain('mounttargetip=10.0.0.5');
-      expect(command).toContain('accesspoint=ap-123');
-      expect(command).toContain('region=us-east-1');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          s3files: {
-            type: 's3_files_mount',
-            fileSystemId: 'fs-123',
-            subpath: '/reports',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 's3files',
-                options: {
-                  mountTargetIp: '10.0.0.5',
-                  accessPoint: 'ap-123',
-                  region: 'us-east-1',
-                },
-              },
-            }),
-          },
-        },
-      }).withInContainerMountBroadCredentialExposureAcknowledged('s3files'),
-    );
-
-    const runCall = processMocks.runSandboxProcess.mock.calls.find(
-      ([, args]) => args[0] === 'run',
-    );
-    expect(runCall?.[1]).toEqual(
-      expect.arrayContaining([
-        '--cap-add',
-        'SYS_ADMIN',
-        '--security-opt',
-        'apparmor:unconfined',
-      ]),
-    );
-    expect(runCall?.[1]).not.toContain('/dev/fuse');
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-  });
-
-  it('applies mountpoint options for Docker in-container mounts', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain('mount-s3');
-      expect(command).toContain('--prefix');
-      expect(command).toContain('reports');
-      expect(command).toContain('--region');
-      expect(command).toContain('us-west-2');
-      expect(command).toContain('--endpoint-url');
-      expect(command).toContain('https://s3.example.test');
-      expect(command).toContain('trap');
-      expect(command).toContain('EXIT HUP INT TERM');
-      expect(command).toContain('rm -rf');
-      expect(command).toContain('unset AWS_ACCESS_KEY_ID');
-      expect(command).toContain('AWS_SESSION_TOKEN');
-      expect(command).toContain('AWS_SECURITY_TOKEN');
-      expect(command).toContain('-e AWS_SESSION_TOKEN=');
-      expect(command).toContain('-e AWS_SECURITY_TOKEN=');
-      expect(command).not.toContain('secret-key');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          s3: {
-            type: 's3_mount',
-            bucket: 'agent-logs',
-            accessKeyId: 'access-key',
-            secretAccessKey: 'secret-key',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'mountpoint',
-                options: {
-                  prefix: 'reports',
-                  region: 'us-west-2',
-                  endpointUrl: 'https://s3.example.test',
-                },
-              },
-            }),
-          },
-        },
-        environment: {
-          AWS_SESSION_TOKEN: 'inherited-session-token',
-          AWS_SECURITY_TOKEN: 'inherited-security-token',
-        },
-      }).withInContainerMountCredentialExposureAcknowledged('s3'),
-    );
-
-    const runCall = processMocks.runSandboxProcess.mock.calls.find(
-      ([, args]) => args[0] === 'run',
-    );
-    expect(runCall?.[1]).toEqual(
-      expect.arrayContaining([
-        '--device',
-        '/dev/fuse',
-        '--cap-add',
-        'SYS_ADMIN',
-        '--security-opt',
-        'apparmor:unconfined',
-      ]),
-    );
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-    const envInput = dockerStdinWrites.join('\n');
-    expect(envInput).toContain('AWS_ACCESS_KEY_ID');
-    expect(envInput).toContain('secret-key');
-  });
-
   it.each(['rclone', 'mountpoint'] as const)(
     'rejects partial S3 credentials before Docker %s effects',
     async (patternType) => {
@@ -1756,241 +1164,6 @@ describe('DockerSandboxClient unit behavior', () => {
       expect(childProcessMocks.spawn).not.toHaveBeenCalled();
     },
   );
-
-  it('uses the GCS endpoint default for Docker mountpoint mounts', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain('mount-s3');
-      expect(command).toContain('--endpoint-url');
-      expect(command).toContain('https://storage.googleapis.com');
-      expect(command).toContain('--upload-checksums');
-      expect(command).toContain('--no-sign-request');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          gcs: {
-            type: 'gcs_mount',
-            bucket: 'gcs-logs',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'mountpoint',
-              },
-            }),
-          },
-        },
-      }),
-    );
-
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-  });
-
-  it('removes shadowed GCS credential files from Docker mountpoint helpers', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain('mount-s3');
-      expect(command).toContain('unset AWS_ACCESS_KEY_ID');
-      expect(command).toContain('GOOGLE_APPLICATION_CREDENTIALS');
-      expect(command).toContain('-e GOOGLE_APPLICATION_CREDENTIALS=');
-      expect(command).not.toContain('/run/secrets/gcp.json');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          gcs: {
-            type: 'gcs_mount',
-            bucket: 'gcs-logs',
-            accessId: 'inline-access-id',
-            secretAccessKey: 'inline-secret-key',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'mountpoint',
-              },
-            }),
-          },
-        },
-        environment: {
-          GOOGLE_APPLICATION_CREDENTIALS: '/run/secrets/gcp.json',
-        },
-      }).withInContainerMountCredentialExposureAcknowledged('gcs'),
-    );
-
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-  });
-
-  it('rejects rclone credential config stored in manifest entries', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await expect(
-      client.create(
-        new Manifest({
-          entries: {
-            'rclone.conf': {
-              type: 'file',
-              content: '[custom]\ncustom_option = true\n',
-            },
-            s3: {
-              type: 's3_mount',
-              bucket: 'agent-logs',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'rclone',
-                  remoteName: 'custom',
-                  configFilePath: 'rclone.conf',
-                  extraArgs: ['--vfs-cache-mode', 'writes'],
-                },
-              }),
-            },
-          },
-        }).withInContainerMountCredentialExposureAcknowledged('s3'),
-      ),
-    ).rejects.toThrow(/serialized manifest entry/u);
-    expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
-    expect(childProcessMocks.spawn).not.toHaveBeenCalled();
-  });
-
-  it('rejects symlink-aliased rclone config before Docker mount effects', async () => {
-    const session = new DockerSandboxSession({
-      state: {
-        manifest: new Manifest({
-          entries: {
-            'secret.conf': {
-              type: 'file',
-              content: '[custom]\npassword = serialized\n',
-            },
-            seed: {
-              type: 's3_mount',
-              bucket: 'seed',
-              mountStrategy: inContainerMountStrategy(),
-            },
-          },
-        }),
-        workspaceRootPath: rootDir,
-        workspaceRootOwned: false,
-        environment: {
-          PATH: '/workspace/model-bin',
-          HOME: '/workspace/model-home',
-          LD_PRELOAD: '/workspace/model-loader.so',
-        },
-        containerId: 'container-credential-alias',
-        image: 'test:image',
-      },
-    });
-    childProcessMocks.spawn.mockImplementation((_command, args) => {
-      const command = (args as string[]).join(' ');
-      if (command.includes('realpath -m -- /workspace/secret.conf')) {
-        return dockerSpawnResult({ stdout: '/workspace/secret.conf\n' });
-      }
-      if (command.includes('realpath -m -- /workspace/config-link')) {
-        return dockerSpawnResult({ stdout: '/workspace/secret.conf\n' });
-      }
-      return dockerSpawnResult({ status: 1, stderr: 'unexpected command' });
-    });
-
-    await expect(
-      session.applyManifest(
-        new Manifest({
-          entries: {
-            data: {
-              type: 's3_mount',
-              bucket: 'agent-logs',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'rclone',
-                  remoteName: 'custom',
-                  configFilePath: '/workspace/config-link',
-                },
-              }),
-            },
-          },
-        }).withInContainerMountBroadCredentialExposureAcknowledged('data'),
-      ),
-    ).rejects.toThrow(/resolve to a serialized manifest entry/u);
-
-    const commands = childProcessMocks.spawn.mock.calls.map(([, args]) =>
-      (args as string[]).join(' '),
-    );
-    const resolverArgs = childProcessMocks.spawn.mock.calls
-      .map(([, args]) => args as string[])
-      .filter((args) => args.includes('/usr/bin/realpath'));
-    expect(resolverArgs).not.toHaveLength(0);
-    for (const args of resolverArgs) {
-      expect(args).not.toContain('/bin/sh');
-      expect(args).not.toContain('-lc');
-      expect(args).toEqual(
-        expect.arrayContaining([
-          'PATH=',
-          'HOME=',
-          'LD_PRELOAD=',
-          'LD_LIBRARY_PATH=',
-          'LD_AUDIT=',
-          'PATH=/usr/bin:/bin',
-          'HOME=/root',
-        ]),
-      );
-    }
-    expect(commands.some((command) => command.includes('base64 --'))).toBe(
-      false,
-    );
-    expect(commands.some((command) => command.includes('rclone mount'))).toBe(
-      false,
-    );
-    expect(session.state.manifest.entries.data).toBeUndefined();
-  });
 
   it('rejects ambient mount credentials before Docker side effects', async () => {
     const client = new DockerSandboxClient({
@@ -2069,413 +1242,6 @@ describe('DockerSandboxClient unit behavior', () => {
 
     expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
     expect(childProcessMocks.spawn).not.toHaveBeenCalled();
-  });
-
-  it('honors R2 prefixes in Docker in-container rclone mounts', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain('rclone');
-      expect(command).toContain('r2remote:r2-logs/2026/04');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    const session = await client.create(
-      new Manifest({
-        entries: {
-          r2logs: {
-            type: 'r2_mount',
-            bucket: 'r2-logs',
-            prefix: '/2026/04/',
-            accountId: 'account-id',
-            accessKeyId: 'access-key',
-            secretAccessKey: 'secret-key',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'rclone',
-                remoteName: 'r2remote',
-              },
-            }),
-          },
-        },
-      }).withInContainerMountCredentialExposureAcknowledged('r2logs'),
-    );
-
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-    await session.close();
-  });
-
-  it('rejects rclone config files outside the Docker workspace policy', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    const error = await client
-      .create(
-        new Manifest({
-          entries: {
-            s3: {
-              type: 's3_mount',
-              bucket: 'agent-logs',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'rclone',
-                  remoteName: 'custom',
-                  configFilePath: '/etc/rclone.conf',
-                },
-              }),
-            },
-          },
-        }).withInContainerMountBroadCredentialExposureAcknowledged('s3'),
-      )
-      .then(
-        () => undefined,
-        (caught: unknown) => caught,
-      );
-
-    expect(error).toBeInstanceOf(SandboxMountError);
-    expect(String(error)).toMatch(/failed to resolve the rclone config file/u);
-    expect(JSON.stringify(error)).not.toContain('/etc/rclone.conf');
-  });
-
-  it('builds syntactically valid Docker rclone NFS mount commands', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain('rclone');
-      expect(command).toContain('serve');
-      expect(command).toContain('nfs');
-      expect(command).toContain('& printf %s "$!" >');
-      expect(command).toContain('{ mounted=0; for i in 1 2 3; do if');
-      expect(command).toContain('openai-agents-rclone-nfs');
-      expect(command).not.toContain('pkill -f');
-      expect(command).not.toContain('do; if');
-      expect(command).not.toContain('& &&');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          s3: {
-            type: 's3_mount',
-            bucket: 'agent-logs',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'rclone',
-                mode: 'nfs',
-              },
-            }),
-          },
-        },
-      }),
-    );
-
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-  });
-
-  it('surfaces failed Docker rclone NFS helper termination', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      if (command.includes('openai_agents_kill_rclone_nfs')) {
-        return dockerSpawnResult({
-          stderr: 'CLEANUP_SECRET_SENTINEL',
-          status: 1,
-        });
-      }
-      if (command.includes('rclone') && command.includes('serve')) {
-        return dockerSpawnResult({
-          stderr: 'MOUNT_SECRET_SENTINEL',
-          status: 1,
-        });
-      }
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    const error = await client
-      .create(
-        new Manifest({
-          entries: {
-            s3: {
-              type: 's3_mount',
-              bucket: 'agent-logs',
-              accessKeyId: 'access-key',
-              secretAccessKey: 'secret-key',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'rclone',
-                  mode: 'nfs',
-                },
-              }),
-            },
-          },
-        }).withInContainerMountCredentialExposureAcknowledged('s3'),
-      )
-      .then(
-        () => undefined,
-        (caught: unknown) => caught,
-      );
-
-    expect(error).toBeInstanceOf(SandboxMountError);
-    expect(String(error)).toContain(
-      'mount failed and credential cleanup could not complete',
-    );
-    expect((error as SandboxMountError).details).toMatchObject({
-      provider: 'docker',
-      cleanupFailed: true,
-    });
-    expect(JSON.stringify(error)).not.toContain('MOUNT_SECRET_SENTINEL');
-    expect(JSON.stringify(error)).not.toContain('CLEANUP_SECRET_SENTINEL');
-    const cleanupCommand = childProcessMocks.spawn.mock.calls
-      .map(([, args]) => (args as string[]).join(' '))
-      .find((command) => command.includes('openai_agents_kill_rclone_nfs'));
-    expect(cleanupCommand).toContain('[ "$helper_status" -eq 0 ] && rm -f --');
-  });
-
-  it('applies Azure Blob prefix when building Docker rclone mounts', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain(':container-name/prefix/path');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          azure: {
-            type: 'azure_blob_mount',
-            accountName: 'account-name',
-            container: 'container-name',
-            endpoint: 'https://blob.alias.example.test',
-            prefix: '/prefix/path/',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'rclone',
-              },
-            }),
-          },
-        },
-      }),
-    );
-
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-    const configInput = dockerStdinWrites.join('\n');
-    expect(configInput).toContain('type = azureblob');
-    expect(configInput).toContain('account = account-name');
-    expect(configInput).toContain('endpoint = https://blob.alias.example.test');
-    expect(configInput).toContain('use_msi = false');
-    expect(configInput).toContain('env_auth = false');
-  });
-
-  it('passes custom S3 providers through Docker rclone mounts', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation(() =>
-      dockerSpawnResult({ status: 0 }),
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          s3: {
-            type: 's3_mount',
-            bucket: 'agent-logs',
-            s3Provider: 'Minio',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'rclone',
-              },
-            }),
-          },
-        },
-      }),
-    );
-
-    const configInput = dockerStdinWrites.join('\n');
-    expect(configInput).toContain('type = s3');
-    expect(configInput).toContain('provider = Minio');
-  });
-
-  it('enables ambient Docker GCS auth after exact-path opt-in', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      expect(command).toContain('rclone');
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await client.create(
-      new Manifest({
-        entries: {
-          gcs: {
-            type: 'gcs_mount',
-            bucket: 'gcs-logs',
-            mountStrategy: inContainerMountStrategy({
-              pattern: {
-                type: 'rclone',
-              },
-            }),
-          },
-        },
-      }).withInContainerMountBroadCredentialExposureAcknowledged('gcs'),
-    );
-
-    expect(childProcessMocks.spawn).toHaveBeenCalledOnce();
-    const configInput = dockerStdinWrites.join('\n');
-    expect(configInput).toContain('type = google cloud storage');
-    expect(configInput).toContain('env_auth = true');
-    expect(configInput).not.toContain('anonymous = true');
-    expect(configInput).not.toContain('access_key_id = gcs-access-id');
-  });
-
-  it('rejects R2 Docker rclone mounts without accountId even with customDomain', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-
-    await expect(
-      client.create(
-        new Manifest({
-          entries: {
-            r2: {
-              type: 'r2_mount',
-              bucket: 'r2-logs',
-              customDomain: 'https://r2.example.test',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'rclone',
-                },
-              }),
-            } as any,
-          },
-        }),
-      ),
-    ).rejects.toThrow(/accountId/);
   });
 
   it('hydrates workspace archives with Docker volume mount entries', async () => {
@@ -3018,7 +1784,7 @@ describe('DockerSandboxClient unit behavior', () => {
     );
   });
 
-  describe('read-only host binds with privileged storage', () => {
+  describe('read-only host binds with Docker volumes', () => {
     beforeEach(() => {
       processMocks.runSandboxProcess.mockImplementation(
         async (_command: string, args: string[]) => {
@@ -3034,10 +1800,10 @@ describe('DockerSandboxClient unit behavior', () => {
     });
 
     const bindCases = [
-      { binding: 'explicit-grant', mode: 'fuse' },
-      { binding: 'implicit-grant', mode: 'nfs' },
-      { binding: 'local-bind', mode: 'fuse' },
-      { binding: 'default-bind', mode: 'nfs' },
+      { binding: 'explicit-grant' },
+      { binding: 'implicit-grant' },
+      { binding: 'local-bind' },
+      { binding: 'default-bind' },
     ] as const;
 
     function hostBindManifest(
@@ -3072,141 +1838,6 @@ describe('DockerSandboxClient unit behavior', () => {
       });
     }
 
-    function storageManifest(
-      mode: 'fuse' | 'nfs',
-      readOnly: boolean,
-      binding: (typeof bindCases)[number]['binding'],
-    ) {
-      const hostManifest = hostBindManifest(binding, readOnly);
-      return new Manifest({
-        extraPathGrants: hostManifest.extraPathGrants,
-        entries: {
-          ...hostManifest.entries,
-          nested: {
-            type: 'dir',
-            children: {
-              mounted: s3Mount({
-                bucket: 'fixture',
-                mountStrategy: inContainerMountStrategy({
-                  pattern: { type: 'rclone', mode },
-                }),
-              }),
-            },
-          },
-        },
-      });
-    }
-
-    it.each(bindCases)(
-      'rejects $binding with $mode storage before create effects',
-      async ({ mode, binding }) => {
-        const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
-        const manifest = storageManifest(mode, true, binding);
-        const resolveEnvironment = vi.spyOn(manifest, 'resolveEnvironment');
-
-        await expect(client.create(manifest)).rejects.toMatchObject({
-          code: 'mount_config_invalid',
-          message: expect.stringMatching(/read-only host binds.*SYS_ADMIN/u),
-        });
-
-        expect(resolveEnvironment).not.toHaveBeenCalled();
-        expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
-        expect(childProcessMocks.spawn).not.toHaveBeenCalled();
-        await expect(readdir(rootDir)).resolves.toEqual([]);
-      },
-    );
-
-    it.each(bindCases)(
-      'rejects resume and live reuse with current trusted $binding',
-      async ({ mode, binding }) => {
-        const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
-        const session = await client.create(
-          storageManifest(mode, false, binding),
-        );
-        const originalManifest = session.state.manifest;
-        const candidate = rebindPersistedPathGrants(
-          session.state,
-          storageManifest(mode, true, binding),
-          { replaceWithTrustedManifest: true },
-        );
-        const workspaceBefore = await readdir(session.state.workspaceRootPath);
-        processMocks.runSandboxProcess.mockClear();
-        childProcessMocks.spawn.mockClear();
-
-        // Resume already rejects all in-container mounts before Docker access.
-        await expect(client.resume(candidate)).rejects.toMatchObject({
-          code: 'mount_config_invalid',
-          message: expect.stringMatching(
-            /in-container mounts cannot be resumed/u,
-          ),
-        });
-        await expect(
-          client.canReusePreservedOwnedSession(candidate),
-        ).rejects.toMatchObject({
-          code: 'mount_config_invalid',
-          message: expect.stringMatching(/read-only host binds.*SYS_ADMIN/u),
-        });
-
-        expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
-        expect(childProcessMocks.spawn).not.toHaveBeenCalled();
-        expect(session.state.manifest).toBe(originalManifest);
-        expect(session.state.containerId).toBe('container-123');
-        await expect(readdir(session.state.workspaceRootPath)).resolves.toEqual(
-          workspaceBefore,
-        );
-      },
-    );
-
-    it.each([
-      { operation: 'applyManifest', binding: 'implicit-grant' },
-      { operation: 'materializeEntry', binding: 'local-bind' },
-    ] as const)(
-      'rejects privileged storage through $operation with a $binding',
-      async ({ operation, binding }) => {
-        const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
-        const session = await client.create(hostBindManifest(binding, true));
-        const workspaceBefore = await readdir(session.state.workspaceRootPath);
-        const originalManifest = session.state.manifest;
-        const originalEnvironment = session.state.environment;
-        const entry = s3Mount({
-          bucket: 'fixture',
-          mountStrategy: inContainerMountStrategy(),
-        });
-        const delta = new Manifest({ entries: { mounted: entry } });
-        const resolveEnvironment = vi.spyOn(
-          Manifest.prototype,
-          'resolveEnvironment',
-        );
-        processMocks.runSandboxProcess.mockClear();
-        childProcessMocks.spawn.mockClear();
-
-        await expect(
-          operation === 'applyManifest'
-            ? session.applyManifest(delta)
-            : session.materializeEntry({ path: 'mounted', entry }),
-        ).rejects.toMatchObject({
-          code: 'mount_config_invalid',
-          message: expect.stringMatching(/read-only host binds.*SYS_ADMIN/u),
-        });
-
-        expect(resolveEnvironment).not.toHaveBeenCalled();
-        expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
-        expect(childProcessMocks.spawn).not.toHaveBeenCalled();
-        expect(session.state.manifest).toBe(originalManifest);
-        expect(session.state.environment).toBe(originalEnvironment);
-        await expect(readdir(session.state.workspaceRootPath)).resolves.toEqual(
-          workspaceBefore,
-        );
-        // A validation failure must not tombstone the otherwise usable session.
-        await expect(
-          session.applyManifest(
-            new Manifest({ environment: { FIXTURE: 'ok' } }),
-          ),
-        ).resolves.toBeUndefined();
-        expect(session.state.environment.FIXTURE).toBe('ok');
-      },
-    );
-
     it.each(bindCases)(
       'preserves a read-only $binding with provider-native storage',
       async ({ binding }) => {
@@ -3236,7 +1867,17 @@ describe('DockerSandboxClient unit behavior', () => {
         expect(runCall?.[1]).toContain(
           `type=bind,source=${await realpath(rootDir)},target=${target},readonly`,
         );
-        expect(runCall?.[1]).not.toContain('SYS_ADMIN');
+        expect(runCall?.[1]).toContainEqual(
+          expect.stringContaining('volume-driver=rclone'),
+        );
+        for (const flag of [
+          '--cap-add',
+          '--device',
+          '--security-opt',
+          '--privileged',
+        ]) {
+          expect(runCall?.[1]).not.toContain(flag);
+        }
         expect(childProcessMocks.spawn).not.toHaveBeenCalled();
       },
     );
@@ -3528,6 +2169,72 @@ describe('DockerSandboxClient unit behavior', () => {
     ]);
   });
 
+  it.each([
+    { reason: 'privileged mode', config: 'true\nnull', legacy: false },
+    {
+      reason: 'added capabilities on a legacy container',
+      config: 'false\n["SYS_ADMIN"]',
+      legacy: true,
+    },
+    { reason: 'missing host settings', config: '', legacy: false },
+    {
+      reason: 'malformed capabilities',
+      config: 'false\n"SENSITIVE_SENTINEL"',
+      legacy: false,
+    },
+  ])(
+    'refuses $reason without replacing the running container',
+    async ({ config, legacy }) => {
+      const inspections = new Map<string, DockerContainerInspection>();
+      processMocks.runSandboxProcess.mockImplementation(
+        async (_command: string, args: string[]) => {
+          if (args[0] === 'version') return success();
+          if (args[0] === 'run') {
+            inspections.set('active', dockerRunInspection(args));
+            return success('active');
+          }
+          if (args[0] === 'inspect') {
+            if (args[4]?.includes('.State.Running')) {
+              return success(`true\n${config}\n`);
+            }
+            return (
+              dockerInspectionResult(inspections, args) ??
+              failure('unexpected inspection')
+            );
+          }
+          return failure('unexpected docker command');
+        },
+      );
+      const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
+      const { state } = await client.create();
+      if (legacy) {
+        const inspection = inspections.get('active')!;
+        delete inspection.labels[dockerSessionIdentityLabel];
+        delete inspection.labels[dockerMountAuthorityFingerprintLabel];
+        delete state.sessionIdentity;
+      }
+      processMocks.runSandboxProcess.mockClear();
+      await expect(client.canReusePreservedOwnedSession(state)).resolves.toBe(
+        false,
+      );
+      await expect(client.resume(state)).rejects.toThrow(
+        /Docker.*fresh sandbox session/u,
+      );
+      await expect(
+        client.resume({
+          ...state,
+          workspaceRootPath: join(rootDir, 'missing'),
+        }),
+      ).rejects.toThrow(/Docker.*fresh sandbox session/u);
+      expect(
+        processMocks.runSandboxProcess.mock.calls.every(
+          ([, args]) => args[0] === 'version' || args[0] === 'inspect',
+        ),
+      ).toBe(true);
+      expect(childProcessMocks.spawn).not.toHaveBeenCalled();
+    },
+  );
+
   it('allows live-session reuse with unchanged ordinary path grants', async () => {
     let runCount = 0;
     const inspections = new Map<string, DockerContainerInspection>();
@@ -3548,7 +2255,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -3619,7 +2326,9 @@ describe('DockerSandboxClient unit behavior', () => {
           return success('container-labels\n');
         }
         if (args[0] === 'inspect') {
-          return dockerInspectionResult(inspections, args) ?? success('true\n');
+          return (
+            dockerInspectionResult(inspections, args) ?? runningContainer()
+          );
         }
         if (args[0] === 'rm') {
           return success();
@@ -3711,7 +2420,9 @@ describe('DockerSandboxClient unit behavior', () => {
           return success('container-isolated\n');
         }
         if (args[0] === 'inspect') {
-          return dockerInspectionResult(inspections, args) ?? success('true\n');
+          return (
+            dockerInspectionResult(inspections, args) ?? runningContainer()
+          );
         }
         if (args[0] === 'rm') {
           return success();
@@ -3775,7 +2486,9 @@ describe('DockerSandboxClient unit behavior', () => {
           return success(`${containerId}\n`);
         }
         if (args[0] === 'inspect') {
-          return dockerInspectionResult(inspections, args) ?? success('true\n');
+          return (
+            dockerInspectionResult(inspections, args) ?? runningContainer()
+          );
         }
         if (args[0] === 'rm') {
           return success();
@@ -3824,7 +2537,9 @@ describe('DockerSandboxClient unit behavior', () => {
           return success(`${containerId}\n`);
         }
         if (args[0] === 'inspect') {
-          return dockerInspectionResult(inspections, args) ?? success('true\n');
+          return (
+            dockerInspectionResult(inspections, args) ?? runningContainer()
+          );
         }
         if (args[0] === 'rm') {
           return success();
@@ -3872,7 +2587,9 @@ describe('DockerSandboxClient unit behavior', () => {
           return success(`${containerId}\n`);
         }
         if (args[0] === 'inspect') {
-          return dockerInspectionResult(inspections, args) ?? success('true\n');
+          return (
+            dockerInspectionResult(inspections, args) ?? runningContainer()
+          );
         }
         if (args[0] === 'rm') {
           return success();
@@ -4015,7 +2732,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4065,7 +2782,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm' || args[0] === 'exec') {
           return success();
@@ -4125,7 +2842,7 @@ describe('DockerSandboxClient unit behavior', () => {
             if (inspection) {
               return inspection;
             }
-            return success('true\n');
+            return runningContainer();
           }
           if (args[0] === 'rm') {
             return success();
@@ -4204,7 +2921,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4288,7 +3005,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return success('true\nfalse\n[]\n');
         }
         if (args[0] === 'rm') {
           return success();
@@ -4367,7 +3084,7 @@ describe('DockerSandboxClient unit behavior', () => {
               ]),
             );
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4446,7 +3163,7 @@ describe('DockerSandboxClient unit behavior', () => {
               ]),
             );
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4498,7 +3215,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4565,7 +3282,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm' || args[0] === 'volume') {
           return success();
@@ -4629,7 +3346,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4696,7 +3413,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4764,7 +3481,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4856,7 +3573,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4924,7 +3641,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -4979,7 +3696,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -5042,7 +3759,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -5171,7 +3888,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -5213,297 +3930,6 @@ describe('DockerSandboxClient unit behavior', () => {
         `type=bind,source=${resolvedRootDir},target=${rootDir}`,
       ]),
     );
-  });
-
-  it('rejects applying in-container mounts that need missing Docker privileges', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-    const session = await client.create(new Manifest());
-
-    await expect(
-      session.applyManifest(
-        new Manifest({
-          entries: {
-            s3files: {
-              type: 's3_files_mount',
-              fileSystemId: 'fs-123',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 's3files',
-                },
-              }),
-            },
-          },
-        }).withInContainerMountBroadCredentialExposureAcknowledged('s3files'),
-      ),
-    ).rejects.toThrow(/requires Docker privileges/);
-  });
-
-  it('uses the resolved absolute mount path for runAs and mount apply', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation(() =>
-      dockerSpawnResult({ status: 0 }),
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-    const session = await client.create(
-      new Manifest({
-        entries: {
-          bootstrap: s3Mount({
-            bucket: 'bootstrap',
-            accessKeyId: 'access-key',
-            secretAccessKey: 'secret-key',
-            mountStrategy: inContainerMountStrategy(),
-          }),
-        },
-      }).withInContainerMountCredentialExposureAcknowledged('bootstrap'),
-    );
-    childProcessMocks.spawn.mockClear();
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = (args as string[]).join(' ');
-      if (command.includes('realpath -m -- /mnt/absolute')) {
-        return dockerSpawnResult({ stdout: '/mnt/resolved\n', status: 0 });
-      }
-      if (command.includes("OPENAI_AGENTS_MOUNT_PATH='/workspace/failed'")) {
-        return dockerSpawnResult({ stderr: 'mount failed', status: 1 });
-      }
-      return dockerSpawnResult({ status: 0 });
-    });
-
-    await session.applyManifest(
-      new Manifest({
-        entries: {
-          mounted: s3Mount({
-            bucket: 'mounted',
-            accessKeyId: 'access-key',
-            secretAccessKey: 'secret-key',
-            mountPath: '/mnt/absolute',
-            mountStrategy: inContainerMountStrategy(),
-          }),
-        },
-      }).withInContainerMountCredentialExposureAcknowledged(
-        'bootstrap',
-        '/mnt/absolute',
-        '/mnt/resolved',
-      ),
-      'node',
-    );
-
-    const commands = childProcessMocks.spawn.mock.calls.map(([, args]) =>
-      (args as string[]).join(' '),
-    );
-    const mkdirIndex = commands.findIndex((command) =>
-      command.includes("mkdir -p -- '/mnt/resolved'"),
-    );
-    const chownIndex = commands.findIndex((command) =>
-      command.includes("chown -R 'node':'node' -- '/mnt/resolved'"),
-    );
-    const mountIndex = commands.findIndex(
-      (command) =>
-        command.includes('/mnt/resolved') && command.includes('rclone'),
-    );
-    expect(mkdirIndex).toBeGreaterThanOrEqual(0);
-    expect(chownIndex).toBeGreaterThan(mkdirIndex);
-    expect(mountIndex).toBeGreaterThan(chownIndex);
-
-    const mounted = session.state.manifest.entries.mounted as unknown as {
-      accessKeyId: string;
-    };
-    mounted.accessKeyId = 'rotated-access-key';
-    expect(
-      liveMountCredentialAuthorityMatches(
-        session.state.manifest,
-        session.state.manifest,
-      ),
-    ).toBe(false);
-  });
-
-  it('force-removes and poisons Docker after a partial mount failure', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = args.join(' ');
-      if (command.includes('/workspace/second') && command.includes('rclone')) {
-        return dockerSpawnResult({ stderr: 'second failed', status: 1 });
-      }
-      return dockerSpawnResult({ status: 0 });
-    });
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-    const session = await client.create(
-      new Manifest({
-        entries: {
-          bootstrap: s3Mount({
-            bucket: 'bootstrap',
-            accessKeyId: 'access-key',
-            secretAccessKey: 'secret-key',
-            mountStrategy: inContainerMountStrategy(),
-          }),
-        },
-      }).withInContainerMountCredentialExposureAcknowledged('bootstrap'),
-    );
-    childProcessMocks.spawn.mockClear();
-
-    await expect(
-      session.applyManifest(
-        new Manifest({
-          entries: {
-            first: s3Mount({
-              bucket: 'first',
-              accessKeyId: 'access-key',
-              secretAccessKey: 'secret-key',
-              mountStrategy: inContainerMountStrategy(),
-            }),
-            second: s3Mount({
-              bucket: 'second',
-              accessKeyId: 'access-key',
-              secretAccessKey: 'secret-key',
-              mountStrategy: inContainerMountStrategy(),
-            }),
-          },
-        }).withInContainerMountCredentialExposureAcknowledged(
-          'bootstrap',
-          'first',
-          'second',
-        ),
-      ),
-    ).rejects.toThrow(/exit status 1/u);
-
-    const commands = childProcessMocks.spawn.mock.calls.map(([, args]) =>
-      (args as string[]).join(' '),
-    );
-    expect(
-      commands.some(
-        (command) =>
-          command.includes("umount -l '/workspace/second'") &&
-          command.includes('fusermount3'),
-      ),
-    ).toBe(true);
-    expect(
-      commands.some(
-        (command) =>
-          command.includes("umount -l '/workspace/first'") &&
-          command.includes('fusermount3'),
-      ),
-    ).toBe(true);
-    expect(
-      processMocks.runSandboxProcess.mock.calls.some(
-        ([, args]) => (args as string[])[0] === 'rm',
-      ),
-    ).toBe(true);
-    await expect(session.execCommand({ cmd: 'true' })).rejects.toThrow(
-      /privileged manifest transition failed/u,
-    );
-    await expect(client.serializeSessionState(session.state)).rejects.toThrow(
-      /privileged manifest transition failed/u,
-    );
-  });
-
-  it('rolls back environment state when applyManifest fails', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation(() =>
-      dockerSpawnResult({ status: 0 }),
-    );
-    const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-    });
-    const session = await client.create(
-      new Manifest({
-        environment: {
-          KEEP: 'old',
-        },
-        entries: {
-          bootstrap: s3Mount({
-            bucket: 'bootstrap',
-            accessKeyId: 'access-key',
-            secretAccessKey: 'secret-key',
-            mountStrategy: inContainerMountStrategy(),
-          }),
-        },
-      }).withInContainerMountCredentialExposureAcknowledged('bootstrap'),
-    );
-    childProcessMocks.spawn.mockClear();
-    childProcessMocks.spawn.mockImplementation((_command, args: string[]) => {
-      const command = (args as string[]).join(' ');
-      if (command.includes('/workspace/failed') && command.includes('rclone')) {
-        return dockerSpawnResult({ stderr: 'mount failed', status: 1 });
-      }
-      return dockerSpawnResult({ status: 0 });
-    });
-
-    await expect(
-      session.applyManifest(
-        new Manifest({
-          environment: {
-            SECRET: {
-              value: 'new-secret',
-              ephemeral: true,
-            },
-          },
-          entries: {
-            failed: s3Mount({
-              bucket: 'failed',
-              accessKeyId: 'access-key',
-              secretAccessKey: 'secret-key',
-              mountStrategy: inContainerMountStrategy(),
-            }),
-          },
-        }).withInContainerMountCredentialExposureAcknowledged(
-          'bootstrap',
-          'failed',
-        ),
-      ),
-    ).rejects.toThrow(/exit status 1/u);
-
-    expect(session.state.environment).toEqual({
-      KEEP: 'old',
-    });
   });
 
   it('starts a new container when resumed container state is stopped', async () => {
@@ -5549,6 +3975,14 @@ describe('DockerSandboxClient unit behavior', () => {
       ([, args]) => args[0] === 'run',
     )?.[1];
     expect(dockerRunLabels(runArgs ?? [])).toMatchObject({ team: 'platform' });
+    for (const flag of [
+      '--cap-add',
+      '--device',
+      '--security-opt',
+      '--privileged',
+    ]) {
+      expect(runArgs).not.toContain(flag);
+    }
     expect(processMocks.runSandboxProcess).toHaveBeenCalledWith(
       'docker',
       [
@@ -5556,7 +3990,7 @@ describe('DockerSandboxClient unit behavior', () => {
         '--type',
         'container',
         '--format',
-        '{{.State.Running}}',
+        '{{.State.Running}}{{if .State.Running}}\n{{json .HostConfig.Privileged}}\n{{json .HostConfig.CapAdd}}{{end}}',
         'container-stopped',
       ],
       { timeoutMs: 10_000 },
@@ -5621,30 +4055,17 @@ describe('DockerSandboxClient unit behavior', () => {
     ).rejects.toThrow();
   });
 
-  it('excludes blobfuse cache and config directories from Docker snapshots', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation(() =>
-      dockerSpawnResult({ status: 0 }),
-    );
+  it('excludes legacy blobfuse cache and config directories from Docker snapshots', async () => {
     const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
-      snapshot: {
-        type: 'local',
-        baseDir: rootDir,
-      },
+      snapshot: { type: 'local', baseDir: rootDir },
     });
-    const session = await client.create(
-      new Manifest({
+    const state: DockerSandboxSessionState = {
+      containerId: 'legacy',
+      workspaceRootOwned: false,
+      workspaceRootPath: await mkdtemp(join(rootDir, 'workspace-')),
+      image: 'test:image',
+      environment: {},
+      manifest: new Manifest({
         entries: {
           azure: {
             type: 'azure_blob_mount',
@@ -5660,43 +4081,33 @@ describe('DockerSandboxClient unit behavior', () => {
           },
         },
       }).withInContainerMountCredentialExposureAcknowledged('azure'),
-    );
-    await mkdir(
-      join(session.state.workspaceRootPath, '.sandbox-blobfuse-config'),
-      {
-        recursive: true,
-      },
-    );
-    await writeFile(
-      join(
-        session.state.workspaceRootPath,
-        '.sandbox-blobfuse-config',
-        'secret.yaml',
-      ),
-      'account-key: secret\n',
-      'utf8',
-    );
-    await mkdir(
-      join(session.state.workspaceRootPath, '.sandbox-blobfuse-cache'),
-      {
-        recursive: true,
-      },
-    );
-    await writeFile(
-      join(session.state.workspaceRootPath, '.sandbox-blobfuse-cache', 'data'),
-      'cache\n',
-      'utf8',
-    );
-    await mkdir(join(session.state.workspaceRootPath, 'cache', 'blobfuse'), {
+    };
+    await mkdir(join(state.workspaceRootPath, '.sandbox-blobfuse-config'), {
       recursive: true,
     });
     await writeFile(
-      join(session.state.workspaceRootPath, 'cache', 'blobfuse', 'data'),
+      join(state.workspaceRootPath, '.sandbox-blobfuse-config', 'secret.yaml'),
+      'account-key: secret\n',
+      'utf8',
+    );
+    await mkdir(join(state.workspaceRootPath, '.sandbox-blobfuse-cache'), {
+      recursive: true,
+    });
+    await writeFile(
+      join(state.workspaceRootPath, '.sandbox-blobfuse-cache', 'data'),
+      'cache\n',
+      'utf8',
+    );
+    await mkdir(join(state.workspaceRootPath, 'cache', 'blobfuse'), {
+      recursive: true,
+    });
+    await writeFile(
+      join(state.workspaceRootPath, 'cache', 'blobfuse', 'data'),
       'custom cache\n',
       'utf8',
     );
 
-    const serialized = await client.serializeSessionState(session.state);
+    const serialized = await client.serializeSessionState(state);
     const snapshot = serialized.snapshot as {
       type: 'local';
       path: string;
@@ -5733,7 +4144,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -6198,7 +4609,7 @@ describe('DockerSandboxClient unit behavior', () => {
         if (args[0] === 'inspect') {
           return failInspection
             ? failure('permission denied')
-            : success('true\n');
+            : runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -6219,7 +4630,7 @@ describe('DockerSandboxClient unit behavior', () => {
     failInspection = true;
 
     await expect(client.resume(persistedState)).rejects.toThrow(
-      'Failed to inspect Docker sandbox container: permission denied',
+      'Failed to inspect Docker sandbox container. Start a fresh sandbox session instead.',
     );
     expect(runCount).toBe(1);
     expect(processMocks.runSandboxProcess).not.toHaveBeenCalledWith(
@@ -6337,7 +4748,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\n');
+          return runningContainer();
         }
         if (args[0] === 'rm') {
           return success();
@@ -6567,23 +4978,8 @@ describe('DockerSandboxClient unit behavior', () => {
     });
   });
 
-  it('redacts trusted ambient mount credentials from Docker state', async () => {
-    processMocks.runSandboxProcess.mockImplementation(
-      async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
-        if (args[0] === 'run') {
-          return success('container-123\n');
-        }
-        return failure('unexpected docker command');
-      },
-    );
-    childProcessMocks.spawn.mockImplementation(() =>
-      dockerSpawnResult({ status: 0 }),
-    );
+  it('redacts ambient mount credentials when serializing legacy Docker state', async () => {
     const client = new DockerSandboxClient({
-      workspaceBaseDir: rootDir,
       snapshot: new NoopSnapshotSpec(),
     });
     const manifest = new Manifest({
@@ -6601,24 +4997,19 @@ describe('DockerSandboxClient unit behavior', () => {
       },
     }).withInContainerMountBroadCredentialExposureAcknowledged('remote');
 
-    const session = await client.create(manifest);
-    const serialized = await client.serializeSessionState(session.state);
+    const serialized = await client.serializeSessionState({
+      containerId: 'legacy',
+      workspaceRootPath: rootDir,
+      workspaceRootOwned: false,
+      image: 'test:image',
+      manifest,
+      environment: await manifest.resolveEnvironment(),
+    });
     const serializedText = JSON.stringify(serialized);
 
     expect(serializedText).not.toContain('AMBIENT_ACCESS_SENTINEL');
     expect(serializedText).not.toContain('AMBIENT_SECRET_SENTINEL');
     expect(serialized.environment).toEqual({ SAFE_ENV: 'visible' });
-
-    await session.applyManifest(
-      new Manifest({
-        environment: {
-          AWS_ACCESS_KEY_ID: 'ROTATED_ACCESS_SENTINEL',
-        },
-      }),
-    );
-    await expect(
-      client.canReusePreservedOwnedSession(session.state),
-    ).resolves.toBe(false);
   });
 
   it('reports Docker availability and container startup failures', async () => {

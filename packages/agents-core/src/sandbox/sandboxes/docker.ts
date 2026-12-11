@@ -19,31 +19,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  posix,
-  relative,
-  resolve,
-  sep,
-} from 'node:path';
+import { isAbsolute, join, posix, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Header, Pax } from 'tar';
 import {
   type AzureBlobMount,
   type BoxMount,
   type Entry,
-  type FuseMountPattern,
   type GCSMount,
+  type InContainerMountStrategy,
   type Mount,
-  type MountPattern,
-  type MountpointMountPattern,
   type R2Mount,
-  type RcloneMountPattern,
-  type S3FilesMount,
-  type S3FilesMountPattern,
   type S3Mount,
   type TypedMount,
   isMount,
@@ -112,21 +98,17 @@ import {
 } from './shared/manifestPersistence';
 import {
   assertExistingMountTopologyPreserved,
+  assertNoDockerInContainerMounts,
   assertSandboxSessionStateUsable,
   assertSandboxStateGenerationUnchanged,
   captureLiveMountCredentialAuthority,
   captureSandboxStateGeneration,
-  copyValidatedMountEffectivePaths,
   isSandboxSessionStateUnsafe,
   liveMountEnvironmentAuthorityMatches,
   manifestHasInContainerMounts,
-  mountCredentialFileReferences,
-  markSandboxSessionStateUnsafe,
   recordLiveMountCredentialAuthority,
   sanitizeMountCredentialEnvironmentForPersistence,
-  validateMountCredentialBoundariesAtEffectivePath,
   validateMountCredentialBoundaries,
-  validateMountCredentialFileEffectivePaths,
   validateMountEnvironmentCredentialBoundaries,
   withExclusiveSandboxManifestMutation,
 } from '../mountSecurity';
@@ -147,7 +129,6 @@ import {
 } from './shared/runProcess';
 import { resolveFallbackShellCommand } from './shared/shellCommand';
 import { shellQuote } from '../shared/shell';
-import { normalizePosixPath } from '../shared/posixPath';
 import {
   probeSandboxDirectoryExists,
   probeSandboxPathExists,
@@ -230,7 +211,6 @@ export interface DockerSandboxSessionState extends UnixLocalSandboxSessionState 
 export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxSessionState> {
   private containerClosed = false;
   private closeStarted = false;
-  private stagedMountEnvironment?: Record<string, string>;
   private readonly mountedPathGrants: Manifest['extraPathGrants'];
 
   constructor(args: {
@@ -238,6 +218,7 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     defaultShell?: string;
     archiveLimits?: SandboxArchiveLimits | null;
   }) {
+    assertNoDockerInContainerMounts(args.state.manifest);
     // Container file APIs do not use a host file worker.
     super({ ...args, [preparedFileIO]: null });
     this.mountedPathGrants = args.state.manifest.extraPathGrants.map(
@@ -341,35 +322,27 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
 
   override async materializeEntry(args: MaterializeEntryArgs): Promise<void> {
     const entry = structuredClone(args.entry);
-    if (!isMount(entry)) {
-      await withExclusiveSandboxManifestMutation(this.state, async () => {
-        this.assertSessionUsable();
-        await this.resolveFilesystemRunAs(args.runAs);
-        const logicalPath = this.resolveLogicalPath(args.path);
-        const nextManifest = mergeManifestEntryDelta(
-          this.state.manifest,
-          logicalPath,
-          entry,
-        );
-        assertExistingMountTopologyPreserved(this.state.manifest, nextManifest);
-        validateMountCredentialBoundaries(nextManifest);
-        const permissions = await this.copyEntryIntoContainer(
-          logicalPath,
-          entry,
-        );
-        await this.applyContainerCopyPermissions(permissions);
-        recordLiveMountCredentialAuthority(nextManifest, this.state.manifest);
-        this.state.manifest = nextManifest;
-      });
-      return;
-    }
-    if (!isDockerInContainerMount(entry)) {
-      throw new SandboxUnsupportedFeatureError(
-        'Docker bind and volume mounts must be configured when creating the sandbox.',
-      );
-    }
     await withExclusiveSandboxManifestMutation(this.state, async () => {
-      await this.materializeDockerInContainerEntry({ ...args, entry });
+      this.assertSessionUsable();
+      const logicalPath = this.resolveLogicalPath(args.path);
+      const nextManifest = mergeManifestEntryDelta(
+        this.state.manifest,
+        logicalPath,
+        entry,
+      );
+      assertNoDockerInContainerMounts(nextManifest);
+      if (isMount(entry)) {
+        throw new SandboxUnsupportedFeatureError(
+          'Docker bind and volume mounts must be configured when creating the sandbox.',
+        );
+      }
+      await this.resolveFilesystemRunAs(args.runAs);
+      assertExistingMountTopologyPreserved(this.state.manifest, nextManifest);
+      validateMountCredentialBoundaries(nextManifest);
+      const permissions = await this.copyEntryIntoContainer(logicalPath, entry);
+      await this.applyContainerCopyPermissions(permissions);
+      recordLiveMountCredentialAuthority(nextManifest, this.state.manifest);
+      this.state.manifest = nextManifest;
     });
   }
 
@@ -644,80 +617,6 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     this.assertContainerPathWritable(resolved);
   }
 
-  private async materializeDockerInContainerEntry(
-    args: Omit<MaterializeEntryArgs, 'entry'> & { entry: Mount | TypedMount },
-  ): Promise<void> {
-    const nextManifest = mergeManifestEntryDelta(
-      this.state.manifest,
-      this.resolveLogicalPath(args.path),
-      args.entry,
-    );
-    assertExistingMountTopologyPreserved(this.state.manifest, nextManifest);
-    validateMountCredentialBoundaries(nextManifest);
-    assertDockerReadOnlyHostBindsSupported(nextManifest);
-    validateMountEnvironmentCredentialBoundaries(
-      nextManifest,
-      this.state.environment,
-    );
-    const logicalPath = this.resolveLogicalPath(args.path);
-    assertDockerCanApplyInContainerMounts(
-      this.state.manifest,
-      new Manifest({
-        entries: {
-          [logicalPath]: args.entry,
-        },
-      }),
-    );
-    assertLocalWorkspaceManifestMetadataSupported(
-      'DockerSandboxClient',
-      new Manifest({
-        entries: {
-          [logicalPath]: args.entry,
-        },
-      }),
-      {
-        allowLocalBindMounts: false,
-        allowIdentityMetadata: true,
-        supportsMount: isSupportedDockerApplyMount,
-      },
-    );
-    const preparedMount = await prepareDockerInContainerMount(
-      this,
-      logicalPath,
-      args.entry,
-      nextManifest,
-    );
-    try {
-      await materializeDockerMountPoint(
-        this.state.workspaceRootPath,
-        this.state.manifest.root,
-        logicalPath,
-        args.entry,
-      );
-      if (args.runAs) {
-        await this.mkdirDockerPathAs(preparedMount.effectiveMountPath, 'root');
-        await this.chownContainerPath(
-          preparedMount.effectiveMountPath,
-          args.runAs,
-        );
-      }
-      await applyPreparedDockerInContainerMount(this, preparedMount);
-      copyValidatedMountEffectivePaths(
-        nextManifest,
-        this.state.manifest,
-        nextManifest,
-      );
-      this.state.manifest = nextManifest;
-      captureLiveMountCredentialAuthority(
-        this.state.manifest,
-        this.state.environment,
-      );
-    } catch (error) {
-      await this.invalidateAfterFailedPrivilegedManifestTransition();
-      throw error;
-    }
-  }
-
   override async applyManifest(
     manifest: Manifest,
     runAs?: string,
@@ -736,114 +635,45 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     const nextManifest = mergeManifestDelta(this.state.manifest, manifest);
     assertExistingMountTopologyPreserved(this.state.manifest, nextManifest);
     validateMountCredentialBoundaries(nextManifest);
-    assertDockerReadOnlyHostBindsSupported(nextManifest);
+    assertNoDockerInContainerMounts(nextManifest);
     assertDockerManifestDeltaSupported(this.state.manifest, manifest);
-    assertDockerCanApplyInContainerMounts(this.state.manifest, manifest);
     const environment = await manifest.resolveEnvironment();
     const nextEnvironment = {
       ...this.state.environment,
       ...environment,
     };
     validateMountEnvironmentCredentialBoundaries(nextManifest, nextEnvironment);
-    this.stagedMountEnvironment = nextEnvironment;
-    let providerEffectsMayHaveStarted = false;
-    try {
-      const preparedMounts = await prepareDockerInContainerMounts(
-        this,
-        manifest,
-        nextManifest,
-        nextEnvironment,
+    await provisionDockerAccounts(this.state.containerId, manifest);
+    const materializedManifest = stripDockerIdentityMetadata(manifest);
+    const permissions: { path: string; mode: number }[][] = [];
+    const budget = new DockerResourceCopyBudget(this.archiveLimits);
+    for (const [path, entry] of Object.entries(materializedManifest.entries)) {
+      permissions.push(
+        await this.copyEntryIntoContainer(
+          this.resolveLogicalPath(path),
+          entry,
+          nextManifest.extraPathGrants,
+          budget,
+        ),
       );
-      const preparedMountsByLogicalPath = new Map(
-        preparedMounts.map((prepared) => [prepared.logicalPath, prepared]),
-      );
-      providerEffectsMayHaveStarted = true;
-      await provisionDockerAccounts(this.state.containerId, manifest);
-      const materializedManifest = stripDockerIdentityMetadata(manifest);
-      const permissions: { path: string; mode: number }[][] = [];
-      const budget = new DockerResourceCopyBudget(this.archiveLimits);
-      for (const [path, entry] of Object.entries(
-        withoutDockerMountEntries(materializedManifest.entries),
-      )) {
-        permissions.push(
-          await this.copyEntryIntoContainer(
-            this.resolveLogicalPath(path),
-            entry,
-            nextManifest.extraPathGrants,
-            budget,
-          ),
-        );
-      }
-      await materializeLocalWorkspaceManifestMounts(
-        materializedManifest,
-        this.state.workspaceRootPath,
-        {
-          allowLocalBindMounts: false,
-          allowIdentityMetadata: true,
-          supportsMount: isSupportedDockerApplyMount,
-          materializeMount: async ({ logicalPath, entry }) => {
-            await materializeDockerMountPoint(
-              this.state.workspaceRootPath,
-              this.state.manifest.root,
-              logicalPath,
-              entry,
-            );
-          },
-        },
-      );
-      for (const entryPermissions of permissions) {
-        await this.applyContainerCopyPermissions(entryPermissions);
-      }
-      if (runAs) {
-        for (const [path, entry] of Object.entries(manifest.entries)) {
-          if (isMount(entry)) {
-            const mountPath =
-              preparedMountsByLogicalPath.get(path)?.effectiveMountPath ??
-              resolveDockerMountPath(this.state.manifest.root, path, entry);
-            await this.mkdirDockerPathAs(mountPath, 'root');
-            await this.chownContainerPath(mountPath, runAs);
-          } else {
-            await this.chownContainerPath(
-              this.resolveContainerFilesystemPath(path),
-              runAs,
-            );
-          }
-        }
-      }
-      await applyDockerInContainerMounts(this, manifest, preparedMounts);
-      const committedManifest = mergeDockerIdentityMetadata(
-        mergeManifestDelta(this.state.manifest, materializedManifest),
-        manifest,
-      );
-      copyValidatedMountEffectivePaths(
-        committedManifest,
-        this.state.manifest,
-        manifest,
-      );
-      this.state.manifest = committedManifest;
-      this.state.environment = nextEnvironment;
-      if (manifestHasInContainerMounts(manifest)) {
-        captureLiveMountCredentialAuthority(
-          this.state.manifest,
-          this.state.environment,
-        );
-      } else {
-        recordLiveMountCredentialAuthority(
-          this.state.manifest,
-          previousManifest,
-        );
-      }
-    } catch (error) {
-      if (
-        manifestHasInContainerMounts(manifest) &&
-        providerEffectsMayHaveStarted
-      ) {
-        await this.invalidateAfterFailedPrivilegedManifestTransition();
-      }
-      throw error;
-    } finally {
-      this.stagedMountEnvironment = undefined;
     }
+    for (const entryPermissions of permissions) {
+      await this.applyContainerCopyPermissions(entryPermissions);
+    }
+    if (runAs) {
+      for (const path of Object.keys(manifest.entries)) {
+        await this.chownContainerPath(
+          this.resolveContainerFilesystemPath(path),
+          runAs,
+        );
+      }
+    }
+    this.state.manifest = mergeDockerIdentityMetadata(
+      mergeManifestDelta(this.state.manifest, materializedManifest),
+      manifest,
+    );
+    this.state.environment = nextEnvironment;
+    recordLiveMountCredentialAuthority(this.state.manifest, previousManifest);
   }
 
   override async resolveExposedPort(
@@ -974,7 +804,6 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
         },
       },
     );
-    await applyDockerInContainerMounts(this, this.state.manifest);
   }
 
   override resolveSandboxPath(
@@ -988,15 +817,6 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     if (mountPath) {
       throw new UserError(
         `DockerSandboxClient cannot map Docker volume mount path "${path ?? mountPath}" to a host path. Use the session file APIs or execCommand for container-visible paths under "${mountPath}".`,
-      );
-    }
-    const inContainerMountPath = dockerInContainerMountContainingPath(
-      this.state.manifest,
-      path,
-    );
-    if (inContainerMountPath) {
-      throw new UserError(
-        `DockerSandboxClient cannot map in-container mount path "${path ?? inContainerMountPath}" to a host path. Use the session file APIs or execCommand for container-visible paths under "${inContainerMountPath}".`,
       );
     }
     return super.resolveSandboxPath(path, options);
@@ -1215,10 +1035,7 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
       result = await this.runDockerFilesystemCommand(command, {
         runAs: 'root',
         input: options.input,
-        mountEnvironment:
-          options.environment ??
-          this.stagedMountEnvironment ??
-          this.state.environment,
+        mountEnvironment: options.environment ?? this.state.environment,
       });
     } catch {
       throw new UserError(`DockerSandboxClient failed to ${action}.`);
@@ -1337,18 +1154,6 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
       throw cleanupError;
     }
   }
-
-  private async invalidateAfterFailedPrivilegedManifestTransition(): Promise<void> {
-    markSandboxSessionStateUnsafe(this.state);
-    try {
-      await removeDockerContainer(this.state.containerId, {
-        ignoreMissing: true,
-      });
-      this.containerClosed = true;
-    } catch {
-      // The tombstone remains authoritative when force termination fails.
-    }
-  }
 }
 
 class DockerSandboxEditor implements Editor {
@@ -1428,8 +1233,9 @@ class DockerSandboxEditor implements Editor {
  * They require /bin/sh and standard GNU filesystem utilities, including realpath.
  * Resource materialization also requires GNU tar inside the container.
  * Editor updates reject source files larger than 10 MB before applying changes.
- * File helpers use an isolated environment; application and mount commands retain
- * their configured environment.
+ * File helpers use an isolated environment. Application commands retain their configured environment.
+ * Configure storage at creation with a Docker volume driver or a trusted host bind.
+ * Docker does not support inContainerMountStrategy(), including for read-only mounts.
  * File operations do not use host Python or fall back to host paths. Path grants
  * added after creation become container-visible only after resume or recreation.
  */
@@ -1523,31 +1329,31 @@ export class DockerSandboxClient implements SandboxClient<
       networkMode,
       labels,
     });
-    const session = new DockerSandboxSession({
-      state: {
-        sessionIdentity,
-        materializedEntriesFingerprint:
-          dockerMaterializedEntriesFingerprint(manifest),
-        manifest,
-        workspaceRootPath,
-        workspaceRootOwned: true,
-        environment,
-        snapshotSpec: resolvedOptions.snapshot ?? null,
-        snapshot: null,
-        image,
-        containerId: container.containerId,
-        defaultUser,
-        configuredExposedPorts,
-        networkMode,
-        labels: { ...labels },
-        dockerVolumeNames: container.volumeNames,
-      },
-      archiveLimits: resolvedOptions.archiveLimits,
-    });
     try {
+      const session = new DockerSandboxSession({
+        state: {
+          sessionIdentity,
+          materializedEntriesFingerprint:
+            dockerMaterializedEntriesFingerprint(manifest),
+          manifest,
+          workspaceRootPath,
+          workspaceRootOwned: true,
+          environment,
+          snapshotSpec: resolvedOptions.snapshot ?? null,
+          snapshot: null,
+          image,
+          containerId: container.containerId,
+          defaultUser,
+          configuredExposedPorts,
+          networkMode,
+          labels: { ...labels },
+          dockerVolumeNames: container.volumeNames,
+        },
+        archiveLimits: resolvedOptions.archiveLimits,
+      });
       await provisionDockerAccounts(container.containerId, manifest);
-      await applyDockerInContainerMounts(session, manifest);
       captureLiveMountCredentialAuthority(manifest, environment);
+      return session;
     } catch (error) {
       const cleanupToken = {
         containerId: container.containerId,
@@ -1567,8 +1373,6 @@ export class DockerSandboxClient implements SandboxClient<
       }
       throw error;
     }
-
-    return session;
   }
 
   async resume(
@@ -1691,7 +1495,9 @@ export class DockerSandboxClient implements SandboxClient<
     if (isRunStateSessionState(state)) {
       return false;
     }
-    assertDockerReadOnlyHostBindsSupported(state.manifest);
+    if (manifestHasInContainerMounts(state.manifest)) {
+      return false;
+    }
     if (
       !liveMountEnvironmentAuthorityMatches(
         state.manifest,
@@ -1913,19 +1719,11 @@ export class DockerSandboxClient implements SandboxClient<
           );
         }
         await this.cleanupDockerResources(state);
-        return await this.restartContainer(
-          state,
-          state.workspaceRootPath,
-          archiveLimits,
-        );
+        return await this.restartContainer(state, state.workspaceRootPath);
       }
       if (await canReuseLocalSnapshotWorkspace(state)) {
         await this.cleanupDockerResources(state);
-        return await this.restartContainer(
-          state,
-          state.workspaceRootPath,
-          archiveLimits,
-        );
+        return await this.restartContainer(state, state.workspaceRootPath);
       }
       if (await localSnapshotIsRestorable(state)) {
         const restoredState = await restoreLocalSnapshotToWorkspace(
@@ -1941,7 +1739,6 @@ export class DockerSandboxClient implements SandboxClient<
         return await this.restartContainer(
           restoredState,
           restoredState.workspaceRootPath,
-          archiveLimits,
         );
       }
     }
@@ -1991,11 +1788,7 @@ export class DockerSandboxClient implements SandboxClient<
         restoredState.manifest,
         workspaceRootPath,
       );
-      return await this.restartContainer(
-        restoredState,
-        workspaceRootPath,
-        archiveLimits,
-      );
+      return await this.restartContainer(restoredState, workspaceRootPath);
     } catch (error) {
       await rm(workspaceRootPath, { recursive: true, force: true }).catch(
         () => undefined,
@@ -2014,7 +1807,6 @@ export class DockerSandboxClient implements SandboxClient<
   private async restartContainer(
     state: DockerSandboxSessionState,
     workspaceRootPath: string,
-    archiveLimits?: SandboxArchiveLimits | null,
   ): Promise<DockerSandboxSessionState> {
     await materializeLocalWorkspaceManifestMounts(
       state.manifest,
@@ -2065,10 +1857,6 @@ export class DockerSandboxClient implements SandboxClient<
       dockerVolumeNames: container.volumeNames,
       exposedPorts: undefined,
     };
-    const session = new DockerSandboxSession({
-      state: nextState,
-      archiveLimits,
-    });
     const cleanupToken = {
       containerId: container.containerId,
       volumeNames: container.volumeNames,
@@ -2078,7 +1866,6 @@ export class DockerSandboxClient implements SandboxClient<
     this.failedCreateCleanupTokens.set(container.containerId, cleanupToken);
     try {
       await provisionDockerAccounts(container.containerId, state.manifest);
-      await applyDockerInContainerMounts(session, state.manifest);
     } catch (error) {
       try {
         await cleanupStartedDockerContainer(cleanupToken);
@@ -2147,7 +1934,7 @@ async function resolveDockerRunStateEnvironment(
 
 function assertDockerManifestSupported(manifest: Manifest): void {
   validateMountCredentialBoundaries(manifest);
-  assertDockerReadOnlyHostBindsSupported(manifest);
+  assertNoDockerInContainerMounts(manifest);
   assertDockerManifestRootSupported(manifest);
   for (const grant of manifest.extraPathGrants) {
     sandboxPathGrantHostPath(grant);
@@ -2161,25 +1948,6 @@ function assertDockerManifestSupported(manifest: Manifest): void {
       supportsMount: isSupportedDockerCreateMount,
     },
   );
-}
-
-function assertDockerReadOnlyHostBindsSupported(manifest: Manifest): void {
-  if (
-    (manifest.extraPathGrants.some((grant) => grant.readOnly) ||
-      manifest
-        .mountTargetsForMaterialization()
-        .some(
-          ({ entry }) => isDockerBindMount(entry) && (entry.readOnly ?? true),
-        )) &&
-    dockerInContainerMountPrivilege(manifest) !== 'none'
-  ) {
-    // SYS_ADMIN can allow a sandbox process to remount a read-only host bind.
-    throw new SandboxMountError(
-      'Docker read-only host binds cannot be combined with in-container storage mounts that require SYS_ADMIN. Remove the read-only host bind or use a storage strategy that does not require container mount privileges.',
-      undefined,
-      'mount_config_invalid',
-    );
-  }
 }
 
 type DockerContainerReuseInspection = {
@@ -2894,7 +2662,6 @@ function assertDockerManifestDeltaSupported(
     {
       allowLocalBindMounts: false,
       allowIdentityMetadata: true,
-      supportsMount: isSupportedDockerApplyMount,
     },
   );
 }
@@ -2994,24 +2761,6 @@ function stripDockerIdentityMetadata(manifest: Manifest): Manifest {
 }
 
 // Mounts keep their dedicated setup path; only resource bytes use the writer.
-function withoutDockerMountEntries(
-  entries: Record<string, Entry>,
-): Record<string, Entry> {
-  return Object.fromEntries(
-    Object.entries(entries)
-      .filter(([, entry]) => !isMount(entry))
-      .map(([path, entry]) => [
-        path,
-        entry.type === 'dir'
-          ? {
-              ...entry,
-              children: withoutDockerMountEntries(entry.children ?? {}),
-            }
-          : entry,
-      ]),
-  );
-}
-
 function mergeDockerIdentityMetadata(
   current: Manifest,
   delta: Manifest,
@@ -3045,7 +2794,7 @@ async function inspectContainerRunning(containerId: string): Promise<boolean> {
       '--type',
       'container',
       '--format',
-      '{{.State.Running}}',
+      '{{.State.Running}}{{if .State.Running}}\n{{json .HostConfig.Privileged}}\n{{json .HostConfig.CapAdd}}{{end}}',
       containerId,
     ],
     {
@@ -3058,19 +2807,27 @@ async function inspectContainerRunning(containerId: string): Promise<boolean> {
       return false;
     }
     throw new UserError(
-      `Failed to inspect Docker sandbox container: ${formatSandboxProcessError(result)}`,
+      'Failed to inspect Docker sandbox container. Start a fresh sandbox session instead.',
     );
   }
-  const running = result.stdout.trim();
-  if (running === 'true') {
-    return true;
-  }
-  if (running === 'false') {
+  const inspection = result.stdout.trim();
+  if (inspection === 'false') {
     return false;
   }
-  throw new UserError(
-    `Failed to inspect Docker sandbox container: unexpected running state "${running}".`,
-  );
+
+  // Only a stopped or missing container may take the restart path.
+  const [running, privileged, capAdd, ...extra] = inspection.split('\n');
+  if (
+    running !== 'true' ||
+    privileged !== 'false' ||
+    (capAdd !== 'null' && capAdd !== '[]') ||
+    extra.length !== 0
+  ) {
+    throw new UserError(
+      'Docker sandbox reuse requires a verifiable container without privileged mode or added capabilities. Start a fresh sandbox session instead.',
+    );
+  }
+  return true;
 }
 
 // One budget covers every resource and generated parent in a manifest update.
@@ -3276,7 +3033,6 @@ async function startDockerContainer(args: {
     containerName,
     manifestBindMounts,
   );
-  const privilegeArgs = dockerInContainerMountPrivilegeArgs(args.manifest);
   const result = await runSandboxProcess(
     'docker',
     [
@@ -3295,7 +3051,6 @@ async function startDockerContainer(args: {
       `${workspaceMount.source}:${args.manifestRoot}`,
       ...dockerExtraPathGrantMountArgs(pathGrantMounts),
       ...mountArgs,
-      ...privilegeArgs,
       '-w',
       args.manifestRoot,
       ...networkArgs,
@@ -3342,15 +3097,7 @@ async function materializeDockerMountPoint(
 }
 
 function isSupportedDockerCreateMount(entry: Mount | TypedMount): boolean {
-  return (
-    isDockerBindMount(entry) ||
-    isDockerVolumeMount(entry) ||
-    isSupportedDockerInContainerMount(entry)
-  );
-}
-
-function isSupportedDockerApplyMount(entry: Mount | TypedMount): boolean {
-  return isSupportedDockerInContainerMount(entry);
+  return isDockerBindMount(entry) || isDockerVolumeMount(entry);
 }
 
 function isDockerBindMount(
@@ -3369,83 +3116,9 @@ function isDockerVolumeMount(entry: Mount | TypedMount): boolean {
   return Boolean(dockerVolumeDriverConfig(entry));
 }
 
-function isDockerInContainerMount(
-  entry: Mount | TypedMount,
-): entry is Mount | TypedMount {
-  return entry.mountStrategy?.type === 'in_container';
-}
-
-function isSupportedDockerInContainerMount(entry: Mount | TypedMount): boolean {
-  if (!isDockerInContainerMount(entry)) {
-    return false;
-  }
-  let pattern: MountPattern;
-  try {
-    pattern = dockerInContainerMountPattern(entry);
-  } catch {
-    return false;
-  }
-  switch (pattern.type) {
-    case 'rclone':
-      return dockerRcloneMountTypes.has(entry.type);
-    case 'mountpoint':
-      return entry.type === 's3_mount' || entry.type === 'gcs_mount';
-    case 's3files':
-      return entry.type === 's3_files_mount';
-    case 'fuse':
-      return entry.type === 'azure_blob_mount' || Boolean(pattern.command);
-    default:
-      return false;
-  }
-}
-
-function assertDockerCanApplyInContainerMounts(
-  currentManifest: Manifest,
-  deltaManifest: Manifest,
-): void {
-  const currentPrivilege = dockerInContainerMountPrivilege(currentManifest);
-  const requiredPrivilege = dockerInContainerMountPrivilege(deltaManifest);
-  if (dockerPrivilegeSatisfies(currentPrivilege, requiredPrivilege)) {
-    return;
-  }
-  throw new SandboxUnsupportedFeatureError(
-    'DockerSandboxClient cannot add this in-container mount to an already-running container because it requires Docker privileges that were not granted at container start.',
-    {
-      provider: 'DockerSandboxClient',
-      currentPrivilege,
-      requiredPrivilege,
-    },
-  );
-}
-
-function dockerPrivilegeSatisfies(
-  current: 'none' | 'fuse' | 'sys_admin',
-  required: 'none' | 'fuse' | 'sys_admin',
-): boolean {
-  if (required === 'none' || current === required) {
-    return true;
-  }
-  return current === 'fuse' && required === 'sys_admin';
-}
-
 function dockerVolumeMountContainingPath(
   manifest: Manifest,
   path?: string,
-): string | undefined {
-  return dockerMountContainingPath(manifest, path, isDockerVolumeMount);
-}
-
-function dockerInContainerMountContainingPath(
-  manifest: Manifest,
-  path?: string,
-): string | undefined {
-  return dockerMountContainingPath(manifest, path, isDockerInContainerMount);
-}
-
-function dockerMountContainingPath(
-  manifest: Manifest,
-  path: string | undefined,
-  predicate: (entry: Mount | TypedMount) => boolean,
 ): string | undefined {
   const resolved = new WorkspacePathPolicy({
     root: manifest.root,
@@ -3453,7 +3126,7 @@ function dockerMountContainingPath(
   }).resolve(path);
 
   for (const { entry, mountPath } of manifest.mountTargets()) {
-    if (!predicate(entry)) {
+    if (!isDockerVolumeMount(entry)) {
       continue;
     }
     if (pathWithinDockerMount(resolved.path, mountPath)) {
@@ -3476,237 +3149,6 @@ function pathWithinDockerMount(path: string, mountPath: string): boolean {
     return true;
   }
   return path === mountPath || path.startsWith(`${mountPath}/`);
-}
-
-async function applyDockerInContainerMounts(
-  session: DockerSandboxSession,
-  manifest: Manifest,
-  preparedMounts?: PreparedDockerInContainerMount[],
-): Promise<void> {
-  const mounts =
-    preparedMounts ?? (await prepareDockerInContainerMounts(session, manifest));
-  const appliedMounts: DockerAppliedMountCleanupTarget[] = [];
-  for (const preparedMount of mounts) {
-    try {
-      const mountPath = await applyPreparedDockerInContainerMount(
-        session,
-        preparedMount,
-      );
-      appliedMounts.push(
-        dockerAppliedMountCleanupTarget(preparedMount, mountPath),
-      );
-    } catch (error) {
-      await throwAfterDockerAppliedMountCleanup(session, appliedMounts, error);
-    }
-  }
-}
-
-async function prepareDockerInContainerMounts(
-  session: DockerSandboxSession,
-  manifest: Manifest,
-  credentialBoundaryManifest: Manifest = manifest,
-  environment: Record<string, string> = session.state.environment,
-): Promise<PreparedDockerInContainerMount[]> {
-  const preparedMounts: PreparedDockerInContainerMount[] = [];
-  for (const {
-    logicalPath,
-    entry,
-  } of manifest.mountTargetsForMaterialization()) {
-    if (isDockerInContainerMount(entry)) {
-      preparedMounts.push(
-        await prepareDockerInContainerMount(
-          session,
-          logicalPath,
-          entry,
-          manifest,
-          credentialBoundaryManifest,
-          environment,
-        ),
-      );
-    }
-  }
-  return preparedMounts;
-}
-
-type PreparedDockerInContainerMount = {
-  logicalPath: string;
-  entry: Mount | TypedMount;
-  effectiveMountPath: string;
-  pattern: MountPattern;
-  credentialExposureAcknowledged: boolean;
-  allowAmbientCredentials: boolean;
-  environment: Record<string, string>;
-  revalidateMountAuthority: () => Promise<void>;
-};
-
-async function prepareDockerInContainerMount(
-  session: DockerSandboxSession,
-  logicalPath: string,
-  entry: Mount | TypedMount,
-  manifest: Manifest,
-  credentialBoundaryManifest: Manifest = manifest,
-  environment: Record<string, string> = session.state.environment,
-): Promise<PreparedDockerInContainerMount> {
-  const mountPath = resolveDockerMountPath(
-    session.state.manifest.root,
-    logicalPath,
-    entry,
-  );
-  const prepareCandidate = async () => {
-    const effectiveMountPath = await resolveDockerEffectiveMountPath(
-      session,
-      logicalPath,
-      entry,
-      mountPath,
-    );
-    const credentialExposure = validateMountCredentialBoundariesAtEffectivePath(
-      manifest,
-      logicalPath,
-      entry,
-      effectiveMountPath,
-    );
-    const preparedCredentialFiles = await prepareDockerMountCredentialFiles(
-      session,
-      credentialBoundaryManifest,
-      entry,
-      mountPath,
-      environment,
-    );
-    return {
-      entry: preparedCredentialFiles.entry,
-      effectiveMountPath,
-      pattern: dockerInContainerMountPattern(preparedCredentialFiles.entry),
-      credentialExposureAcknowledged:
-        credentialExposure.credentialExposureAcknowledged,
-      allowAmbientCredentials:
-        credentialExposure.broadCredentialExposureAcknowledged,
-      environment: preparedCredentialFiles.environment,
-    };
-  };
-  const candidate = await prepareCandidate();
-  return {
-    logicalPath,
-    ...candidate,
-    revalidateMountAuthority: async () => {
-      if (!candidate.credentialExposureAcknowledged) {
-        return;
-      }
-      const current = await prepareCandidate();
-      if (
-        current.effectiveMountPath !== candidate.effectiveMountPath ||
-        current.credentialExposureAcknowledged !==
-          candidate.credentialExposureAcknowledged ||
-        current.allowAmbientCredentials !== candidate.allowAmbientCredentials ||
-        stableJsonStringify(current.entry) !==
-          stableJsonStringify(candidate.entry) ||
-        stableJsonStringify(current.environment) !==
-          stableJsonStringify(candidate.environment) ||
-        stableJsonStringify(current.pattern) !==
-          stableJsonStringify(candidate.pattern)
-      ) {
-        throw new SandboxMountError(
-          'Docker sandbox mount authority changed after validation. Retry from current trusted configuration.',
-          { mountType: entry.type },
-          'mount_config_invalid',
-        );
-      }
-    },
-  };
-}
-
-async function prepareDockerMountCredentialFiles(
-  session: DockerSandboxSession,
-  manifest: Manifest,
-  entry: Mount | TypedMount,
-  mountPath: string,
-  environment: Record<string, string>,
-): Promise<{
-  entry: Mount | TypedMount;
-  environment: Record<string, string>;
-}> {
-  const references = mountCredentialFileReferences(
-    manifest,
-    entry,
-    environment,
-  );
-  if (references.length === 0) {
-    return { entry: structuredClone(entry), environment };
-  }
-  const resolveEffectivePath = async (path: string): Promise<string> => {
-    const candidate = path.startsWith('/')
-      ? normalizePosixPath(path)
-      : joinSandboxLogicalPath(manifest.root, path);
-    const resolvedPath = (
-      await resolveTrustedDockerPath(
-        session,
-        candidate,
-        'resolve Docker mount credential path',
-      )
-    ).trim();
-    if (!resolvedPath.startsWith('/') || resolvedPath.includes('\n')) {
-      throw new SandboxMountError(
-        'DockerSandboxClient failed to resolve an absolute mount credential path.',
-        { mountType: entry.type },
-        'mount_config_invalid',
-      );
-    }
-    return normalizePosixPath(resolvedPath);
-  };
-  const manifestEntries = await Promise.all(
-    [...manifest.iterEntries()]
-      .filter(({ entry }) => !isMount(entry))
-      .map(async ({ absolutePath, entry }) => ({
-        path: await resolveEffectivePath(absolutePath),
-        recursive: entry.type === 'local_dir' || entry.type === 'git_repo',
-      })),
-  );
-  const resolvedReferences = await Promise.all(
-    references.map(async ({ field, path }) => {
-      if (field === 'mountStrategy.pattern.configFilePath') {
-        try {
-          resolveDockerRcloneConfigPath(manifest, path);
-        } catch {
-          throw new SandboxMountError(
-            'DockerSandboxClient failed to resolve the rclone config file.',
-            { mountType: entry.type },
-            'mount_config_invalid',
-          );
-        }
-      }
-      return { field, path: await resolveEffectivePath(path) };
-    }),
-  );
-  validateMountCredentialFileEffectivePaths({
-    entry,
-    mountPath,
-    credentialFiles: resolvedReferences,
-    manifestEntries,
-  });
-  const preparedEntry = structuredClone(entry) as Record<string, unknown>;
-  const preparedEnvironment = { ...environment };
-  for (const reference of resolvedReferences) {
-    if (reference.field.startsWith('environment.')) {
-      preparedEnvironment[reference.field.slice('environment.'.length)] =
-        reference.path;
-      continue;
-    }
-    if (reference.field === 'mountStrategy.pattern.configFilePath') {
-      try {
-        resolveDockerRcloneConfigPath(manifest, reference.path);
-      } catch {
-        throw new SandboxMountError(
-          'DockerSandboxClient failed to resolve the rclone config file.',
-          { mountType: entry.type },
-          'mount_config_invalid',
-        );
-      }
-    }
-    writeDockerNestedField(preparedEntry, reference.field, reference.path);
-  }
-  return {
-    entry: preparedEntry as Mount | TypedMount,
-    environment: preparedEnvironment,
-  };
 }
 
 function dockerResourceExecArgs(session: DockerSandboxSession): string[] {
@@ -3781,287 +3223,6 @@ async function resolveTrustedDockerPath(
   return result.stdout;
 }
 
-function writeDockerNestedField(
-  record: Record<string, unknown>,
-  field: string,
-  value: unknown,
-): void {
-  const segments = field.split('.');
-  let current = record;
-  for (const segment of segments.slice(0, -1)) {
-    if (
-      typeof current[segment] !== 'object' ||
-      current[segment] === null ||
-      Array.isArray(current[segment])
-    ) {
-      current[segment] = {};
-    }
-    current = current[segment] as Record<string, unknown>;
-  }
-  current[segments.at(-1)!] = value;
-}
-
-async function applyPreparedDockerInContainerMount(
-  session: DockerSandboxSession,
-  prepared: PreparedDockerInContainerMount,
-): Promise<string> {
-  const {
-    entry,
-    effectiveMountPath,
-    pattern,
-    allowAmbientCredentials,
-    environment,
-  } = prepared;
-  await prepared.revalidateMountAuthority();
-  try {
-    switch (pattern.type) {
-      case 'rclone':
-        await applyDockerRcloneMount(
-          session,
-          entry,
-          effectiveMountPath,
-          pattern as RcloneMountPattern,
-          allowAmbientCredentials,
-          environment,
-          prepared.revalidateMountAuthority,
-        );
-        return effectiveMountPath;
-      case 'mountpoint':
-        await applyDockerMountpointMount(
-          session,
-          entry,
-          effectiveMountPath,
-          pattern as MountpointMountPattern,
-          allowAmbientCredentials,
-          environment,
-          prepared.revalidateMountAuthority,
-        );
-        return effectiveMountPath;
-      case 's3files':
-        await applyDockerS3FilesMount(
-          session,
-          entry,
-          effectiveMountPath,
-          pattern as S3FilesMountPattern,
-          allowAmbientCredentials,
-          prepared.revalidateMountAuthority,
-        );
-        return effectiveMountPath;
-      case 'fuse':
-        await applyDockerFuseMount(
-          session,
-          entry,
-          effectiveMountPath,
-          pattern as FuseMountPattern,
-          allowAmbientCredentials,
-          prepared.revalidateMountAuthority,
-        );
-        return effectiveMountPath;
-      default:
-        throw new SandboxUnsupportedFeatureError(
-          'DockerSandboxClient does not support this in-container mount pattern.',
-          {
-            provider: 'DockerSandboxClient',
-            feature: 'entry.mountStrategy.pattern',
-            mountType: entry.type,
-            patternType: pattern.type,
-          },
-        );
-    }
-  } catch (error) {
-    return await throwAfterDockerAppliedMountCleanup(
-      session,
-      [dockerAppliedMountCleanupTarget(prepared, effectiveMountPath)],
-      error,
-    );
-  }
-}
-
-async function resolveDockerEffectiveMountPath(
-  session: DockerSandboxSession,
-  logicalPath: string,
-  entry: Mount | TypedMount,
-  declaredMountPath: string,
-): Promise<string> {
-  const workspaceRelativePath = resolveDockerMountWorkspaceRelativePath(
-    session.state.manifest.root,
-    logicalPath,
-    entry,
-  );
-  if (workspaceRelativePath === null) {
-    const resolvedPath = (
-      await resolveTrustedDockerPath(
-        session,
-        declaredMountPath,
-        'resolve Docker mount path',
-      )
-    ).trim();
-    if (!resolvedPath.startsWith('/') || resolvedPath.includes('\n')) {
-      throw new SandboxMountError(
-        'DockerSandboxClient failed to resolve an absolute mount path.',
-        { mountType: entry.type },
-        'mount_config_invalid',
-      );
-    }
-    return normalizePosixPath(resolvedPath);
-  }
-  const workspaceRoot = await realpath(session.state.workspaceRootPath);
-  const effectiveHostPath = await realpathWithMissingTail(
-    resolve(session.state.workspaceRootPath, workspaceRelativePath),
-  );
-  const effectiveWorkspacePath = relative(workspaceRoot, effectiveHostPath);
-  if (
-    effectiveWorkspacePath === '..' ||
-    effectiveWorkspacePath.startsWith(`..${sep}`) ||
-    isAbsolute(effectiveWorkspacePath)
-  ) {
-    throw new SandboxMountError(
-      'DockerSandboxClient mount path resolves outside the sandbox workspace.',
-      { mountType: entry.type },
-      'mount_config_invalid',
-    );
-  }
-  return joinSandboxLogicalPath(
-    session.state.manifest.root,
-    effectiveWorkspacePath.split(sep).join('/'),
-  );
-}
-
-async function realpathWithMissingTail(path: string): Promise<string> {
-  const missingSegments: string[] = [];
-  let existingPath = path;
-  while (true) {
-    try {
-      return resolve(await realpath(existingPath), ...missingSegments);
-    } catch (error) {
-      if (!isMissingPathError(error)) {
-        throw error;
-      }
-      const parent = dirname(existingPath);
-      if (parent === existingPath) {
-        throw error;
-      }
-      missingSegments.unshift(basename(existingPath));
-      existingPath = parent;
-    }
-  }
-}
-
-function isMissingPathError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    'code' in error &&
-    (error as NodeJS.ErrnoException).code === 'ENOENT'
-  );
-}
-
-type DockerAppliedMountCleanupTarget = {
-  mountPath: string;
-  verifyRcloneNfsTermination: boolean;
-};
-
-function dockerAppliedMountCleanupTarget(
-  prepared: PreparedDockerInContainerMount,
-  mountPath: string,
-): DockerAppliedMountCleanupTarget {
-  return {
-    mountPath,
-    verifyRcloneNfsTermination:
-      prepared.pattern.type === 'rclone' &&
-      (prepared.pattern as RcloneMountPattern).mode === 'nfs',
-  };
-}
-
-async function cleanupDockerAppliedMounts(
-  session: DockerSandboxSession,
-  targets: DockerAppliedMountCleanupTarget[],
-): Promise<void> {
-  const cleanupErrors: unknown[] = [];
-  for (const target of [...targets].reverse()) {
-    const mountPath = target.mountPath;
-    try {
-      await session.runDockerMountCommand(
-        [
-          `fusermount3 -u ${shellQuote(mountPath)} >/dev/null 2>&1 || true`,
-          `fusermount -u ${shellQuote(mountPath)} >/dev/null 2>&1 || true`,
-          `umount ${shellQuote(mountPath)} >/dev/null 2>&1 || true`,
-          `umount -l ${shellQuote(mountPath)} >/dev/null 2>&1 || true`,
-          ...(target.verifyRcloneNfsTermination
-            ? [
-                dockerSafeKillRcloneNfsPidFileCommand(
-                  dockerRcloneNfsPidPath(session, mountPath),
-                ),
-              ]
-            : []),
-        ].join(' ; '),
-        `cleanup Docker mount ${mountPath}`,
-      );
-    } catch (error) {
-      if (target.verifyRcloneNfsTermination) {
-        cleanupErrors.push(error);
-      }
-    }
-  }
-  if (cleanupErrors.length > 0) {
-    throw new SandboxMountError(
-      'DockerSandboxClient credential-bearing mount cleanup failed.',
-      {
-        provider: 'docker',
-        operation: 'cleanup Docker mounts',
-        cleanupFailed: true,
-        failedMountCount: cleanupErrors.length,
-      },
-      'mount_failed',
-    );
-  }
-}
-
-async function throwAfterDockerAppliedMountCleanup(
-  session: DockerSandboxSession,
-  targets: DockerAppliedMountCleanupTarget[],
-  mountError: unknown,
-): Promise<never> {
-  try {
-    await cleanupDockerAppliedMounts(session, targets);
-  } catch {
-    throw new SandboxMountError(
-      'DockerSandboxClient mount failed and credential cleanup could not complete.',
-      {
-        provider: 'docker',
-        operation: 'mount in-container filesystem',
-        cleanupFailed: true,
-      },
-      'mount_failed',
-    );
-  }
-  throw mountError;
-}
-
-function dockerInContainerMountPattern(
-  entry: Mount | TypedMount,
-): MountPattern {
-  const pattern = (
-    entry.mountStrategy as { pattern?: MountPattern } | undefined
-  )?.pattern;
-  if (pattern) {
-    return pattern;
-  }
-  if (entry.type === 's3_files_mount') {
-    return { type: 's3files' } satisfies S3FilesMountPattern;
-  }
-  if (dockerRcloneMountTypes.has(entry.type)) {
-    return { type: 'rclone', mode: 'fuse' } satisfies RcloneMountPattern;
-  }
-  throw new SandboxUnsupportedFeatureError(
-    'DockerSandboxClient in-container mounts require a mount strategy pattern for this mount type.',
-    {
-      provider: 'DockerSandboxClient',
-      feature: 'entry.mountStrategy.pattern',
-      mountType: entry.type,
-    },
-  );
-}
-
 function attachDockerSnapshotExcludedPaths(
   state: DockerSandboxSessionState,
 ): void {
@@ -4073,569 +3234,24 @@ function attachDockerSnapshotExcludedPaths(
 function dockerInternalSnapshotExcludedPaths(manifest: Manifest): string[] {
   const paths = new Set<string>();
   for (const { entry } of manifest.mountTargetsForMaterialization()) {
-    if (!isDockerInContainerMount(entry)) {
+    // Older sessions can still be serialized. Exclude their helper files from snapshots.
+    if (
+      entry.type !== 'azure_blob_mount' ||
+      entry.mountStrategy?.type !== 'in_container'
+    ) {
       continue;
     }
-    const pattern = dockerInContainerMountPattern(entry);
-    if (entry.type === 'azure_blob_mount' && pattern.type === 'fuse') {
+    const { pattern } = entry.mountStrategy as InContainerMountStrategy;
+    if (pattern?.type === 'fuse') {
       paths.add('.sandbox-blobfuse-config');
       paths.add('.sandbox-blobfuse-cache');
-      const cachePath = dockerBlobfuseWorkspaceCachePath(
-        pattern as FuseMountPattern,
-      );
-      if (cachePath) {
-        paths.add(cachePath);
+      const cachePath = pattern.cachePath;
+      if (typeof cachePath === 'string' && cachePath) {
+        paths.add(normalizeDockerBlobfuseCachePath(cachePath));
       }
     }
   }
   return [...paths];
-}
-
-async function applyDockerRcloneMount(
-  session: DockerSandboxSession,
-  entry: Mount | TypedMount,
-  mountPath: string,
-  pattern: RcloneMountPattern,
-  allowAmbientCredentials: boolean,
-  environment: Record<string, string>,
-  revalidateMountAuthority: () => Promise<void>,
-): Promise<void> {
-  const mode = pattern.mode ?? 'fuse';
-  if (mode !== 'fuse' && mode !== 'nfs') {
-    throw new SandboxUnsupportedFeatureError(
-      'DockerSandboxClient rclone mounts support fuse and nfs modes only.',
-      {
-        provider: 'DockerSandboxClient',
-        feature: 'entry.mountStrategy.pattern.mode',
-        mode,
-      },
-    );
-  }
-  const config = await dockerRcloneMountConfig(
-    session,
-    entry,
-    pattern,
-    mountPath,
-    allowAmbientCredentials,
-  );
-  const configDir = `/tmp/openai-agents-docker-mounts-${dockerPathHash(
-    `${session.state.containerId}:${mountPath}`,
-  )}`;
-  const configPath = `${configDir}/${config.remoteName}.conf`;
-  const baseCommand = [
-    `mkdir -p -- ${shellQuote(mountPath)}`,
-    `rm -rf -- ${shellQuote(configDir)}`,
-    `trap ${shellQuote(`rm -rf -- ${shellQuote(configDir)}`)} EXIT`,
-    `install -d -m 700 -- ${shellQuote(configDir)}`,
-    `(umask 077 && cat > ${shellQuote(configPath)})`,
-  ];
-  if (mode === 'nfs') {
-    const nfsAddr = rclonePatternString(pattern, 'nfsAddr') ?? '127.0.0.1:2049';
-    const pidPath = dockerRcloneNfsPidPath(session, mountPath);
-    const [host, port] = splitDockerNfsAddr(nfsAddr);
-    const serverArgs = [
-      'rclone',
-      'serve',
-      'nfs',
-      `${config.remoteName}:${config.remotePath}`,
-      '--addr',
-      nfsAddr,
-      '--config',
-      configPath,
-      ...(config.readOnly ? ['--read-only'] : []),
-      ...dockerRclonePatternArgs(pattern),
-    ];
-    const mountOptions = rclonePatternStringArray(
-      pattern,
-      'nfsMountOptions',
-    ) ?? ['vers=4.1', 'tcp', `port=${port}`, 'soft', 'timeo=50', 'retrans=1'];
-    const mountCommand = [
-      '{ mounted=0',
-      `for i in 1 2 3; do if mount -v -t nfs -o ${shellQuote(mountOptions.join(','))} ${shellQuote(`${host}:/`)} ${shellQuote(mountPath)}; then mounted=1; break; fi; sleep 1; done`,
-      `if [ "$mounted" = 1 ]; then rm -rf -- ${shellQuote(configDir)}; exit 0; fi`,
-      dockerSafeKillRcloneNfsPidFileCommand(pidPath),
-      `rm -rf -- ${shellQuote(configDir)}`,
-      'exit 1',
-      '}',
-    ].join('; ');
-    await revalidateMountAuthority();
-    await session.runDockerMountCommand(
-      [
-        ...baseCommand,
-        `(${shellCommand(serverArgs)} & printf %s "$!" > ${shellQuote(pidPath)}) && ${mountCommand}`,
-      ].join(' && '),
-      `mount rclone ${entry.type}`,
-      { input: config.configText, environment },
-    );
-    return;
-  }
-
-  const mountArgs = [
-    'rclone',
-    'mount',
-    `${config.remoteName}:${config.remotePath}`,
-    mountPath,
-    ...(config.readOnly ? ['--read-only'] : []),
-    ...dockerRcloneFuseAccessArgs(session),
-    '--config',
-    configPath,
-    '--daemon',
-    ...dockerRclonePatternArgs(pattern),
-  ];
-  await revalidateMountAuthority();
-  await session.runDockerMountCommand(
-    [
-      ...baseCommand,
-      dockerEnableFuseAllowOtherCommand(),
-      shellCommand(mountArgs),
-      `rm -rf -- ${shellQuote(configDir)}`,
-    ].join(' && '),
-    `mount rclone ${entry.type}`,
-    { input: config.configText, environment },
-  );
-}
-
-function dockerRcloneNfsPidPath(
-  session: DockerSandboxSession,
-  mountPath: string,
-): string {
-  return `/tmp/openai-agents-rclone-nfs-${dockerPathHash(
-    `${session.state.containerId}:${mountPath}`,
-  )}.pid`;
-}
-
-function dockerSafeKillRcloneNfsPidFileCommand(pidPath: string): string {
-  return [
-    `openai_agents_kill_rclone_nfs() { pid=$(cat ${shellQuote(pidPath)} 2>/dev/null || true); case "$pid" in ''|0|*[!0-9]*) return 0 ;; esac; cmdline=$(tr '\\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true); case "$cmdline" in *rclone*serve\\ nfs*) ;; *) return 1 ;; esac; kill "$pid" >/dev/null 2>&1 || return 1; attempts=0; while [ "$attempts" -lt 50 ]; do cmdline=$(tr '\\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true); case "$cmdline" in *rclone*serve\\ nfs*) ;; *) return 0 ;; esac; attempts=$((attempts + 1)); sleep 0.1; done; return 1; }`,
-    'helper_status=0',
-    'openai_agents_kill_rclone_nfs || helper_status=$?',
-    `[ "$helper_status" -eq 0 ] && rm -f -- ${shellQuote(pidPath)}`,
-    '[ "$helper_status" -eq 0 ]',
-  ].join('; ');
-}
-
-function dockerEnableFuseAllowOtherCommand(): string {
-  return "touch /etc/fuse.conf && (grep -qxF user_allow_other /etc/fuse.conf || printf '\\nuser_allow_other\\n' >> /etc/fuse.conf)";
-}
-
-function dockerRcloneFuseAccessArgs(session: DockerSandboxSession): string[] {
-  const user = session.state.defaultUser;
-  const match = /^(\d+):(\d+)$/u.exec(user ?? '');
-  return [
-    '--allow-other',
-    ...(match ? ['--uid', match[1], '--gid', match[2]] : []),
-  ];
-}
-
-async function applyDockerMountpointMount(
-  session: DockerSandboxSession,
-  entry: Mount | TypedMount,
-  mountPath: string,
-  pattern: MountpointMountPattern,
-  allowAmbientCredentials: boolean,
-  environment: Record<string, string>,
-  revalidateMountAuthority: () => Promise<void>,
-): Promise<void> {
-  if (entry.type !== 's3_mount' && entry.type !== 'gcs_mount') {
-    throw new SandboxUnsupportedFeatureError(
-      'DockerSandboxClient mountpoint mounts support S3 and GCS mount entries only.',
-      {
-        provider: 'DockerSandboxClient',
-        mountType: entry.type,
-      },
-    );
-  }
-  const options = dockerMountpointPatternOptions(pattern);
-  const endpointUrl =
-    entry.endpointUrl ??
-    options.endpointUrl ??
-    (entry.type === 'gcs_mount' ? 'https://storage.googleapis.com' : undefined);
-  const hasExplicitCredentials =
-    entry.type === 's3_mount'
-      ? Boolean(entry.accessKeyId && entry.secretAccessKey)
-      : Boolean(
-          readOptionalString(entry, 'accessId') &&
-          readOptionalString(entry, 'secretAccessKey'),
-        );
-  const mountArgs = [
-    'mount-s3',
-    ...(!hasExplicitCredentials && !allowAmbientCredentials
-      ? ['--no-sign-request']
-      : []),
-    ...((entry.readOnly ?? true)
-      ? ['--read-only']
-      : ['--allow-overwrite', '--allow-delete']),
-    ...((entry.region ?? options.region)
-      ? ['--region', entry.region ?? options.region!]
-      : []),
-    ...(endpointUrl ? ['--endpoint-url', endpointUrl] : []),
-    ...(entry.type === 'gcs_mount' ? ['--upload-checksums', 'off'] : []),
-    ...((entry.prefix ?? options.prefix)
-      ? ['--prefix', entry.prefix ?? options.prefix!]
-      : []),
-    entry.bucket,
-    mountPath,
-  ];
-  const envText =
-    entry.type === 's3_mount'
-      ? dockerMountpointAwsEnv(
-          entry.accessKeyId,
-          entry.secretAccessKey,
-          entry.sessionToken,
-        )
-      : dockerMountpointAwsEnv(
-          readOptionalString(entry, 'accessId'),
-          readOptionalString(entry, 'secretAccessKey'),
-        );
-  const envDir = `/tmp/openai-agents-mountpoint-env-${dockerPathHash(
-    `${session.state.containerId}:${mountPath}`,
-  )}`;
-  const envPath = `${envDir}/credentials.env`;
-  const cleanupEnvCommand = `rm -rf -- ${shellQuote(envDir)}`;
-  const clearedInheritedCredentialAuthorityNames = [
-    ...DOCKER_AWS_CREDENTIAL_AUTHORITY_NAMES,
-    ...(entry.type === 'gcs_mount'
-      ? DOCKER_GCS_CREDENTIAL_AUTHORITY_NAMES
-      : []),
-  ];
-  const clearInheritedCredentialAuthorityCommand =
-    clearedInheritedCredentialAuthorityNames.join(' ');
-  const command = envText
-    ? [
-        `trap ${shellQuote(cleanupEnvCommand)} EXIT HUP INT TERM`,
-        cleanupEnvCommand,
-        `install -d -m 700 -- ${shellQuote(envDir)}`,
-        `(umask 077 && cat > ${shellQuote(envPath)})`,
-        `unset ${clearInheritedCredentialAuthorityCommand}`,
-        `set -a && . ${shellQuote(envPath)} && set +a`,
-        cleanupEnvCommand,
-        shellCommand(mountArgs),
-      ].join(' && ')
-    : shellCommand(mountArgs);
-  await revalidateMountAuthority();
-  await session.runDockerMountCommand(
-    [`mkdir -p -- ${shellQuote(mountPath)}`, command].join(' && '),
-    `mount mountpoint ${entry.type}`,
-    envText
-      ? {
-          input: envText,
-          environment: Object.fromEntries([
-            ...Object.entries(environment),
-            ...clearedInheritedCredentialAuthorityNames.map(
-              (name) => [name, ''] as const,
-            ),
-          ]),
-        }
-      : { environment },
-  );
-}
-
-const DOCKER_AWS_CREDENTIAL_AUTHORITY_NAMES = [
-  'AWS_ACCESS_KEY_ID',
-  'AWS_SECRET_ACCESS_KEY',
-  'AWS_SESSION_TOKEN',
-  'AWS_SECURITY_TOKEN',
-  'AWS_PROFILE',
-  'AWS_SHARED_CREDENTIALS_FILE',
-  'AWS_CONFIG_FILE',
-  'AWS_ROLE_ARN',
-  'AWS_WEB_IDENTITY_TOKEN_FILE',
-  'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI',
-  'AWS_CONTAINER_CREDENTIALS_FULL_URI',
-  'AWS_CONTAINER_AUTHORIZATION_TOKEN',
-  'AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE',
-] as const;
-
-const DOCKER_GCS_CREDENTIAL_AUTHORITY_NAMES = [
-  'GOOGLE_APPLICATION_CREDENTIALS',
-] as const;
-
-async function applyDockerS3FilesMount(
-  session: DockerSandboxSession,
-  entry: Mount | TypedMount,
-  mountPath: string,
-  pattern: S3FilesMountPattern,
-  allowAmbientCredentials: boolean,
-  revalidateMountAuthority: () => Promise<void>,
-): Promise<void> {
-  if (!allowAmbientCredentials) {
-    throw new SandboxMountError(
-      'DockerSandboxClient s3files mounts require explicit trusted credential exposure for their workload identity provider.',
-      { mountPath, mountType: entry.type },
-      'mount_config_invalid',
-    );
-  }
-  if (entry.type !== 's3_files_mount') {
-    throw new SandboxUnsupportedFeatureError(
-      'DockerSandboxClient s3files mounts require an s3FilesMount() entry.',
-      {
-        provider: 'DockerSandboxClient',
-        mountType: entry.type,
-      },
-    );
-  }
-  const s3Files = entry as S3FilesMount;
-  if (!s3Files.fileSystemId) {
-    throw new SandboxMountError(
-      's3FilesMount() requires fileSystemId for Docker in-container mounts.',
-      { mountType: entry.type },
-      'mount_config_invalid',
-    );
-  }
-  const patternOptions = dockerS3FilesPatternOptions(pattern);
-  const options: Record<string, string | null> = {
-    ...readStringNullRecord(patternOptions.extraOptions),
-    ...readStringNullRecord(s3Files.extraOptions),
-  };
-  if (entry.readOnly ?? true) {
-    options.ro = null;
-  }
-  const mountTargetIp = s3Files.mountTargetIp ?? patternOptions.mountTargetIp;
-  const accessPoint = s3Files.accessPoint ?? patternOptions.accessPoint;
-  const region = s3Files.region ?? patternOptions.region;
-  if (mountTargetIp) {
-    options.mounttargetip = mountTargetIp;
-  }
-  if (accessPoint) {
-    options.accesspoint = accessPoint;
-  }
-  if (region) {
-    options.region = region;
-  }
-  const device = s3Files.subpath
-    ? `${s3Files.fileSystemId}:${s3Files.subpath}`
-    : s3Files.fileSystemId;
-  const mountArgs = [
-    'mount',
-    '-t',
-    's3files',
-    ...(Object.keys(options).length > 0
-      ? ['-o', dockerMountOptions(options)]
-      : []),
-    device,
-    mountPath,
-  ];
-  await revalidateMountAuthority();
-  await session.runDockerMountCommand(
-    [`mkdir -p -- ${shellQuote(mountPath)}`, shellCommand(mountArgs)].join(
-      ' && ',
-    ),
-    `mount s3files ${entry.type}`,
-  );
-}
-
-async function applyDockerFuseMount(
-  session: DockerSandboxSession,
-  entry: Mount | TypedMount,
-  mountPath: string,
-  pattern: FuseMountPattern,
-  allowAmbientCredentials: boolean,
-  revalidateMountAuthority: () => Promise<void>,
-): Promise<void> {
-  if (entry.type === 'azure_blob_mount') {
-    await applyDockerAzureBlobFuseMount(
-      session,
-      entry,
-      mountPath,
-      pattern,
-      allowAmbientCredentials,
-      revalidateMountAuthority,
-    );
-    return;
-  }
-  if (!pattern.command) {
-    throw new SandboxUnsupportedFeatureError(
-      'DockerSandboxClient fuse command mounts require pattern.command.',
-      {
-        provider: 'DockerSandboxClient',
-        mountType: entry.type,
-      },
-    );
-  }
-  const command = Array.isArray(pattern.command)
-    ? shellCommand(pattern.command)
-    : pattern.command;
-  await revalidateMountAuthority();
-  await session.runDockerMountCommand(
-    [
-      `mkdir -p -- ${shellQuote(mountPath)}`,
-      [
-        `export OPENAI_AGENTS_MOUNT_PATH=${shellQuote(mountPath)}`,
-        ...(entry.source
-          ? [`export OPENAI_AGENTS_MOUNT_SOURCE=${shellQuote(entry.source)}`]
-          : []),
-        command,
-      ].join('; '),
-    ].join(' && '),
-    `mount fuse command ${entry.type}`,
-  );
-}
-
-async function applyDockerAzureBlobFuseMount(
-  session: DockerSandboxSession,
-  entry: AzureBlobMount,
-  mountPath: string,
-  pattern: FuseMountPattern,
-  allowAmbientCredentials: boolean,
-  revalidateMountAuthority: () => Promise<void>,
-): Promise<void> {
-  const account = entry.account ?? entry.accountName;
-  if (!account) {
-    throw new SandboxMountError(
-      'azureBlobMount() requires account or accountName for Docker fuse mounts.',
-      { mountType: entry.type },
-      'mount_config_invalid',
-    );
-  }
-  if (entry.prefix) {
-    throw new SandboxUnsupportedFeatureError(
-      'DockerSandboxClient blobfuse mounts do not support azureBlobMount().prefix. Use an rclone mount pattern for prefix-scoped Azure Blob mounts.',
-      {
-        provider: 'DockerSandboxClient',
-        mountType: entry.type,
-      },
-    );
-  }
-  if (
-    !entry.accountKey &&
-    !entry.identityClientId &&
-    !allowAmbientCredentials
-  ) {
-    throw new SandboxMountError(
-      'DockerSandboxClient blobfuse mounts require explicit trusted credential exposure before using managed identity.',
-      { mountPath, mountType: entry.type },
-      'mount_config_invalid',
-    );
-  }
-
-  const cacheType = dockerFusePatternString(
-    pattern,
-    'cacheType',
-    'block_cache',
-  );
-  if (cacheType !== 'block_cache' && cacheType !== 'file_cache') {
-    throw new SandboxMountError(
-      'blobfuse cacheType must be "block_cache" or "file_cache".',
-      { mountType: entry.type, cacheType },
-      'mount_config_invalid',
-    );
-  }
-  const workspaceRoot = session.state.manifest.root;
-  const cacheDir = resolveDockerBlobfuseCacheDir(
-    workspaceRoot,
-    pattern,
-    session.state.containerId,
-    account,
-    entry.container,
-  );
-  if (pathWithinDockerMount(cacheDir, mountPath)) {
-    throw new SandboxMountError(
-      'blobfuse cachePath must be outside the mount path.',
-      {
-        mountPath,
-        cachePath: cacheDir,
-      },
-      'mount_config_invalid',
-    );
-  }
-  const configDir = `/tmp/openai-agents-blobfuse-config-${dockerPathHash(
-    `${session.state.containerId}:${mountPath}`,
-  )}`;
-  const configName = `${sanitizeDockerMountName(account)}_${sanitizeDockerMountName(entry.container)}.yaml`;
-  const configPath = `${configDir}/${configName}`;
-  const configText = dockerBlobfuseConfigText({
-    account,
-    container: entry.container,
-    endpoint:
-      azureBlobEndpoint(entry) ?? `https://${account}.blob.core.windows.net`,
-    cacheType,
-    cacheSizeMb:
-      dockerFusePatternNumber(pattern, 'cacheSizeMb') ??
-      (cacheType === 'block_cache' ? 50_000 : 4_096),
-    blockCacheBlockSizeMb:
-      dockerFusePatternNumber(pattern, 'blockCacheBlockSizeMb') ?? 16,
-    blockCacheDiskTimeoutSec:
-      dockerFusePatternNumber(pattern, 'blockCacheDiskTimeoutSec') ?? 3600,
-    fileCacheTimeoutSec:
-      dockerFusePatternNumber(pattern, 'fileCacheTimeoutSec') ?? 120,
-    fileCacheMaxSizeMb: dockerFusePatternNumber(pattern, 'fileCacheMaxSizeMb'),
-    cacheDir,
-    allowOther: dockerFusePatternBoolean(pattern, 'allowOther', true),
-    logType: dockerFusePatternString(pattern, 'logType', 'syslog'),
-    logLevel: dockerFusePatternString(pattern, 'logLevel', 'log_debug'),
-    entryCacheTimeoutSec: dockerFusePatternNumber(
-      pattern,
-      'entryCacheTimeoutSec',
-    ),
-    negativeEntryCacheTimeoutSec: dockerFusePatternNumber(
-      pattern,
-      'negativeEntryCacheTimeoutSec',
-    ),
-    attrCacheTimeoutSec: dockerFusePatternNumber(
-      pattern,
-      'attrCacheTimeoutSec',
-    ),
-    identityClientId: entry.identityClientId,
-    accountKey: entry.accountKey,
-  });
-  const mountArgs = [
-    'blobfuse2',
-    'mount',
-    ...((entry.readOnly ?? true) ? ['--read-only'] : []),
-    '--config-file',
-    configPath,
-    mountPath,
-  ];
-  await revalidateMountAuthority();
-  await session.runDockerMountCommand(
-    [
-      'command -v blobfuse2 >/dev/null 2>&1',
-      `mkdir -p -- ${shellQuote(mountPath)} ${shellQuote(cacheDir)}`,
-      `rm -rf -- ${shellQuote(configDir)}`,
-      `trap ${shellQuote(`rm -rf -- ${shellQuote(configDir)}`)} EXIT`,
-      `install -d -m 700 -- ${shellQuote(configDir)}`,
-      `(umask 077 && cat > ${shellQuote(configPath)})`,
-      dockerEnableFuseAllowOtherCommand(),
-      shellCommand(mountArgs),
-      `rm -rf -- ${shellQuote(configDir)}`,
-    ].join(' && '),
-    `mount blobfuse ${entry.type}`,
-    { input: configText },
-  );
-}
-
-function resolveDockerBlobfuseCacheDir(
-  workspaceRoot: string,
-  pattern: FuseMountPattern,
-  containerId: string,
-  account: string,
-  container: string,
-): string {
-  const configuredCachePath = dockerFusePatternString(pattern, 'cachePath');
-  if (configuredCachePath) {
-    return joinSandboxLogicalPath(
-      workspaceRoot,
-      normalizeDockerBlobfuseCachePath(configuredCachePath),
-    );
-  }
-  return joinSandboxLogicalPath(
-    workspaceRoot,
-    [
-      '.sandbox-blobfuse-cache',
-      dockerPathHash(containerId),
-      sanitizeDockerMountName(account),
-      sanitizeDockerMountName(container),
-    ].join('/'),
-  );
-}
-
-function dockerBlobfuseWorkspaceCachePath(
-  pattern: FuseMountPattern,
-): string | undefined {
-  const configuredCachePath = dockerFusePatternString(pattern, 'cachePath');
-  return configuredCachePath
-    ? normalizeDockerBlobfuseCachePath(configuredCachePath)
-    : undefined;
 }
 
 function normalizeDockerBlobfuseCachePath(cachePath: string): string {
@@ -4654,125 +3270,6 @@ function normalizeDockerBlobfuseCachePath(cachePath: string): string {
     );
   }
   return normalized.replace(/^\.\/+/u, '');
-}
-
-function dockerBlobfuseConfigText(args: {
-  account: string;
-  container: string;
-  endpoint: string;
-  cacheType: 'block_cache' | 'file_cache';
-  cacheSizeMb: number;
-  blockCacheBlockSizeMb: number;
-  blockCacheDiskTimeoutSec: number;
-  fileCacheTimeoutSec: number;
-  fileCacheMaxSizeMb?: number;
-  cacheDir: string;
-  allowOther: boolean;
-  logType: string;
-  logLevel: string;
-  entryCacheTimeoutSec?: number;
-  negativeEntryCacheTimeoutSec?: number;
-  attrCacheTimeoutSec?: number;
-  identityClientId?: string;
-  accountKey?: string;
-}): string {
-  const lines: string[] = [];
-  if (args.allowOther) {
-    lines.push('allow-other: true', '');
-  }
-  lines.push(
-    'logging:',
-    `  type: ${args.logType}`,
-    `  level: ${args.logLevel}`,
-    '',
-    'components:',
-    '  - libfuse',
-    `  - ${args.cacheType}`,
-    '  - attr_cache',
-    '  - azstorage',
-    '',
-  );
-
-  const libfuseLines: string[] = [];
-  if (args.entryCacheTimeoutSec !== undefined) {
-    libfuseLines.push(`  entry-expiration-sec: ${args.entryCacheTimeoutSec}`);
-  }
-  if (args.negativeEntryCacheTimeoutSec !== undefined) {
-    libfuseLines.push(
-      `  negative-entry-expiration-sec: ${args.negativeEntryCacheTimeoutSec}`,
-    );
-  }
-  if (libfuseLines.length > 0) {
-    lines.push('libfuse:', ...libfuseLines, '');
-  }
-
-  if (args.cacheType === 'block_cache') {
-    lines.push(
-      'block_cache:',
-      `  block-size-mb: ${args.blockCacheBlockSizeMb}`,
-      `  mem-size-mb: ${args.cacheSizeMb}`,
-      `  path: ${args.cacheDir}`,
-      `  disk-size-mb: ${args.cacheSizeMb}`,
-      `  disk-timeout-sec: ${args.blockCacheDiskTimeoutSec}`,
-      '',
-    );
-  } else {
-    lines.push(
-      'file_cache:',
-      `  path: ${args.cacheDir}`,
-      `  timeout-sec: ${args.fileCacheTimeoutSec}`,
-      `  max-size-mb: ${args.fileCacheMaxSizeMb ?? args.cacheSizeMb}`,
-      '',
-    );
-  }
-
-  lines.push(
-    'attr_cache:',
-    `  timeout-sec: ${args.attrCacheTimeoutSec ?? 7200}`,
-    '',
-    'azstorage:',
-    '  type: block',
-    `  account-name: ${args.account}`,
-    `  container: ${args.container}`,
-    `  endpoint: ${args.endpoint}`,
-  );
-  if (args.accountKey) {
-    lines.push('  auth-type: key', `  account-key: ${args.accountKey}`);
-  } else {
-    lines.push('  mode: msi');
-  }
-  if (args.identityClientId) {
-    lines.push(`  identity-client-id: ${args.identityClientId}`);
-  }
-  lines.push('');
-  return lines.join('\n');
-}
-
-function dockerFusePatternString(
-  pattern: FuseMountPattern,
-  key: string,
-  fallback?: string,
-): string {
-  const value = pattern[key];
-  return typeof value === 'string' ? value : (fallback ?? '');
-}
-
-function dockerFusePatternNumber(
-  pattern: FuseMountPattern,
-  key: string,
-  fallback?: number,
-): number | undefined {
-  const value = pattern[key];
-  return typeof value === 'number' ? value : fallback;
-}
-
-function dockerFusePatternBoolean(
-  pattern: FuseMountPattern,
-  key: string,
-  fallback: boolean,
-): boolean {
-  const value = pattern[key];
-  return typeof value === 'boolean' ? value : fallback;
 }
 
 function dockerMountArgsForManifest(
@@ -4924,327 +3421,8 @@ function dockerVolumeDriverConfig(
   }
 }
 
-const dockerRcloneMountTypes = new Set<string>([
-  's3_mount',
-  'r2_mount',
-  'gcs_mount',
-  'azure_blob_mount',
-  'box_mount',
-]);
-
-type DockerRcloneMountConfig = {
-  remoteName: string;
-  remotePath: string;
-  configText: string;
-  readOnly: boolean;
-};
-
-async function dockerRcloneMountConfig(
-  session: DockerSandboxSession,
-  entry: Mount | TypedMount,
-  pattern: RcloneMountPattern,
-  mountPath: string,
-  allowAmbientCredentials: boolean,
-): Promise<DockerRcloneMountConfig> {
-  const remoteName = dockerRcloneRemoteName(entry, pattern, mountPath);
-  const withConfigText = async (
-    config: DockerRcloneMountConfig,
-  ): Promise<DockerRcloneMountConfig> => {
-    const configFilePath = rclonePatternString(pattern, 'configFilePath');
-    if (!configFilePath) {
-      return config;
-    }
-    let sourcePath: string;
-    try {
-      sourcePath = resolveDockerRcloneConfigPath(
-        session.state.manifest,
-        configFilePath,
-      );
-    } catch {
-      throw new SandboxMountError(
-        'DockerSandboxClient failed to resolve the rclone config file.',
-        { mountType: entry.type },
-        'mount_config_invalid',
-      );
-    }
-    const encodedConfig = await session.runDockerMountCommand(
-      `base64 -- ${shellQuote(sourcePath)}`,
-      'read rclone config',
-    );
-    const sourceConfigText = Buffer.from(
-      encodedConfig.replace(/\s+/gu, ''),
-      'base64',
-    ).toString('utf8');
-    return {
-      ...config,
-      configText: supplementDockerRcloneConfigText(
-        sourceConfigText,
-        remoteName,
-        config.configText,
-        entry.type,
-      ),
-    };
-  };
-  switch (entry.type) {
-    case 's3_mount':
-      return await withConfigText({
-        remoteName,
-        remotePath: joinRemotePath(entry.bucket, entry.prefix),
-        configText: [
-          `[${remoteName}]`,
-          'type = s3',
-          `provider = ${entry.s3Provider ?? 'AWS'}`,
-          ...(entry.endpointUrl ? [`endpoint = ${entry.endpointUrl}`] : []),
-          ...(entry.region ? [`region = ${entry.region}`] : []),
-          ...s3CredentialLines(entry, allowAmbientCredentials),
-          '',
-        ].join('\n'),
-        readOnly: entry.readOnly ?? true,
-      });
-    case 'r2_mount':
-      validateCredentialPair(
-        'R2',
-        entry.type,
-        entry.accessKeyId,
-        entry.secretAccessKey,
-      );
-      if (!entry.accountId) {
-        throw new SandboxMountError(
-          'R2 mounts require accountId.',
-          { mountType: entry.type },
-          'mount_config_invalid',
-        );
-      }
-      return await withConfigText({
-        remoteName,
-        remotePath: joinRemotePath(entry.bucket, entry.prefix),
-        configText: [
-          `[${remoteName}]`,
-          'type = s3',
-          'provider = Cloudflare',
-          `endpoint = ${entry.customDomain ?? `https://${entry.accountId}.r2.cloudflarestorage.com`}`,
-          'acl = private',
-          ...(entry.accessKeyId && entry.secretAccessKey
-            ? [
-                'env_auth = false',
-                `access_key_id = ${entry.accessKeyId}`,
-                `secret_access_key = ${entry.secretAccessKey}`,
-              ]
-            : [`env_auth = ${allowAmbientCredentials ? 'true' : 'false'}`]),
-          '',
-        ].join('\n'),
-        readOnly: entry.readOnly ?? true,
-      });
-    case 'gcs_mount':
-      return await withConfigText(
-        dockerGcsRcloneMountConfig(entry, remoteName, allowAmbientCredentials),
-      );
-    case 'azure_blob_mount':
-      return await withConfigText(
-        dockerAzureBlobRcloneMountConfig(
-          entry,
-          remoteName,
-          allowAmbientCredentials,
-        ),
-      );
-    case 'box_mount':
-      return await withConfigText({
-        remoteName,
-        remotePath: normalizeBoxRemotePath(entry.path),
-        configText: [
-          `[${remoteName}]`,
-          'type = box',
-          ...(entry.clientId ? [`client_id = ${entry.clientId}`] : []),
-          ...(entry.clientSecret
-            ? [`client_secret = ${entry.clientSecret}`]
-            : []),
-          ...(entry.accessToken ? [`access_token = ${entry.accessToken}`] : []),
-          ...(entry.token ? [`token = ${entry.token}`] : []),
-          ...(entry.boxConfigFile
-            ? [`box_config_file = ${entry.boxConfigFile}`]
-            : []),
-          ...(entry.configCredentials
-            ? [`config_credentials = ${entry.configCredentials}`]
-            : []),
-          ...(entry.boxSubType && entry.boxSubType !== 'user'
-            ? [`box_sub_type = ${entry.boxSubType}`]
-            : []),
-          ...(entry.rootFolderId
-            ? [`root_folder_id = ${entry.rootFolderId}`]
-            : []),
-          ...(entry.impersonate ? [`impersonate = ${entry.impersonate}`] : []),
-          ...(entry.ownedBy ? [`owned_by = ${entry.ownedBy}`] : []),
-          '',
-        ].join('\n'),
-        readOnly: entry.readOnly ?? true,
-      });
-    default:
-      throw new SandboxUnsupportedFeatureError(
-        'DockerSandboxClient rclone mounts do not support this mount entry.',
-        {
-          provider: 'DockerSandboxClient',
-          mountType: (entry as Entry).type,
-        },
-      );
-  }
-}
-
-function dockerAzureBlobRcloneMountConfig(
-  entry: AzureBlobMount,
-  remoteName: string,
-  allowAmbientCredentials: boolean,
-): DockerRcloneMountConfig {
-  const account = entry.account ?? entry.accountName;
-  if (!account) {
-    throw new SandboxMountError(
-      'Azure Blob mounts require account or accountName.',
-      { mountType: entry.type },
-      'mount_config_invalid',
-    );
-  }
-  return {
-    remoteName,
-    remotePath: joinRemotePath(entry.container, entry.prefix),
-    configText: [
-      `[${remoteName}]`,
-      'type = azureblob',
-      `account = ${account}`,
-      ...(azureBlobEndpoint(entry)
-        ? [`endpoint = ${azureBlobEndpoint(entry)}`]
-        : []),
-      ...(entry.accountKey
-        ? [`key = ${entry.accountKey}`]
-        : entry.identityClientId
-          ? ['use_msi = true', `msi_client_id = ${entry.identityClientId}`]
-          : allowAmbientCredentials
-            ? ['use_msi = true']
-            : ['use_msi = false', 'env_auth = false']),
-      '',
-    ].join('\n'),
-    readOnly: entry.readOnly ?? true,
-  };
-}
-
 function azureBlobEndpoint(entry: AzureBlobMount): string | undefined {
   return entry.endpointUrl ?? entry.endpoint;
-}
-
-function dockerGcsRcloneMountConfig(
-  entry: GCSMount,
-  remoteName: string,
-  allowAmbientCredentials: boolean,
-): DockerRcloneMountConfig {
-  const accessId = readOptionalString(entry, 'accessId');
-  const secretAccessKey = readOptionalString(entry, 'secretAccessKey');
-  if (accessId && secretAccessKey) {
-    return {
-      remoteName,
-      remotePath: joinRemotePath(entry.bucket, entry.prefix),
-      configText: [
-        `[${remoteName}]`,
-        'type = s3',
-        'provider = GCS',
-        'env_auth = false',
-        `access_key_id = ${accessId}`,
-        `secret_access_key = ${secretAccessKey}`,
-        `endpoint = ${entry.endpointUrl ?? 'https://storage.googleapis.com'}`,
-        ...(entry.region ? [`region = ${entry.region}`] : []),
-        '',
-      ].join('\n'),
-      readOnly: entry.readOnly ?? true,
-    };
-  }
-  return {
-    remoteName,
-    remotePath: joinRemotePath(entry.bucket, entry.prefix),
-    configText: [
-      `[${remoteName}]`,
-      'type = google cloud storage',
-      ...(entry.serviceAccountFile
-        ? [`service_account_file = ${entry.serviceAccountFile}`]
-        : []),
-      ...(entry.serviceAccountCredentials
-        ? [`service_account_credentials = ${entry.serviceAccountCredentials}`]
-        : []),
-      ...(entry.accessToken ? [`access_token = ${entry.accessToken}`] : []),
-      entry.serviceAccountFile ||
-      entry.serviceAccountCredentials ||
-      entry.accessToken ||
-      !allowAmbientCredentials
-        ? 'env_auth = false'
-        : 'env_auth = true',
-      ...(!entry.serviceAccountFile &&
-      !entry.serviceAccountCredentials &&
-      !entry.accessToken &&
-      !allowAmbientCredentials
-        ? ['anonymous = true']
-        : []),
-      '',
-    ].join('\n'),
-    readOnly: entry.readOnly ?? true,
-  };
-}
-
-function dockerInContainerMountPrivilegeArgs(manifest: Manifest): string[] {
-  const privilege = dockerInContainerMountPrivilege(manifest);
-  if (privilege === 'fuse') {
-    return [
-      '--device',
-      '/dev/fuse',
-      '--cap-add',
-      'SYS_ADMIN',
-      '--security-opt',
-      'apparmor:unconfined',
-    ];
-  }
-  if (privilege === 'sys_admin') {
-    return ['--cap-add', 'SYS_ADMIN', '--security-opt', 'apparmor:unconfined'];
-  }
-  return [];
-}
-
-function dockerInContainerMountPrivilege(
-  manifest: Manifest,
-): 'none' | 'fuse' | 'sys_admin' {
-  let needsSysAdmin = false;
-  for (const { entry } of manifest.mountTargetsForMaterialization()) {
-    if (!isDockerInContainerMount(entry)) {
-      continue;
-    }
-    const pattern = dockerInContainerMountPattern(entry);
-    if (
-      pattern.type === 'fuse' ||
-      pattern.type === 'mountpoint' ||
-      (pattern.type === 'rclone' && (pattern.mode ?? 'fuse') === 'fuse')
-    ) {
-      return 'fuse';
-    }
-    if (
-      pattern.type === 's3files' ||
-      (pattern.type === 'rclone' && pattern.mode === 'nfs')
-    ) {
-      needsSysAdmin = true;
-    }
-  }
-  return needsSysAdmin ? 'sys_admin' : 'none';
-}
-
-function s3CredentialLines(
-  entry: S3Mount,
-  allowAmbientCredentials: boolean,
-): string[] {
-  const lines: string[] = [];
-  if (entry.accessKeyId && entry.secretAccessKey) {
-    lines.push('env_auth = false');
-    lines.push(`access_key_id = ${entry.accessKeyId}`);
-    lines.push(`secret_access_key = ${entry.secretAccessKey}`);
-    if (entry.sessionToken) {
-      lines.push(`session_token = ${entry.sessionToken}`);
-    }
-  } else {
-    lines.push(`env_auth = ${allowAmbientCredentials ? 'true' : 'false'}`);
-  }
-  return lines;
 }
 
 function validateCredentialPair(
@@ -5260,191 +3438,6 @@ function validateCredentialPair(
     details: { mountType },
     code: 'mount_config_invalid',
   });
-}
-
-function dockerMountpointAwsEnv(
-  accessKeyId?: string,
-  secretAccessKey?: string,
-  sessionToken?: string,
-): string {
-  if (!accessKeyId || !secretAccessKey) {
-    return '';
-  }
-  return [
-    `AWS_ACCESS_KEY_ID=${shellQuote(accessKeyId)}`,
-    `AWS_SECRET_ACCESS_KEY=${shellQuote(secretAccessKey)}`,
-    ...(sessionToken ? [`AWS_SESSION_TOKEN=${shellQuote(sessionToken)}`] : []),
-    '',
-  ].join('\n');
-}
-
-function splitDockerNfsAddr(value: string): [string, string] {
-  const index = value.lastIndexOf(':');
-  if (index < 0) {
-    return [
-      value === '0.0.0.0' || value === '::' ? '127.0.0.1' : value,
-      '2049',
-    ];
-  }
-  const host = value.slice(0, index);
-  return [
-    host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host,
-    value.slice(index + 1),
-  ];
-}
-
-function dockerMountpointPatternOptions(pattern: MountpointMountPattern): {
-  prefix?: string;
-  region?: string;
-  endpointUrl?: string;
-} {
-  const options = readRecord(pattern.options);
-  return {
-    prefix: readOptionalString(options, 'prefix'),
-    region: readOptionalString(options, 'region'),
-    endpointUrl: readOptionalString(options, 'endpointUrl'),
-  };
-}
-
-function dockerS3FilesPatternOptions(pattern: S3FilesMountPattern): {
-  mountTargetIp?: string;
-  accessPoint?: string;
-  region?: string;
-  extraOptions?: Record<string, string | null>;
-} {
-  const options = readRecord(pattern.options);
-  return {
-    mountTargetIp: readOptionalString(options, 'mountTargetIp'),
-    accessPoint: readOptionalString(options, 'accessPoint'),
-    region: readOptionalString(options, 'region'),
-    extraOptions: readStringNullRecord(options.extraOptions),
-  };
-}
-
-function dockerRcloneRemoteName(
-  entry: Mount | TypedMount,
-  pattern: RcloneMountPattern,
-  mountPath: string,
-): string {
-  const remoteName =
-    rclonePatternString(pattern, 'remoteName') ??
-    rclonePatternString(pattern, 'remote');
-  if (!remoteName) {
-    return `sandbox_${sanitizeDockerMountName(entry.type)}_${dockerPathHash(mountPath)}`;
-  }
-  if (!/^[A-Za-z0-9_-]+$/u.test(remoteName)) {
-    throw new SandboxMountError(
-      'DockerSandboxClient rclone mounts require remoteName to contain only letters, numbers, underscores, and hyphens.',
-      {
-        mountType: entry.type,
-        remoteName,
-      },
-      'mount_config_invalid',
-    );
-  }
-  return remoteName;
-}
-
-function resolveDockerRcloneConfigPath(
-  manifest: Manifest,
-  configFilePath: string,
-): string {
-  return new WorkspacePathPolicy({
-    root: manifest.root,
-    extraPathGrants: manifest.extraPathGrants,
-  }).resolve(configFilePath).path;
-}
-
-function supplementDockerRcloneConfigText(
-  configText: string,
-  remoteName: string,
-  requiredConfigText: string,
-  mountType: string,
-): string {
-  const escapedRemote = remoteName.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const sectionPattern = new RegExp(`^\\s*\\[${escapedRemote}\\]\\s*$`, 'mu');
-  const match = sectionPattern.exec(configText);
-  if (!match) {
-    throw new SandboxMountError(
-      'DockerSandboxClient rclone config file is missing the required remote section.',
-      {
-        mountType,
-        remoteName,
-      },
-      'mount_config_invalid',
-    );
-  }
-  const sectionStart = match.index;
-  const sectionEnd = match.index + match[0].length;
-  const nextSection = /^\s*\[.+\]\s*$/mu.exec(configText.slice(sectionEnd));
-  const sectionBodyEnd = nextSection
-    ? sectionEnd + nextSection.index
-    : configText.length;
-  const before = configText.slice(0, sectionStart);
-  const sectionBody = configText.slice(sectionStart, sectionBodyEnd).trimEnd();
-  const after = configText.slice(sectionBodyEnd);
-  const requiredLines = requiredConfigText.trimEnd().split('\n').slice(1);
-  const supplement =
-    requiredLines.length > 0 ? `\n${requiredLines.join('\n')}` : '';
-  return `${before}${sectionBody}${supplement}\n${after}`;
-}
-
-function dockerRclonePatternArgs(pattern: RcloneMountPattern): string[] {
-  return [
-    ...(rclonePatternStringArray(pattern, 'args') ?? []),
-    ...(rclonePatternStringArray(pattern, 'extraArgs') ?? []),
-  ];
-}
-
-function rclonePatternString(
-  pattern: RcloneMountPattern,
-  key: string,
-): string | undefined {
-  return readOptionalString(pattern, key);
-}
-
-function rclonePatternStringArray(
-  pattern: RcloneMountPattern,
-  key: string,
-): string[] | undefined {
-  const value = readStringArray(pattern[key]);
-  return value.length > 0 ? value : undefined;
-}
-
-function readRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function readStringNullRecord(value: unknown): Record<string, string | null> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {};
-  }
-  return Object.fromEntries(
-    Object.entries(value).filter(
-      (entry): entry is [string, string | null] =>
-        typeof entry[1] === 'string' || entry[1] === null,
-    ),
-  );
-}
-
-function dockerMountOptions(options: Record<string, string | null>): string {
-  return Object.entries(options)
-    .map(([key, value]) => (value === null ? key : `${key}=${value}`))
-    .join(',');
-}
-
-function shellCommand(parts: string[]): string {
-  return parts.map((part) => shellQuote(part)).join(' ');
-}
-
-function sanitizeDockerMountName(value: string): string {
-  return value.replace(/[^A-Za-z0-9_-]/gu, '_');
-}
-
-function dockerPathHash(path: string): string {
-  return createHash('sha256').update(path).digest('hex').slice(0, 12);
 }
 
 function dockerPosixDirname(path: string): string {

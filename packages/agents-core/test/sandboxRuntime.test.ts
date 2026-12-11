@@ -561,20 +561,14 @@ describe('prepareSandboxAgent', () => {
     );
   });
 
-  it('suggests apply_patch for writable container and volume mounts reachable by the Docker editor', async () => {
+  it('suggests apply_patch for writable volumes reachable by the Docker editor', async () => {
     const manifest = new Manifest({
       entries: {
-        container: {
-          type: 'mount',
-          source: 's3://bucket/container',
-          readOnly: false,
-          mountStrategy: { type: 'in_container' },
-        },
         volume: {
-          type: 'mount',
-          source: 's3://bucket/volume',
+          type: 's3_mount',
+          bucket: 'fixture',
           readOnly: false,
-          mountStrategy: { type: 'docker_volume' },
+          mountStrategy: { type: 'docker_volume', driver: 'rclone' },
         },
       },
     });
@@ -589,10 +583,9 @@ describe('prepareSandboxAgent', () => {
 
     const instructions = await prepared.getSystemPrompt(new RunContext());
 
-    expect(instructions).toContain('- /workspace/container (read-write)');
     expect(instructions).toContain('- /workspace/volume (read-write)');
     expect(instructions).toContain(
-      'Use `apply_patch` directly for text edits only under these read-write mounted remote paths: `/workspace/container`, `/workspace/volume`.',
+      'Use `apply_patch` directly for text edits only under these read-write mounted remote paths: `/workspace/volume`.',
     );
     expect(instructions).toContain(
       'For shell-based edits under a read-write mounted remote path',
@@ -603,10 +596,10 @@ describe('prepareSandboxAgent', () => {
     const manifest = new Manifest({
       entries: {
         data: {
-          type: 'mount',
-          source: 's3://bucket/data',
+          type: 's3_mount',
+          bucket: 'fixture',
           readOnly: false,
-          mountStrategy: { type: 'in_container' },
+          mountStrategy: { type: 'docker_volume', driver: 'mountpoint' },
         },
       },
     });
