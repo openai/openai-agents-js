@@ -2,7 +2,11 @@ import { z } from 'zod';
 import { randomUUID } from '@openai/agents-core/_shims';
 import { Agent, type ToolUseBehavior } from './agent';
 import type { Handoff } from './handoff';
-import { getAgentToolSourceAgent } from './agentToolSourceRegistry';
+import {
+  getAgentToolHandoffConfig,
+  preparedAgentToolResumes,
+  getAgentToolSourceAgent,
+} from './agentToolSourceRegistry';
 import { buildAgentIdentityMap } from './runStateIdentity';
 import { getToolSearchAgentName } from './runner/toolSearchAttribution';
 import { rehydrateLegacyCompactionRunItems } from './runStateLegacyCompaction';
@@ -78,6 +82,7 @@ import {
   HostedMCPTool,
   FunctionTool,
   type FunctionToolPreparedInput,
+  prepareFunctionToolInput,
   hasDynamicFunctionToolApprovalPolicy,
   ShellTool,
   ApplyPatchTool,
@@ -211,7 +216,7 @@ import {
  *   would resolve them in the runner process.
  * - 1.25: Distinguishes callback-facing JSON values from display-only tool outputs on approval resume.
  * - 1.26: Preserves exact approval decisions independently of tool defaults.
- * - 1.27: Requires the configured agent policies for per-call local MCP approvals.
+ * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
  */
 export const CURRENT_SCHEMA_VERSION = '1.27' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
@@ -250,7 +255,7 @@ type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
 // exhaustively handle every version through 1.26.
 type CompatibleRunStateJSON = Omit<
   z.infer<typeof SerializedRunState>,
-  '$schemaVersion' | 'mcpApprovalAgents'
+  '$schemaVersion' | 'mcpApprovalAgents' | 'requiresHandoffInputGuardrails'
 > & { $schemaVersion: Exclude<SupportedSchemaVersion, '1.27'> };
 const $schemaVersion = z.enum(SUPPORTED_SCHEMA_VERSIONS);
 
@@ -2128,6 +2133,7 @@ export const SerializedRunState = z.object({
   noActiveAgentRun: z.boolean(),
   inputGuardrailResults: z.array(inputGuardrailResultSchema),
   initialInputGuardrailsCompleted: z.boolean().optional(),
+  requiresHandoffInputGuardrails: z.literal(true).optional(),
   outputGuardrailResults: z.array(outputGuardrailResultSchema),
   toolInputGuardrailResults: z
     .array(toolInputGuardrailResultSchema)
@@ -2193,6 +2199,37 @@ export const SerializedRunState = z.object({
   reasoningItemIdPolicy: z.enum(['preserve', 'omit']).optional(),
   trace: serializedTraceSchema.nullable(),
   sandbox: sandboxStateSchema.optional(),
+});
+
+// Older pending child snapshots may be opaque. Inspect only the version and the
+// fields needed for preflight before an approved sibling can start executing.
+function readChildSnapshot(serialized: string) {
+  try {
+    const nested: unknown = JSON.parse(serialized);
+    if (nested && typeof nested === 'object' && '$schemaVersion' in nested) {
+      return nested;
+    }
+  } catch {
+    // Preserve the existing opaque nested state boundary.
+  }
+}
+
+// Local MCP approvals share this version. Only descend into a pending run
+// when it actually contains a handoff guardrail requirement.
+function hasHandoffRequirement(serialized: string): boolean {
+  const child = readChildSnapshot(serialized);
+  if (child?.$schemaVersion !== CURRENT_SCHEMA_VERSION) return false;
+  const { requiresHandoffInputGuardrails, pendingAgentToolRuns } =
+    handoffRequirement.parse(child);
+  return (
+    requiresHandoffInputGuardrails === true ||
+    Object.values(pendingAgentToolRuns).some(hasHandoffRequirement)
+  );
+}
+
+const handoffRequirement = SerializedRunState.pick({
+  requiresHandoffInputGuardrails: true,
+  pendingAgentToolRuns: true,
 });
 
 function findUniqueContiguousIdentityStart(
@@ -2592,6 +2629,135 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   public _currentTurnInProgress = false;
   /** Whether the complete initial input guardrail batch passed, including an empty batch. */
   public _initialInputGuardrailsCompleted = false;
+  /** @internal A requirement on current configuration, never a stored verdict. */
+  public _requiresHandoffInputGuardrails = false;
+
+  /** @internal Live admission only. Cancelled model turns keep their own turn count. */
+  public _checkingHandoffInput = false;
+
+  #assertHandoffCheckSettled(): void {
+    if (this._checkingHandoffInput) {
+      throw new UserError(
+        'Cannot save or resume a handoff in progress. Wait for the input guardrails to settle.',
+      );
+    }
+  }
+
+  /** @internal */
+  async _assertHandoffGuardrails(enabled: boolean): Promise<void> {
+    this.#assertHandoffCheckSettled();
+    if (this._requiresHandoffInputGuardrails && !enabled) {
+      throw new UserError(
+        'This RunState requires runHandoffInputGuardrails: true. Enable it and retry the same state.',
+        this,
+      );
+    }
+    // A parent already restored these bindings. Recheck the live settings
+    // without asking isEnabled to choose a second set of tools.
+    const prepared = this.#preparedChildGuardrails;
+    this.#preparedChildGuardrails = undefined;
+    if (prepared) return prepared();
+    await this._assertPendingChildGuardrails(
+      this._lastProcessedResponse?.functions,
+    );
+  }
+
+  #preparedChildGuardrails?: () => void;
+
+  /** @internal Reuse the approved input only for the same invocation and implementation. */
+  _retainedFunctionToolInput(
+    agent: Agent<any, any>,
+    { tool, toolCall }: ToolRunFunction<TContext>,
+  ) {
+    const pending = this._pendingFunctionToolApprovals
+      .get(agent)
+      ?.get(toolCall.callId);
+    return pending?.invoke === tool.invoke &&
+      pending.invocation ===
+        getToolInvocationFingerprint(
+          getFunctionToolQualifiedName(tool) ?? tool.name,
+          toolCall,
+        )
+      ? pending.preparedInput
+      : undefined;
+  }
+
+  /** @internal Validate the enabled binding at each level before any sibling can execute. */
+  async _assertPendingChildGuardrails(
+    functions: ToolRunFunction<TContext>[] | undefined,
+  ): Promise<void> {
+    if (!this._pendingAgentToolRuns.size) return;
+    const publish: (() => void)[] = [];
+    const validate = await this.#prepareChildGuardrails(functions, publish);
+    validate();
+    for (const commit of publish) commit();
+  }
+
+  async #prepareChildGuardrails(
+    functions: ToolRunFunction<TContext>[] | undefined,
+    publish: (() => void)[],
+  ): Promise<() => void> {
+    const checks: (() => void)[] = [];
+    for (const [key, serialized] of this._pendingAgentToolRuns) {
+      const snapshot = readChildSnapshot(serialized);
+      if (snapshot?.$schemaVersion !== CURRENT_SCHEMA_VERSION) continue;
+      const child = handoffRequirement.parse(snapshot);
+      const nested = Object.values(child.pendingAgentToolRuns).some(
+        hasHandoffRequirement,
+      );
+      if (!child.requiresHandoffInputGuardrails && !nested) continue;
+      const run = functions?.find(({ tool, toolCall }) => {
+        const owner = getFunctionToolStateKey(tool);
+        return (
+          owner &&
+          this.getPendingAgentToolRunKey(owner, toolCall.callId) === key
+        );
+      });
+      const config = run && getAgentToolHandoffConfig(run.tool);
+      if (!run || !config) {
+        throw new UserError(
+          'Restore the enabled agent tool for this pending run before resuming.',
+        );
+      }
+      preparedAgentToolResumes.delete(run);
+      if (child.requiresHandoffInputGuardrails) {
+        checks.push(() => {
+          if (!config.checksHandoffs()) {
+            throw new UserError(
+              'This pending agent tool requires runHandoffInputGuardrails: true. Configure the child run and retry the same state.',
+            );
+          }
+        });
+      }
+      if (!nested) continue;
+      const input =
+        this._retainedFunctionToolInput(this._currentAgent, run) ??
+        prepareFunctionToolInput(run.tool, run.toolCall.arguments);
+      if (input && !input.result.success) {
+        throw new UserError(
+          'Cannot restore the pending agent tool with its current input schema.',
+        );
+      }
+      const state = await config.restore(
+        serialized,
+        this._context,
+        input?.result.success ? input.result.value : undefined,
+      );
+      const validate = await state.#prepareChildGuardrails(
+        state._lastProcessedResponse?.functions,
+        publish,
+      );
+      checks.push(validate);
+      publish.push(() => {
+        state.#preparedChildGuardrails = validate;
+        preparedAgentToolResumes.set(run, { serialized, state, input });
+      });
+    }
+    // Validate all policies together after asynchronous tool selection settles.
+    return () => {
+      for (const check of checks) check();
+    };
+  }
   /**
    * The agent currently handling the conversation.
    */
@@ -3027,6 +3193,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
         callId,
         evidence,
       );
+      // A handled agent tool error commits an output without a nested run result.
+      if (toolName && this.hasPendingAgentToolRun(toolName, callId)) {
+        this.clearPendingAgentToolRun(toolName, callId);
+      }
     };
 
     for (const item of items) {
@@ -3212,6 +3382,19 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * Switches the active agent handling the run.
    */
   public setCurrentAgent(agent: TAgent): void {
+    // Cancellation can end the loop before the new agent starts. A protected
+    // local checkpoint must never resolve the source plan against the target.
+    // Server-managed history still needs the plan for ignored handoff outputs.
+    if (
+      this._requiresHandoffInputGuardrails &&
+      this._currentStep?.type === 'next_step_handoff' &&
+      !getServerConversationOwner(
+        this._conversationId,
+        this._previousResponseId,
+      )
+    ) {
+      this._lastProcessedResponse = undefined;
+    }
     this._currentAgent = agent;
   }
 
@@ -3537,8 +3720,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   }
 
   /**
-   * Serializes a run using the checkpoint formats supported before local MCP
-   * approvals. For a run with this policy, use state.toString() or JSON.stringify(state).
+   * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
+   * or JSON.stringify(state) for local MCP approvals or handoff input guardrails.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
   toJSON(options?: { includeTracingApiKey?: boolean }): CompatibleRunStateJSON;
@@ -3552,7 +3735,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const snapshot = this.#serialize(options);
     if (snapshot.$schemaVersion === '1.27') {
       throw new UserError(
-        'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals.',
+        'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals or handoff input guardrails.',
       );
     }
     return snapshot;
@@ -3571,6 +3754,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   #serialize(
     options: { includeTracingApiKey?: boolean } = {},
   ): z.infer<typeof SerializedRunState> {
+    this.#assertHandoffCheckSettled();
     assertSandboxStateUsesCurrentSessionEnvelope(this._sandbox);
     const agentIdentity = buildAgentIdentityMap(this.#startingAgent);
     const completedToolInvocations = new Map(
@@ -3749,6 +3933,9 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       currentTurnInProgress: this._currentTurnInProgress,
       inputGuardrailResults: this._inputGuardrailResults,
       initialInputGuardrailsCompleted: this._initialInputGuardrailsCompleted,
+      ...(this._requiresHandoffInputGuardrails
+        ? { requiresHandoffInputGuardrails: true }
+        : {}),
       outputGuardrailResults: this._outputGuardrailResults.map((r) => ({
         ...r,
         agent: serializeAgentReference(r.agent, agentIdentity.byAgent),
@@ -3856,22 +4043,14 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       ...(state.lastModelResponse ? [state.lastModelResponse.usage] : []),
     ];
     const nestedVersions = new Set(
-      Object.values(state.pendingAgentToolRuns).map((serialized) => {
-        try {
-          const nested: unknown = JSON.parse(serialized);
-          if (
-            nested !== null &&
-            typeof nested === 'object' &&
-            '$schemaVersion' in nested
-          ) {
-            return $schemaVersion.safeParse(nested.$schemaVersion).data;
-          }
-        } catch {
-          // Preserve opaque nested state at the same compatibility boundary as 0.22.0.
-        }
-        return undefined;
-      }),
+      Object.values(state.pendingAgentToolRuns).map(
+        (serialized) =>
+          $schemaVersion.safeParse(
+            readChildSnapshot(serialized)?.$schemaVersion,
+          ).data,
+      ),
     );
+    if (state.requiresHandoffInputGuardrails) return state;
     if (
       mcpApprovalAgents.length ||
       nestedVersions.has(CURRENT_SCHEMA_VERSION)
@@ -4021,6 +4200,15 @@ async function buildRunStateFromString<
     jsonResult !== null &&
     typeof jsonResult === 'object' &&
     hasOwnProperty(jsonResult, 'currentTurnSessionWriteCompactedItemCount');
+  if (
+    hasOwnProperty(jsonResult, 'requiresHandoffInputGuardrails') &&
+    (currentSchemaVersion !== CURRENT_SCHEMA_VERSION ||
+      jsonResult.requiresHandoffInputGuardrails !== true)
+  ) {
+    throw new UserError(
+      'Invalid handoff guardrail requirement for this RunState schema.',
+    );
+  }
   const stateJson = SerializedRunState.parse(jsonResult);
   if (
     currentSchemaVersion !== '1.25' &&
@@ -6231,11 +6419,12 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     ? buildAgentIdentityMap(initialAgent).byIdentity
     : buildAgentMap(initialAgent);
   if (
-    (schemaVersion === '1.27') !==
-    (stateJson.mcpApprovalAgents !== undefined)
+    (schemaVersion === CURRENT_SCHEMA_VERSION) !==
+    (stateJson.mcpApprovalAgents !== undefined ||
+      stateJson.requiresHandoffInputGuardrails === true)
   ) {
     throw new UserError(
-      'RunState schema 1.27 requires the local MCP approval bindings.',
+      'RunState schema 1.27 requires local MCP approval bindings or a handoff guardrail requirement.',
     );
   }
   for (const { agentIdentity } of stateJson.mcpApprovalAgents ?? []) {
@@ -6396,6 +6585,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   state._currentAgent = currentAgent as TAgent;
   state._currentTurn = stateJson.currentTurn;
   state._currentTurnInProgress = stateJson.currentTurnInProgress ?? false;
+  state._requiresHandoffInputGuardrails =
+    stateJson.requiresHandoffInputGuardrails === true;
   state._initialInputGuardrailsCompleted =
     stateJson.initialInputGuardrailsCompleted ?? false;
   state._conversationId = stateJson.conversationId ?? undefined;
@@ -6839,7 +7030,7 @@ export async function rehydrateProcessedResponseTools<
     ),
   );
 
-  state._lastProcessedResponse = await deserializeProcessedResponse(
+  const rebound = await deserializeProcessedResponse(
     agentIdentity.byIdentity,
     state as RunState<TContext, Agent<any, any>>,
     serializedProcessedResponse,
@@ -6849,6 +7040,10 @@ export async function rehydrateProcessedResponseTools<
       allowSerializedExecutionToolPlaceholder: false,
     },
   );
+  // Validate the replacement before publishing it so callers can correct the
+  // configuration and retry the same interrupted state.
+  await state._assertPendingChildGuardrails(rebound.functions);
+  state._lastProcessedResponse = rebound;
 }
 
 /**

@@ -14,6 +14,10 @@ import {
 } from '../agentToolRunConfig';
 import { consumeAgentToolRunResult } from '../agentToolRunResults';
 import {
+  preparedAgentToolResumes,
+  preparedAgentToolState,
+} from '../agentToolSourceRegistry';
+import {
   clearToolErrorState,
   isToolTimeoutError,
   ToolCallError,
@@ -412,16 +416,11 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
         toolRun.toolCall.callId,
       );
     }
-    const invocation = getToolInvocationFingerprint(
-      getFunctionToolIdentity(toolRun),
-      toolRun.toolCall,
+    const parseResult = parseToolArguments(
+      toolRun,
+      preparedAgentToolResumes.get(toolRun)?.input ??
+        state._retainedFunctionToolInput(agent, toolRun),
     );
-    const retainedInput =
-      pending?.invocation === invocation &&
-      pending.invoke === toolRun.tool.invoke
-        ? pending.preparedInput
-        : undefined;
-    const parseResult = parseToolArguments(toolRun, retainedInput);
     let failure: InvalidToolInputFailure | undefined;
     if (!parseResult.success) {
       failure = createInvalidToolInputFailure({
@@ -1443,6 +1442,13 @@ async function runApprovedFunctionTool<TContext>(
             };
           }
           setFunctionToolPreparedInput(toolDetails, executionInput);
+        }
+        const prepared = preparedAgentToolResumes.get(toolRun);
+        if (prepared && prepared.serialized === resumeState) {
+          preparedAgentToolResumes.delete(toolRun);
+          Object.defineProperty(toolDetails, preparedAgentToolState, {
+            value: prepared.state,
+          });
         }
         setToolUsageRecorder(toolDetails, getRunStateUsageRecorder(state));
         setAgentToolParentRunConfigOnDetails(

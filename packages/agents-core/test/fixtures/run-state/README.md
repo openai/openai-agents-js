@@ -16,6 +16,8 @@ Schema `1.25` records whether a retained function-tool output string can be pass
 
 Expect schema `1.26` for a checkpoint with `defaultDecision` in any tool approval record, including in a child run. Check each call ID in `approved` and `rejected` first. Use `defaultDecision` only for calls without an explicit decision.
 
+Schema `1.27` supports per-call local MCP approvals and handoff input guardrails independently. Check `requiresHandoffInputGuardrails` on each run, since a parent can require the newer reader solely because of a pending child. Save these checkpoints with `state.toString()` or `JSON.stringify(state)`. Earlier readers cannot resume them.
+
 ## Regeneration
 
 Regeneration is an explicit maintainer action and does not make OpenAI API calls. Remove any ambient API credential and generate candidates outside the checked-in corpus:

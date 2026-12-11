@@ -120,6 +120,7 @@ export type PreparedModelCall<TContext = UnknownContext> =
     model: Model;
     explicitlyModelSet: boolean;
     modelRequestInternal: {
+      guardedHandoff?: boolean;
       reasoningEffortImplicit?: boolean;
       tracingParent?: Span<any> | Trace;
       toolNameCollisionPolicy: ToolNameCollisionPolicy;

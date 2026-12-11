@@ -13,8 +13,7 @@ import type { ModelResponse } from './model';
  * Definition of input/output guardrails; SDK users usually do not need to create this.
  */
 export type GuardrailDefinition =
-  | InputGuardrailDefinition
-  | OutputGuardrailDefinition;
+  InputGuardrailDefinition | OutputGuardrailDefinition;
 
 // common
 
@@ -73,7 +72,8 @@ export interface InputGuardrail {
 
   /**
    * Whether the guardrail should execute alongside the agent (true, default) or block the
-   * agent until it completes (false).
+   * agent until it completes (false). Checks enabled by runHandoffInputGuardrails
+   * always block the first model call after the transfer.
    */
   runInParallel?: boolean;
 }

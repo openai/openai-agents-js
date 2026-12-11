@@ -511,6 +511,56 @@ describe('Standalone compaction replay', () => {
     },
   );
 
+  it.each([
+    { guarded: true, stream: false },
+    { guarded: true, stream: true },
+    { guarded: false, stream: false },
+  ])(
+    'checks compacted history on handoff (guarded=$guarded, stream=$stream)',
+    async ({ guarded, stream }) => {
+      const { session, runner } = await setupReplay();
+      const create = vi.fn().mockResolvedValue({
+        id: 'resp_done',
+        output: [assistantMessage('done')],
+      });
+      const client = { responses: { create } } as unknown as OpenAI;
+      const target = new Agent({
+        name: 'Target',
+        model: new OpenAIResponsesModel(client, 'test'),
+        inputGuardrails: [
+          {
+            name: 'allow',
+            execute: async () => ({
+              tripwireTriggered: false,
+              outputInfo: null,
+            }),
+          },
+        ],
+      });
+      const source = new Agent({
+        name: 'Source',
+        model: new ScriptedModel([
+          [functionCall('transfer_to_Target', '{}', { callId: 'transfer' })],
+        ]),
+        handoffs: [target],
+      });
+      const output = startRun(runner, source, stream, {
+        session,
+        runHandoffInputGuardrails: guarded,
+      }).then(async (result) => {
+        if ('completed' in result) await result.completed;
+        return result.finalOutput;
+      });
+      if (guarded) {
+        await expect(output).rejects.toThrow(/guarded handoff.*compaction/);
+        expect(create).not.toHaveBeenCalled();
+      } else {
+        await expect(output).resolves.toBe('done');
+        expect(create.mock.calls[0][0].input).toContainEqual(marker);
+      }
+    },
+  );
+
   it('lets a blocking agent check retained users without enabling replay outside the guardrail', async () => {
     const { session, model, runner } = await setupReplay();
     const checkModel = new ScriptedModel([
