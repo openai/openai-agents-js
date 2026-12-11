@@ -43,12 +43,12 @@ export type AiSdkUiMessageStreamOptions = {
   reasoningOrder?: 'completed' | 'before-tool';
 };
 
-export type AiSdkUiMessageStreamResponseOptions =
-  AiSdkUiMessageStreamOptions & {
-    headers?: AiSdkUiMessageStreamHeaders;
-    status?: number;
-    statusText?: string;
-  };
+export type AiSdkUiMessageStreamResponseOptions = {
+  headers?: AiSdkUiMessageStreamHeaders;
+  status?: number;
+  statusText?: string;
+  reasoningOrder?: 'completed' | 'before-tool';
+};
 
 type ToolInputPayload = {
   toolCallId: string;
