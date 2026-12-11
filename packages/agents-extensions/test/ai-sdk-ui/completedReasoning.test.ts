@@ -11,7 +11,7 @@ import {
 } from '@openai/agents';
 import type OpenAI from 'openai';
 import { z } from 'zod';
-import type { UIMessageChunk } from 'ai';
+import { createUIMessageStreamResponse, type UIMessageChunk } from 'ai';
 import type { RunStreamEvent } from '@openai/agents';
 import { aisdk } from '../../src/ai-sdk';
 import { stubModel } from '../ai-sdk/fixtures';
@@ -685,7 +685,33 @@ test.each([
   },
 );
 
-test('response helper forwards the explicit ordering option and retains HTTP options', async () => {
+test('each stream keeps the ordering selected when it was created', async () => {
+  const options: AiSdkUiMessageStreamOptions = {};
+  const first = await start('responses', {
+    options,
+    filter: (event) =>
+      event.type !== 'run_item_stream_event' ||
+      event.name !== 'reasoning_item_created',
+  });
+  options.reasoningOrder = 'before-tool';
+  const second = await start('responses', { options });
+  for (const { fixture } of [first, second]) {
+    fixture.summary('0', 'Summary');
+    fixture.toolStart();
+    fixture.finish();
+  }
+  await Promise.all([first.consume, second.consume]);
+  expect(first.seen.some((chunk) => chunk.type === 'reasoning-delta')).toBe(
+    false,
+  );
+  const order = second.seen.map((chunk) => chunk.type);
+  expect(order).toContain('reasoning-end');
+  expect(order.indexOf('reasoning-end')).toBeLessThan(
+    order.indexOf('tool-input-start'),
+  );
+});
+
+test('the AI SDK can return an opted-in stream with HTTP options', async () => {
   async function* events() {
     yield completedResponse('summary', 'Visible summary.');
     yield new RunRawModelStreamEvent({
@@ -694,14 +720,17 @@ test('response helper forwards the explicit ordering option and retains HTTP opt
       toolInput: { type: 'start', callId: 'call', name: 'lookup' },
     });
   }
-  const response = createAiSdkUiMessageStreamResponse(events(), {
-    reasoningOrder: 'before-tool',
+  const response = createUIMessageStreamResponse({
+    stream: createAiSdkUiMessageStream(events(), {
+      reasoningOrder: 'before-tool',
+    }),
     status: 201,
     headers: { 'x-example': 'yes' },
   });
   expect(response.status).toBe(201);
   expect(response.headers.get('x-example')).toBe('yes');
   const text = await response.text();
+  expect(text).toContain('reasoning-end');
   expect(text.indexOf('reasoning-end')).toBeLessThan(
     text.indexOf('tool-input-start'),
   );

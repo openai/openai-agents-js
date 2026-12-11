@@ -2,4 +2,4 @@
 '@openai/agents-extensions': patch
 ---
 
-fix(extensions): Opt in to reasoningOrder: 'before-tool' on the AI SDK UI helpers to show completed summaries from received reasoning events before function previews. Preserve default timing, reasoning filters and immediate tool inputs (#2841).
+fix(extensions): Pass `{ reasoningOrder: 'before-tool' }` to `createAiSdkUiMessageStream` to show completed summaries before function previews without delaying tool input. The default order stays the same (#2841).

@@ -32,13 +32,14 @@ export type AiSdkUiMessageStreamHeaders =
 
 export type AiSdkUiMessageStreamOptions = {
   /**
-   * Defaults to completed run items. Use before-tool to show completed summaries
-   * from received provider reasoning events before the next function preview.
-   * Tool inputs never wait for a summary. Copying or serializing normalized AI
-   * SDK event data loses its private identity and retains completed-item timing.
-   * Shallow copies of the outer run event preserve that data identity.
-   * With before-tool, apps that omit summaries must filter both raw reasoning
-   * events and final reasoning items from the source passed to this helper.
+   * By default, the UI waits for the final reasoning item. Set `before-tool`
+   * to show a completed summary before the next function preview, even if the
+   * run later stops or fails. Tool input never waits for a summary.
+   *
+   * To hide summaries in this mode, filter both raw reasoning events and final
+   * reasoning items. Copying or serializing the AI SDK event data can prevent
+   * the helper from matching a summary to its final item. In that case, the UI
+   * waits for the final item.
    */
   reasoningOrder?: 'completed' | 'before-tool';
 };
@@ -47,7 +48,6 @@ export type AiSdkUiMessageStreamResponseOptions = {
   headers?: AiSdkUiMessageStreamHeaders;
   status?: number;
   statusText?: string;
-  reasoningOrder?: 'completed' | 'before-tool';
 };
 
 type ToolInputPayload = {
@@ -270,7 +270,7 @@ function takeQueuedToolSearchResultCallId(
 
 async function* buildUiMessageStream(
   events: AsyncIterable<RunStreamEvent>,
-  options: AiSdkUiMessageStreamOptions,
+  showReasoningBeforeTool: boolean,
 ): AsyncIterable<UIMessageChunk> {
   let messageId: string | null = null;
   let stepOpen = false;
@@ -399,7 +399,7 @@ async function* buildUiMessageStream(
         };
       }
 
-      if (options?.reasoningOrder === 'before-tool' && data.type === 'model') {
+      if (showReasoningBeforeTool && data.type === 'model') {
         const raw = data.event;
         if (raw && typeof raw === 'object') {
           if (event.source === 'openai-responses') {
@@ -657,6 +657,8 @@ async function* buildUiMessageStream(
 
 /**
  * Creates a UI message stream compatible with the AI SDK data stream protocol.
+ * To return an HTTP response with custom ordering, pass this stream to
+ * `createUIMessageStreamResponse` from `ai`.
  */
 export function createAiSdkUiMessageStream(
   source: AiSdkUiMessageStreamSource,
@@ -669,8 +671,9 @@ export function createAiSdkUiMessageStream(
   source: AiSdkUiMessageStreamSource,
   options: AiSdkUiMessageStreamOptions = {},
 ): ReadableStream<UIMessageChunk> {
+  const showReasoningBeforeTool = options?.reasoningOrder === 'before-tool';
   const { events, cancel } = resolveEventSource(source);
-  const iterator = buildUiMessageStream(events, options)[
+  const iterator = buildUiMessageStream(events, showReasoningBeforeTool)[
     Symbol.asyncIterator
   ]();
   let cancelled = false;
@@ -703,7 +706,7 @@ export function createAiSdkUiMessageStreamResponse(
   source: AiSdkUiMessageStreamSource,
   options: AiSdkUiMessageStreamResponseOptions = {},
 ): Response {
-  const stream = createAiSdkUiMessageStream(source, options);
+  const stream = createAiSdkUiMessageStream(source);
 
   return createUIMessageStreamResponse({
     stream,
