@@ -7,6 +7,7 @@ import {
 } from './tool';
 import { UserError } from './errors';
 import { bindMcpTool, getMcpToolBinding } from './toolIdentity';
+import { stableStringify } from './toolInvocation';
 import {
   MCPServerStdio as UnderlyingMCPServerStdio,
   MCPServerStreamableHttp as UnderlyingMCPServerStreamableHttp,
@@ -49,6 +50,8 @@ import {
   MCPTool,
 } from './mcpShared';
 import {
+  APPROVAL_TOOL_DEFINITION,
+  type WithApprovalToolDefinition,
   LISTED_TOOL_KEY,
   FILTERED_TOOL_DEFINITION,
   PREPARE_TOOLS_LIST,
@@ -88,6 +91,45 @@ export type MCPToolErrorFunction = (args: {
   context: RunContext;
   error: Error | unknown;
 }) => Promise<string> | string;
+
+/**
+ * Return true to ask for approval before this call. The callback receives
+ * the configured server, the original tool name and a copy of its annotations.
+ * Only use hints from a trusted server. Prefer an explicit list of allowed reads.
+ */
+export type MCPToolApprovalPolicy =
+  | boolean
+  | ((
+      runContext: RunContext,
+      tool: Pick<MCPTool, 'name' | 'annotations'> & { server: MCPServer },
+    ) => boolean | Promise<boolean>);
+
+/** @internal */
+export function getMcpToolApprovalPolicy(agent?: Agent<any, any>) {
+  const config = agent?.mcpConfig;
+  if (!config) return undefined;
+  // A setting on Object.prototype must not opt every run into the new checkpoint format.
+  // Class getters on the supplied config still count as an explicit policy.
+  let owner: object | null = config;
+  while (
+    owner &&
+    !Object.prototype.hasOwnProperty.call(owner, 'toolNeedsApproval')
+  ) {
+    owner = Object.getPrototypeOf(owner);
+  }
+  if (owner === Object.prototype) return undefined;
+  const policy = config.toolNeedsApproval;
+  if (
+    policy !== undefined &&
+    typeof policy !== 'boolean' &&
+    typeof policy !== 'function'
+  ) {
+    throw new UserError(
+      'The MCP approval policy (mcpConfig.toolNeedsApproval) must be a boolean or a function.',
+    );
+  }
+  return policy;
+}
 
 export interface MCPCallToolOptions {
   signal?: AbortSignal;
@@ -651,16 +693,20 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   agent?: Agent<any, any>;
   generateMCPToolCacheKey?: MCPToolCacheKeyGenerator;
   tracingParent?: Span<any>;
-}): Promise<MCPTool[]> {
+}) {
+  const policy = getMcpToolApprovalPolicy(agent);
   const cacheKey = (generateMCPToolCacheKey || defaultMCPToolCacheKey)({
     server,
     agent,
     runContext,
   });
   const serverName = server.name;
+  // An approval policy must see this server's tools, even when names match.
+  // The built-in servers can still use their own local list caches.
   const skipSharedCache =
-    TOOLS_CACHE_SESSION_ID in server &&
-    server[TOOLS_CACHE_SESSION_ID] === undefined;
+    !!policy ||
+    (TOOLS_CACHE_SESSION_ID in server &&
+      server[TOOLS_CACHE_SESSION_ID] === undefined);
   const cache = skipSharedCache
     ? undefined
     : discoveryToolsCache(
@@ -672,9 +718,7 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   const cachedMcpTools = cache?.tools;
   const cacheListing = beginServerToolsCacheListing(serverName);
 
-  const listToolsForServer = async (
-    span?: Span<MCPListToolsSpanData>,
-  ): Promise<MCPTool[]> => {
+  const listToolsForServer = async (span?: Span<MCPListToolsSpanData>) => {
     const fetchedMcpTools = snapshotMcpTools(
       cachedMcpTools ?? (await server.listTools()),
     );
@@ -750,7 +794,11 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
     if (server.cacheToolsList && cacheListing.isCurrent()) {
       cache?.store?.(fetchedMcpTools);
     }
-    return snapshotMcpTools(mcpTools);
+    const tools = snapshotMcpTools(mcpTools);
+    const approval = policy
+      ? { policy, hashes: await Promise.all(tools.map(hashMcpToolDefinition)) }
+      : undefined;
+    return { mcpTools: tools, approval };
   };
 
   try {
@@ -770,11 +818,25 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   }
 }
 
+// A nested run rebuilds its tools on resume. Keep an equality check in its
+// recipient binding without saving annotations or other server metadata.
+async function hashMcpToolDefinition(tool: MCPTool): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    throw new UserError('Local MCP tool approvals require Web Crypto.');
+  }
+  const bytes = new TextEncoder().encode(stableStringify(tool));
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
 function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
   mcpTools,
   server,
   convertSchemasToStrict,
   toolNameOverrides,
+  approval,
   serverIndex = null,
   errorFunction,
 }: {
@@ -782,6 +844,7 @@ function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
   server: MCPServer;
   convertSchemasToStrict: boolean;
   toolNameOverrides?: Array<string | undefined>;
+  approval?: { policy: MCPToolApprovalPolicy; hashes: string[] };
   serverIndex?: number | null;
   errorFunction?: MCPToolErrorFunction | null;
 }): FunctionTool<TContext, any, unknown>[] {
@@ -793,11 +856,35 @@ function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
       {
         toolNameOverride: toolNameOverrides?.[index],
         errorFunction,
+        ...(approval && {
+          [APPROVAL_TOOL_DEFINITION]: structuredClone(mcpTool),
+        }),
       },
     );
+    const binding = getMcpToolBinding(converted)!;
+    if (approval) {
+      const { policy } = approval;
+      converted.needsApproval = async (context) => {
+        const decision =
+          typeof policy === 'function'
+            ? await policy(context, {
+                server,
+                name: binding.toolName,
+                annotations: converted.mcpAnnotations,
+              })
+            : policy;
+        if (typeof decision !== 'boolean') {
+          throw new UserError(
+            'The MCP tool approval policy must return a boolean.',
+          );
+        }
+        return decision;
+      };
+    }
     return bindMcpTool(converted, {
-      ...getMcpToolBinding(converted)!,
+      ...binding,
       serverIndex,
+      ...(approval && { approvalDefinitionHash: approval.hashes[index] }),
     });
   });
 }
@@ -824,7 +911,7 @@ async function getFunctionToolsFromServer<TContext = UnknownContext>({
   errorFunction?: MCPToolErrorFunction | null;
   tracingParent?: Span<any>;
 }): Promise<FunctionTool<TContext, any, unknown>[]> {
-  const mcpTools = await getMcpToolsFromServer({
+  const discovery = await getMcpToolsFromServer({
     server,
     runContext,
     agent,
@@ -832,7 +919,7 @@ async function getFunctionToolsFromServer<TContext = UnknownContext>({
     tracingParent,
   });
   return convertMcpToolsToFunctionTools({
-    mcpTools,
+    ...discovery,
     serverIndex,
     server,
     convertSchemasToStrict,
@@ -893,13 +980,13 @@ export async function getAllMcpTools<TContext = UnknownContext>(
       mcpServers.map(async (server, serverIndex) => ({
         server,
         serverIndex,
-        mcpTools: await getMcpToolsFromServer({
+        ...(await getMcpToolsFromServer({
           server,
           runContext: runContextFromOpts,
           agent: agentFromOpts,
           generateMCPToolCacheKey,
           tracingParent,
-        }),
+        })),
       })),
     );
     const toolNameOverrides = buildPrefixedToolNameOverrides(
@@ -907,9 +994,15 @@ export async function getAllMcpTools<TContext = UnknownContext>(
       new Set(reservedToolNames ?? []),
     );
 
-    for (const { server, serverIndex, mcpTools } of serverToolBatches) {
+    for (const {
+      server,
+      serverIndex,
+      mcpTools,
+      approval,
+    } of serverToolBatches) {
       const serverTools = convertMcpToolsToFunctionTools<TContext>({
         mcpTools,
+        approval,
         server,
         serverIndex,
         convertSchemasToStrict: convertSchemasToStrictFromOpts,
@@ -1246,6 +1339,9 @@ export function mcpToFunctionTool(
   options: MCPFunctionToolConversionOptions = {},
 ) {
   const rawToolName = mcpTool.name;
+  const approvalDefinition = (options as WithApprovalToolDefinition)[
+    APPROVAL_TOOL_DEFINITION
+  ];
   const listedToolKey = (mcpTool as WithListedToolKey)[LISTED_TOOL_KEY];
   const filteredDefinition = (mcpTool as WithFilteredToolDefinition)[
     FILTERED_TOOL_DEFINITION
@@ -1312,9 +1408,15 @@ export function mcpToFunctionTool(
       ? await resolveMcpToolMeta(server, runContext, rawToolName, args)
       : undefined;
     const callOptions =
-      listedToolKey || filteredDefinition || details?.signal
+      approvalDefinition ||
+      listedToolKey ||
+      filteredDefinition ||
+      details?.signal
         ? {
             ...(details?.signal && { signal: details.signal }),
+            ...(approvalDefinition && {
+              [APPROVAL_TOOL_DEFINITION]: approvalDefinition,
+            }),
             ...(listedToolKey && { [LISTED_TOOL_KEY]: listedToolKey }),
             ...(filteredDefinition && {
               [FILTERED_TOOL_DEFINITION]: filteredDefinition,

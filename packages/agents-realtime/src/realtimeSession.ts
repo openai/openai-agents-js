@@ -22,11 +22,14 @@ import {
   setFunctionToolPreparedInput,
   type FunctionToolPreparedInput,
   getSafeErrorType,
+  bindMcpApprovalRequests,
+  clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
   hasDynamicFunctionToolApprovalPolicy,
   hasInspectableFunctionToolArguments,
   getToolInvocationApproval,
+  registerFunctionToolInvocation,
   getToolInvocationRejectionMessage,
   isTracingDisabledByEnvironment,
   logToolActionError,
@@ -277,6 +280,7 @@ type PendingRealtimeFunctionCall<TBaseContext> = {
   agent: SessionRealtimeAgent<TBaseContext>;
   dispatchSnapshot: RealtimeDispatchSnapshot<TBaseContext>;
   approvalItem: RunToolApprovalItem;
+  perCallApproval?: boolean;
   fingerprint: string;
   connectionGeneration: number;
 };
@@ -395,6 +399,8 @@ export class RealtimeSession<
     RunToolApprovalItem,
     IssuedRealtimeApproval<TBaseContext>
   >();
+  // Only the bindings issued here belong to this connection.
+  #localMcpBindings = new Map<string, string>();
   #mcpApprovalInvocations = new Map<
     SessionRealtimeAgent<TBaseContext>,
     Map<string, IssuedRealtimeApproval<TBaseContext>>
@@ -1062,12 +1068,28 @@ export class RealtimeSession<
     return calls;
   }
 
+  #registerFunctionToolInvocation(
+    agent: SessionRealtimeAgent<TBaseContext>,
+    tool: RealtimeFunctionTool<TBaseContext>,
+    invocation: CanonicalRealtimeToolInvocation,
+  ): void {
+    const binding = registerFunctionToolInvocation(
+      this.#context,
+      agent,
+      tool,
+      invocation.callId,
+    );
+    if (binding) this.#localMcpBindings.set(binding, invocation.fingerprint);
+  }
+
   #resetToolInvocationState(): void {
     for (const calls of this.#activeToolCalls.values()) {
       for (const active of calls.values()) {
         active.resolve(undefined);
       }
     }
+    clearMcpApprovalCalls(this.#context, this.#localMcpBindings);
+    this.#localMcpBindings.clear();
     this.#pendingFunctionCalls.clear();
     this.#mcpApprovalInvocations.clear();
     this.#completedToolCalls.clear();
@@ -1289,12 +1311,18 @@ export class RealtimeSession<
           { ...trustedToolCall },
           agent,
         );
+        const perCallApproval = bindMcpApprovalRequests(
+          this.#context,
+          trustedApprovalItem,
+          approvalItem,
+        );
         this.#getPendingFunctionCalls(agent).set(toolCall.callId, {
           toolCall: trustedToolCall,
           tool,
           agent,
           dispatchSnapshot,
           approvalItem: trustedApprovalItem,
+          perCallApproval,
           fingerprint: invocation.fingerprint,
           connectionGeneration: invocation.connectionGeneration,
           preparedInput,
@@ -1513,6 +1541,11 @@ export class RealtimeSession<
 
         const functionTool = functionToolMap.get(toolCall.name);
         if (functionTool) {
+          this.#registerFunctionToolInvocation(
+            filteredSnapshot.agent,
+            functionTool,
+            invocation,
+          );
           await this.#executeFunctionToolCall(
             toolCall,
             functionTool,
@@ -2266,6 +2299,11 @@ export class RealtimeSession<
         : this.#currentAgent;
     const pending = this.#pendingFunctionCalls.get(agent)?.get(toolCall.callId);
     if (pending) {
+      if (pending.perCallApproval && !this.#issuedApprovals.has(approvalItem)) {
+        throw new UserError(
+          'Use the per-call MCP approval request from the current session.',
+        );
+      }
       if (pending.connectionGeneration !== this.#connectionGeneration) {
         throw new ModelBehaviorError(
           `Tool call ID ${toolCall.callId} approval belongs to a closed realtime connection.`,
@@ -2304,6 +2342,7 @@ export class RealtimeSession<
       ...validateToolInvocationApproval(this.#context, agent, tool, toolCall),
       connectionGeneration: this.#connectionGeneration,
     };
+    this.#registerFunctionToolInvocation(agent, tool, invocation);
     return {
       toolCall,
       tool,
@@ -2342,12 +2381,12 @@ export class RealtimeSession<
         `Tool call ID ${issued.callId} no longer has a pending realtime invocation.`,
       );
     }
-    if (issued?.kind === 'function') {
-      issued.decisionState = 'decided';
-    }
     const effectiveApprovalItem =
       pending?.approvalItem ?? issued?.trustedApprovalItem ?? approvalItem;
     this.#context.approveTool(effectiveApprovalItem, options);
+    if (issued?.kind === 'function') {
+      issued.decisionState = 'decided';
+    }
     const toolName =
       effectiveApprovalItem.toolName ??
       ('name' in effectiveApprovalItem.rawItem
@@ -2414,12 +2453,12 @@ export class RealtimeSession<
         `Tool call ID ${issued.callId} no longer has a pending realtime invocation.`,
       );
     }
-    if (issued?.kind === 'function') {
-      issued.decisionState = 'decided';
-    }
     const effectiveApprovalItem =
       pending?.approvalItem ?? issued?.trustedApprovalItem ?? approvalItem;
     this.#context.rejectTool(effectiveApprovalItem, options);
+    if (issued?.kind === 'function') {
+      issued.decisionState = 'decided';
+    }
 
     // we still need to simulate a tool call to the agent to let the agent know
     const toolName =

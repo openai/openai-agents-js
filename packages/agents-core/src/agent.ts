@@ -3,6 +3,7 @@ import { AgentHooks } from './lifecycle';
 import {
   getAllMcpTools,
   type MCPServer,
+  type MCPToolApprovalPolicy,
   type MCPToolErrorFunction,
 } from './mcp';
 import type { Model, ModelSettings, Prompt } from './model';
@@ -390,10 +391,36 @@ export interface AgentConfiguration<
    */
   mcpServers: MCPServer[];
 
-  /**
-   * Configuration for MCP servers used by this agent.
-   */
+  /** Configuration for MCP servers used by this agent. */
   mcpConfig: {
+    /**
+     * Ask for approval before running local MCP tools. Set this to true for
+     * every call, or return true from a callback to ask for a specific call.
+     * Defaults to false. Direct server.callTool() calls bypass the runner.
+     *
+     * The built-in transports check the listed tool definition before sending
+     * a call. If it changes, start a new run with the updated tools. A custom
+     * server must check its own listing before sending the call.
+     *
+     * Upgrade every worker before enabling this policy. Save the pending run
+     * with state.toString() or JSON.stringify(state). Restore it with the same
+     * policy, server connections and accounts. Then approve one call at a time
+     * and pass that state directly to the runner. Restoring a saved run keeps
+     * rejections but requires fresh approval for pending local MCP calls.
+     * A parent rejection stops the matching call under every nested resume
+     * strategy. Use the default merge strategy to pass approvals to a child
+     * with its own context.
+     *
+     * @example
+     * ```ts
+     * mcpConfig: {
+     *   includeServerInToolNames: true,
+     *   toolNeedsApproval: (_, tool) =>
+     *     tool.server !== booking || tool.name !== 'list_open_dates',
+     * }
+     * ```
+     */
+    toolNeedsApproval?: MCPToolApprovalPolicy;
     /**
      * Try to convert MCP tool schemas to strict JSON schema.
      */
@@ -938,6 +965,12 @@ export class Agent<
                   resumeContextStrategy === 'replace' ? 'replace' : 'merge',
               },
             );
+          }
+          if (context && runInput._context !== context) {
+            for (const item of runInput.getInterruptions()) {
+              const rejection = context._getMcpRejection(item);
+              if (rejection) runInput._context.rejectTool(item, rejection);
+            }
           }
         }
         // Only flip to streaming mode when a handler is provided to avoid extra overhead for callers that do not need events.

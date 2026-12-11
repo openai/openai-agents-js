@@ -36,9 +36,12 @@ export {
   logToolActionWarning,
 } from '../logger';
 export {
+  bindMcpApprovalRequests,
+  clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
   getToolInvocationApproval,
+  registerFunctionToolInvocation,
   getToolInvocationRejectionMessage,
   validateHandoffToolInvocation,
   validateToolInvocationApproval,

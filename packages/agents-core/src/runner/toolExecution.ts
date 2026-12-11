@@ -2,7 +2,10 @@ import {
   FunctionToolApprovalInputError,
   getFunctionToolApprovalInput,
 } from '../utils/functionToolApproval';
-import { getToolInvocationFingerprint } from '../toolInvocation';
+import {
+  getToolInvocationFingerprint,
+  registerFunctionToolInvocation,
+} from '../toolInvocation';
 import { FunctionCallResultItem } from '../types/protocol';
 import { Agent, AgentOutputType, ToolsToFinalOutputResult } from '../agent';
 import {
@@ -96,6 +99,7 @@ import {
   getFunctionToolQualifiedName,
   getFunctionToolStateKey,
   getFunctionToolStateKeys,
+  isMcpToolApprovalRequiredPerCall,
   matchesFunctionToolRecipient,
   matchesFunctionToolName,
 } from '../toolIdentity';
@@ -400,6 +404,14 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     const pending = state._pendingFunctionToolApprovals
       .get(agent)
       ?.get(toolRun.toolCall.callId);
+    if (!pending || !isMcpToolApprovalRequiredPerCall(toolRun.tool)) {
+      registerFunctionToolInvocation(
+        state._context,
+        agent,
+        toolRun.tool,
+        toolRun.toolCall.callId,
+      );
+    }
     const invocation = getToolInvocationFingerprint(
       getFunctionToolIdentity(toolRun),
       toolRun.toolCall,
@@ -726,15 +738,19 @@ function buildApprovalRequestResult<TContext>(
   deps: FunctionToolCallDeps<TContext>,
   toolRun: ToolRunFunction<TContext>,
 ): FunctionToolResult<TContext> {
+  const item = new RunToolApprovalItem(
+    toolRun.toolCall,
+    deps.agent,
+    getFunctionToolIdentity(toolRun),
+    getFunctionToolStateKey(toolRun.tool),
+  );
+  if (isMcpToolApprovalRequiredPerCall(toolRun.tool)) {
+    deps.state._context._bindMcpApprovalRequest(item);
+  }
   return {
     type: 'function_approval' as const,
     tool: toolRun.tool,
-    runItem: new RunToolApprovalItem(
-      toolRun.toolCall,
-      deps.agent,
-      getFunctionToolIdentity(toolRun),
-      getFunctionToolStateKey(toolRun.tool),
-    ),
+    runItem: item,
   };
 }
 
@@ -1009,6 +1025,14 @@ async function handlePreparedFunctionApproval<TContext>(
     functionTool: false,
     agent,
   });
+  // Once the runner has asked, refreshed server hints cannot replace the user's decision.
+  if (
+    pending &&
+    approval === undefined &&
+    isMcpToolApprovalRequiredPerCall(toolRun.tool)
+  ) {
+    forceApproval = true;
+  }
   if (approval === true && pending) {
     if (pending.invocation !== invocation) {
       throw new UserError('The approved function tool invocation has changed.');
@@ -1551,7 +1575,7 @@ async function runApprovedFunctionTool<TContext>(
       const nestedInterruptions = nestedRunResult?.interruptions;
       let saveNestedCheckpoint: (() => void) | undefined;
       if (nestedRunResult && nestedInterruptions?.length) {
-        const checkpoint = nestedRunResult.state.toJSON();
+        const checkpoint = nestedRunResult.state._serializeForCheckpoint();
         const [stateKey, ...aliases] =
           stateKeys.length > 0 ? stateKeys : [toolName];
         saveNestedCheckpoint = () =>
@@ -1628,7 +1652,10 @@ async function runApprovedFunctionTool<TContext>(
 
       if (nestedRunResult) {
         functionResult.agentRunResult = nestedRunResult;
-        if (saveNestedCheckpoint) {
+        if (saveNestedCheckpoint && nestedInterruptions) {
+          for (const item of nestedInterruptions) {
+            state._context._adoptMcpApprovalRequest(item);
+          }
           functionResult.interruptions = nestedInterruptions;
           saveNestedCheckpoint();
         } else {

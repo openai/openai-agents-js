@@ -83,6 +83,7 @@ import {
   ApplyPatchTool,
   Tool,
 } from './tool';
+import { getMcpToolApprovalPolicy } from './mcp';
 import type { AgentToolInvocation } from './agentToolInvocation';
 import {
   buildFunctionToolLookupMap,
@@ -96,6 +97,7 @@ import {
   getFunctionToolStateKeys,
   FUNCTION_TOOL_NAMESPACE,
   getMcpToolBinding,
+  isMcpToolApprovalRequiredPerCall,
   matchesFunctionToolRecipient,
   getHostedMcpApprovalRequestIdentity,
   getHostedMcpApprovalRequestKey,
@@ -209,8 +211,9 @@ import {
  *   would resolve them in the runner process.
  * - 1.25: Distinguishes callback-facing JSON values from display-only tool outputs on approval resume.
  * - 1.26: Preserves exact approval decisions independently of tool defaults.
+ * - 1.27: Requires the configured agent policies for per-call local MCP approvals.
  */
-export const CURRENT_SCHEMA_VERSION = '1.26' as const;
+export const CURRENT_SCHEMA_VERSION = '1.27' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
   '1.0',
   '1.1',
@@ -238,9 +241,17 @@ export const SUPPORTED_SCHEMA_VERSIONS = [
   '1.23',
   '1.24',
   '1.25',
+  '1.26',
   CURRENT_SCHEMA_VERSION,
 ] as const;
 type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
+
+// Keep the public toJSON() result assignable to existing consumers that
+// exhaustively handle every version through 1.26.
+type CompatibleRunStateJSON = Omit<
+  z.infer<typeof SerializedRunState>,
+  '$schemaVersion' | 'mcpApprovalAgents'
+> & { $schemaVersion: Exclude<SupportedSchemaVersion, '1.27'> };
 const $schemaVersion = z.enum(SUPPORTED_SCHEMA_VERSIONS);
 
 function schemaVersionSupportsV118State(
@@ -277,6 +288,7 @@ function schemaVersionSupportsV124State(
   return (
     schemaVersion === '1.24' ||
     schemaVersion === '1.25' ||
+    schemaVersion === '1.26' ||
     schemaVersion === CURRENT_SCHEMA_VERSION
   );
 }
@@ -1876,6 +1888,10 @@ const serializedProcessedResponseSchema = z.object({
             serverName: z.string(),
             toolName: z.string(),
             serverIndex: z.number().int().nonnegative().nullable(),
+            approvalDefinitionHash: z
+              .string()
+              .regex(/^[a-f0-9]{64}$/)
+              .optional(),
           }),
           z.null(),
           z.literal('unknown'),
@@ -2073,6 +2089,14 @@ const functionApprovalContextSchema = z.object({
 
 export const SerializedRunState = z.object({
   $schemaVersion,
+  mcpApprovalAgents: z
+    .array(
+      z.object({
+        agentIdentity: z.string(),
+        calls: z.array(z.tuple([z.string().min(1), z.string().min(1)])),
+      }),
+    )
+    .optional(),
   currentTurn: z.number(),
   currentAgent: serializedAgentSchema,
   originalInput: z.string().or(z.array(protocol.ModelItem)),
@@ -3319,7 +3343,12 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     }
     const interruptions = this._currentStep.data.interruptions;
     return Array.isArray(interruptions)
-      ? (interruptions as RunToolApprovalItem[]).map(cloneInterruptionSnapshot)
+      ? (interruptions as RunToolApprovalItem[]).map((item) =>
+          this._context._bindMcpApprovalRequest(
+            cloneInterruptionSnapshot(item),
+            item,
+          ),
+        )
       : [];
   }
 
@@ -3508,20 +3537,38 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   }
 
   /**
-   * Serializes the run state to a JSON object.
-   *
-   * This method is used to serialize the run state to a JSON object that can be used to
-   * resume the run later.
-   *
-   * @returns The serialized run state.
+   * Serializes a run using the checkpoint formats supported before local MCP
+   * approvals. For a run with this policy, use state.toString() or JSON.stringify(state).
+   * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
-  /**
-   * Serializes the run state. By default, tracing API keys are omitted to prevent
-   * accidental persistence of secrets. Pass `includeTracingApiKey: true` only when you
-   * intentionally need to migrate a run along with its tracing credentials (e.g., to
-   * rehydrate in a separate process that lacks the original environment variables).
-   */
+  toJSON(options?: { includeTracingApiKey?: boolean }): CompatibleRunStateJSON;
   toJSON(
+    options: { includeTracingApiKey?: boolean } | string = {},
+  ): z.infer<typeof SerializedRunState> {
+    // JSON.stringify passes the property key, including the empty key at the root.
+    if (typeof options === 'string') {
+      return this.#serialize();
+    }
+    const snapshot = this.#serialize(options);
+    if (snapshot.$schemaVersion === '1.27') {
+      throw new UserError(
+        'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals.',
+      );
+    }
+    return snapshot;
+  }
+
+  /** @internal */
+  _serializeForCheckpoint(
+    options: { includeTracingApiKey?: boolean } = {},
+  ): z.infer<typeof SerializedRunState> {
+    // Preserve custom serializers, including those that redact application data.
+    return this.toJSON === RunState.prototype.toJSON
+      ? this.#serialize(options)
+      : this.toJSON(options);
+  }
+
+  #serialize(
     options: { includeTracingApiKey?: boolean } = {},
   ): z.infer<typeof SerializedRunState> {
     assertSandboxStateUsesCurrentSessionEnvelope(this._sandbox);
@@ -3632,8 +3679,27 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const currentResponseGeneratedItemOwnership =
       captureCurrentResponseGeneratedItemOwnership(this);
     const callbackOutputs = new Set(interruptedCallbackOutputs(this).values());
+    // Older workers cannot enforce agent-local policies. Only opted-in graphs
+    // and their parents need the newer reader.
+    const mcpApprovalAgents = [...agentIdentity.byIdentity].flatMap(
+      ([agentIdentity, agent]) => {
+        const calls = this._context._mcpApprovalCalls(agent);
+        return calls || getMcpToolApprovalPolicy(agent)
+          ? [
+              {
+                agentIdentity,
+                calls: Array.from(
+                  calls ?? [],
+                  ([id, call]): [string, string] => [id, call.binding],
+                ),
+              },
+            ]
+          : [];
+      },
+    );
     const output = {
       $schemaVersion: CURRENT_SCHEMA_VERSION,
+      ...(mcpApprovalAgents.length ? { mcpApprovalAgents } : {}),
       currentTurn: this._currentTurn,
       currentAgent: serializeAgentReference(
         this._currentAgent,
@@ -3807,7 +3873,15 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       }),
     );
     if (
-      nestedVersions.has(CURRENT_SCHEMA_VERSION) ||
+      mcpApprovalAgents.length ||
+      nestedVersions.has(CURRENT_SCHEMA_VERSION)
+    ) {
+      state.mcpApprovalAgents ??= [];
+      return state;
+    }
+    state.$schemaVersion = '1.26';
+    if (
+      nestedVersions.has('1.26') ||
       hasIndependentApprovalDefaults(state.context)
     ) {
       return state;
@@ -3856,14 +3930,20 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * @returns The serialized run state.
    */
   toString(options: { includeTracingApiKey?: boolean } = {}) {
-    return JSON.stringify(this.toJSON(options));
+    return JSON.stringify(this._serializeForCheckpoint(options));
   }
 
   /**
-   * Deserializes a run state from a string.
+   * Restores a run saved with `state.toString()`.
    *
-   * This method is used to deserialize a run state from a string that was serialized using the
-   * `toString` method.
+   * Only restore [trusted snapshots](https://openai.github.io/openai-agents-js/guides/human-in-the-loop/#keep-approval-state-on-the-server).
+   * The SDK does not authenticate the snapshot. Keep it on the server or verify
+   * its integrity, ownership and freshness before calling this method.
+   *
+   * For local MCP tools that use `mcpConfig.toolNeedsApproval`, approve pending
+   * calls after restoring the run. Saved approvals cannot authorize those calls.
+   * Rejections and decisions for other tools survive the restore.
+   *
    * Pending function calls from snapshots without recipient provenance cannot execute;
    * start a new run instead. Rejected and completed calls remain non-executing.
    * MCP calls require the original server names, list positions, and raw tool names.
@@ -3877,6 +3957,13 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     return buildRunStateFromString(initialAgent, str);
   }
 
+  /**
+   * Restores a trusted snapshot with an existing context. The same trust
+   * requirements as {@link RunState.fromString} apply even when replacing the
+   * context. A matching live approval still applies unless it would override
+   * a pending local MCP rejection. If the supplied context would discard that
+   * rejection, restore with fromString() and decide on the restored request.
+   */
   static async fromStringWithContext<TContext, TAgent extends Agent<any, any>>(
     initialAgent: TAgent,
     str: string,
@@ -3937,6 +4024,7 @@ async function buildRunStateFromString<
   const stateJson = SerializedRunState.parse(jsonResult);
   if (
     currentSchemaVersion !== '1.25' &&
+    currentSchemaVersion !== '1.26' &&
     currentSchemaVersion !== CURRENT_SCHEMA_VERSION &&
     stateJson.generatedItems.some(
       (item) =>
@@ -3948,6 +4036,7 @@ async function buildRunStateFromString<
       'This RunState schema version does not support callback output provenance.',
     );
   if (
+    currentSchemaVersion !== '1.26' &&
     currentSchemaVersion !== CURRENT_SCHEMA_VERSION &&
     hasIndependentApprovalDefaults(stateJson.context)
   ) {
@@ -6141,6 +6230,31 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   const agentMap = schemaVersionSupportsAgentIdentity(schemaVersion)
     ? buildAgentIdentityMap(initialAgent).byIdentity
     : buildAgentMap(initialAgent);
+  if (
+    (schemaVersion === '1.27') !==
+    (stateJson.mcpApprovalAgents !== undefined)
+  ) {
+    throw new UserError(
+      'RunState schema 1.27 requires the local MCP approval bindings.',
+    );
+  }
+  for (const { agentIdentity } of stateJson.mcpApprovalAgents ?? []) {
+    const agent = agentMap.get(agentIdentity);
+    if (
+      !agent ||
+      !(
+        getMcpToolApprovalPolicy(agent) ||
+        agent.tools.some(
+          (tool) =>
+            tool.type === 'function' && isMcpToolApprovalRequiredPerCall(tool),
+        )
+      )
+    ) {
+      throw new UserError(
+        'Restore the original agent with its local MCP approval policy before resuming this run.',
+      );
+    }
+  }
   const generatedItems = stateJson.generatedItems.map((item) =>
     deserializeItem(item, agentMap),
   );
@@ -6154,6 +6268,32 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   const context = contextOverride
     ? contextOverride._cloneForRunStateDeserialization()
     : new RunContext<TContext>(stateJson.context.context as TContext);
+  const savedMcpCalls = new Map<Agent<any, any>, Map<string, string>>();
+  for (const { agentIdentity, calls } of stateJson.mcpApprovalAgents ?? []) {
+    const agent = agentMap.get(agentIdentity)!;
+    const bindings = new Map(calls);
+    if (savedMcpCalls.has(agent) || bindings.size !== calls.length) {
+      throw new UserError('RunState contains duplicate MCP approval bindings.');
+    }
+    savedMcpCalls.set(agent, bindings);
+    for (const [callId, binding] of calls)
+      context._registerFunctionCall(agent, callId, true, binding);
+  }
+  if (contextOverride) {
+    // Check the reverse direction too. An ordinary saved decision must never
+    // authorize a pending MCP call in the caller's live context.
+    for (const { agentIdentity, approvals } of stateJson.context
+      .functionApprovals ?? []) {
+      const agent = agentMap.get(agentIdentity);
+      if (!agent || !contextOverride._mcpApprovalCalls(agent)) continue;
+      for (const record of Object.values(approvals)) {
+        for (const callId of getPerCallApprovalIds(record)) {
+          if (!savedMcpCalls.get(agent)?.has(callId))
+            context._registerFunctionCall(agent, callId, false);
+        }
+      }
+    }
+  }
   context._validateFunctionApprovalOwners(
     stateJson.context.functionApprovals ?? [],
     agentMap,
@@ -6469,6 +6609,17 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         state._currentAgent,
       ),
     );
+    for (const item of interruptions) {
+      if (item.rawItem.type !== 'function_call') continue;
+      const { callId } = item.rawItem;
+      if (savedMcpCalls.get(item.agent)?.has(callId)) {
+        context._bindMcpApprovalRequest(item);
+      } else if (context._mcpApprovalCalls(item.agent)?.has(callId)) {
+        throw new UserError(
+          'Cannot resume this MCP call without its original per-call approval binding.',
+        );
+      }
+    }
     rebindInterruptionFunctionToolStateKeys(
       interruptions,
       state._lastProcessedResponse,
@@ -6582,6 +6733,21 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         toolRun.availableFunctionTools ?? [toolRun.tool],
       ).some((key) => state.hasPendingAgentToolRun(key, call.callId));
     if (!isPending) continue;
+    // Both interruptions and suspended child runs can mark a call as pending.
+    // Check its binding before allowing it to skip registration on resume.
+    const original = toolRun.mcpToolBinding;
+    const perCall =
+      isMcpToolApprovalRequiredPerCall(toolRun.tool) ||
+      (original &&
+        original !== 'unknown' &&
+        original.approvalDefinitionHash !== undefined);
+    if (
+      Boolean(perCall) !== Boolean(savedMcpCalls.get(owner)?.has(call.callId))
+    ) {
+      throw new UserError(
+        'Cannot resume this MCP call without its original per-call approval binding.',
+      );
+    }
     const invocation = getToolInvocationFingerprint(
       getFunctionToolQualifiedName(toolRun.tool) ?? toolRun.tool.name,
       call,
@@ -6597,6 +6763,30 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   if (contextOverride) {
     const commitCandidate = contextOverride._cloneForRunStateDeserialization();
     commitCandidate._mergeApprovalState(context);
+    // A replacement context can discard a saved denial even if it contains
+    // no grants of its own. A nested agent can retain a separate live grant.
+    for (const item of interruptions) {
+      const { agent, rawItem, functionToolStateKey } = item;
+      if (
+        rawItem.type !== 'function_call' ||
+        !functionToolStateKey ||
+        !savedMcpCalls.get(agent)?.has(rawItem.callId)
+      ) {
+        continue;
+      }
+      const rejected = stateJson.context.functionApprovals?.find(
+        (entry) => agentMap.get(entry.agentIdentity) === agent,
+      )?.approvals[functionToolStateKey]?.rejected;
+      if (
+        Array.isArray(rejected) &&
+        rejected.includes(rawItem.callId) &&
+        !commitCandidate._getMcpRejection(item)
+      ) {
+        throw new UserError(
+          'Cannot discard a pending MCP rejection. Restore the run with RunState.fromString() and decide on the restored request.',
+        );
+      }
+    }
     contextOverride._replaceApprovalState(commitCandidate);
     if (
       contextStrategy === 'merge' &&
@@ -7299,9 +7489,8 @@ function rebindInterruptionFunctionToolStateKeys<TContext>(
     }
     let stateKey: string | undefined;
     if (interruption.agent === processedAgent) {
-      stateKey = getFunctionToolStateKey(
-        functionsByCallId.get(interruption.rawItem.callId)?.tool,
-      );
+      const run = functionsByCallId.get(interruption.rawItem.callId);
+      stateKey = getFunctionToolStateKey(run?.tool);
     } else {
       stateKey = findNestedInterruptionFunctionToolStateKey(
         state,

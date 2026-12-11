@@ -137,6 +137,7 @@ export {
   MCPServerSSE,
   MCPTextResourceContent,
   GetAllMcpToolsOptions,
+  MCPToolApprovalPolicy,
   MCPToolCacheKeyGenerator,
   MCPToolErrorFunction,
 } from './mcp';

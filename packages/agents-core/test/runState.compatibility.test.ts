@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { Agent } from '../src/agent';
 import type { ModelRequest, ModelResponse } from '../src/model';
 import { Runner } from '../src/run';
+import { RunContext } from '../src/runContext';
 import {
   CURRENT_SCHEMA_VERSION,
   RunState,
@@ -127,6 +128,7 @@ describe('historical RunState compatibility corpus', () => {
       '1.23',
       '1.24',
       '1.25',
+      '1.26',
     ]);
     expect(
       manifest.schemas
@@ -137,7 +139,7 @@ describe('historical RunState compatibility corpus', () => {
       manifest.schemas
         .filter((entry) => entry.status === 'current_unreleased')
         .map((entry) => entry.schemaVersion),
-    ).toEqual(['1.26']);
+    ).toEqual(['1.27']);
   });
 
   it('pins every fixture to immutable bytes and complete writer provenance', () => {
@@ -223,7 +225,10 @@ describe('historical RunState compatibility corpus', () => {
           readJson('expected/v1.0-normalized-current.json'),
         );
       }
-      if (source.schemaVersion === '1.25') {
+      if (source.schemaVersion === '1.26') {
+        expect(firstRewrite.$schemaVersion).toBe('1.26');
+        expect(firstRewrite.context).toEqual(historical.context);
+      } else if (source.schemaVersion === '1.25') {
         expect(firstRewrite.$schemaVersion).toBe('1.25');
         expect(firstRewrite.generatedItems).toEqual(
           expect.arrayContaining([
@@ -349,6 +354,18 @@ describe('historical RunState compatibility corpus', () => {
     },
   );
 
+  it('preserves application redactions when saving a run', () => {
+    const agent = new Agent({ name: 'Redacted' });
+    class RedactedState extends RunState<unknown, typeof agent> {
+      override toJSON(options?: { includeTracingApiKey?: boolean }) {
+        return { ...super.toJSON(options), originalInput: 'redacted' };
+      }
+    }
+    const state = new RedactedState(new RunContext(), 'private', agent, 5);
+    expect(JSON.parse(state.toString()).originalInput).toBe('redacted');
+    expect(JSON.parse(JSON.stringify(state)).originalInput).toBe('redacted');
+  });
+
   it('propagates newer nested formats without rewriting nested snapshots', async () => {
     const agent = new Agent({ name: 'HistoricalAgent' });
     const makeState = () =>
@@ -357,7 +374,11 @@ describe('historical RunState compatibility corpus', () => {
     const parent = await makeState();
     child.usage.inputTokensDetails = [{ cached: { tokens: 1 } }];
     parent._pendingAgentToolRuns.set('child', child.toString());
-    expect(parent.toJSON().$schemaVersion).toBe('1.23');
+    const legacyVersion: Exclude<
+      (typeof SUPPORTED_SCHEMA_VERSIONS)[number],
+      '1.27'
+    > = parent.toJSON().$schemaVersion;
+    expect(legacyVersion).toBe('1.23');
     child.usage.inputTokensDetails = [{ provider: 'rich' }];
     const childBytes = child.toString();
     parent._pendingAgentToolRuns.set('child', childBytes);

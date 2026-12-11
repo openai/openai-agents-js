@@ -3,6 +3,7 @@ import type { Agent } from './agent';
 import type { RunContext } from './runContext';
 import {
   getFunctionToolStateKey,
+  isMcpToolApprovalRequiredPerCall,
   getHostedMcpApprovalRequestIdentity,
   getHostedMcpApprovalStateKey,
 } from './toolIdentity';
@@ -106,6 +107,44 @@ export function validateHandoffToolInvocation(
     getHandoffToolInvocationName(handoffName),
     toolCall,
   );
+}
+
+// Realtime keeps a trusted copy and gives the application a separate item.
+export function bindMcpApprovalRequests(
+  context: RunContext<any>,
+  trusted: RunToolApprovalItem,
+  request: RunToolApprovalItem,
+): boolean {
+  if (
+    trusted.rawItem.type !== 'function_call' ||
+    !context._mcpApprovalCalls(trusted.agent)?.has(trusted.rawItem.callId)
+  ) {
+    return false;
+  }
+  context._bindMcpApprovalRequest(trusted);
+  context._bindMcpApprovalRequest(request);
+  return true;
+}
+
+// Called after duplicate suppression, and never when continuing a pending call.
+export function registerFunctionToolInvocation(
+  context: RunContext<any>,
+  agent: Agent<any, any>,
+  tool: { name: string },
+  callId: string,
+) {
+  return context._registerFunctionCall(
+    agent,
+    callId,
+    isMcpToolApprovalRequiredPerCall(tool),
+  );
+}
+
+export function clearMcpApprovalCalls(
+  context: RunContext<any>,
+  bindings: ReadonlyMap<string, string>,
+) {
+  context._clearMcpApprovalCalls(bindings);
 }
 
 export function getToolInvocationApproval(
@@ -280,7 +319,8 @@ function canonicalizeJsonNumber(value: string): string {
   return `${negative ? '-' : ''}${digits}e${exponent}`;
 }
 
-function stableStringify(value: unknown): string {
+/** @internal Canonical key order for JSON invocations and MCP definitions. */
+export function stableStringify(value: unknown): string {
   return JSON.stringify(value, (_key, currentValue) => {
     if (
       !currentValue ||

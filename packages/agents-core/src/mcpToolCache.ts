@@ -1,5 +1,13 @@
 import type { MCPTool } from './mcpShared';
 
+// Agent approval applies only to the definition used to make the decision.
+export const APPROVAL_TOOL_DEFINITION = Symbol.for(
+  'openai.agents.core.approvalToolDefinition',
+);
+export type WithApprovalToolDefinition = {
+  [APPROVAL_TOOL_DEFINITION]?: MCPTool;
+};
+
 // The public wrapper checks its own lifecycle before publishing transport metadata.
 export const PREPARE_TOOLS_LIST = Symbol.for(
   'openai.agents.core.prepareToolsList',
