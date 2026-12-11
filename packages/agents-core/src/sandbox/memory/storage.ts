@@ -628,7 +628,7 @@ export class SandboxMemoryStorage {
       const item = extractSelectionItem(rawMemory);
       if (item !== null) {
         items.push({
-          sortKey: updatedAtSortKey(rawMemory),
+          sortKey: updatedAtSortKey(item.updatedAt),
           rolloutId: item.rolloutId,
           item,
         });
@@ -709,12 +709,42 @@ function extractMetadataValue(rawMemory: string, key: string): string {
   return '';
 }
 
-function updatedAtSortKey(rawMemory: string): [number, string] {
-  const updatedAt = extractMetadataValue(rawMemory, 'updated_at');
+const OFFSET_TIMESTAMP =
+  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:[.,](\d+))?(?:Z|([+-])([01]\d|2[0-3])(?::?([0-5]\d))?)$/u;
+
+function updatedAtSortKey(updatedAt: string): [number, string] {
   if (!updatedAt || updatedAt === 'unknown') {
     return [0, ''];
   }
-  return [1, updatedAt];
+  const match = OFFSET_TIMESTAMP.exec(updatedAt);
+  if (!match) {
+    return [1, updatedAt];
+  }
+
+  const [, date, time, fraction = '', sign, hours = '0', minutes = '0'] = match;
+  const clock = `${date}T${time}`;
+  const local = new Date(`${clock}Z`);
+  // Date can silently roll invalid calendar dates into the next month.
+  if (
+    !Number.isFinite(local.getTime()) ||
+    local.getUTCFullYear() === 0 ||
+    !local.toISOString().startsWith(clock)
+  ) {
+    return [1, updatedAt];
+  }
+  const offsetMinutes =
+    (sign === '-' ? -1 : 1) * (Number(hours) * 60 + Number(minutes));
+  const utc = new Date(local.getTime() - offsetMinutes * 60_000);
+  if (utc.getUTCFullYear() < 1 || utc.getUTCFullYear() > 9999) {
+    return [1, updatedAt];
+  }
+
+  // Keep sub-millisecond precision and let equivalent fractions tie on rollout ID.
+  let end = fraction.length;
+  while (end > 0 && fraction[end - 1] === '0') {
+    end--;
+  }
+  return [1, `${utc.toISOString().slice(0, 19)}.${fraction.slice(0, end)}`];
 }
 
 function stringValue(value: unknown): string {
