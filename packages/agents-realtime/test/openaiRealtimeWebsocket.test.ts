@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAIRealtimeBase } from '../src/openaiRealtimeBase';
 import { OpenAIRealtimeWebSocket } from '../src/openaiRealtimeWebsocket';
+import type { TransportLayerAudio } from '../src/transportLayerEvents';
 import { OpenAIRealtimeSIP } from '../src/openaiRealtimeSip';
 import { RealtimeAgent } from '../src/realtimeAgent';
 import { RealtimeSession } from '../src/realtimeSession';
@@ -20,6 +21,39 @@ function sentPayloads() {
   return (lastFakeSocket?.sent ?? []).map((payload: string) =>
     JSON.parse(payload),
   );
+}
+
+async function connectForPlayback(
+  client: RealtimeSession | OpenAIRealtimeWebSocket,
+) {
+  const connect = client.connect({ apiKey: 'ek_test' });
+  await vi.runAllTimersAsync();
+  await connect;
+  lastFakeSocket.sent.length = 0;
+}
+
+// Deliver wire events in order through the WebSocket handler, including during callbacks.
+function emitServerEvent(type: string, fields: Record<string, unknown>) {
+  lastFakeSocket.emit('message', { data: JSON.stringify({ type, ...fields }) });
+}
+
+function emitAudioDelta(responseId: string, itemId: string) {
+  emitServerEvent('response.output_audio.delta', {
+    response_id: responseId,
+    item_id: itemId,
+    output_index: 0,
+    content_index: 0,
+    delta: Buffer.alloc(9600).toString('base64'), // 200 ms of 24 kHz PCM16.
+  });
+}
+
+function emitAudioDone(responseId: string, itemId: string) {
+  emitServerEvent('response.output_audio.done', {
+    response_id: responseId,
+    item_id: itemId,
+    output_index: 0,
+    content_index: 0,
+  });
 }
 
 vi.mock('ws', () => {
@@ -1542,6 +1576,436 @@ describe('OpenAIRealtimeWebSocket', () => {
       session.close();
     },
   );
+
+  it('keeps late audio observable without restarting interrupted playback', async () => {
+    const transport = new OpenAIRealtimeWebSocket();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'test' }), {
+      transport,
+    });
+    const playback: string[] = [];
+    const raw: string[] = [];
+    const named = vi.fn();
+    const done = vi.fn();
+    transport.on('audio_done', done);
+    session.on('audio_start', () => playback.push('start'));
+    session.on('audio', ({ responseId }) => playback.push(responseId));
+    session.on('audio_interrupted', () => playback.push('interrupted'));
+    session.on('transport_event', (event) => {
+      if (event.type === 'response.output_audio.delta') raw.push(event.item_id);
+    });
+    transport.on('response.output_audio.delta', named);
+    await connectForPlayback(session);
+
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    emitAudioDelta('a', 'first');
+    await vi.advanceTimersByTimeAsync(100);
+    // An out-of-band response does not own the default conversation's cancellation.
+    emitServerEvent('response.created', {
+      response: { id: 'other', conversation_id: null },
+    });
+    session.interrupt();
+    emitAudioDelta('a', 'first');
+    emitAudioDone('a', 'first');
+    expect(done).toHaveBeenCalledOnce();
+    emitAudioDelta('a', 'another');
+    session.interrupt();
+    expect(playback).toEqual(['start', 'a', 'interrupted']);
+    expect(raw).toEqual(['first', 'first', 'another']);
+    expect(named).toHaveBeenCalledTimes(3);
+    expect(sentPayloads()).toEqual([
+      { type: 'response.cancel' },
+      {
+        type: 'conversation.item.truncate',
+        item_id: 'first',
+        content_index: 0,
+        audio_end_ms: 100,
+      },
+    ]);
+
+    emitServerEvent('conversation.item.truncated', { item_id: 'first' });
+    expect(sentPayloads().at(-1)).toMatchObject({
+      type: 'conversation.item.retrieve',
+      item_id: 'first',
+    });
+    emitServerEvent('conversation.item.retrieved', {
+      item: {
+        id: 'first',
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_audio', transcript: 'Heard' }],
+      },
+    });
+    expect(session.history).toMatchObject([
+      { itemId: 'first', content: [{ transcript: 'Heard' }] },
+    ]);
+
+    emitServerEvent('response.done', {
+      response: { id: 'a', status: 'cancelled' },
+    });
+    emitServerEvent('response.created', { response: { id: 'b' } });
+    emitAudioDelta('b', 'second');
+    expect(playback).toEqual(['start', 'a', 'interrupted', 'start', 'b']);
+    session.close();
+  });
+
+  it.each(['transport audio', 'adapter audio', 'audio_start'])(
+    'does not deliver the first buffer after a stop from %s',
+    async (source) => {
+      // Twilio owns its playback and emits the stop without calling super.interrupt().
+      class Adapter extends OpenAIRealtimeWebSocket {
+        override interrupt() {
+          this.emit('audio_interrupted');
+        }
+      }
+      const session = new RealtimeSession(new RealtimeAgent({ name: 'test' }), {
+        transport: source === 'adapter audio' ? new Adapter() : 'websocket',
+      });
+      const playback: string[] = [];
+      session.on('audio_start', () => playback.push('start'));
+      if (source !== 'audio_start') {
+        session.transport.once('audio', () => session.interrupt());
+      } else {
+        session.once('audio_start', () => session.interrupt());
+      }
+      session.on('audio_interrupted', () => playback.push('interrupted'));
+      session.on('audio', ({ responseId }) => playback.push(responseId));
+      await connectForPlayback(session);
+      emitServerEvent('response.created', { response: { id: 'a' } });
+      emitAudioDelta('a', 'first');
+      emitServerEvent('response.done', {
+        response: { id: 'a', status: 'cancelled' },
+      });
+      emitServerEvent('response.created', { response: { id: 'b' } });
+      emitAudioDelta('b', 'second');
+      expect(playback).toEqual([
+        ...(source === 'audio_start' ? ['start'] : []),
+        'interrupted',
+        'start',
+        'b',
+      ]);
+      session.close();
+    },
+  );
+
+  it('only counts audio delivered to the session before an earlier transport listener stops it', async () => {
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'test' }), {
+      transport: 'websocket',
+    });
+    let received = 0;
+    session.transport.on('audio', () => {
+      if (++received === 2) session.interrupt();
+    });
+    const audio = vi.fn();
+    session.on('audio', audio);
+    await connectForPlayback(session);
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    emitAudioDelta('a', 'first');
+    await vi.advanceTimersByTimeAsync(250);
+    emitAudioDelta('a', 'first');
+    expect(audio).toHaveBeenCalledOnce();
+    expect(sentPayloads().at(-1)).toMatchObject({
+      type: 'conversation.item.truncate',
+      item_id: 'first',
+      audio_end_ms: 200,
+    });
+    session.close();
+  });
+
+  it('silences the sole remaining response before audio after another turn finishes', async () => {
+    const ws = new OpenAIRealtimeWebSocket();
+    const audio: string[] = [];
+    ws.on('audio', ({ responseId }) => audio.push(responseId));
+    await connectForPlayback(ws);
+    emitServerEvent('response.created', {
+      response: { id: 'a', conversation_id: null },
+    });
+    emitServerEvent('response.created', { response: { id: 'b' } });
+    emitServerEvent('response.done', { response: { id: 'b' } });
+    ws.interrupt();
+    emitAudioDelta('a', 'late');
+    emitServerEvent('response.created', { response: { id: 'c' } });
+    emitAudioDelta('c', 'next');
+    expect(audio).toEqual(['c']);
+    ws.close();
+  });
+
+  it('keeps playing and truncates the current response after an older audio completion', async () => {
+    const transport = new OpenAIRealtimeWebSocket();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'test' }), {
+      transport,
+    });
+    const playback: string[] = [];
+    const done = vi.fn();
+    transport.on('audio_done', done);
+    session.on('audio_start', () => playback.push('start'));
+    session.on('audio', ({ responseId }) => playback.push(responseId));
+    session.on('audio_stopped', () => playback.push('stopped'));
+    await connectForPlayback(session);
+
+    emitServerEvent('response.created', {
+      response: { id: 'a', conversation_id: null },
+    });
+    session.interrupt();
+    emitServerEvent('response.created', { response: { id: 'b' } });
+    emitAudioDelta('b', 'second');
+    emitAudioDelta('a', 'late');
+    emitAudioDone('a', 'late');
+    emitAudioDelta('b', 'second');
+    // Both received buffers have elapsed, but B is still generating.
+    await vi.advanceTimersByTimeAsync(450);
+    session.interrupt();
+    expect(done).toHaveBeenCalledOnce();
+    expect.soft(playback).toEqual(['start', 'b', 'b']);
+    expect(sentPayloads().at(-1)).toEqual({
+      type: 'conversation.item.truncate',
+      item_id: 'second',
+      content_index: 0,
+      audio_end_ms: 400,
+    });
+    session.close();
+  });
+
+  it.each(['none', 'before cancel', 'during cancel'])(
+    'checks for unheard audio when cancellation completes generation (late frame: %s)',
+    async (lateFrame) => {
+      const ws = new OpenAIRealtimeWebSocket();
+      await connectForPlayback(ws);
+      emitServerEvent('response.created', { response: { id: 'a' } });
+      emitAudioDelta('a', 'first');
+      await vi.advanceTimersByTimeAsync(250);
+      const extraAudio = vi.fn();
+      ws.on('audio', extraAudio);
+      lastFakeSocket.sendHook = () => {
+        lastFakeSocket.sendHook = undefined;
+        if (lateFrame === 'during cancel') emitAudioDelta('a', 'first');
+        emitAudioDone('a', 'first');
+      };
+      if (lateFrame === 'before cancel') {
+        ws.once('response.output_audio.delta', () => ws.interrupt());
+        emitAudioDelta('a', 'first');
+      } else {
+        ws.interrupt();
+      }
+      expect(extraAudio).not.toHaveBeenCalled();
+      if (lateFrame !== 'none') {
+        expect(sentPayloads().at(-1)).toMatchObject({
+          type: 'conversation.item.truncate',
+          item_id: 'first',
+          audio_end_ms: 200,
+        });
+      } else {
+        expect(sentPayloads()).toEqual([{ type: 'response.cancel' }]);
+      }
+      ws.close();
+    },
+  );
+
+  it('completes the audio an adapter forwarded when it discards a late frame', async () => {
+    // Like Twilio, this adapter decides which frames reach the session.
+    class FilteringTransport extends OpenAIRealtimeWebSocket {
+      protected override _onAudio(event: TransportLayerAudio) {
+        if (event.responseId !== 'a') super._onAudio(event);
+      }
+    }
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'test' }), {
+      transport: new FilteringTransport(),
+    });
+    const playback: string[] = [];
+    session.on('audio_start', () => playback.push('start'));
+    session.on('audio', ({ responseId }) => playback.push(responseId));
+    session.on('audio_stopped', () => playback.push('stopped'));
+    await connectForPlayback(session);
+    emitServerEvent('response.created', {
+      response: { id: 'b', conversation_id: null },
+    });
+    emitAudioDelta('b', 'second');
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    emitAudioDelta('a', 'late');
+    emitAudioDone('a', 'late');
+    expect(playback).toEqual(['start', 'b']);
+    emitAudioDelta('b', 'second');
+    emitAudioDone('b', 'second');
+    expect(playback).toEqual(['start', 'b', 'b', 'stopped']);
+    session.close();
+  });
+
+  it('allows a stop to be retried after a playback listener throws', async () => {
+    const ws = new OpenAIRealtimeWebSocket();
+    await connectForPlayback(ws);
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    emitAudioDelta('a', 'first');
+    const error = new Error('Player failed to stop');
+    ws.once('audio_interrupted', () => {
+      throw error;
+    });
+    expect(() => ws.interrupt()).toThrow(error);
+    ws.once('audio_interrupted', () => ws.interrupt());
+    ws.interrupt();
+    expect(
+      sentPayloads().filter(
+        (event: any) => event.type === 'conversation.item.truncate',
+      ),
+    ).toEqual([
+      {
+        type: 'conversation.item.truncate',
+        item_id: 'first',
+        content_index: 0,
+        audio_end_ms: 0,
+      },
+    ]);
+    ws.close();
+  });
+
+  it('honors a stop in a raw audio listener even if cancellation completes synchronously', async () => {
+    const ws = new OpenAIRealtimeWebSocket();
+    const audio = vi.fn();
+    ws.on('audio', audio);
+    await connectForPlayback(ws);
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    ws.once('response.output_audio.delta', () => ws.interrupt());
+    lastFakeSocket.sendHook = () => {
+      lastFakeSocket.sendHook = undefined;
+      emitServerEvent('response.done', {
+        response: { id: 'a', status: 'cancelled' },
+      });
+    };
+    emitAudioDelta('a', 'first');
+    expect(sentPayloads().at(-1)).toEqual({ type: 'response.cancel' });
+    expect(audio).not.toHaveBeenCalled();
+    ws.close();
+  });
+
+  it('retires playback after a custom interruption hook returns', async () => {
+    class CustomPlayer extends OpenAIRealtimeWebSocket {
+      stopped: (string | undefined)[] = [];
+      override _interrupt() {
+        this.stopped.push(this.currentItemId);
+        this.emit('audio_interrupted');
+      }
+    }
+    const ws = new CustomPlayer();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'test' }), {
+      transport: ws,
+    });
+    const playback: string[] = [];
+    session.on('audio_interrupted', () => playback.push('interrupted'));
+    session.on('audio', ({ responseId }) => playback.push(responseId));
+    session.once('audio_start', () => session.interrupt());
+    await connectForPlayback(session);
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    emitAudioDelta('a', 'first');
+    session.interrupt();
+    expect(ws.stopped).toEqual(['first']);
+    emitServerEvent('response.done', {
+      response: { id: 'a', status: 'cancelled' },
+    });
+    emitServerEvent('response.created', { response: { id: 'b' } });
+    emitAudioDelta('b', 'second');
+    expect(playback).toEqual(['interrupted', 'b']);
+    session.close();
+  });
+
+  it('keeps new playback intact when an interruption listener advances the turn', async () => {
+    const ws = new OpenAIRealtimeWebSocket();
+    const audio: string[] = [];
+    ws.on('audio', ({ responseId }) => audio.push(responseId));
+    await connectForPlayback(ws);
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    emitAudioDelta('a', 'first');
+    ws.once('audio_interrupted', () => {
+      emitAudioDelta('a', 'late');
+      emitServerEvent('response.done', {
+        response: { id: 'a', status: 'cancelled' },
+      });
+      emitServerEvent('response.created', { response: { id: 'b' } });
+      emitAudioDelta('b', 'second');
+    });
+
+    ws.interrupt();
+    await vi.advanceTimersByTimeAsync(50);
+    ws.interrupt();
+    expect(audio).toEqual(['a', 'b']);
+    expect(sentPayloads()).toEqual([
+      { type: 'response.cancel' },
+      {
+        type: 'conversation.item.truncate',
+        item_id: 'first',
+        content_index: 0,
+        audio_end_ms: 0,
+      },
+      { type: 'response.cancel' },
+      {
+        type: 'conversation.item.truncate',
+        item_id: 'second',
+        content_index: 0,
+        audio_end_ms: 50,
+      },
+    ]);
+    ws.close();
+  });
+
+  it('scopes a stop at agent_start to the interrupted response and socket', async () => {
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'test' }), {
+      transport: 'websocket',
+    });
+    const audio: string[] = [];
+    session.on('audio', ({ responseId }) => audio.push(responseId));
+    session.once('agent_start', () => session.interrupt());
+    await connectForPlayback(session);
+    const oldSocket = lastFakeSocket;
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    emitAudioDelta('a', 'late');
+    expect(audio).toEqual([]);
+    expect(sentPayloads()).toEqual([{ type: 'response.cancel' }]);
+
+    // An independent response can finish before the interrupted response.
+    emitServerEvent('response.created', {
+      response: { id: 'other', conversation_id: null },
+    });
+    emitAudioDelta('other', 'other-item');
+    session.interrupt();
+    emitAudioDelta('other', 'other-late');
+    emitServerEvent('response.done', { response: { id: 'other' } });
+    emitAudioDelta('a', 'still-late');
+    expect(audio).toEqual(['other']);
+
+    session.close();
+    await connectForPlayback(session);
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    oldSocket.emit('message', {
+      data: JSON.stringify({ type: 'response.done', response: { id: 'a' } }),
+    });
+    oldSocket.emit('close', {});
+    emitAudioDelta('a', 'fresh');
+    expect(audio).toEqual(['other', 'a']);
+    session.once('audio_interrupted', () => session.close());
+    expect(() => session.interrupt()).not.toThrow();
+    expect(sentPayloads().at(-1)).toEqual({ type: 'response.cancel' });
+  });
+
+  it('allows first audio after speech detection with interrupt_response disabled', async () => {
+    const ws = new OpenAIRealtimeWebSocket();
+    const audio = vi.fn();
+    ws.on('audio', audio);
+    await connectForPlayback(ws);
+    emitServerEvent('session.updated', {
+      session: {
+        audio: {
+          input: {
+            turn_detection: { type: 'server_vad', interrupt_response: false },
+          },
+        },
+      },
+    });
+    emitServerEvent('response.created', { response: { id: 'a' } });
+    emitServerEvent('input_audio_buffer.speech_started', {
+      item_id: 'input',
+      audio_start_ms: 0,
+    });
+    emitAudioDelta('a', 'first');
+    expect(audio).toHaveBeenCalledOnce();
+    ws.close();
+  });
 
   it('defers follow-up response.create until response.done after interrupt', async () => {
     const ws = new OpenAIRealtimeWebSocket();

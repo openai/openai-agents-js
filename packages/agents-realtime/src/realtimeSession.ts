@@ -63,7 +63,12 @@ import {
   OpenAIRealtimeModels,
 } from './openaiRealtimeBase';
 import { OpenAIRealtimeWebRTC } from './openaiRealtimeWebRtc';
-import { OpenAIRealtimeWebSocket } from './openaiRealtimeWebsocket';
+import {
+  getPlaybackEvents,
+  type PlaybackPart,
+  samePlaybackPart,
+  OpenAIRealtimeWebSocket,
+} from './openaiRealtimeWebsocket';
 import { RealtimeAgent } from './realtimeAgent';
 import { RealtimeSessionEventTypes } from './realtimeSessionEvents';
 import type { ApiKey, RealtimeTransportLayer } from './transportLayer';
@@ -431,7 +436,8 @@ export class RealtimeSession<
   #responseGeneration = 0;
   #connectionGeneration = 0;
   #connectedGeneration: number | undefined;
-  #audioStarted = false;
+  // Other transports retain their turn-based audio start behavior.
+  #playingAudio: { part?: PlaybackPart } | undefined;
   // Tracks all MCP tools fetched per server label (from mcp_list_tools results).
   #allMcpToolsByServer: Map<string, RealtimeMcpToolInfo[]> = new Map();
   // Tracks currently available MCP tools based on the active agent's configured server_labels.
@@ -1751,15 +1757,29 @@ export class RealtimeSession<
         this.emit('error', { type: 'error', error: err });
       }
     });
+    const playback = getPlaybackEvents(this.#transport);
+    if (playback) playback.sessionAttached = true;
     this.#transport.on('audio', (event) => {
-      if (!this.#audioStarted) {
-        this.#audioStarted = true;
+      // An earlier transport listener may have stopped this frame.
+      const frame = playback?.audio;
+      if (frame && (frame.interrupted || !frame.isCurrent())) return;
+      const part = frame?.part;
+      if (
+        !this.#playingAudio ||
+        (part && !samePlaybackPart(this.#playingAudio.part, part))
+      ) {
+        const playing = { part };
+        this.#playingAudio = playing;
         this.emit('audio_start', this.#context, this.#currentAgent);
+        // A listener may synchronously stop this audio or start another response.
+        if (frame && (this.#playingAudio !== playing || !frame.isCurrent()))
+          return;
       }
+      frame?.deliver();
       this.emit('audio', event);
     });
     this.#transport.on('turn_started', (event) => {
-      this.#audioStarted = false;
+      if (!this.#playingAudio?.part) this.#playingAudio = undefined;
       const responseId = getStartedResponseId(event);
       this.#activeResponseId = responseId;
       this.#responseGeneration += 1;
@@ -1830,9 +1850,11 @@ export class RealtimeSession<
     });
 
     this.#transport.on('audio_done', () => {
-      if (this.#audioStarted) {
-        this.#audioStarted = false;
+      const done = playback?.audio_done;
+      if (done && !done(this.#playingAudio?.part)) {
+        return;
       }
+      this.#playingAudio = undefined;
       this.emit('audio_stopped', this.#context, this.#currentAgent);
     });
 
@@ -1934,9 +1956,12 @@ export class RealtimeSession<
     });
 
     this.#transport.on('audio_interrupted', () => {
-      if (this.#audioStarted) {
-        this.#audioStarted = false;
-      }
+      const stop = playback?.audio_interrupted;
+      if (stop && !stop()) return;
+      // An adapter can stop its own player inside an earlier audio listener.
+      const frame = playback?.audio;
+      if (frame) frame.interrupted = true;
+      this.#playingAudio = undefined;
       this.emit('audio_interrupted', this.#context, this.#currentAgent);
     });
 
@@ -2089,6 +2114,7 @@ export class RealtimeSession<
     this.#resetToolInvocationState();
     this.#responseGeneration = 0;
     this.#activeResponseId = undefined;
+    this.#playingAudio = undefined;
     this.#outputGuardrailDeltaState.clear();
     this.#interruptedByGuardrail = {};
     this.#pendingResponseDispatchSnapshot = undefined;
@@ -2184,6 +2210,7 @@ export class RealtimeSession<
     this.#connectionGeneration += 1;
     this.#responseGeneration = 0;
     this.#activeResponseId = undefined;
+    this.#playingAudio = undefined;
     this.#outputGuardrailDeltaState.clear();
     this.#interruptedByGuardrail = {};
     this.#pendingResponseDispatchSnapshot = undefined;
