@@ -1,3 +1,4 @@
+import { checkGcsFuseSetup } from './blaxelGcsFuseFixture';
 import { makeTarArchive } from './tarFixture';
 import {
   Manifest,
@@ -2468,6 +2469,43 @@ describe('BlaxelSandboxClient', () => {
     ).toBe(false);
   });
 
+  test.skipIf(process.platform === 'win32').each([
+    ['apk', 'installed', 0, 'mounted'],
+    ['apk', 'unsupported', 1, ''],
+    ['apk', 'missing', 0, 'apk download verify extract mounted'],
+    ['apt', 'missing', 0, 'apt apt download verify package mounted'],
+    ['apk', 'corrupt', 42, 'apk download verify'],
+    ['apt', 'corrupt', 42, 'apt apt download verify'],
+    ['apk', 'unpack', 44, 'apk download verify extract'],
+    ['apk', 'publish', 43, 'apk download verify extract'],
+  ] as const)(
+    'isolates GCSFuse setup with %s (%s)',
+    async (manager, scenario, exitCode, events) => {
+      const useToken = scenario === 'corrupt';
+      const manifest = new Manifest({
+        entries: {
+          data: {
+            type: 'gcs_mount',
+            bucket: 'fixture',
+            ...(useToken ? { accessToken: 'fixture-token' } : {}),
+            mountStrategy: new BlaxelCloudBucketMountStrategy(),
+          },
+        },
+      });
+      const session = await new BlaxelSandboxClient().create(
+        useToken
+          ? manifest.withInContainerMountCredentialExposureAcknowledged('data')
+          : manifest,
+      );
+      const command = processExecMock.mock.calls
+        .map(([params]) => String(params.command))
+        .find((value) => value.includes('command -v gcsfuse'));
+      expect(command).toBeDefined();
+      checkGcsFuseSetup(command!, manager, scenario, exitCode, events);
+      await session.close();
+    },
+  );
+
   test('mounts GCS buckets with service account files through gcsfuse auth', async () => {
     const client = new BlaxelSandboxClient({
       env: { PATH: '/workspace/model-bin' },
@@ -2582,6 +2620,9 @@ describe('BlaxelSandboxClient', () => {
       '8587fe2ee274075d8ec5a363e32761bc523a72c531922a69dd35035a371fdf3a',
     );
     expect(mountCommand).toContain('sha256sum -c -');
+    expect(mountCommand).not.toContain('/tmp/gcsfuse.deb');
+    expect(mountCommand).not.toContain('/tmp/data.tar');
+    expect(mountCommand).not.toContain(' -C /');
     expect(mountCommand).not.toContain('releases/latest');
     expect(mountCommand).not.toContain('--anonymous-access');
   });

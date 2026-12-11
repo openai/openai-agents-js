@@ -562,23 +562,12 @@ function buildGcsFuseMountScript(config: BlaxelCloudBucketMountConfig): string {
   if (!hasAuth || (!config.serviceAccountCredentials && !usesAccessToken)) {
     return command;
   }
-  const cleanupCommands = [
-    ...(config.serviceAccountCredentials
-      ? [`rm -f -- ${shellQuote(keyPath)}`]
-      : []),
-    ...(usesAccessToken
-      ? [
-          safePidFileKillFunctionCommand(),
-          'helper_status=0',
-          `if [ "$status" -ne 0 ]; then ${safeKillPidFileCommand({
-            pidFile: shellQuote(tokenPidPath),
-            expectedCmdlineFragments: [tokenServerPath, tokenSocketPath],
-            requireTermination: true,
-          })} || helper_status=$?; [ "$helper_status" -eq 0 ] && rm -f -- ${[tokenPidPath, tokenSocketPath, tokenServerPath, tokenPayloadPath].map(shellQuote).join(' ')}; fi`,
-        ]
-      : []),
-  ];
-  return `${command}; status=$?; helper_status=0; ${cleanupCommands.join('; ')}; cleanup_status=$?; [ "$helper_status" -ne 0 ] && exit "$helper_status"; [ "$status" -ne 0 ] && exit "$status"; exit "$cleanup_status"`;
+  // Installation can fail before a token helper has a PID. Use the same
+  // ownership checks as the provider's fallback cleanup in that case.
+  const cleanup = usesAccessToken
+    ? `if [ "$status" -ne 0 ]; then ${buildBlaxelCloudBucketSecretCleanupCommand(config)}; fi`
+    : `rm -f -- ${shellQuote(keyPath)}`;
+  return `${command}; status=$?; helper_status=0; ${cleanup}; cleanup_status=$?; [ "$helper_status" -ne 0 ] && exit "$helper_status"; [ "$status" -ne 0 ] && exit "$status"; exit "$cleanup_status"`;
 }
 
 function buildGcsAccessTokenServerCommands(args: {
@@ -621,10 +610,10 @@ with socketserver.UnixStreamServer(socket_path, Handler) as server:
   const serverSetupAndStart = [
     `{ cat > ${shellQuote(args.serverPath)} <<'OPENAI_AGENTS_GCS_TOKEN_SERVER'\n${serverScript}OPENAI_AGENTS_GCS_TOKEN_SERVER\n}`,
     `chmod 600 ${shellQuote(args.payloadPath)}`,
-    `python3 ${shellQuote(args.serverPath)} ${shellQuote(args.socketPath)} ${shellQuote(args.payloadPath)} >/dev/null 2>&1 & printf %s "$!" > ${shellQuote(args.pidPath)}`,
+    `{ python3 ${shellQuote(args.serverPath)} ${shellQuote(args.socketPath)} ${shellQuote(args.payloadPath)} >/dev/null 2>&1 & printf %s "$!" > ${shellQuote(args.pidPath)}; }`,
   ].join(' && ');
   return [
-    ensurePythonCommand(),
+    `{ ${ensurePythonCommand()}; }`,
     serverSetupAndStart,
     `for i in 1 2 3 4 5 6 7 8 9 10; do [ -S ${shellQuote(args.socketPath)} ] && break; sleep 0.1; done`,
     `[ -S ${shellQuote(args.socketPath)} ]`,
@@ -825,40 +814,57 @@ function ensureBlaxelToolCommand(tool: 's3fs' | 'gcsfuse'): string {
 }
 
 function buildPinnedGcsFuseInstallCommand(): string {
-  const debPath = '/tmp/gcsfuse.deb';
   const debUrlPrefix = `https://github.com/GoogleCloudPlatform/gcsfuse/releases/download/v${GCSFUSE_VERSION}/gcsfuse_${GCSFUSE_VERSION}_`;
-  const selectArch = [
-    'case "$(uname -m)" in',
-    `x86_64|amd64) GCSFUSE_DEB_ARCH=amd64; GCSFUSE_DEB_SHA256=${shellQuote(GCSFUSE_AMD64_DEB_SHA256)} ;;`,
-    `aarch64|arm64) GCSFUSE_DEB_ARCH=arm64; GCSFUSE_DEB_SHA256=${shellQuote(GCSFUSE_ARM64_DEB_SHA256)} ;;`,
-    '*) printf "Unsupported gcsfuse architecture: %s\\n" "$(uname -m)" >&2; exit 1 ;;',
-    'esac',
-  ].join(' ');
-  const setUrl = `GCSFUSE_DEB_URL=${shellQuote(debUrlPrefix)}$GCSFUSE_DEB_ARCH.deb`;
-  const download = `curl -fsSL "$GCSFUSE_DEB_URL" -o ${shellQuote(debPath)}`;
-  const verify = `printf '%s  %s\\n' "$GCSFUSE_DEB_SHA256" ${shellQuote(debPath)} | sha256sum -c -`;
-  const cleanup =
-    'rm -f /tmp/gcsfuse.deb /tmp/control.tar* /tmp/data.tar* /tmp/debian-binary';
-  const alpineInstall = [
-    selectArch,
-    setUrl,
-    'apk add --no-cache fuse curl binutils tar ca-certificates',
-    download,
-    verify,
-    `cd /tmp && ar x ${shellQuote(debPath)} && tar -xf data.tar* -C /`,
-    cleanup,
-  ].join(' && ');
-  const debianInstall = [
-    selectArch,
-    setUrl,
-    'apt-get update -qq',
-    'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates',
-    download,
-    verify,
-    `DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${shellQuote(debPath)}`,
-    cleanup,
-  ].join(' && ');
-  return `if command -v apk >/dev/null 2>&1; then ${alpineInstall}; else ${debianInstall}; fi`;
+  // Keep traps local to installation. The surrounding mount uses && and ||,
+  // so explicitly propagate failures instead of relying on shell errexit.
+  return `(
+  tmp_dir='' bin_dir='' helper_dir=''
+  cleanup() {
+    status=$?
+    trap '' HUP INT TERM
+    for dir in "$helper_dir" "$bin_dir" "$tmp_dir"; do
+      if [ -n "$dir" ]; then
+        rm -rf -- "$dir" || { [ "$status" -ne 0 ] || status=1; }
+      fi
+    done
+    exit "$status"
+  }
+  trap cleanup EXIT
+  trap 'exit 1' HUP INT TERM
+
+  case "$(uname -m)" in
+    x86_64|amd64) GCSFUSE_DEB_ARCH=amd64; GCSFUSE_DEB_SHA256=${shellQuote(GCSFUSE_AMD64_DEB_SHA256)} ;;
+    aarch64|arm64) GCSFUSE_DEB_ARCH=arm64; GCSFUSE_DEB_SHA256=${shellQuote(GCSFUSE_ARM64_DEB_SHA256)} ;;
+    *) printf "Unsupported gcsfuse architecture: %s\\n" "$(uname -m)" >&2; exit 1 ;;
+  esac
+  GCSFUSE_DEB_URL=${shellQuote(debUrlPrefix)}$GCSFUSE_DEB_ARCH.deb
+  tmp_dir="$(mktemp -d /tmp/gcsfuse.XXXXXX)" || exit $?
+  deb="$tmp_dir/gcsfuse.deb"
+  if command -v apk >/dev/null 2>&1; then
+    apk add --no-cache fuse curl binutils tar xz coreutils ca-certificates || exit $?
+  else
+    apt-get update -qq || exit $?
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates || exit $?
+  fi
+  curl -fsSL "$GCSFUSE_DEB_URL" -o "$deb" || exit $?
+  printf '%s  %s\\n' "$GCSFUSE_DEB_SHA256" "$deb" | sha256sum -c - || exit $?
+
+  if command -v apk >/dev/null 2>&1; then
+    cd "$tmp_dir" || exit $?
+    ar x "$deb" || exit $?
+    tar -xf data.tar.* ./usr/bin/gcsfuse ./sbin/mount.gcsfuse || exit $?
+    bin_dir="$(mktemp -d /usr/bin/.gcsfuse.XXXXXX)" || exit $?
+    helper_dir="$(mktemp -d /sbin/.gcsfuse.XXXXXX)" || exit $?
+    install -m 0755 usr/bin/gcsfuse "$bin_dir/gcsfuse" || exit $?
+    install -m 0755 sbin/mount.gcsfuse "$helper_dir/mount.gcsfuse" || exit $?
+    ln -s mount.gcsfuse "$helper_dir/mount.fuse.gcsfuse" || exit $?
+    mv -fT "$helper_dir/mount.gcsfuse" /sbin/mount.gcsfuse || exit $?
+    mv -fT "$helper_dir/mount.fuse.gcsfuse" /sbin/mount.fuse.gcsfuse || exit $?
+    mv -fT "$bin_dir/gcsfuse" /usr/bin/gcsfuse
+  else
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$deb"
+  fi
+)`;
 }
 
 async function runBlaxelMountScript(
