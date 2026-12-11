@@ -35,7 +35,7 @@ describe('itemsToMessages', () => {
     );
   });
 
-  test('converts built-in file_search_call without throwing', () => {
+  test('pairs a final file search even when results were omitted', () => {
     const items: protocol.ModelItem[] = [
       {
         type: 'hosted_tool_call',
@@ -43,11 +43,11 @@ describe('itemsToMessages', () => {
         name: 'file_search_call',
         status: 'completed',
         providerData: { queries: ['foo'] },
-      } as protocol.HostedToolCallItem,
+      },
     ];
 
     const messages = itemsToMessages(items);
-    expect(messages).toHaveLength(1);
+    expect(messages).toHaveLength(2);
     expect(messages[0].role).toBe('assistant');
     expect(messages[0]).toHaveProperty('tool_calls');
     const call = (messages[0] as any).tool_calls[0];
@@ -56,6 +56,11 @@ describe('itemsToMessages', () => {
     const args = JSON.parse(call.function.arguments);
     expect(args.queries).toEqual(['foo']);
     expect(args.status).toBe('completed');
+    expect(messages[1]).toEqual({
+      role: 'tool',
+      tool_call_id: 'call1',
+      content: '[tool output omitted]',
+    });
   });
 });
 
@@ -1151,28 +1156,59 @@ describe('itemsToMessages', () => {
     );
   });
 
-  test('handles built-in file_search_call and errors on unsupported type', () => {
-    const good: protocol.ModelItem[] = [
+  test('fills only missing search replies in a mixed tool turn', () => {
+    const search: protocol.HostedToolCallItem = {
+      type: 'hosted_tool_call',
+      name: 'file_search_call',
+      status: 'completed',
+      providerData: { queries: ['foo'], results: null },
+    };
+    const messages = itemsToMessages([
+      { ...search, id: 'fs_1' },
+      { ...search, id: 'fs_2' },
       {
-        type: 'hosted_tool_call',
-        id: 'call1',
+        type: 'function_call',
+        callId: 'call_1',
+        name: 'lookup',
+        arguments: '{}',
+        status: 'completed',
+      },
+      {
+        type: 'function_call_result',
+        callId: 'fs_1',
         name: 'file_search_call',
         status: 'completed',
-        providerData: { queries: ['foo'] },
-      } as protocol.HostedToolCallItem,
-    ];
-    const msgs = itemsToMessages(good);
-    expect(msgs[0]).toHaveProperty('tool_calls');
-    const call = (msgs[0] as any).tool_calls[0];
-    expect(call.function.name).toBe('file_search_call');
+        output: 'Summary',
+      },
+      {
+        type: 'function_call_result',
+        callId: 'call_1',
+        name: 'lookup',
+        status: 'completed',
+        output: 'Match',
+      },
+      { role: 'user', content: 'Next' },
+    ]);
+    expect(messages[0]).toMatchObject({
+      role: 'assistant',
+      tool_calls: [{ id: 'fs_1' }, { id: 'fs_2' }, { id: 'call_1' }],
+    });
+    expect(messages.slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'fs_1', content: 'Summary' },
+      { role: 'tool', tool_call_id: 'fs_2', content: '[tool output omitted]' },
+      { role: 'tool', tool_call_id: 'call_1', content: 'Match' },
+      { role: 'user', content: 'Next' },
+    ]);
+  });
 
+  test('rejects other hosted tool calls', () => {
     const bad: protocol.ModelItem[] = [
       {
         type: 'hosted_tool_call',
         id: 'call1',
-        name: 'other',
-        providerData: {},
-      } as protocol.HostedToolCallItem,
+        name: 'web_search_call',
+        status: 'completed',
+      },
     ];
     expect(() => itemsToMessages(bad)).toThrow(UserError);
   });
@@ -1626,7 +1662,11 @@ describe('tool helpers', () => {
   });
 
   test('toolToOpenAI rejects non-function tools', () => {
-    const tool: SerializedTool = { type: 'builtin' } as any;
+    const tool: SerializedTool = {
+      type: 'hosted_tool',
+      name: 'file_search',
+      providerData: { type: 'file_search', vector_store_ids: ['vs_1'] },
+    };
     expect(() => toolToOpenAI(tool)).toThrow();
   });
 

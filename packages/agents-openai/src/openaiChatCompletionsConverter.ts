@@ -281,6 +281,10 @@ export function itemsToMessages(
     return [{ role: 'user', content: items }];
   }
   const result: ChatCompletionMessageParam[] = [];
+  const fileSearches = new Map<
+    ChatCompletionAssistantMessageParam,
+    Set<string>
+  >();
   let currentAssistantMsg: ChatCompletionAssistantMessageWithReasoning | null =
     null;
   let pendingAssistantFunctionCallProviderData: Record<string, unknown> = {};
@@ -443,20 +447,22 @@ export function itemsToMessages(
       if (item.name === 'file_search_call') {
         const asst = ensureAssistantMessage();
         const toolCalls = asst.tool_calls ?? [];
-        const fileSearch = item;
-        const { function: functionData, ...rest } =
-          fileSearch.providerData ?? {};
+        const id = item.id ?? '';
+        const searchIds = fileSearches.get(asst) ?? new Set<string>();
+        searchIds.add(id);
+        fileSearches.set(asst, searchIds);
+        const { function: functionData, ...rest } = item.providerData ?? {};
         const { arguments: argumentData, ...remainingFunctionData } =
           functionData ?? {};
 
         toolCalls.push({
-          id: fileSearch.id || '',
+          id,
           type: 'function',
           function: {
             name: 'file_search_call',
             arguments: JSON.stringify({
-              queries: fileSearch.providerData?.queries ?? [],
-              status: fileSearch.status,
+              queries: item.providerData?.queries ?? [],
+              status: item.status,
               ...getProviderDataWithoutReservedKeys(argumentData, [
                 'queries',
                 'status',
@@ -471,6 +477,8 @@ export function itemsToMessages(
             'id',
             'type',
             'function',
+            'queries',
+            'results',
           ]),
         });
         asst.tool_calls = toolCalls;
@@ -593,7 +601,39 @@ export function itemsToMessages(
     }
   }
   flushAssistantMessage();
-  return result;
+  if (!fileSearches.size) return result;
+
+  // Hosted searches have no separate output. Complete the assistant's reply
+  // group without forwarding retrieved files or duplicating explicit replies.
+  const paired: ChatCompletionMessageParam[] = [];
+  for (let i = 0; i < result.length; i++) {
+    const message = result[i];
+    paired.push(message);
+    if (message.role !== 'assistant') continue;
+    const searchIds = fileSearches.get(message);
+    if (!searchIds) continue;
+
+    const replies = new Map<string, number>();
+    for (let j = i + 1; j < result.length; j++) {
+      const reply = result[j];
+      if (reply.role !== 'tool') break;
+      replies.set(reply.tool_call_id, j);
+    }
+    for (const call of message.tool_calls ?? []) {
+      const replyIndex = replies.get(call.id);
+      if (replyIndex !== undefined) {
+        // Keep existing replies in their original order.
+        while (i < replyIndex) paired.push(result[++i]);
+      } else if (searchIds.has(call.id)) {
+        paired.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: OMITTED_TOOL_OUTPUT_PLACEHOLDER,
+        });
+      }
+    }
+  }
+  return paired;
 }
 
 function normalizeFunctionCallOutputForChat(
