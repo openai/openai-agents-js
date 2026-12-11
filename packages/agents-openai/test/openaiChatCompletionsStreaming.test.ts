@@ -37,6 +37,55 @@ function urlCitation(
 }
 
 describe('convertChatCompletionsStreamToResponses', () => {
+  it.each([
+    {
+      delta: {},
+      output: {
+        type: 'refusal',
+        refusal: "Response withheld by the provider's content filter.",
+      },
+    },
+    {
+      delta: { content: 'partial' },
+      output: { type: 'output_text', text: 'partial' },
+    },
+    {
+      delta: { refusal: 'original' },
+      output: { type: 'refusal', refusal: 'original' },
+    },
+  ])(
+    'strips filter details from raw events and traces while preserving $output.type',
+    async ({ delta, output }) => {
+      const chunk = makeChunk(delta);
+      const reason = 'content_filter: private-detail\nOTHER';
+      chunk.choices[0].finish_reason = reason;
+      const trace = { id: 'r' } as ChatCompletion;
+      const events = [];
+      for await (const event of convertChatCompletionsStreamToResponses(
+        trace,
+        [chunk] as any,
+        { recognizeExtendedContentFilter: true },
+      )) {
+        events.push(event);
+      }
+      expect(events[0]).toMatchObject({
+        type: 'response_started',
+        providerData: { choices: [{ finish_reason: 'content_filter' }] },
+      });
+      expect(events[1]).toMatchObject({
+        type: 'model',
+        event: { choices: [{ finish_reason: 'content_filter' }] },
+      });
+      expect(events.at(-1)).toMatchObject({
+        type: 'response_done',
+        response: { output: [{ type: 'message', content: [output] }] },
+      });
+      expect(trace.choices[0].finish_reason).toBe('content_filter');
+      expect(JSON.stringify([events, trace])).not.toContain('private-detail');
+      expect(chunk.choices[0].finish_reason).toBe(reason);
+    },
+  );
+
   it('surfaces an empty content-filter terminal as a refusal', async () => {
     const response: ChatCompletion = {
       id: 'filtered-response',
