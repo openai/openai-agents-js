@@ -5,7 +5,8 @@ Use this reference for turn accounting, guardrail order, handoffs, interruption,
 ## Turn and Guardrail Order
 
 - Count a turn when a model call starts. Resuming a tool or MCP approval in an in-progress turn must not consume another turn before the next model call.
-- Run input guardrails only for the starting agent and initial run input. Parallel input guardrails may overlap model work, but the run must await and surface their result before committing a successful turn or exposing guarded output.
+- Keep initial and staged input checks separate from handoff checks. Parallel checks for initial or staged input may overlap model work, but the run must surface failures before committing a successful turn or exposing guarded output.
+- With `runHandoffInputGuardrails`, await only the destination agent's checks on the final filtered input before its first model request after each transfer. Opaque server history cannot supply this input. Require the opt-in again before resuming protected work, including pending child runs with their own settings.
 - An interruption returns before output guardrails. On resume, reuse the serialized current step and pending tool state rather than rebuilding a fresh model turn.
 - Run output guardrails only on the selected final output. A handoff or tool continuation is not final output, and streamed candidate output must remain hidden if a guardrail later fails.
 

@@ -71,7 +71,10 @@ import {
 } from './utils/standardSchema';
 import { prepareOpenAIStrictToolSchema } from './utils/strictToolSchema';
 import { saveAgentToolRunResult } from './agentToolRunResults';
-import { registerAgentToolSourceAgent } from './agentToolSourceRegistry';
+import {
+  getPreparedAgentToolState,
+  registerAgentToolSourceAgent,
+} from './agentToolSourceRegistry';
 import type { AgentToolInvocation } from './agentToolInvocation';
 import {
   getToolUsageRecorder,
@@ -440,8 +443,8 @@ export interface AgentConfiguration<
 
   /**
    * A list of checks that run in parallel to the agent by default; set `runInParallel` to false to
-   * block LLM/tool calls until the guardrail completes. Runs only if the agent is the first agent
-   * in the chain.
+   * block model calls until the guardrail completes. Checks initial and staged input.
+   * With runHandoffInputGuardrails, also checks filtered input on entry after a handoff.
    */
   inputGuardrails: InputGuardrail[];
 
@@ -871,6 +874,64 @@ export class Agent<
           includeSchema,
         )
       : undefined;
+    const resolveContext = (
+      context: RunContext<TContext> | undefined,
+      input: unknown,
+    ) => {
+      const runContextBase: RunContext<TContext> =
+        runOptions?.context instanceof RunContext
+          ? runOptions.context
+          : typeof runOptions?.context !== 'undefined'
+            ? new RunContext(runOptions.context)
+            : context instanceof RunContext
+              ? context
+              : typeof context !== 'undefined'
+                ? new RunContext(context as TContext)
+                : new RunContext<TContext>();
+      const shouldClearToolInput =
+        !shouldCaptureToolInput &&
+        typeof runContextBase.toolInput !== 'undefined';
+      const runContext: RunContext<TContext> =
+        shouldCaptureToolInput &&
+        typeof runContextBase._forkWithToolInput === 'function'
+          ? runContextBase._forkWithToolInput(input)
+          : shouldClearToolInput &&
+              typeof runContextBase._forkWithoutToolInput === 'function'
+            ? runContextBase._forkWithoutToolInput()
+            : runContextBase;
+      return runContext;
+    };
+    const restore = async (
+      serialized: string,
+      context: RunContext<TContext> | undefined,
+      runContext: RunContext<TContext>,
+      prepared?: RunState<TContext, TAgent>,
+    ) => {
+      const contextStrategy = resumeState?.contextStrategy ?? 'merge';
+      if (contextStrategy === 'preferSerialized') {
+        return (
+          prepared ?? RunState.fromString<TContext, TAgent>(this, serialized)
+        );
+      }
+      if (contextStrategy === 'merge' && context && runContext !== context) {
+        runContext._mergeApprovalState(context);
+      }
+      if (prepared) {
+        // Publish approval changes only when this invocation actually starts.
+        runContext._mergeApprovalState(prepared._context);
+        if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
+          runContext.toolInput = prepared._context.toolInput;
+        }
+        prepared._context = runContext;
+        return prepared;
+      }
+      return RunState.fromStringWithContext<TContext, TAgent>(
+        this,
+        serialized,
+        runContext,
+        { contextStrategy },
+      );
+    };
     const baseTool = tool<ToolInputParametersStrict, TContext, string>({
       name: resolvedToolName,
       description: toolDescription ?? '',
@@ -885,32 +946,12 @@ export class Agent<
         details?: ToolCallDetails,
       ) => {
         const typedParams = params as ToolExecuteArgument<TParameters>;
-        const runContextBase: RunContext<TContext> =
-          runOptions?.context instanceof RunContext
-            ? runOptions.context
-            : typeof runOptions?.context !== 'undefined'
-              ? new RunContext(runOptions.context)
-              : context instanceof RunContext
-                ? context
-                : typeof context !== 'undefined'
-                  ? new RunContext(context as TContext)
-                  : new RunContext<TContext>();
+        const runContext = resolveContext(context, typedParams);
         const agentToolInvocation: AgentToolInvocation = {
           toolName: details?.toolCall?.name ?? baseTool.name,
           toolCallId: details?.toolCall?.callId,
           toolArguments: details?.toolCall?.arguments,
         };
-        const shouldClearToolInput =
-          !shouldCaptureToolInput &&
-          typeof runContextBase.toolInput !== 'undefined';
-        const runContext: RunContext<TContext> =
-          shouldCaptureToolInput &&
-          typeof runContextBase._forkWithToolInput === 'function'
-            ? runContextBase._forkWithToolInput(typedParams)
-            : shouldClearToolInput &&
-                typeof runContextBase._forkWithoutToolInput === 'function'
-              ? runContextBase._forkWithoutToolInput()
-              : runContextBase;
         const resolvedInput = await resolveAgentToolInput({
           params: typedParams,
           schemaInfo,
@@ -937,35 +978,15 @@ export class Agent<
           runner,
           getToolCallParentSpanFromDetails(details),
         );
-        const resumeContextStrategy = resumeState?.contextStrategy ?? 'merge';
-        const resumeContext =
-          resumeContextStrategy === 'preferSerialized' ? undefined : runContext;
         let runInput: string | AgentInputItem[] | RunState<TContext, TAgent> =
           resolvedInput;
         if (details?.resumeState) {
-          if (resumeContextStrategy === 'preferSerialized' || !resumeContext) {
-            runInput = await RunState.fromString<TContext, TAgent>(
-              this,
-              details.resumeState,
-            );
-          } else {
-            if (
-              resumeContextStrategy === 'merge' &&
-              context &&
-              resumeContext !== context
-            ) {
-              resumeContext._mergeApprovalState(context);
-            }
-            runInput = await RunState.fromStringWithContext<TContext, TAgent>(
-              this,
-              details.resumeState,
-              resumeContext,
-              {
-                contextStrategy:
-                  resumeContextStrategy === 'replace' ? 'replace' : 'merge',
-              },
-            );
-          }
+          runInput = await restore(
+            details.resumeState,
+            context,
+            runContext,
+            getPreparedAgentToolState(details),
+          );
           if (context && runInput._context !== context) {
             for (const item of runInput.getInterruptions()) {
               const rejection = context._getMcpRejection(item);
@@ -1140,7 +1161,17 @@ export class Agent<
         return agentTool;
       },
     };
-    registerAgentToolSourceAgent(agentTool, this);
+    registerAgentToolSourceAgent(agentTool, this, {
+      checksHandoffs: () =>
+        (runOptions?.runHandoffInputGuardrails ??
+          runConfig?.runHandoffInputGuardrails) === true,
+      restore: (serialized, context, input) =>
+        restore(
+          serialized,
+          context,
+          resolveContext(context, input)._cloneForRunStateDeserialization(),
+        ),
+    });
 
     return agentTool;
   }

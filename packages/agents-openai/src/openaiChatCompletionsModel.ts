@@ -746,9 +746,17 @@ export class OpenAIChatCompletionsModel implements Model {
     const providerData = { ...(request.modelSettings.providerData ?? {}) };
     const requestInternal = (
       request as ModelRequest & {
-        _internal?: { reasoningEffortImplicit?: boolean };
+        _internal?: {
+          reasoningEffortImplicit?: boolean;
+          guardedHandoff?: boolean;
+        };
       }
     )._internal;
+    if (requestInternal?.guardedHandoff && 'messages' in providerData) {
+      throw new UserError(
+        'A guarded handoff cannot override the checked messages.',
+      );
+    }
     const omitImplicitReasoningEffort =
       requestInternal?.reasoningEffortImplicit === true &&
       (providerData.reasoning_effort !== undefined ||

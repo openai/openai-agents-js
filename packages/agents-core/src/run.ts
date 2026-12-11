@@ -65,6 +65,7 @@ import {
 } from './runner/conversation';
 import {
   createGuardrailTracker,
+  type GuardrailTracker,
   finalizeOutputGuardrails,
 } from './runner/guardrails';
 import {
@@ -129,7 +130,11 @@ import {
   OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
 } from './runner/outputGuardrailBlockedMessage';
 import type { OutputGuardrailBlockedMessage } from './runner/outputGuardrailBlockedMessage';
-import { bindGuardrailReplay, prepareTurn } from './runner/turnPreparation';
+import {
+  bindGuardrailReplay,
+  prepareTurn,
+  checkHandoffInput,
+} from './runner/turnPreparation';
 import type { NextStep } from './runner/steps';
 import {
   commitPendingInput,
@@ -343,6 +348,20 @@ export type RunConfig = {
   handoffInputFilter?: HandoffInputFilter;
 
   /**
+   * Wait for each handoff destination's own input guardrails before its first model
+   * request, even for parallel checks. Defaults to false. Checks receive the filtered
+   * SDK input items. Use local history without conversationId or previousResponseId.
+   * Source tools, transfer callbacks and destination setup may already have run.
+   * Staged input still gets its own checks. Enable this again on every resume and
+   * configure nested Agent.asTool runs separately. The built-in OpenAI models
+   * reject overrides of checked input. Responses also rejects history
+   * references and encrypted compaction items on guarded handoffs.
+   * Wait for the destination checks to settle before saving or resuming state.
+   * Save with state.toString() or JSON.stringify(state).
+   */
+  runHandoffInputGuardrails?: boolean;
+
+  /**
    * A list of input guardrails to run on the initial run input.
    */
   inputGuardrails?: InputGuardrail[];
@@ -470,6 +489,8 @@ type SharedRunOptions<
   signal?: AbortSignal;
   previousResponseId?: string;
   conversationId?: string;
+  /** Overrides RunConfig.runHandoffInputGuardrails for this invocation. */
+  runHandoffInputGuardrails?: boolean;
   session?: Session;
   sessionInputCallback?: SessionInputCallback;
   callModelInputFilter?: CallModelInputFilter;
@@ -648,6 +669,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       model: config.model,
       modelSettings: config.modelSettings,
       handoffInputFilter: config.handoffInputFilter,
+      runHandoffInputGuardrails: config.runHandoffInputGuardrails,
       inputGuardrails: config.inputGuardrails,
       outputGuardrails: config.outputGuardrails,
       tracingDisabled: config.tracingDisabled ?? false,
@@ -703,7 +725,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
    * 1. If the maxTurns is exceeded, a MaxTurnsExceeded exception is raised unless handled.
    * 2. If a guardrail tripwire is triggered, a GuardrailTripwireTriggered exception is raised.
    *
-   * Note that only the first agent's input guardrails are run.
+   * Set runHandoffInputGuardrails to also check the filtered input after each handoff.
    *
    * @param agent - The starting agent to run.
    * @param input - The initial input to the agent. You can pass a string or an array of
@@ -732,6 +754,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
   ): Promise<
     RunResult<TContext, TAgent> | StreamedRunResult<TContext, TAgent>
   > {
+    const runHandoffInputGuardrails =
+      (options?.runHandoffInputGuardrails ??
+        this.config.runHandoffInputGuardrails) === true;
+    if (input instanceof RunState) {
+      await input._assertHandoffGuardrails(runHandoffInputGuardrails);
+    }
     if (
       input instanceof RunState &&
       (input._currentTurn > 0 || input._pendingInput.length > 0) &&
@@ -815,6 +843,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     };
     const effectiveOptions = {
       ...resolvedOptions,
+      runHandoffInputGuardrails,
       context: runContext,
       sessionInputCallback,
       callModelInputFilter,
@@ -1298,6 +1327,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ? DEFAULT_MAX_TURNS
               : options.maxTurns,
           );
+      if (options.runHandoffInputGuardrails)
+        state._requiresHandoffInputGuardrails = true;
       bindSessionCompactionState(state, sessionCompaction);
       if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
@@ -1917,6 +1948,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               options,
               artifacts,
               preparedSandboxAgent.turnInput,
+              guardrailTracker,
               serverConversationTracker,
               sessionInputUpdate,
             );
@@ -1931,7 +1963,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             const requiresPendingInputAdmissionCheckpoint =
               pendingInputItems.length > 0 ||
               (!serverConversationTracker && hasUnpersistedRunInput(state));
-            if (requiresPendingInputAdmissionCheckpoint) {
+            if (
+              requiresPendingInputAdmissionCheckpoint ||
+              preparedCall.modelRequestInternal.guardedHandoff
+            ) {
               options.signal?.throwIfAborted();
             }
             const admittedPendingInput = selectPendingInputForAdmission(
@@ -2978,6 +3013,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             options,
             artifacts,
             preparedSandboxAgent.turnInput,
+            guardrailTracker,
             serverConversationTracker,
             sessionInputUpdate,
           );
@@ -3304,8 +3340,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             return;
           }
 
-          result.state._noActiveAgentRun = false;
-
+          // An incomplete guarded stream still needs a check on a fresh attempt.
+          result.state._noActiveAgentRun =
+            !finalResponse &&
+            preparedCall.modelRequestInternal.guardedHandoff === true;
           if (!finalResponse) {
             const lastEventKind =
               StreamEvent.options.find(
@@ -3609,6 +3647,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ? DEFAULT_MAX_TURNS
               : options.maxTurns,
           );
+      if (options.runHandoffInputGuardrails)
+        state._requiresHandoffInputGuardrails = true;
       bindSessionCompactionState(state, sessionCompaction);
       if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
@@ -3760,6 +3800,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     options: SharedRunOptions<TContext, TAgent>,
     artifacts: AgentArtifacts<TContext>,
     turnInput: AgentInputItem[],
+    guardrailTracker: GuardrailTracker,
     serverConversationTracker?: ServerConversationTracker,
     sessionInputUpdate?: (
       sourceItems: (AgentInputItem | undefined)[],
@@ -3853,6 +3894,22 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       systemInstructions,
     );
 
+    // A fresh run also starts inactive. A handoff has a completed source response.
+    const guardedHandoff =
+      options.runHandoffInputGuardrails &&
+      state._noActiveAgentRun &&
+      state._modelResponses.length > 0 &&
+      state._currentAgent.inputGuardrails.length > 0;
+    if (guardedHandoff) {
+      await checkHandoffInput(
+        state,
+        modelInput.input,
+        guardrailTracker,
+        serverConversationTracker,
+        options.signal,
+      );
+    }
+
     // Persist normalized clones so session history mirrors the exact model payload. An empty array
     // is intentional when a filter removes everything.
     sessionInputUpdate?.(sourceItems, persistedItems);
@@ -3867,7 +3924,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       ...artifacts,
       model,
       explicitlyModelSet,
-      modelRequestInternal,
+      modelRequestInternal: guardedHandoff
+        ? { ...modelRequestInternal, guardedHandoff: true }
+        : modelRequestInternal,
       modelSettings,
       modelInput,
       prompt,

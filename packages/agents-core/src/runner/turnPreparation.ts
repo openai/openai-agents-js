@@ -1,5 +1,5 @@
 import { Agent, AgentOutputType } from '../agent';
-import { MaxTurnsExceededError } from '../errors';
+import { MaxTurnsExceededError, UserError } from '../errors';
 import {
   RunHandoffCallItem,
   RunHandoffOutputItem,
@@ -16,6 +16,7 @@ import type {
 import { ServerConversationTracker } from './conversation';
 import {
   buildInputGuardrailDefinitions,
+  type GuardrailTracker,
   runInputGuardrails,
   splitInputGuardrails,
 } from './guardrails';
@@ -358,6 +359,40 @@ export function getManagedConversationSupplementalItems<
   }
   managedConversationSupplementalItemsCache.set(processedResponse, items);
   return items;
+}
+
+// Only the final request input reflects both handoff and per-call filters.
+export async function checkHandoffInput(
+  state: RunState<any, any>,
+  input: AgentInputItem[],
+  tracker: GuardrailTracker,
+  serverConversationTracker?: ServerConversationTracker,
+  signal?: AbortSignal,
+): Promise<void> {
+  // Staged input has a separate admission check that can still be running.
+  await tracker.awaitCompletion();
+  // The calling loop owns cancellation and rollback of an unstarted turn.
+  if (signal?.aborted) return;
+  if (serverConversationTracker) {
+    throw new UserError(
+      'Cannot check handoff input with server-managed history. Use local history or a Session without conversationId or previousResponseId.',
+      state,
+    );
+  }
+  state._checkingHandoffInput = true;
+  try {
+    // A mutating check must not change a sibling's view of the request.
+    const checks = buildInputGuardrailDefinitions(
+      state,
+      [],
+    ).map<InputGuardrailDefinition>((check) => ({
+      ...check,
+      run: (args) => check.run({ ...args, input: structuredClone(input) }),
+    }));
+    await runInputGuardrails(state, checks, { input });
+  } finally {
+    state._checkingHandoffInput = false;
+  }
 }
 
 async function runInputGuardrailsForTurn<
