@@ -1,5 +1,35 @@
 # @openai/agents-extensions
 
+## 0.24.0
+
+### Minor Changes
+
+- 3c00b28: fix(extensions): require `local_image.path` to reference an image registered in `codexTool({ imageAttachments })` (openai/openai-agents-python#6171)
+
+### Patch Changes
+
+- c7b1203: fix(extensions): validate nested workspace tar paths by component (openai/openai-agents-python#6175)
+- 66e252d: fix(extensions): Pass `{ reasoningOrder: 'before-tool' }` to `createAiSdkUiMessageStream` to show completed summaries before function previews without delaying tool input. The default order stays the same (#2841).
+- 87ea870: fix(sandbox): isolate verified GCSFuse installation for Blaxel mounts
+- Updated dependencies [08907ec]
+- Updated dependencies [149e519]
+- Updated dependencies [6023ef2]
+- Updated dependencies [2492a13]
+- Updated dependencies [28cdd2a]
+- Updated dependencies [20ddcb8]
+- Updated dependencies [082b4f5]
+- Updated dependencies [57aa3a0]
+- Updated dependencies [828aa96]
+- Updated dependencies [0e60824]
+- Updated dependencies [5d5057c]
+- Updated dependencies [d93b7b5]
+- Updated dependencies [466eb1d]
+- Updated dependencies [57df016]
+- Updated dependencies [23366d1]
+- Updated dependencies [d860dd6]
+- Updated dependencies [461d01b]
+  - @openai/agents-core@0.24.0
+
 ## 0.23.2
 
 ### Patch Changes

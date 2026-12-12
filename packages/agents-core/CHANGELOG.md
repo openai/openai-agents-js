@@ -1,5 +1,30 @@
 # @openai/agents-core
 
+## 0.24.0
+
+### Minor Changes
+
+- 23366d1: fix(sandbox): replace in-container Docker storage mounts with create-time volumes or trusted host binds in a fresh session (openai/openai-agents-python#6189)
+
+### Patch Changes
+
+- 08907ec: fix(retries): Read retry delays and OpenAI retry advice from custom fetch implementations such as Undici (#2898).
+- 149e519: test(sandbox): make Docker permission tests portable across bind mounts
+- 6023ef2: fix(sandbox): select the newest raw memories across UTC offsets (openai/openai-agents-python#6066)
+- 2492a13: feat(mcp): Set `mcpConfig.toolNeedsApproval` to `true` on an agent to ask for approval for each local MCP tool call. Pass a callback to select which calls need approval. Upgrade all workers before enabling the policy. If the listed tool changes, start a new run. Restore the pending run before approving a call. Saved approvals cannot authorize these calls (#2903).
+- 28cdd2a: feat(tracing): Let processors opt in to function tool call IDs, following openai/openai-agents-python#6526.
+- 20ddcb8: fix(mcp): Renew expired Streamable HTTP sessions on the next request after pending calls finish. The SDK refreshes tool definitions before calling a tool and never replays the failed request (#2897).
+- 082b4f5: fix: Require rediscovery of changed callable-filtered MCP tool definitions after session renewal.
+- 57aa3a0: fix: enforce consuming agent approval policies on prefetched MCP tools and forward the approved definition through resumed calls.
+- 828aa96: fix(tracing): omit nonnumeric usage from redacted Chat Completions failure spans and exported runner counters without changing usage accounting.
+- 0e60824: fix(openai): stop on non-streaming text Chat Completions responses with no choices and count failed requests across ESM and CommonJS (#2910).
+- 5d5057c: fix(sandbox): preserve skill descriptions that start on the next line.
+- d93b7b5: fix(tracing): Record cancellation on tool spans that would otherwise have no error, following openai/openai-agents-python#6451 and openai/openai-agents-python#6536.
+- 466eb1d: fix(sandbox): omit missing eager skills from automatically generated instructions
+- 57df016: feat: opt in to destination input guardrails on handoff (openai/openai-agents-python#6291)
+- d860dd6: perf(core): skip unused function tool custom data copies (openai/openai-agents-python#6217)
+- 461d01b: perf(core): skip sandbox agent indexing for runs without sandbox configuration or saved sandbox state (openai/openai-agents-python#6188)
+
 ## 0.23.2
 
 ### Patch Changes

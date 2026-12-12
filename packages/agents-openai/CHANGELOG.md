@@ -1,5 +1,35 @@
 # @openai/agents-openai
 
+## 0.24.0
+
+### Patch Changes
+
+- f5a0e37: fix(openai): pair hosted file searches with tool replies in Chat Completions history without forwarding retrieved content (openai/openai-agents-python#6492)
+- 08907ec: fix(retries): Read retry delays and OpenAI retry advice from custom fetch implementations such as Undici (#2898).
+- 28cdd2a: feat(tracing): Let processors opt in to function tool call IDs, following openai/openai-agents-python#6526.
+- 28c2436: feat(openai): opt in to extended Chat Completions content-filter refusals (openai/openai-agents-python#6290)
+- 828aa96: fix(tracing): omit nonnumeric usage from redacted Chat Completions failure spans and exported runner counters without changing usage accounting.
+- 0e60824: fix(openai): stop on non-streaming text Chat Completions responses with no choices and count failed requests across ESM and CommonJS (#2910).
+- 57df016: feat: opt in to destination input guardrails on handoff (openai/openai-agents-python#6291)
+- Updated dependencies [08907ec]
+- Updated dependencies [149e519]
+- Updated dependencies [6023ef2]
+- Updated dependencies [2492a13]
+- Updated dependencies [28cdd2a]
+- Updated dependencies [20ddcb8]
+- Updated dependencies [082b4f5]
+- Updated dependencies [57aa3a0]
+- Updated dependencies [828aa96]
+- Updated dependencies [0e60824]
+- Updated dependencies [5d5057c]
+- Updated dependencies [d93b7b5]
+- Updated dependencies [466eb1d]
+- Updated dependencies [57df016]
+- Updated dependencies [23366d1]
+- Updated dependencies [d860dd6]
+- Updated dependencies [461d01b]
+  - @openai/agents-core@0.24.0
+
 ## 0.23.2
 
 ### Patch Changes
