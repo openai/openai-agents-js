@@ -1,5 +1,30 @@
 # @openai/agents-realtime
 
+## 0.24.0
+
+### Patch Changes
+
+- 2492a13: feat(mcp): Set `mcpConfig.toolNeedsApproval` to `true` on an agent to ask for approval for each local MCP tool call. Pass a callback to select which calls need approval. Upgrade all workers before enabling the policy. If the listed tool changes, start a new run. Restore the pending run before approving a call. Saved approvals cannot authorize these calls (#2903).
+- 8bffb21: fix(realtime): Prevent late WebSocket audio from restarting playback after a manual interruption (openai/openai-agents-python#6227).
+- Updated dependencies [08907ec]
+- Updated dependencies [149e519]
+- Updated dependencies [6023ef2]
+- Updated dependencies [2492a13]
+- Updated dependencies [28cdd2a]
+- Updated dependencies [20ddcb8]
+- Updated dependencies [082b4f5]
+- Updated dependencies [57aa3a0]
+- Updated dependencies [828aa96]
+- Updated dependencies [0e60824]
+- Updated dependencies [5d5057c]
+- Updated dependencies [d93b7b5]
+- Updated dependencies [466eb1d]
+- Updated dependencies [57df016]
+- Updated dependencies [23366d1]
+- Updated dependencies [d860dd6]
+- Updated dependencies [461d01b]
+  - @openai/agents-core@0.24.0
+
 ## 0.23.2
 
 ### Patch Changes
