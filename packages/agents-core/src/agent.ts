@@ -2,6 +2,7 @@ import type { InputGuardrail, OutputGuardrail } from './guardrail';
 import { AgentHooks } from './lifecycle';
 import {
   getAllMcpTools,
+  applyMcpToolApprovalPolicy,
   type MCPServer,
   type MCPToolApprovalPolicy,
   type MCPToolErrorFunction,
@@ -1282,7 +1283,11 @@ export class Agent<
           continue;
         }
       }
-      enabledTools.push(candidate);
+      enabledTools.push(
+        candidate.type === 'function'
+          ? await applyMcpToolApprovalPolicy(candidate, this)
+          : candidate,
+      );
     }
 
     return [...mcpTools, ...enabledTools];

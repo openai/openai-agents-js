@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   Agent,
+  defineToolInputGuardrail,
+  ToolGuardrailFunctionOutputFactory,
   RunContext,
   RunState,
   RunToolApprovalItem,
@@ -19,7 +21,14 @@ import {
   MCPTool,
 } from '../src/mcp';
 import { ScriptedModel } from '../src/testing';
+import { createFunctionSpan } from '../src/tracing';
+import { setToolCallParentSpanOnDetails } from '../src/agentToolRunConfig';
+import {
+  APPROVAL_TOOL_DEFINITION,
+  type WithApprovalToolDefinition,
+} from '../src/mcpToolCache';
 import type { FunctionTool } from '../src/tool';
+import { getMcpToolBinding } from '../src/toolIdentity';
 import type * as protocol from '../src/types/protocol';
 
 function definition(name = 'search'): MCPTool {
@@ -105,6 +114,183 @@ async function execute(
 }
 
 describe('local MCP tool approval', () => {
+  it.each([false, true])(
+    'applies a consuming policy to prefetched tools on every call (stream=%s)',
+    async (stream) => {
+      const booking = server('prefetched');
+      const tools = await getAllMcpTools([booking]);
+      const current = agent(tools, [
+        [call()],
+        [call('search', 'second')],
+      ]).clone({
+        mcpConfig: { toolNeedsApproval: true },
+      });
+      const first = await execute(current, 'lookup', stream);
+      expect(first.interruptions).toHaveLength(1);
+      expect(booking.callTool).not.toHaveBeenCalled();
+      expect(() =>
+        first.state.approve(first.interruptions[0], { alwaysApprove: true }),
+      ).toThrow(/per-call/);
+      const restored = await RunState.fromString(
+        current,
+        first.state.toString(),
+      );
+      restored.approve(restored.getInterruptions()[0]);
+      await execute(current, restored, stream);
+      expect(booking.callTool).toHaveBeenCalledOnce();
+      const second = await execute(current, 'lookup again', stream);
+      expect(second.interruptions).toHaveLength(1);
+      expect(booking.callTool).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    'preserves frozen prefetched tools through approved restore (stream=%s)',
+    async (stream) => {
+      const listed = { ...definition(), annotations: { readOnlyHint: true } };
+      const booking = server('frozen-prefetched', [listed]);
+      const [original] = await getAllMcpTools([booking]);
+      if (original.type !== 'function') throw new Error('Expected function');
+      const metadata = Symbol('caller metadata');
+      const value = { audit: 'synthetic' };
+      Object.defineProperty(original, metadata, { value });
+      Object.freeze(original.invoke);
+      Object.freeze(original);
+      const descriptors = Object.getOwnPropertyDescriptors(original);
+      const current = agent([original]).clone({
+        mcpConfig: { toolNeedsApproval: true },
+      });
+      const [prepared] = await current.getAllTools(new RunContext());
+      if (prepared.type !== 'function') throw new Error('Expected function');
+      expect(Object.getOwnPropertyDescriptor(prepared, metadata)).toEqual(
+        Object.getOwnPropertyDescriptor(original, metadata),
+      );
+      expect(
+        Object.getOwnPropertyDescriptor(prepared, 'mcpAnnotations'),
+      ).toEqual(descriptors.mcpAnnotations);
+      expect(prepared.parameters).toBe(original.parameters);
+      expect(getMcpToolBinding(prepared)).toMatchObject(
+        getMcpToolBinding(original)!,
+      );
+      const paused = await execute(current, 'lookup', stream);
+      expect(paused.interruptions).toHaveLength(1);
+      expect(booking.callTool).not.toHaveBeenCalled();
+      const restored = await RunState.fromString(
+        current,
+        paused.state.toString(),
+      );
+      restored.approve(restored.getInterruptions()[0]);
+      await execute(current, restored, stream);
+      expect(booking.callTool).toHaveBeenCalledOnce();
+      expect(
+        (
+          vi.mocked(booking.callTool).mock
+            .calls[0][3] as WithApprovalToolDefinition
+        )[APPROVAL_TOOL_DEFINITION],
+      ).toEqual(listed);
+      expect(Object.getOwnPropertyDescriptors(original)).toEqual(descriptors);
+      expect(
+        await original.needsApproval(new RunContext(), {}, 'original'),
+      ).toBe(false);
+    },
+  );
+
+  it('keeps consuming policies isolated from shared tools and agent clones', async () => {
+    const booking = server('prefetched-hints', [
+      { ...definition(), annotations: { readOnlyHint: true } },
+    ]);
+    const tools = await getAllMcpTools([booking]);
+    const policy = vi.fn((_, info) => {
+      expect(info.server).toBe(booking);
+      expect(info.name).toBe('search');
+      expect(info.annotations).toEqual({ readOnlyHint: true });
+      info.annotations.readOnlyHint = false;
+      return true;
+    });
+    const original = agent(tools, [[call()], [call()]]);
+    const protectedAgent = original.clone({
+      mcpConfig: { toolNeedsApproval: policy },
+    });
+    const context = new RunContext();
+    for (let i = 0; i < 2; i++) {
+      const [prepared] = await protectedAgent.getAllTools(context);
+      if (prepared.type !== 'function') throw new Error('Expected function');
+      expect(await prepared.needsApproval(context, {}, 'call')).toBe(true);
+    }
+    expect(policy).toHaveBeenCalledTimes(2);
+    expect(
+      (await execute(original, 'lookup', false)).interruptions,
+    ).toHaveLength(0);
+    expect(
+      (await execute(protectedAgent, 'lookup', false)).interruptions,
+    ).toHaveLength(1);
+    expect(booking.callTool).toHaveBeenCalledOnce();
+  });
+
+  it('applies a conditional policy to directly converted tools and rejects invalid decisions', async () => {
+    const booking = server('direct-conversion');
+    const prefetched = mcpToFunctionTool(definition(), booking, true);
+    const policy = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce('invalid');
+    const current = agent([prefetched]).clone({
+      mcpConfig: { toolNeedsApproval: policy },
+    });
+    const context = new RunContext();
+    const [prepared] = await current.getAllTools(context);
+    if (prepared.type !== 'function') throw new Error('Expected function');
+    expect(await prepared.needsApproval(context, {}, 'first')).toBe(false);
+    expect(await prepared.needsApproval(context, {}, 'second')).toBe(true);
+    await expect(prepared.needsApproval(context, {}, 'third')).rejects.toThrow(
+      /must return a boolean/,
+    );
+    expect(booking.callTool).not.toHaveBeenCalled();
+  });
+
+  it('retains server guardrails after the consuming policy grants approval', async () => {
+    const booking = server('prefetched-guardrails');
+    booking.toolInputGuardrails = [
+      defineToolInputGuardrail({
+        name: 'block-synthetic-call',
+        run: async () =>
+          ToolGuardrailFunctionOutputFactory.rejectContent('blocked'),
+      }),
+    ];
+    const tools = await getAllMcpTools([booking]);
+    const current = agent(tools).clone({
+      mcpConfig: { toolNeedsApproval: true },
+    });
+    const paused = await execute(current, 'lookup', false);
+    expect(paused.interruptions).toHaveLength(1);
+    paused.state.approve(paused.interruptions[0]);
+    const result = await execute(current, paused.state, false);
+    expect(result.toolInputGuardrailResults).toHaveLength(1);
+    expect(booking.callTool).not.toHaveBeenCalled();
+  });
+
+  it('preserves explicit tool approvals and ordinary function behavior', async () => {
+    const booking = server('prefetched-restrictions');
+    const prefetched = await converted(booking);
+    const plain = tool({
+      name: 'plain',
+      description: 'Return a synthetic result.',
+      parameters: z.object({}),
+      execute: async () => 'ok',
+    });
+    const current = agent([prefetched, plain]).clone({
+      mcpConfig: { toolNeedsApproval: false },
+    });
+    const context = new RunContext();
+    const [protectedTool, plainTool] = await current.getAllTools(context);
+    if (protectedTool.type !== 'function' || plainTool.type !== 'function')
+      throw new Error('Expected functions');
+    expect(await protectedTool.needsApproval(context, {}, 'mcp')).toBe(true);
+    expect(plainTool).toBe(plain);
+    expect(await plainTool.needsApproval(context, {}, 'plain')).toBe(false);
+  });
+
   it('ignores an application needsApproval field on a shared settings object', async () => {
     const settings = {
       convertSchemasToStrict: true,
@@ -1361,5 +1547,297 @@ describe('local MCP approval recipient binding', () => {
     await expect(
       RunState.fromString(current, JSON.stringify(snapshot)),
     ).rejects.toThrow();
+  });
+});
+
+describe('prefetched MCP transport approval binding', () => {
+  for (const source of ['prefetched', 'converted', 'discovered'] as const) {
+    for (const stream of [false, true]) {
+      it.each([false, true])(
+        `forwards the approved definition and metadata (${source}, stream=${stream}, restored=%s)`,
+        async (restored) => {
+          const listed = {
+            ...definition(),
+            annotations: { readOnlyHint: true },
+          };
+          const booking = server(`forward-${source}-${stream}-${restored}`, [
+            listed,
+          ]);
+          booking.toolMetaResolver = () => ({ audit: 'synthetic-audit' });
+          const tools =
+            source === 'prefetched'
+              ? await getAllMcpTools([booking])
+              : source === 'converted'
+                ? [mcpToFunctionTool(listed, booking, true)]
+                : [];
+          const current = agent(tools).clone({
+            mcpServers: source === 'discovered' ? [booking] : [],
+            mcpConfig: { toolNeedsApproval: true },
+          });
+          const [prepared] = await current.getAllTools(new RunContext());
+          if (prepared.type !== 'function')
+            throw new Error('Expected function');
+          // Check the policy before running, including on the baseline control.
+          expect(
+            await prepared.needsApproval(new RunContext(), {}, 'lookup'),
+          ).toBe(true);
+          const paused = await execute(current, 'synthetic lookup', stream);
+          expect(paused.interruptions).toHaveLength(1);
+          expect(booking.callTool).not.toHaveBeenCalled();
+          const state = restored
+            ? await RunState.fromString(current, paused.state.toString())
+            : paused.state;
+          state.approve(state.getInterruptions()[0]);
+          const result = await execute(current, state, stream);
+          expect(booking.callTool).toHaveBeenCalledOnce();
+          const [name, args, meta, options] = vi.mocked(booking.callTool).mock
+            .calls[0];
+          expect(name).toBe('search');
+          expect(args).toEqual({});
+          expect(meta).toEqual({ audit: 'synthetic-audit' });
+          expect(
+            (options as WithApprovalToolDefinition)?.[APPROVAL_TOOL_DEFINITION],
+          ).toEqual(listed);
+          expect(JSON.stringify(result.newItems)).toContain('found');
+        },
+      );
+    }
+  }
+
+  it('keeps the definition, cancellation signal and metadata on a prepared invocation', async () => {
+    const listed = definition();
+    const booking = server('forward-signal', [listed]);
+    booking.toolMetaResolver = () => ({ audit: 'synthetic-audit' });
+    const current = agent(await getAllMcpTools([booking])).clone({
+      mcpConfig: { toolNeedsApproval: true },
+    });
+    const context = new RunContext();
+    const [prepared] = await current.getAllTools(context);
+    if (prepared.type !== 'function') throw new Error('Expected function');
+    expect(await prepared.needsApproval(context, {}, 'lookup')).toBe(true);
+    const controller = new AbortController();
+    await prepared.invoke(context, '{}', { signal: controller.signal });
+    const [name, args, meta, options] = vi.mocked(booking.callTool).mock
+      .calls[0];
+    expect(name).toBe('search');
+    expect(args).toEqual({});
+    expect(meta).toEqual({ audit: 'synthetic-audit' });
+    expect(options?.signal).toBe(controller.signal);
+    expect(
+      (options as WithApprovalToolDefinition)?.[APPROVAL_TOOL_DEFINITION],
+    ).toEqual(listed);
+  });
+
+  it('accepts frozen details on the public prepared invocation without changing them', async () => {
+    const listed = definition();
+    const booking = server('frozen-details', [listed]);
+    const current = agent(await getAllMcpTools([booking])).clone({
+      mcpConfig: { toolNeedsApproval: true },
+    });
+    const context = new RunContext();
+    const [prepared] = await current.getAllTools(context);
+    if (prepared.type !== 'function') throw new Error('Expected function');
+    const signal = new AbortController().signal;
+    const details = { signal };
+    const parentSpan = createFunctionSpan({
+      data: { name: 'frozen-details-parent' },
+      disabled: true,
+    });
+    setToolCallParentSpanOnDetails(details, parentSpan);
+    Object.freeze(details);
+    const descriptors = Object.getOwnPropertyDescriptors(details);
+    await prepared.invoke(context, '{}', details);
+    expect(booking.callTool).toHaveBeenCalledOnce();
+    const options = vi.mocked(booking.callTool).mock.calls[0][3];
+    expect(options?.signal).toBe(signal);
+    expect(
+      (options as WithApprovalToolDefinition)[APPROVAL_TOOL_DEFINITION],
+    ).toEqual(listed);
+    expect(parentSpan.spanData.mcp_data).toEqual({ server: booking.name });
+    expect(Object.getOwnPropertyDescriptors(details)).toEqual(descriptors);
+  });
+
+  it('preserves structured output and custom data through approved restore', async () => {
+    const listed = definition();
+    const booking = server('forward-full-result', [listed]);
+    booking.useStructuredContent = true;
+    booking.callToolResult = vi.fn(async () => ({
+      content: [{ type: 'text' as const, text: 'synthetic fallback' }],
+      structuredContent: { records: ['synthetic-record'] },
+      _meta: { audit: 'synthetic-audit' },
+    }));
+    booking.customDataExtractor = ({ resultMeta, structuredContent }) => ({
+      resultMeta,
+      structuredContent,
+    });
+    const current = agent(await getAllMcpTools([booking])).clone({
+      mcpConfig: { toolNeedsApproval: true },
+    });
+    const [prepared] = await current.getAllTools(new RunContext());
+    if (prepared.type !== 'function') throw new Error('Expected function');
+    expect(await prepared.needsApproval(new RunContext(), {}, 'lookup')).toBe(
+      true,
+    );
+    const paused = await execute(current, 'synthetic lookup', false);
+    const state = await RunState.fromString(current, paused.state.toString());
+    state.approve(state.getInterruptions()[0]);
+    const result = await execute(current, state, false);
+    expect(booking.callTool).not.toHaveBeenCalled();
+    expect(booking.callToolResult).toHaveBeenCalledOnce();
+    const [, , , options] = vi.mocked(booking.callToolResult).mock.calls[0];
+    expect(
+      (options as WithApprovalToolDefinition)?.[APPROVAL_TOOL_DEFINITION],
+    ).toEqual(listed);
+    expect(JSON.stringify(result.newItems)).toContain('synthetic-record');
+    const output = result.newItems.find(
+      (item) => item.type === 'tool_call_output_item',
+    );
+    expect(output).toMatchObject({
+      customData: {
+        resultMeta: { audit: 'synthetic-audit' },
+        structuredContent: { records: ['synthetic-record'] },
+      },
+    });
+    const finalState = await RunState.fromString(
+      current,
+      result.state.toString(),
+    );
+    expect(
+      finalState._generatedItems.find(
+        (item) => item.type === 'tool_call_output_item',
+      ),
+    ).toMatchObject({
+      customData: output?.customData,
+    });
+  });
+});
+
+describe('prefetched MCP transport definition checks', () => {
+  for (const stream of [false, true]) {
+    it.each([false, true])(
+      `checks the current listing before a restored call (stream=${stream}, changed=%s)`,
+      async (changed) => {
+        let listed = { ...definition(), description: 'Synthetic lookup' };
+        const calls: string[] = [];
+        const booking = new MCPServerStreamableHttp({
+          name: `definition-check-${stream}-${changed}`,
+          url: 'https://example.test/mcp',
+          sessionId: 'synthetic-session',
+          cacheToolsList: true,
+          errorFunction: null,
+          fetch: async (_url: string | URL | Request, init?: RequestInit) => {
+            if (init?.method === 'DELETE')
+              return new Response(null, { status: 200 });
+            const request = JSON.parse(String(init?.body));
+            if (request.id === undefined)
+              return new Response(null, { status: 202 });
+            let result;
+            if (request.method === 'tools/list') result = { tools: [listed] };
+            else if (request.method === 'tools/call') {
+              calls.push(request.params.name);
+              result = { content: [{ type: 'text', text: 'synthetic found' }] };
+            } else
+              throw new Error(
+                `Unexpected synthetic request: ${request.method}`,
+              );
+            return Response.json({ jsonrpc: '2.0', id: request.id, result });
+          },
+        });
+        try {
+          await booking.connect();
+          const current = agent(await getAllMcpTools([booking])).clone({
+            mcpConfig: { toolNeedsApproval: true },
+          });
+          const paused = await execute(current, 'synthetic lookup', stream);
+          expect(paused.interruptions).toHaveLength(1);
+          expect(calls).toEqual([]);
+          const saved = paused.state.toString();
+          if (changed)
+            listed = { ...listed, description: 'Updated synthetic lookup' };
+          await booking.invalidateToolsCache();
+          await booking.listTools();
+          const restored = await RunState.fromString(current, saved);
+          restored.approve(restored.getInterruptions()[0]);
+          if (changed) {
+            await expect(execute(current, restored, stream)).rejects.toThrow(
+              /definition changed/,
+            );
+            expect(calls).toEqual([]);
+          } else {
+            const result = await execute(current, restored, stream);
+            expect(calls).toEqual(['search']);
+            expect(JSON.stringify(result.newItems)).toContain(
+              'synthetic found',
+            );
+          }
+        } finally {
+          await booking.close();
+        }
+      },
+    );
+  }
+});
+
+describe('prefetched MCP consuming policy composition', () => {
+  it.each([false, true])(
+    'preserves namespace routing with policy decision=%s',
+    async (approval) => {
+      const listed = definition();
+      const booking = server(`namespace-policy-${approval}`, [listed]);
+      const tools = (await getAllMcpTools([booking])).filter(
+        (candidate): candidate is FunctionTool => candidate.type === 'function',
+      );
+      const policy = vi.fn(async (_context, info) => {
+        expect(info.server).toBe(booking);
+        expect(info.name).toBe('search');
+        return approval;
+      });
+      const current = agent(
+        toolNamespace({
+          name: 'catalog',
+          description: 'Synthetic catalog',
+          tools,
+        }),
+        [[{ ...call(), namespace: 'catalog' }]],
+      ).clone({
+        mcpConfig: { toolNeedsApproval: policy },
+      });
+      const result = await execute(current, 'synthetic lookup', false);
+      if (approval) {
+        expect(result.interruptions).toHaveLength(1);
+        expect(booking.callTool).not.toHaveBeenCalled();
+        const restored = await RunState.fromString(
+          current,
+          result.state.toString(),
+        );
+        restored.approve(restored.getInterruptions()[0]);
+        await execute(current, restored, false);
+      } else expect(result.interruptions).toHaveLength(0);
+      expect(policy).toHaveBeenCalled();
+      expect(booking.callTool).toHaveBeenCalledOnce();
+      const [name, , , options] = vi.mocked(booking.callTool).mock.calls[0];
+      expect(name).toBe('search');
+      expect(
+        (options as WithApprovalToolDefinition)?.[APPROVAL_TOOL_DEFINITION],
+      ).toEqual(listed);
+    },
+  );
+
+  it('keeps an explicit rejection through restore without calling the server', async () => {
+    const booking = server('prefetched-rejection');
+    const current = agent(await getAllMcpTools([booking])).clone({
+      mcpConfig: { toolNeedsApproval: true },
+    });
+    const paused = await execute(current, 'synthetic lookup', true);
+    expect(paused.interruptions).toHaveLength(1);
+    const state = await RunState.fromString(current, paused.state.toString());
+    state.reject(state.getInterruptions()[0], {
+      message: 'Synthetic operator rejection',
+    });
+    const result = await execute(current, state, true);
+    expect(booking.callTool).not.toHaveBeenCalled();
+    expect(JSON.stringify(result.newItems)).toContain(
+      'Synthetic operator rejection',
+    );
   });
 });

@@ -131,6 +131,94 @@ export function getMcpToolApprovalPolicy(agent?: Agent<any, any>) {
   return policy;
 }
 
+// Keep SDK provenance on the invocation function so namespace copies and
+// supported ESM/CJS composition retain the original server and definition.
+const MCP_TOOL_SOURCE = Symbol.for('openai.agents.core.mcpToolSource');
+type McpToolSource = {
+  server: MCPServer;
+  definition: MCPTool;
+  readonly binding: NonNullable<ReturnType<typeof getMcpToolBinding>>;
+};
+
+/** @internal Apply the consuming agent's policy without changing shared tools. */
+export async function applyMcpToolApprovalPolicy<TContext>(
+  candidate: FunctionTool<TContext, any, any>,
+  agent: Agent<any, any>,
+): Promise<FunctionTool<TContext, any, any>> {
+  const source = Object.getOwnPropertyDescriptor(
+    candidate.invoke,
+    MCP_TOOL_SOURCE,
+  )?.value as McpToolSource | undefined;
+  if (!source) return candidate;
+  const policy = getMcpToolApprovalPolicy(agent);
+  if (!policy) return candidate;
+  const binding = getMcpToolBinding(candidate) ?? source.binding;
+  const invoke: typeof candidate.invoke = (context, input, details = {}) => {
+    const approvalDescriptor = {
+      value: source.definition,
+      configurable: true,
+    };
+    // Keep runner details identity for prepared input. Direct callers may freeze
+    // their details; copy those descriptors, including hidden tracing symbols.
+    const invocationDetails = Object.isExtensible(details)
+      ? details
+      : Object.create(Object.getPrototypeOf(details), {
+          ...Object.getOwnPropertyDescriptors(details),
+          [APPROVAL_TOOL_DEFINITION]: approvalDescriptor,
+        });
+    if (invocationDetails === details) {
+      Object.defineProperty(
+        details,
+        APPROVAL_TOOL_DEFINITION,
+        approvalDescriptor,
+      );
+    }
+    return candidate.invoke(context, input, invocationDetails);
+  };
+  Object.defineProperty(invoke, MCP_TOOL_SOURCE, { value: source });
+  const needsApproval: typeof candidate.needsApproval = async (
+    context,
+    input,
+    callId,
+  ) => {
+    const decision =
+      typeof policy === 'function'
+        ? await policy(context, {
+            server: source.server,
+            name: source.definition.name,
+            annotations:
+              source.definition.annotations === undefined
+                ? undefined
+                : structuredClone(source.definition.annotations),
+          })
+        : policy;
+    if (typeof decision !== 'boolean') {
+      throw new UserError(
+        'The MCP tool approval policy must return a boolean.',
+      );
+    }
+    const originalDecision = await candidate.needsApproval(
+      context,
+      input,
+      callId,
+    );
+    return decision || originalDecision;
+  };
+  const descriptors = Object.getOwnPropertyDescriptors(candidate);
+  // Replace method values before defining frozen properties on the copy.
+  const converted = Object.create(Object.getPrototypeOf(candidate), {
+    ...descriptors,
+    invoke: { ...descriptors.invoke, value: invoke },
+    needsApproval: { ...descriptors.needsApproval, value: needsApproval },
+  }) as FunctionTool<TContext, any, any>;
+  return bindMcpTool(converted, {
+    ...binding,
+    approvalDefinitionHash:
+      binding.approvalDefinitionHash ??
+      (await hashMcpToolDefinition(source.definition)),
+  });
+}
+
 export interface MCPCallToolOptions {
   signal?: AbortSignal;
 }
@@ -1364,6 +1452,15 @@ export function mcpToFunctionTool(
         get: () => structuredClone(annotations),
       });
     }
+    Object.defineProperty(converted.invoke, MCP_TOOL_SOURCE, {
+      value: {
+        server,
+        definition: structuredClone(mcpTool),
+        get binding() {
+          return getMcpToolBinding(converted)!;
+        },
+      } satisfies McpToolSource,
+    });
     return bindMcpTool(converted, binding);
   }
   const inputGuardrails = server.toolInputGuardrails
@@ -1407,15 +1504,20 @@ export function mcpToFunctionTool(
     const meta = runContext
       ? await resolveMcpToolMeta(server, runContext, rawToolName, args)
       : undefined;
+    const expectedDefinition =
+      approvalDefinition ??
+      (details as WithApprovalToolDefinition | undefined)?.[
+        APPROVAL_TOOL_DEFINITION
+      ];
     const callOptions =
-      approvalDefinition ||
+      expectedDefinition ||
       listedToolKey ||
       filteredDefinition ||
       details?.signal
         ? {
             ...(details?.signal && { signal: details.signal }),
-            ...(approvalDefinition && {
-              [APPROVAL_TOOL_DEFINITION]: approvalDefinition,
+            ...(expectedDefinition && {
+              [APPROVAL_TOOL_DEFINITION]: expectedDefinition,
             }),
             ...(listedToolKey && { [LISTED_TOOL_KEY]: listedToolKey }),
             ...(filteredDefinition && {
