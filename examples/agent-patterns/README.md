@@ -18,7 +18,7 @@ This directory contains small scripts that demonstrate different agent patterns.
   ```bash
   pnpm examples:deterministic
   ```
-- `forcing-tool-use.ts` – Require specific tools before final output.
+- `forcing-tool-use.ts` – Require a weather lookup on the first turn. By default, the SDK resets tool choice after the lookup so the model can answer without another call. Add `-t first_tool` to return the weather data directly or `-t custom` to format it in TypeScript.
   ```bash
   pnpm -F agent-patterns start:forcing-tool-use
   ```
@@ -38,7 +38,7 @@ This directory contains small scripts that demonstrate different agent patterns.
   ```bash
   pnpm examples:input-guardrails
   ```
-- `llm-as-a-judge.ts` – Evaluate and iterate on story outlines.
+- `llm-as-a-judge.ts` – Write and grade a story outline for up to five rounds. Stop when the judge approves it. If no outline passes, show the last draft as unapproved.
   ```bash
   pnpm -F agent-patterns start:llm-as-a-judge
   ```

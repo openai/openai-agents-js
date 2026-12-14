@@ -4,12 +4,12 @@ import {
   run,
   type ToolsToFinalOutputResult,
   type ToolToFinalOutputFunction,
-  type ModelSettings,
   RunContext,
   type FunctionToolResult,
   type ToolUseBehavior,
 } from '@openai/agents';
 import { z } from 'zod';
+import { pathToFileURL } from 'node:url';
 
 type Weather = {
   city: string;
@@ -36,8 +36,6 @@ const customToolUseBehavior: ToolToFinalOutputFunction = async (
   _context: RunContext,
   results: FunctionToolResult[],
 ): Promise<ToolsToFinalOutputResult> => {
-  // First function_output result
-  console.log(results);
   const outputResult = results.find((r) => r.type === 'function_output');
   if (!outputResult) {
     return { isFinalOutput: false, isInterrupted: undefined };
@@ -50,21 +48,18 @@ const customToolUseBehavior: ToolToFinalOutputFunction = async (
   };
 };
 
-async function main(
-  toolUseBehaviorOption: 'default' | 'first_tool' | 'custom' = 'default',
-) {
+type WeatherMode = 'default' | 'first_tool' | 'custom';
+
+export async function main(toolUseBehaviorOption: WeatherMode = 'default') {
   let toolUseBehavior: ToolUseBehavior;
-  let modelSettings: ModelSettings = {};
 
   if (toolUseBehaviorOption === 'default') {
+    // The SDK resets tool choice after the lookup so the model can answer.
     toolUseBehavior = 'run_llm_again';
-    modelSettings = {};
   } else if (toolUseBehaviorOption === 'first_tool') {
     toolUseBehavior = 'stop_on_first_tool';
-    modelSettings = { toolChoice: 'required' };
   } else {
     toolUseBehavior = customToolUseBehavior;
-    modelSettings = { toolChoice: 'required' };
   }
 
   const agent = new Agent({
@@ -72,21 +67,21 @@ async function main(
     instructions: 'You are a helpful agent.',
     tools: [getWeather],
     toolUseBehavior,
-    modelSettings,
+    modelSettings: { toolChoice: 'required' },
   });
 
   const result = await run(agent, "What's the weather in Tokyo?");
   console.log(result.finalOutput);
 }
 
-// CLI argument parsing
-const args = process.argv.slice(2);
-let toolUseBehavior: 'default' | 'first_tool' | 'custom' = 'default';
-const flagIndex = args.findIndex(
-  (arg) => arg === '-t' || arg === '--tool-use-behavior',
-);
+function parseMode(args: string[]): WeatherMode {
+  const flagIndex = args.findIndex(
+    (arg) => arg === '-t' || arg === '--tool-use-behavior',
+  );
+  if (flagIndex === -1) {
+    return 'default';
+  }
 
-if (flagIndex !== -1) {
   const value = args[flagIndex + 1];
   if (!value) {
     console.error(
@@ -95,17 +90,21 @@ if (flagIndex !== -1) {
     process.exit(1);
   }
   if (value === 'default' || value === 'first_tool' || value === 'custom') {
-    toolUseBehavior = value;
-  } else {
-    console.error('Invalid tool use behavior:', value);
-    console.error(
-      'Valid options: default (send tool outputs back to the model), first_tool (use the first tool result as the final output), custom (run a custom tool use behavior).',
-    );
-    process.exit(1);
+    return value;
   }
+  console.error('Invalid tool use behavior:', value);
+  console.error(
+    'Valid options: default (send tool outputs back to the model), first_tool (use the first tool result as the final output), custom (run a custom tool use behavior).',
+  );
+  process.exit(1);
 }
 
-main(toolUseBehavior).catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  main(parseMode(process.argv.slice(2))).catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
