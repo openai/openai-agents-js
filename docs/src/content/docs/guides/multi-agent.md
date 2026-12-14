@@ -29,11 +29,15 @@ In the Agents SDK, two orchestration patterns come up most often:
 | Pattern | How it works | Best when |
 | --- | --- | --- |
 | Agents as tools | A manager agent keeps control of the conversation and calls specialist agents through `agent.asTool()`. | You want one agent to own the final answer, combine outputs from multiple specialists, or enforce shared guardrails in one place. |
-| Handoffs | A triage agent routes the conversation to a specialist, and that specialist becomes the active agent for the rest of the turn. | You want the specialist to speak directly to the user, keep prompts focused, or use different instructions/models per specialist. |
+| Handoffs | A handoff makes the specialist the active agent until another handoff or the end of the run. | You want the specialist to speak directly to the user, keep prompts focused, or use different instructions/models per specialist. |
 
 Use **agents as tools** when the specialist should help with a subtask but should not take over the user-facing conversation. The manager stays responsible for deciding which tools to call and how to present the final response. See the [tools guide](/openai-agents-js/guides/tools#4-agents-as-tools) for the API details, and the [agents guide](/openai-agents-js/guides/agents#composition-patterns) for a side-by-side example.
 
 Use **handoffs** when routing itself is part of the workflow and you want the selected specialist to own the next part of the conversation. The handoff preserves the conversation context while narrowing the active instructions to the specialist. See the [handoffs guide](/openai-agents-js/guides/handoffs) for the API, and the [quickstart](/openai-agents-js/guides/quickstart#define-your-handoffs) for the smallest end-to-end example.
+
+A handoff does not automatically return control to the previous agent. To allow a return in the same run, add the previous agent to the specialist's `handoffs`. The [customer service example](https://github.com/openai/openai-agents-js/blob/main/examples/customer-service/index.ts) sets `faqAgent.handoffs = [triageAgent]` and tells the FAQ agent to hand back when it cannot answer a question. The model decides whether to request the handoff. If the specialist produces final output first, the run ends.
+
+If the previous agent must always continue, [orchestrate the sequence in code](#orchestrating-via-code). Start a new run with that agent and the specialist's result as soon as the specialist finishes.
 
 You can combine the two patterns. A triage agent might hand off to a specialist, and that specialist can still use other agents as tools for bounded subtasks.
 
