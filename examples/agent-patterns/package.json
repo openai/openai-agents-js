@@ -15,7 +15,7 @@
     "start:agents-as-tools-structured": "node agents-as-tools-structured.ts",
     "start:agents-as-tools-streaming": "node agents-as-tools-streaming.ts",
     "start:deterministic": "node deterministic.ts",
-    "start:forcing-tool-use": "node forcing-tool-use.ts -t default",
+    "start:forcing-tool-use": "node forcing-tool-use.ts",
     "start:human-in-the-loop-stream": "node human-in-the-loop-stream.ts",
     "start:human-in-the-loop": "node human-in-the-loop.ts",
     "start:hosted-multi-agent": "tsx hosted-multi-agent-beta.ts",
