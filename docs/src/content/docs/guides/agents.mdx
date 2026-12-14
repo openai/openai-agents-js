@@ -121,19 +121,19 @@ Some agent concepts map directly to OpenAI platform concepts, while others are c
 Two SDK entry points show up most often when an agent participates in a larger workflow:
 
 1. **Manager (agents as tools)** – a central agent owns the conversation and invokes specialized agents that are exposed as tools.
-2. **Handoffs** – the initial agent delegates the entire conversation to a specialist once it has identified the user's request.
+2. **Handoffs** – an agent transfers control to a specialist, which becomes the active agent.
 
-These approaches are complementary. Managers give you a single place to enforce guardrails or rate limits, while handoffs let each agent focus on a single task without retaining control of the conversation. For the design tradeoffs and when to choose each pattern, see [Agent orchestration](/openai-agents-js/guides/multi-agent).
+You can combine both patterns in one run. A manager gives you a single place to enforce guardrails or rate limits. Handoffs let specialists respond directly to the user. For guidance on choosing a pattern, see [Agent orchestration](/openai-agents-js/guides/multi-agent).
 
 #### Manager (agents as tools)
 
-In this pattern the manager never hands over control—the LLM uses the tools and the manager summarizes the final answer. Read more in the [tools guide](/openai-agents-js/guides/tools#4-agents-as-tools).
+The manager calls specialists as tools and uses their results to produce the final answer. Read more in the [tools guide](/openai-agents-js/guides/tools#4-agents-as-tools).
 
 <Code lang="typescript" code={agentsAsTools} title="Agents as tools" />
 
 #### Handoffs
 
-With handoffs the triage agent routes requests, but once a handoff occurs the specialist agent owns the conversation until it produces a final output. This keeps prompts short and lets you reason about each agent independently. Learn more in the [handoffs guide](/openai-agents-js/guides/handoffs).
+The specialist stays active until another handoff or the end of the run. Control does not automatically return to the previous agent. To [allow a return handoff](/openai-agents-js/guides/multi-agent/#core-sdk-patterns), add the previous agent to the specialist's `handoffs`. The model decides whether to use that route before producing final output. See the [handoffs guide](/openai-agents-js/guides/handoffs) for configuration options.
 
 <Code lang="typescript" code={agentWithHandoffs} title="Agent with handoffs" />
 
