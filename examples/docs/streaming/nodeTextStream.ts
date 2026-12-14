@@ -6,12 +6,13 @@ const agent = new Agent({
     'You are a storyteller. You will be given a topic and you will tell a story about it.',
 });
 
-const result = await run(agent, 'Tell me a story about a cat.', {
+const stream = await run(agent, 'Tell me a story about a cat.', {
   stream: true,
 });
 
-result
+stream
   .toTextStream({
     compatibleWithNodeStreams: true,
   })
   .pipe(process.stdout);
+await stream.completed;

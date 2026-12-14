@@ -159,7 +159,7 @@ describe('code-change verification policy', () => {
     expect(workflow).not.toContain('pnpm -F docs-code build-check');
   });
 
-  it('typechecks MDX snippet wiring without widening docs deployment eligibility', () => {
+  it('routes rendered snippets to docs builds while preserving deployment eligibility', () => {
     const workflow = readFileSync(
       resolve(rootDir, '.github/workflows/docs.yml'),
       'utf8',
@@ -173,9 +173,11 @@ push:
 branches: [main]
 paths:
 - "docs/**"
+- "examples/docs/**"
 pull_request:
 paths:
 - "docs/**"
+- "examples/docs/**"
 workflow_dispatch:`);
     expect(normalized).toContain(`deploy:
 if: github.event_name == 'push' && github.ref == 'refs/heads/main'`);

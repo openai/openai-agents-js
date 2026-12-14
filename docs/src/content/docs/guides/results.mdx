@@ -7,6 +7,7 @@ import { Code } from '@astrojs/starlight/components';
 import handoffFinalOutputTypes from '../../../../../examples/docs/results/handoffFinalOutputTypes.ts?raw';
 import historyLoop from '../../../../../examples/docs/results/historyLoop.ts?raw';
 import usageExample from '../../../../../examples/docs/results/usage.ts?raw';
+import visibleChat from '../../../../../examples/docs/results/visibleChat.ts?raw';
 
 When you [run your agent](/openai-agents-js/guides/running-agents), you will either receive a:
 
@@ -21,7 +22,7 @@ Most applications only need a few properties:
 
 | If you need... | Use |
 | --- | --- |
-| The final answer to show the user | `finalOutput` |
+| The final output of one run | `finalOutput` |
 | A replay-ready next-turn input with the full local transcript | `history` |
 | Only the newly generated model-shaped items from this run | `output` |
 | Rich run items with agent/tool/handoff metadata | `newItems` |
@@ -42,7 +43,7 @@ The `finalOutput` property contains the final output of the last agent that ran.
 - The inferred validation output type — if the agent has a supported Standard Schema value defined as its output type. The output is parsed and validated synchronously against this schema.
 - `undefined` — if the agent did not produce an output (for example stopped before it could produce an output)
 
-`finalOutput` is also `undefined` while a streamed run is still in progress or when the run paused on an approval interruption before reaching a final output.
+For a [streamed run](#streamed-results), await `stream.completed` and check for cancellation or pending approvals before you read `finalOutput`. A run that pauses for approval can end without a final output.
 
 If you are using handoffs with different output types, you should use the `Agent.create()` method instead of the `new Agent()` constructor to create your agents.
 
@@ -55,6 +56,20 @@ For example:
   code={handoffFinalOutputTypes}
   title="Handoff final output types"
 />
+
+## Choose which messages to show in chat
+
+One user question can start several runs. A router might return `math` to select a tutor. The tutor answers the question in a second run. Each run has its own `finalOutput`. Neither the `assistant` role nor a message's `phase` tells you which output belongs in chat.
+
+Keep the visible chat in your app. In this example, the two runs share a [server-managed conversation](/openai-agents-js/guides/running-agents#server-managed-conversations). The tutor already has the question and the routing decision in its history, so the second run sends only a new instruction.
+
+<Code
+  lang="typescript"
+  code={visibleChat}
+  title="Show only the tutor's answer"
+/>
+
+Save the question and the tutor's answer from `visibleChat` in your app. Load those messages when the user reopens the chat. For the next turn, reuse the conversation ID and send only the new question. Sending `history` would repeat items the server already has.
 
 ## Input and output surfaces
 
@@ -136,7 +151,7 @@ On normal top-level `run()` results this is usually `undefined`. The metadata is
 
 `StreamedRunResult` inherits the same result surfaces above, but adds streaming-specific controls:
 
-- `toTextStream()` for assistant text only.
+- [`toTextStream()`](/openai-agents-js/guides/streaming#get-the-text-output) for assistant text from across the run, including intermediate messages.
 - `toStream()` or `for await ... of stream` for the full event stream.
 - `completed` to wait until the run and all post-processing callbacks finish.
 - `error` and `cancelled` to inspect the terminal streaming state.
