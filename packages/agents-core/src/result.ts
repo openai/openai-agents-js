@@ -586,9 +586,11 @@ export class StreamedRunResult<
   }
 
   /**
-   * Returns a readable stream of the final text output of the agent run.
+   * Streams assistant text across the run, including intermediate messages
+   * before tool calls or handoffs. For the final answer, await `completed`
+   * and read `finalOutput`.
    *
-   * @returns A readable stream of the final output of the agent run.
+   * @returns A readable stream of assistant text deltas.
    * @remarks Pass `{ compatibleWithNodeStreams: true }` to receive a Node.js compatible stream
    * instance.
    */

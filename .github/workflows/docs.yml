@@ -5,9 +5,11 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "examples/docs/**"
   pull_request:
     paths:
       - "docs/**"
+      - "examples/docs/**"
   workflow_dispatch:
 
 # Allow this job to clone the repo and create a page deployment
