@@ -291,9 +291,9 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(config.audio?.input?.format).toEqual(
       DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input?.format,
     );
-    expect(config.audio?.input?.transcription).toEqual(
-      DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input?.transcription,
-    );
+    expect(config.audio?.input?.transcription).toEqual({
+      model: 'gpt-live-transcribe',
+    });
     expect(config.audio?.output?.format).toEqual(
       DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.output?.format,
     );
