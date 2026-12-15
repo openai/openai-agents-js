@@ -85,7 +85,7 @@ async function main(): Promise<void> {
             name: 'codex_engineer',
             sandboxMode: 'workspace-write',
             defaultThreadOptions: {
-              model: 'gpt-5.4',
+              model: 'gpt-6.2-sol',
               modelReasoningEffort: 'low',
               networkAccessEnabled: true,
               webSearchEnabled: false,

@@ -10,7 +10,7 @@ export const codexAgent = new Agent({
       sandboxMode: 'workspace-write',
       workingDirectory: '/path/to/repo',
       defaultThreadOptions: {
-        model: 'gpt-5.4',
+        model: 'gpt-6.2-sol',
         networkAccessEnabled: true,
         webSearchEnabled: false,
       },
