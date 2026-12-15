@@ -137,7 +137,7 @@ describe('RealtimeSession transport audio defaults', () => {
         expect(payload.output_modalities).toEqual(['audio']);
         expect(payload.audio.input).toEqual({
           format: { type: 'audio/pcm', rate: 24000 },
-          transcription: { model: 'gpt-4o-mini-transcribe' },
+          transcription: { model: 'gpt-live-transcribe' },
           turn_detection: { type: 'semantic_vad' },
           noise_reduction: null,
         });

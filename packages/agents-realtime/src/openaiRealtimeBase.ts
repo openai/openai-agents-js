@@ -78,7 +78,7 @@ export const DEFAULT_OPENAI_REALTIME_SESSION_CONFIG: Partial<RealtimeSessionConf
     audio: {
       input: {
         format: { type: 'audio/pcm', rate: 24000 },
-        transcription: { model: 'gpt-4o-mini-transcribe' },
+        transcription: { model: 'gpt-live-transcribe' },
         turnDetection: { type: 'semantic_vad' },
         noiseReduction: null,
       },
