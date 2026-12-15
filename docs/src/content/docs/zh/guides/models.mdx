@@ -23,11 +23,13 @@ canonicalHeadingIds:
     aliases:
       - 'openai-提供商配置'
       - 'openai-提供方配置'
+      - 'openai-提供程序配置'
   - depth: 3
     id: 'the-openai-provider'
     aliases:
       - 'openai-提供商'
       - 'openai-提供方'
+      - 'openai-提供程序'
   - depth: 4
     id: 'authentication'
     aliases:
@@ -37,6 +39,7 @@ canonicalHeadingIds:
     aliases:
       - '提供商选项参考'
       - '提供方选项参考'
+      - '提供程序选项参考'
   - depth: 4
     id: 'responses-terminal-states'
     aliases:
@@ -58,6 +61,7 @@ canonicalHeadingIds:
     id: 'responses-only-deferred-tool-loading'
     aliases:
       - '仅限-responses-的延迟工具加载'
+      - '仅-responses-支持的延迟工具加载'
   - depth: 3
     id: 'hosted-multi-agent-experimental'
     aliases:
@@ -92,6 +96,7 @@ canonicalHeadingIds:
     aliases:
       - 'gpt-56-推理与提示缓存控制'
       - 'gpt-56-推理与提示词缓存控制'
+      - 'gpt-56-推理和提示缓存控制'
   - depth: 3
     id: 'model-retries'
     aliases:
@@ -105,6 +110,7 @@ canonicalHeadingIds:
     aliases:
       - '运行器与智能体合并行为'
       - '运行器与智能体的合并行为'
+      - '运行器与智能体设置的合并行为'
   - depth: 3
     id: 'prompt'
     aliases:
@@ -115,11 +121,13 @@ canonicalHeadingIds:
     aliases:
       - '高级提供商与可观测性'
       - '高级提供方与可观测性'
+      - '高级提供程序与可观测性'
   - depth: 3
     id: 'custom-model-providers'
     aliases:
       - '自定义模型提供商'
       - '自定义模型提供方'
+      - '自定义模型提供程序'
   - depth: 4
     id: 'ai-sdk-integration'
     aliases:
@@ -150,33 +158,33 @@ import gpt56RequestControlsExample from '../../../../../../examples/docs/models/
 
 每个智能体最终都会调用 LLM。SDK 通过两个轻量级接口对模型进行抽象：
 
-- [`Model`](/openai-agents-js/openai/agents/interfaces/model) —— 知道如何向特定 API 发起*一次*请求。
-- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) —— 将易于理解的模型**名称**（例如 `'gpt-5.6-sol'`）解析为 `Model` 实例。
+- [`Model`](/openai-agents-js/openai/agents/interfaces/model) – 负责向特定 API 发起*一次*请求。
+- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) – 将易读的模型**名称**（例如 `'gpt-6.2-sol'`）解析为 `Model` 实例。
 
-在日常工作中，你通常只需使用模型**名称**，偶尔也会用到 `ModelSettings`。
+日常使用中，通常只需指定模型**名称**，偶尔需要配置 `ModelSettings`。
 
 <Code
   lang="typescript"
   code={agentWithModelExample}
-  title="为每个智能体指定模型"
+  title="为单个智能体指定模型"
 />
 
 ## 模型选择
 
 ### 默认模型
 
-当 `Agent` 和 `Runner` 都未指定模型时，OpenAI 提供方会使用其默认模型。目前的默认模型是 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)，采用 `reasoning.effort: "none"` 和 `text.verbosity: "low"`，适合高效、大规模的智能体工作负载。
+如果 `Agent` 和 `Runner` 都未指定模型，OpenAI 提供程序会使用自己的默认模型。当前默认模型为 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)，使用 `reasoning.effort: "none"` 和 `text.verbosity: "low"`，以高效处理大批量的智能体任务。
 
-如果你想切换到其他模型，例如 `gpt-5.6-sol`，可以通过两种方式配置智能体。
+如果要改用 `gpt-6.2-sol` 等其他模型，有两种配置方式。
 
-第一种方式，如果你希望所有未设置自定义模型的智能体都使用同一个指定模型，请在运行智能体之前设置 `OPENAI_DEFAULT_MODEL` 环境变量。
+第一种是在运行智能体之前，通过 `OPENAI_DEFAULT_MODEL` 环境变量设置 OpenAI 提供程序的默认模型。
 
 ```bash
-export OPENAI_DEFAULT_MODEL=gpt-5.6-sol
+export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
 node my-awesome-agent.js
 ```
 
-第二种方式，可以为 `Runner` 实例设置默认模型。如果没有为智能体设置模型，就会使用此 `Runner` 的默认模型。
+第二种是为 `Runner` 实例设置默认模型。如果没有为智能体指定模型，就会使用该 `Runner` 的默认模型。
 
 <Code
   lang="typescript"
@@ -186,143 +194,143 @@ node my-awesome-agent.js
 
 #### GPT-5.x 模型
 
-以这种方式使用任何 GPT-5.x 模型（例如 [`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol)）时，SDK 会应用默认的 `modelSettings`。这些设置最适合大多数用例。要调整默认模型的推理强度，请传入自己的 `modelSettings`：
+以这种方式使用 [`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol) 等任意 GPT-5.x 模型时，SDK 会应用适合大多数使用场景的默认 `modelSettings`。要调整默认模型的推理强度，请传入自己的 `modelSettings`：
 
 <Code
   lang="typescript"
   code={gpt5DefaultModelSettingsExample}
-  title="自定义 GPT-5 默认设置"
+  title="自定义 GPT-5 的默认设置"
 />
 
-如果你重视延迟和成本，请先使用默认的 `gpt-5.6-luna` 配置，或在其他 GPT-5.x 模型上使用 `reasoning.effort: "none"`，仅在任务需要更深入的推理时才提高推理强度。
+如果延迟和成本很重要，请先使用 `gpt-5.6-luna` 的默认配置，或在其他 GPT-5.x 模型上设置 `reasoning.effort: "none"`，仅在任务需要更深入的推理时提高推理强度。
 
 #### 非 GPT-5 模型
 
-如果传入非 GPT-5 模型名称且未自定义 `modelSettings`，SDK 会回退到与任何模型兼容的通用 `modelSettings`。
+对于 GPT-6.2 Sol，SDK 默认将文本详略程度设为低，并由 API 决定推理强度。使用 `modelSettings: { reasoning: { effort: 'low' } }` 可显式设置推理强度。对于不属于 GPT-5 及更新版本推理模型系列的模型，SDK 使用通用的 `modelSettings`。
 
 ---
 
-## OpenAI 提供方配置
+## OpenAI 提供程序配置
 
-### OpenAI 提供方
+### OpenAI 提供程序
 
-默认的 `ModelProvider` 使用 OpenAI API 解析名称。它支持两个不同的端点：
+默认的 `ModelProvider` 使用 OpenAI API 解析模型名称。它支持两个不同的端点：
 
-| API | 用途 | 调用 `setOpenAIAPI()` |
+| API | 用途 | `setOpenAIAPI()` 调用方式 |
 | --- | --- | --- |
 | Chat Completions | 标准聊天和函数调用 | `setOpenAIAPI('chat_completions')` |
-| Responses | 全新的流式传输优先的生成式 API（工具调用、灵活的输出） | `setOpenAIAPI('responses')` _（默认）_ |
+| Responses | 优先支持流式传输的新生成式 API（支持工具调用和灵活的输出） | `setOpenAIAPI('responses')` _（默认）_ |
 
 #### 身份验证
 
 <Code
   lang="typescript"
   code={setDefaultOpenAIKeyExample}
-  title="设置默认 OpenAI 密钥"
+  title="设置默认 OpenAI API 密钥"
 />
 
-如果需要自定义网络设置，也可以通过 `setDefaultOpenAIClient(client)` 接入自己的 `OpenAI` 客户端。直接提供的客户端必须使用 `openai` 7.2 或更高版本。
+如果需要自定义网络设置，也可以通过 `setDefaultOpenAIClient(client)` 接入自己的 `OpenAI` 客户端。直接传入的客户端必须使用 `openai` 7.2 或更高版本。
 
-#### 提供方选项参考
+#### 提供程序选项参考
 
-直接实例化 `OpenAIProvider` 时，以下选项用于控制客户端构建、端点选择和功能验证：
+直接实例化 `OpenAIProvider` 时，可通过以下选项控制客户端创建、端点选择和功能验证：
 
 | 选项 | 用途 |
 | --- | --- |
-| `apiKey` | 提供方创建自己的 OpenAI 客户端时使用的 API 密钥。默认为 SDK 级别的 OpenAI 密钥。 |
+| `apiKey` | 提供程序自行创建 OpenAI 客户端时使用的 API 密钥。默认为 SDK 全局设置的 OpenAI API 密钥。 |
 | `baseURL` | OpenAI 兼容端点的 HTTP 基础 URL。不能与 `openAIClient` 同时使用。 |
 | `websocketBaseURL` | Responses WebSocket 传输的 WebSocket 基础 URL。不能与 `openAIClient` 同时使用。 |
-| `openAIClient` | 使用 `openai` 7.2 或更高版本的预配置客户端。不能与 `apiKey`、`baseURL`、`websocketBaseURL`、`organization` 或 `project` 同时使用。 |
-| `organization` / `project` | 提供方创建自己的 OpenAI 客户端时传入的组织和项目值。不能与 `openAIClient` 同时使用。 |
-| `useResponses` | 为此提供方解析的字符串模型名称选择 Responses API（`true`）或 Chat Completions API（`false`）。默认使用进程级的 `setOpenAIAPI(...)` 设置。 |
-| `useResponsesWebSocket` | 为此提供方解析的 Responses 模型使用 WebSocket 传输。默认使用进程级的 `setOpenAIResponsesTransport(...)` 设置。 |
-| `cacheResponsesWebSocketModels` | 复用基于 WebSocket 的 Responses 模型包装器，以复用连接。默认为 `true`；请在关闭时调用 `provider.close()`，关闭缓存的包装器。 |
-| `responsesWebSocketOptions` | 使用 `pingIntervalMs` 和 `pingTimeoutMs` 配置客户端保活。 |
-| `strictFeatureValidation` | 对于 Chat Completions 模型，遇到 `previousResponseId`、`conversationId` 和助手消息阶段等仅限 Responses 的功能时，抛出 `UserError`。默认情况下，会针对这些功能发出警告并将其忽略。 |
+| `openAIClient` | 使用 `openai` 7.2 或更高版本预先配置的客户端。不能与 `apiKey`、`baseURL`、`websocketBaseURL`、`organization` 或 `project` 同时使用。 |
+| `organization` / `project` | 提供程序自行创建 OpenAI 客户端时传入的组织和项目值。不能与 `openAIClient` 同时使用。 |
+| `useResponses` | 为此提供程序解析的字符串模型名称选择 Responses API（`true`）或 Chat Completions API（`false`）。默认遵循进程级的 `setOpenAIAPI(...)` 设置。 |
+| `useResponsesWebSocket` | 为此提供程序解析的 Responses 模型使用 WebSocket 传输。默认遵循进程级的 `setOpenAIResponsesTransport(...)` 设置。 |
+| `cacheResponsesWebSocketModels` | 缓存并复用基于 WebSocket 的 Responses 模型包装对象，以复用连接。默认为 `true`；关闭应用时，调用 `provider.close()` 关闭缓存的包装对象。 |
+| `responsesWebSocketOptions` | 通过 `pingIntervalMs` 和 `pingTimeoutMs` 配置客户端的保活机制。 |
+| `strictFeatureValidation` | 对于 Chat Completions 模型，如果使用 `previousResponseId`、`conversationId` 或助手消息阶段等仅 Responses 支持的功能，则抛出 `UserError`。默认情况下，SDK 会发出警告并忽略这些功能。 |
 
-设置了 `apiKey`、`baseURL`、`organization` 或 `project` 时，该 `OpenAIProvider` 会使用提供方专属的值构建自己的 OpenAI 客户端，而不是复用通过 `setDefaultOpenAIClient(...)` 配置的客户端。如果既未设置这些选项，也未设置 `openAIClient`，提供方可以复用 SDK 级别的默认客户端。`websocketBaseURL` 会更改 Responses WebSocket 的目标地址，但单独设置它不会替换 HTTP 客户端。
+如果设置了 `apiKey`、`baseURL`、`organization` 或 `project`，该 `OpenAIProvider` 会使用提供程序专属的值创建自己的 OpenAI 客户端，而不是复用通过 `setDefaultOpenAIClient(...)` 配置的客户端。如果这些选项和 `openAIClient` 均未设置，提供程序可以复用 SDK 全局默认客户端。`websocketBaseURL` 会更改 Responses WebSocket 的连接目标，但仅设置此选项不会替换 HTTP 客户端。
 
-当 Responses 助手消息包含值为 `commentary` 或 `final_answer` 的 `phase` 时，SDK 会将其保留为历史记录项的顶层字段。通过 `OpenAIConversationsSession` 和序列化的 `RunState` 重放会话时，该阶段信息仍会保留。Chat Completions 没有对应字段，因此默认会发出警告并丢弃阶段信息；设置 `strictFeatureValidation: true` 则会拒绝此转换。
+当 Responses 助手消息的 `phase` 为 `commentary` 或 `final_answer` 时，SDK 会将其保留为历史记录项的顶层字段。通过 `OpenAIConversationsSession` 和序列化的 `RunState` 重放会话时，该阶段字段仍会保留。Chat Completions 没有对应字段，因此默认会发出警告并丢弃该字段；设置 `strictFeatureValidation: true` 可拒绝此类转换。
 
 #### Responses 终止状态
 
-[Responses 流式传输协议](https://developers.openai.com/api/reference/resources/responses/streaming-events)使用带类型的终止事件。SDK 将带有响应载荷的 `response.completed` 事件视为成功的模型结果。对于 `failed` 或 `incomplete` 响应，`response.failed`、`response.incomplete` 或 `response.error` 事件，`error` 事件，以及缺少必需响应载荷的 `response.completed` 事件，SDK 在流式和非流式运行中都会抛出 `ModelBehaviorError`。
+[Responses 流式传输协议](https://developers.openai.com/api/reference/resources/responses/streaming-events) 使用具有明确类型的终止事件。SDK 将带有响应载荷的 `response.completed` 事件视为模型调用成功。对于状态为 `failed` 或 `incomplete` 的响应、`response.failed`、`response.incomplete`、`response.error` 或 `error` 事件，以及缺少必需响应载荷的 `response.completed` 事件，SDK 在流式和非流式运行中都会抛出 `ModelBehaviorError`。
 
 SDK 将未成功的终止状态视为响应可能已经开始，因此重放并不安全。对于非流式运行，默认重试建议不会自动重复请求；自定义重试策略必须明确批准不安全的重放，运行器才能重试。对于流式运行，一旦发出原始终止事件，运行器就不会重试，即使自定义重试策略批准了不安全的重放也是如此。如果未成功的响应报告了用量，运行器仍会将该用量计入追踪和运行统计。即使 `result.completed` 被拒绝，流式执行结果也会在 `result.state.usage` 中保留用量。
 
-未成功的响应不会成为成功的 `ModelResponse`，不会追加到 `rawResponses` 或会话历史记录中，也不会执行该响应中的输出项。在 `result.completed` 被拒绝之前，流式消费者仍可通过原始模型事件流查看原始终止事件。不要将终止时的部分输出视为可重放的历史记录或最终输出。
+失败的响应不会成为成功的 `ModelResponse`，不会追加到 `rawResponses` 或会话历史记录中，其中的输出项也不会被执行。流式传输的消费者仍可在 `result.completed` 被拒绝之前，通过原始模型事件流查看原始终止事件。不要将终止时的部分输出视为可重放的历史记录或最终输出。
 
 #### Chat Completions 截断
 
-对于 Chat Completions，`finish_reason: 'length'` 表示提供方因达到 token 或上下文限制而停止生成。当候选项包含有用的文本、拒绝内容、音频、推理或函数调用时，SDK 会保留该部分助手载荷。当被截断的候选项不包含上述任何载荷时，SDK 在流式和非流式运行中都会抛出 `ModelBehaviorError`，而不是将空候选项视为成功响应。
+对于 Chat Completions，`finish_reason: 'length'` 表示提供程序因达到 token 或上下文上限而停止生成。如果该候选项包含有效的文本、拒绝内容、音频、推理内容或函数调用，SDK 会保留这部分助手输出。如果被截断的候选项不包含任何此类载荷，SDK 会在流式和非流式运行中抛出 `ModelBehaviorError`，而不是将空候选项视为成功响应。
 
 SDK 将这种空截断视为响应可能已经开始，因此重放并不安全。在 `result.completed` 被拒绝之前，流式消费者可能已经收到了原始数据块。如果失败的尝试报告了用量，运行器仍会将该用量计入追踪和运行统计。
 
 #### Chat Completions 音频
 
-支持音频的 Chat Completions 模型可通过 `modelSettings.providerData` 接收端点专属的 `modalities` 和 `audio` 请求字段。请使用支持音频的模型，并参阅官方[音频与语音指南](https://developers.openai.com/api/docs/guides/audio#add-audio-to-your-existing-application)，了解支持的请求值。
+支持音频的 Chat Completions 模型可通过 `modelSettings.providerData` 接收该端点特有的 `modalities` 和 `audio` 请求字段。请使用支持音频的模型，并参阅官方[音频和语音指南](https://developers.openai.com/api/docs/guides/audio#add-audio-to-your-existing-application)，了解支持的请求值。
 
-非流式和流式调用都会保留仅含音频的助手输出。标准化后的 `ModelResponse.output` 包含一个 `audio` 内容部分。当该消息成为运行项时，`RunMessageOutputItem.rawItem` 包含相同的内容部分。其 `audio` 字段包含 base64 数据，而 `providerData` 保留提供方元数据，例如 `id`、`transcript`、`format` 和 `expires_at`。当同一候选项还包含文本或拒绝内容时，标准化后的助手消息会保留这些文本或拒绝内容。对于非流式调用，完整的提供方响应（包括音频）仍可通过 `result.rawResponses[].providerData` 获取。对于流式调用，请在原始模型流事件到达时从中消费源 Chat Completions 数据块；重建的音频会保留用于追踪，而不会保存在 `result.rawResponses` 中。值为 null 的音频片段会被忽略。格式错误或无法克隆的音频增量，以及结束时没有音频数据的流，都会引发 `ModelBehaviorError`。`toTextStream()` 仅输出助手文本。如果应用需要低延迟的双向音频，请改用[语音智能体概述](/openai-agents-js/zh/guides/voice-agents)中介绍的 Realtime API。
+非流式和流式调用都会保留仅含音频的助手输出。规范化后的 `ModelResponse.output` 包含一个 `audio` 内容部分。当该消息成为运行项时，`RunMessageOutputItem.rawItem` 会包含同一内容部分。其 `audio` 字段包含 Base64 数据，`providerData` 则保留提供程序的元数据，例如 `id`、`transcript`、`format` 和 `expires_at`。同一候选项中如果还包含文本或拒绝内容，规范化后的助手消息也会保留这些内容。对于非流式调用，可在 `result.rawResponses[].providerData` 中获取含音频在内的完整提供程序响应。对于流式调用，请在原始模型流事件到达时从中读取 Chat Completions 的原始数据块；重建后的音频仅保留用于追踪，不会写入 `result.rawResponses`。值为 null 的音频片段会被忽略。音频增量格式不正确或无法克隆，或者流结束时没有收到音频数据，都会导致 `ModelBehaviorError`。`toTextStream()` 仅输出助手文本。如果应用需要低延迟、双向音频，请改用 [Realtime API](/openai-agents-js/zh/guides/voice-agents)。
 
 #### Responses WebSocket 传输
 
-通过 OpenAI 提供方使用 Responses API 时，可以通过 WebSocket 传输发送请求，而不使用默认的 HTTP 传输。
+将 OpenAI 提供程序与 Responses API 配合使用时，可以通过 WebSocket 传输发送请求，而不使用默认的 HTTP 传输。
 
-通过 `setOpenAIResponsesTransport('websocket')` 全局启用，或通过 `new OpenAIProvider({ useResponses: true, useResponsesWebSocket: true })` 为单个提供方启用。
+可通过 `setOpenAIResponsesTransport('websocket')` 全局启用，也可通过 `new OpenAIProvider({ useResponses: true, useResponsesWebSocket: true })` 为单个提供程序启用。
 
-仅仅使用 WebSocket 传输并不需要 `withResponsesWebSocketSession(...)` 或自定义 `OpenAIProvider`。如果可以接受每次运行或请求都重新连接，那么启用 `setOpenAIResponsesTransport('websocket')` 后，现有的 `run()` / `Runner.run()` 用法仍可继续正常工作。
+仅使用 WebSocket 传输不需要 `withResponsesWebSocketSession(...)` 或自定义 `OpenAIProvider`。如果可以接受每次运行或请求时重新连接，那么启用 `setOpenAIResponsesTransport('websocket')` 后，现有的 `run()` 或 `Runner.run()` 调用方式仍可正常使用。
 
-传输选择取决于模型解析：
+传输方式取决于模型的解析方式：
 
-- `setOpenAIResponsesTransport('websocket')` 仅影响后续通过 OpenAI 提供方解析、且使用 Responses API 的字符串模型名称。
-- 如果向 `Agent` 或 `Runner` 传入具体的 `Model` 实例，则会原样使用该实例。`OpenAIResponsesWSModel` 仍使用 WebSocket，`OpenAIResponsesModel` 仍使用 HTTP，`OpenAIChatCompletionsModel` 仍使用 Chat Completions。
-- 如果提供自己的 `modelProvider`，模型解析由该提供方控制。请在该提供方中启用 WebSocket，而不是依赖全局设置函数。
-- 如果通过代理、网关或其他 OpenAI 兼容端点路由请求，目标必须支持 WebSocket `/responses` 端点。你可能还需要显式设置 `websocketBaseURL`。
+- `setOpenAIResponsesTransport('websocket')` 只影响在启用该设置后由 OpenAI 提供程序使用 Responses API 解析的字符串模型名称。
+- 如果选定的模型是 `Model` 实例，运行器会直接使用该实例。`OpenAIResponsesWSModel` 仍使用 WebSocket，`OpenAIResponsesModel` 仍使用 HTTP，`OpenAIChatCompletionsModel` 仍使用 Chat Completions。
+- 如果传入自己的 `modelProvider`，模型解析由该提供程序控制。请在该提供程序中启用 WebSocket，而不要依赖全局设置函数。
+- 如果通过代理、网关或其他 OpenAI 兼容端点转发请求，目标必须支持 WebSocket `/responses` 端点。你可能还需要显式设置 `websocketBaseURL`。
 
-只有在希望优化连接复用，并更明确地管理 WebSocket 提供方生命周期时，才需要使用 `withResponsesWebSocketSession(...)` 或自定义 `OpenAIProvider` / `Runner`：
+仅在需要优化连接复用并更明确地管理 WebSocket 提供程序的生命周期时，才需要使用 `withResponsesWebSocketSession(...)` 或自定义的 `OpenAIProvider` / `Runner`：
 
-- `withResponsesWebSocketSession(...)`：提供便捷的作用域生命周期管理，在回调结束后自动清理。
-- 自定义 `OpenAIProvider` / `Runner`：在自己的应用架构中显式控制生命周期（包括关闭时的清理）。
+- `withResponsesWebSocketSession(...)`：便于将生命周期限定在回调范围内，并在回调结束后自动清理。
+- 自定义 `OpenAIProvider` / `Runner`：在自己的应用架构中显式控制生命周期，包括关闭时的清理。
 
-尽管名称中带有 Session，`withResponsesWebSocketSession(...)` 实际上是传输生命周期辅助函数，与[会话](/openai-agents-js/zh/guides/sessions)指南中描述的记忆 `Session` 接口无关。
+尽管名称中包含 `Session`，但 `withResponsesWebSocketSession(...)` 是用于管理传输生命周期的辅助函数，与[会话](/openai-agents-js/zh/guides/sessions)指南中介绍的记忆 `Session` 接口无关。
 
 如果使用 WebSocket 代理或网关，请在 `OpenAIProvider` 上配置 `websocketBaseURL`，或设置 `OPENAI_WEBSOCKET_BASE_URL`。
 
-在 `responsesWebSocketOptions` 中，`pingIntervalMs` 设置客户端发送 ping 的间隔；省略该选项或将其设为 `null` 可禁用 ping。`pingTimeoutMs` 设置在终止或关闭套接字之前等待 pong 的时长；省略该选项或将其设为 `null` 可禁用心跳超时，同时保持 ping 启用。保活功能需要 WebSocket 实现提供 ping 和 pong 支持。
+在 `responsesWebSocketOptions` 中，`pingIntervalMs` 设置客户端发送 ping 的间隔；省略该字段或将其设为 `null` 可禁用 ping。`pingTimeoutMs` 设置终止或关闭套接字前等待 pong 的时长；省略该字段或将其设为 `null`，可在保持 ping 启用的同时禁用心跳超时。保活机制要求 WebSocket 实现提供对 ping 和 pong 的支持。
 
-如果自行实例化 `OpenAIProvider`，请注意，基于 WebSocket 的 Responses 模型包装器默认会被缓存，以便复用连接。请在关闭时调用 `await provider.close()`，释放这些缓存的连接。`withResponsesWebSocketSession(...)` 的主要作用就是为你管理该生命周期：它会创建启用 WebSocket 的提供方和运行器，将它们传入回调，并始终在回调结束后关闭提供方。使用 `providerOptions` 配置临时提供方，使用 `runnerConfig` 配置回调作用域内的运行器默认设置。
+如果自行实例化 `OpenAIProvider`，请注意：基于 WebSocket 的 Responses 模型包装对象默认会被缓存，以便复用连接。请在应用关闭时调用 `await provider.close()`，以释放这些缓存的连接。`withResponsesWebSocketSession(...)` 的主要用途就是代为管理这一生命周期：它会创建启用了 WebSocket 的提供程序和运行器，将两者传给回调，并始终在回调结束后关闭提供程序。使用 `providerOptions` 配置临时提供程序，使用 `runnerConfig` 设置仅在回调范围内生效的运行器默认值。
 
-有关使用 Responses WebSocket 传输的完整流式传输 + HITL 代码示例，请参阅 [`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts)。
+有关使用 Responses WebSocket 传输实现流式传输与人机协作的完整代码示例，请参见 [`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts)。
 
-#### 仅限 Responses 的延迟工具加载
+#### 仅 Responses 支持的延迟工具加载
 
-`toolSearchTool()`、`toolNamespace()`，以及设置了 `deferLoading: true` 的函数工具或托管 MCP 工具，都需要 OpenAI Responses API。Chat Completions 提供方会拒绝带命名空间或延迟加载的函数工具，AI SDK 适配器也不支持 Responses 的延迟工具加载流程。需要工具搜索时，请直接使用 Responses 模型。
+`toolSearchTool()`、`toolNamespace()` 以及设置了 `deferLoading: true` 的函数工具或托管 MCP 工具，都需要使用 OpenAI Responses API。Chat Completions 提供程序不接受使用命名空间或延迟加载的函数工具，AI SDK 适配器也不支持 Responses 的延迟工具加载流程。需要工具搜索时，请直接使用 Responses 模型。
 
-工具搜索仅在 GPT-5.6 Sol 及更新且在 Responses API 中支持该功能的模型版本上受支持。
+工具搜索仅适用于 GPT-5.6 Sol 及在 Responses API 中支持该功能的更新模型版本。
 
-当运行包含延迟加载的工具时，请将 `toolSearchTool()` 添加到同一个智能体，并将 `modelSettings.toolChoice` 保持为 `'auto'`。SDK 不允许按名称强制使用内置的 `tool_search` 工具或延迟加载的函数工具，因为模型需要自行决定何时加载这些定义。有关完整配置，请参阅[工具](/openai-agents-js/zh/guides/tools#deferred-tool-loading-with-tool-search)指南和官方 [OpenAI 工具搜索指南](https://developers.openai.com/api/docs/guides/tools-tool-search)。
+如果运行中使用了延迟加载的工具，请在同一个智能体上添加 `toolSearchTool()`，并将 `modelSettings.toolChoice` 保持为 `'auto'`。SDK 不允许按名称强制调用内置的 `tool_search` 工具或延迟加载的函数工具，因为模型需要自行决定何时加载这些工具定义。完整配置方法请参阅[工具](/openai-agents-js/zh/guides/tools#deferred-tool-loading-with-tool-search)指南和 OpenAI 官方的[工具搜索指南](https://developers.openai.com/api/docs/guides/tools-tool-search)。
 
 ### 托管多智能体（实验性）
 
-<Aside type="caution" title="实验性 Beta 版">
-  托管多智能体使用 Beta 版 Responses API 的条目模式，并且只能 通过实验性的
-  `@openai/agents-openai/experimental/hosted-multi-agent` 导出使用。API 和 SDK
+<Aside type="caution" title="实验性 Beta 功能">
+  托管多智能体使用 Beta 版 Responses API 的条目模式，仅可通过实验性导出
+  `@openai/agents-openai/experimental/hosted-multi-agent` 使用。API 和 SDK
   接口可能会发生变化。
 </Aside>
 
-请将提供方包和 OpenAI 客户端安装为直接依赖，因为代码示例会直接导入这两个包：
+由于代码示例会直接导入提供程序包和 OpenAI 客户端，请将这两个包安装为直接依赖项：
 
 ```bash
 npm install @openai/agents-openai openai
 ```
 
-托管多智能体允许 GPT-5.6 模型通过 Responses API 创建和协调树状的子智能体结构。这与 [SDK 交接](/openai-agents-js/zh/guides/handoffs/)和 agents-as-tools 不同：应用不会为托管子智能体创建本地 `Agent` 对象，也不会调度其工作。托管根智能体负责委派工作，服务负责协调子智能体，`/root` 则综合生成最终答案。有关 Beta 版 API 的行为和支持的模型，请参阅官方[多智能体指南](https://developers.openai.com/api/docs/guides/tools-multi-agent)。
+托管多智能体让 GPT-5.6 模型能够通过 Responses API 创建和协调树状的子智能体结构。它不同于 [SDK 交接](/openai-agents-js/zh/guides/handoffs/)和 Agents-as-tools：应用不会为托管子智能体创建本地 `Agent` 对象，也不会调度它们的工作。托管根智能体负责分派任务，服务负责协调子智能体，`/root` 汇总并生成最终答案。有关 Beta 版 API 的行为和支持的模型，请参阅官方[多智能体指南](https://developers.openai.com/api/docs/guides/tools-multi-agent)。
 
 #### 实验性模型配置
 
-显式构建 `OpenAIHostedMultiAgentModel` 并将其传入 SDK 的 `Agent`。构建该模型即表示启用此功能，无需单独的启用标志。
+显式创建 `OpenAIHostedMultiAgentModel` 实例，并将其传给 SDK 的 `Agent`。创建该模型实例即表示启用此功能，无需单独设置启用标志。
 
-该实验性模型使用持久的 Responses WebSocket 连接。本地函数输出通过 `response.inject` 注入正在进行的托管响应，因此请在整个运行过程中使用同一个模型实例，并在不再需要时将其关闭。
+实验性模型使用持久的 Responses WebSocket 连接。本地函数的输出通过 `response.inject` 注入正在进行的托管响应，因此请在整次运行期间使用同一个模型实例，并在不再需要时将其关闭。
 
 <Code
   lang="typescript"
@@ -330,199 +338,199 @@ npm install @openai/agents-openai openai
   title="运行托管多智能体工作流"
 />
 
-有关流式可观测性，包括托管协作记录和子智能体消息，请参阅[完整代码示例](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/hosted-multi-agent-beta.ts)。
+有关如何在流式传输中观察托管协作记录、子智能体消息等信息，请参阅[完整代码示例](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/hosted-multi-agent-beta.ts)。
 
-省略 `maxConcurrentSubagents` 可保留服务默认值，目前为 3。如果提供该值，则必须为正整数。
+省略 `maxConcurrentSubagents` 可保留服务的默认值，目前为 3。如果显式指定，该值必须为正整数。
 
 #### 工具执行与归属
 
-每个托管智能体都使用请求中的模型，并且可以看到相同的本地工具定义。当任何托管智能体发出普通的 `function_call` 时，现有的 Agents SDK 运行器会执行应用工具。Responses API 的调用 ID 是路由标识：SDK 会将匹配的 `function_call_output` 注入正在进行的托管响应，交给发起请求的调用方。
+每个托管智能体都使用请求指定的模型，并能看到相同的本地工具定义。任何托管智能体发出普通的 `function_call` 时，现有的 Agents SDK 运行器都会执行相应的应用工具。Responses API 的调用 ID 用于路由：SDK 会将对应的 `function_call_output` 注入正在进行的托管响应，交给发起请求的调用方。
 
-`getHostedAgentMetadata(details)` 从工具回调的第三个参数中读取托管智能体名称。该元数据可用于日志记录和应用授权，但不控制路由。不要按智能体名称分发函数结果；请保留并使用调用 ID。
+`getHostedAgentMetadata(details)` 从工具回调的第三个参数中读取托管智能体的名称。此元数据可用于日志记录和应用授权，但不控制路由。不要按智能体名称分发函数结果；请保留并使用调用 ID。
 
-工具参数通过 WebSocket 从服务传入，工具输出则注入回正在进行的托管响应。请在应用中保留敏感数据策略、工具授权和审批检查。如果工具具有副作用，请基于调用 ID 确保其幂等性，以免中断后继续执行时重复产生副作用。
+工具参数通过 WebSocket 从服务传入，工具输出则注入正在进行的托管响应。请在应用中落实敏感数据策略、工具授权和审批检查。如果工具会产生副作用，请以调用 ID 为依据实现幂等，避免中断后继续运行时重复产生同一副作用。
 
 #### 输出与流式传输行为
 
-只有阶段为 `final_answer` 的 `/root` 消息会成为普通助手输出，并计入 `finalOutput`。函数调用仍是普通的 SDK 工具调用，以便运行器执行；推理和托管工具调用等稳定的 Responses 条目也保留现有的 SDK 表示形式。子智能体消息、根智能体的过程说明以及托管协作记录仅保留在正在进行的 WebSocket 响应中，不会添加到 SDK 历史记录。
+只有阶段为 `final_answer` 的 `/root` 消息会成为普通助手输出，并计入 `finalOutput`。函数调用仍为普通 SDK 工具调用，以便运行器执行；推理项和托管工具调用等稳定的 Responses 条目也会保留现有的 SDK 表示形式。子智能体消息、根智能体的评论和托管协作记录仅保留在正在进行的 WebSocket 响应中，不会加入 SDK 历史记录。
 
-原始流式事件仍可通过 `raw_model_stream_event` 获取，包括托管记录和子智能体消息。高级条目流式传输会保留稳定的 Responses 条目，同时过滤仅限 Beta 版的协作记录；高级文本流式传输仅包含根智能体的最终答案。这样既能保持 RunState 和会话历史记录不依赖特定提供方，又能保留完整的托管事件流以实现可观测性。
+仍可通过 `raw_model_stream_event` 获取原始流式事件，包括托管协作记录和子智能体消息。高层条目流保留稳定的 Responses 条目，同时过滤仅 Beta 版支持的协作记录；高层文本流只包含根智能体的最终答案。这样既使 RunState 和会话历史记录不依赖特定提供程序，又保留了完整的托管事件流，便于观测。
 
-请持续消费流式运行，直到其终止事件。如果流消费者提前停止，SDK 会关闭 WebSocket 并放弃正在进行的托管响应；后续运行会启动新的托管响应，而不是恢复被放弃的响应。
+请持续消费流式运行，直至收到终止事件。如果消费者提前停止，SDK 会关闭 WebSocket 并放弃正在进行的托管响应；之后的运行会启动新的托管响应，而不是恢复已放弃的响应。
 
 #### 当前限制
 
-该实验性 SDK 模型仅支持 Responses WebSocket 传输。Beta 版 Responses API 也支持通过 HTTP 使用托管多智能体，但 `OpenAIHostedMultiAgentModel` 会保持一个 WebSocket 连接打开，以便 SDK 运行器在继续执行前，将每个本地函数输出注入正在进行的响应。
+此实验性 SDK 模型仅支持 Responses WebSocket 传输。Beta 版 Responses API 也支持通过 HTTP 使用托管多智能体，但 `OpenAIHostedMultiAgentModel` 会保持同一个 WebSocket 连接打开，以便 SDK 运行器在继续运行前将每个本地函数的输出注入正在进行的响应。
 
-正在进行的托管响应的续接状态由 `OpenAIHostedMultiAgentModel` 实例保存。模型可以在注入待处理的函数输出之前，重新连接已关闭的 WebSocket，但审批和中断的工具仍必须使用同一个模型实例，以及相同的 WebSocket 传输标头和查询参数来恢复。重新创建模型会丢失续接状态。一个模型实例同一时间也只能支持一次活动运行。
+进行中的托管响应的续接状态由 `OpenAIHostedMultiAgentModel` 实例保存。模型可以在注入待发送的函数输出之前重新连接已关闭的 WebSocket，但恢复审批或已中断的工具执行时，仍必须使用同一个模型实例以及相同的 WebSocket 传输请求头和查询参数。重新创建模型会丢失续接状态。单个模型实例同一时间也只支持一次活跃运行。
 
 只有当 SDK 确定请求帧尚未发送时，传输失败后的重放才是安全的。一旦服务器可能已经收到请求帧，SDK 就会将错误标记为不安全重放，并且不会自动重复该托管轮次。有关通用重试策略，请参阅[模型重试](#model-retries)。
 
-不要将此模型与 SDK 交接、`reasoning.summary` 或 `max_tool_calls` 组合使用；这些组合会在发送请求之前失败。通过 `modelSettings.contextManagement` 配置的服务器端压缩阈值仍受支持，但对 Responses 压缩端点的显式调用不在此模型的生命周期范围内。你仍可继续将 SDK 交接和 agents-as-tools 与稳定版 `OpenAIResponsesModel` 配合使用。
+不要将此模型与 SDK 交接、`reasoning.summary` 或 `max_tool_calls` 搭配使用；这些组合会在发送请求之前报错。仍然支持通过 `modelSettings.contextManagement` 配置服务器端压缩阈值，但显式调用 Responses 压缩端点不属于此模型的生命周期。你可以继续将 SDK 交接和 Agents-as-tools 与稳定版 `OpenAIResponsesModel` 搭配使用。
 
 ---
 
-## 模型行为与提示词
+## 模型行为与提示
 
 ### ModelSettings
 
-`ModelSettings` 对应 OpenAI 的参数，但不依赖特定提供方。
+`ModelSettings` 与 OpenAI 参数相对应，但不依赖特定提供程序。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `temperature` | `number` | 创造性与确定性之间的权衡。 |
+| `temperature` | `number` | 控制输出的创造性与确定性。 |
 | `topP` | `number` | 核采样。 |
-| `frequencyPenalty` | `number` | 对重复的 token 施加惩罚。 |
+| `frequencyPenalty` | `number` | 惩罚重复出现的 token。 |
 | `presencePenalty` | `number` | 鼓励生成新的 token。 |
-| `toolChoice` | `'auto' \| 'required' \| 'none' \| string` | 请参阅[强制使用工具](/openai-agents-js/zh/guides/agents#forcing-tool-use)。在 OpenAI Responses 中，`toolChoice: 'computer'` 会在正式版内置计算机工具可用时强制使用该工具。 |
-| `parallelToolCalls` | `boolean` | 在支持的情况下允许并行函数调用。 |
+| `toolChoice` | `'auto' \| 'required' \| 'none' \| string` | 参见[强制使用工具](/openai-agents-js/zh/guides/agents#forcing-tool-use)。在 OpenAI Responses 中，如果正式发布的内置计算机工具可用，`toolChoice: 'computer'` 会强制使用该工具。 |
+| `parallelToolCalls` | `boolean` | 在支持的情况下允许并行调用函数。 |
 | `truncation` | `'auto' \| 'disabled'` | Token 截断策略。 |
-| `maxTokens` | `number` | 响应中的最大 token 数。 |
-| `timeoutMs` | `number` | 每次模型请求尝试的协作式超时时间，单位为毫秒。必须是有限数值，大于 `0`，且不大于 `2147483647`。 |
-| `store` | `boolean` | 持久化响应，用于检索 / RAG 工作流。 |
-| `promptCacheRetention` | `'in-memory' \| '24h' \| null` | 在支持的情况下控制旧版最大提示词缓存保留策略。此设置独立于 `promptCacheOptions.ttl`。 |
-| `promptCacheOptions` | `{ mode?: 'implicit' \| 'explicit'; ttl?: '30m' }` | 控制 GPT-5.6 及更高版本模型的隐式或显式提示词缓存断点。 |
-| `contextManagement` | `ModelSettingsContextManagement` | 控制提供方的上下文管理，例如服务器端压缩。 |
-| `reasoning.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | 受支持的 gpt-5.x 模型的推理强度。GPT-5.6 支持 `max`。 |
-| `reasoning.mode` | `'standard' \| 'pro' \| string` | 选择推理执行模式。此设置需要 Responses API。 |
-| `reasoning.context` | `'auto' \| 'current_turn' \| 'all_turns' \| null` | 控制在后续轮次中向模型回传哪些推理条目。此设置需要 Responses API。 |
-| `reasoning.summary` | `'auto' \| 'concise' \| 'detailed'` | 控制模型返回的推理摘要详略程度。 |
-| `text.verbosity` | `'low' \| 'medium' \| 'high'` | gpt-5.x 等模型的文本详略程度。 |
-| `providerData` | `Record<string, any>` | 转发给底层模型的提供方专属透传选项。 |
-| `preserveRawUsage` | `boolean` | 在每个已完成的模型响应中，保留 SDK 标准化之前的提供方用量快照；该快照独立于原对象，且兼容 JSON。默认禁用。 |
-| `retry` | `ModelRetrySettings` | 仅在运行时生效、需显式启用的重试配置。请参阅[模型重试](#model-retries)。 |
+| `maxTokens` | `number` | 每次响应可输出的最大 token 数，适用于支持此设置的模型。OpenAI 推理模型会将推理 token 计入此限制，因此可能在生成文本之前就达到上限。参见 [Chat Completions 截断](#chat-completions-truncation)。 |
+| `timeoutMs` | `number` | 每次模型请求尝试的协作式超时时间，以毫秒为单位。必须为有限数值，大于 `0` 且不超过 `2147483647`。 |
+| `store` | `boolean` | 持久化保存响应，以供检索或 RAG 工作流使用。 |
+| `promptCacheRetention` | `'in-memory' \| '24h' \| null` | 在支持的情况下控制旧版提示缓存的最长保留策略。此设置独立于 `promptCacheOptions.ttl`。 |
+| `promptCacheOptions` | `{ mode?: 'implicit' \| 'explicit'; ttl?: '30m' }` | 控制 GPT-5.6 及更新模型的隐式或显式提示缓存断点。 |
+| `contextManagement` | `ModelSettingsContextManagement` | 控制提供程序的上下文管理，例如服务器端压缩。 |
+| `reasoning.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | 适用于受支持的 gpt-5.x 模型的推理强度。GPT-5.6 支持 `max`。 |
+| `reasoning.mode` | `'standard' \| 'pro' \| string` | 选择推理执行模式。此设置需要使用 Responses API。 |
+| `reasoning.context` | `'auto' \| 'current_turn' \| 'all_turns' \| null` | 控制后续轮次中哪些推理项会重新提供给模型。此设置需要使用 Responses API。 |
+| `reasoning.summary` | `'auto' \| 'concise' \| 'detailed'` | 控制模型返回的推理摘要的详略程度。 |
+| `text.verbosity` | `'low' \| 'medium' \| 'high'` | 控制 gpt-5.x 等模型的文本详略程度。 |
+| `providerData` | `Record<string, any>` | 直接传递给底层模型的提供程序专用选项。 |
+| `preserveRawUsage` | `boolean` | 每次模型响应完成时，在 SDK 规范化用量数据之前，保留一份独立且兼容 JSON 的提供程序原始用量快照。默认禁用。 |
+| `retry` | `ModelRetrySettings` | 仅在运行时生效、需显式启用的重试配置。参见[模型重试](#model-retries)。 |
 
-可以在任一层级配置这些设置：
+在运行器上设置 `modelSettings`，可让多个智能体共享默认值。即使运行器将 `temperature` 设置为 `0.3`，下面的智能体仍会使用 `0.7`。
 
 <Code lang="typescript" code={modelSettingsExample} title="模型设置" />
 
-`Runner` 级别的设置会覆盖与之冲突的智能体级别设置。运行器和智能体设置中的 `reasoning`、`text`、`promptCacheOptions` 和 `retry` 嵌套字段会合并，除非你使用 `undefined` 显式清除继承的值。
+SDK 会逐字段合并 `reasoning`、`text`、`promptCacheOptions` 和 `retry`。省略某个字段即可继承运行器上的值，也可将其设为 `undefined` 以清除该值。如果智能体设置了 `providerData`，则会替换运行器的整个 `providerData` 对象。
 
-当 `timeoutMs` 到期时，SDK 会中止当前模型请求尝试。如果重试处理既未启动新的尝试，也未抛出其他失败，SDK 会抛出 [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror)。运行级别的中止信号仍会取消整个运行。如果启用了模型重试，重试策略会像评估其他失败尝试一样评估超时；仅当策略同意重试，且请求可安全重放或应用明确批准不安全的重放时，SDK 才会重试。
+达到 `timeoutMs` 指定的时限时，SDK 会中止当前的模型请求尝试。如果重试处理既未发起下一次尝试，也未抛出其他错误，SDK 就会抛出 [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror)。运行级中止信号仍会取消整个运行。如果启用了模型重试，重试策略会像处理其他失败的尝试一样评估这次超时；只有当策略决定重试，且请求可安全重放或应用显式批准不安全的重放时，SDK 才会重试。
 
-当你需要提供方专属的用量字段，或需要区分被省略的字段与标准化后的零值时，请设置 `preserveRawUsage: true`。OpenAI Responses、OpenAI Chat Completions 和基于 AI SDK 的模型均支持在流式和非流式运行中使用该设置。保留操作会尽力而为：如果提供方未返回用量，或返回的值无法安全复制为兼容 JSON 的普通数据，`rawUsage` 将保持为 `undefined`。有关如何访问保留的载荷，请参阅[原始响应](/openai-agents-js/zh/guides/results#raw-responses)。
+如果需要读取提供程序特有的用量字段，或区分字段缺失与规范化后的零值，请设置 `preserveRawUsage: true`。OpenAI Responses、OpenAI Chat Completions 和基于 AI SDK 的模型都在流式和非流式运行中支持此设置。SDK 会尽可能保留原始用量：如果提供程序未返回用量，或返回的值无法安全复制为兼容 JSON 的普通数据，`rawUsage` 会保持为 `undefined`。有关如何访问保留的数据，请参见[原始响应](/openai-agents-js/zh/guides/results#raw-responses)。
 
-#### GPT-5.6 推理与提示词缓存控制
+#### GPT-5.6 推理和提示缓存控制
 
-GPT-5.6 新增了请求级推理模式和显式提示词缓存断点。`reasoning.mode` 和 `reasoning.context` 是仅限 Responses 的设置。`OpenAIChatCompletionsModel` 会发出一次警告并忽略它们；启用严格功能验证时，则会在请求之前抛出 `UserError`。`reasoning.effort` 在受支持的 Chat Completions 模型上仍然可用。
+GPT-5.6 新增了请求级推理模式和显式提示缓存断点。`reasoning.mode` 和 `reasoning.context` 是仅 Responses 支持的设置。`OpenAIChatCompletionsModel` 会发出一次警告并忽略这些设置；如果启用了严格功能验证，则会在发送请求前抛出 `UserError`。`reasoning.effort` 仍可在支持该设置的 Chat Completions 模型上使用。
 
-Responses 和 Chat Completions 模型调用路径都会转发 `promptCacheOptions`。默认的 `implicit` 模式允许 OpenAI 在所有显式断点之外额外选择一个自动断点。设置 `mode: 'explicit'` 则仅使用标记了 `promptCacheBreakpoint: { mode: 'explicit' }` 的内容部分。目前支持的最短缓存有效期为 `30m`。
+Responses 和 Chat Completions 的模型调用路径都会转发 `promptCacheOptions`。默认的 `implicit` 模式允许 OpenAI 在显式断点之外选择一个自动断点。设置 `mode: 'explicit'` 可仅使用通过 `promptCacheBreakpoint: { mode: 'explicit' }` 标记的内容部分。当前支持的最短缓存保留时间为 `30m`。
 
 <Code
   lang="typescript"
   code={gpt56RequestControlsExample}
-  title="配置 GPT-5.6 请求控制"
+  title="配置 GPT-5.6 请求控制选项"
 />
 
-GPT-5.6 及更高版本模型支持显式断点。支持的内容部分类型和断点限制因 API 而异；有关最新详情，请参阅官方[提示词缓存断点指南](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-breakpoints)。
+GPT-5.6 及更新模型支持显式断点。支持的内容部分类型和断点数量上限因 API 而异；有关最新详情，请参阅官方[提示缓存断点指南](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-breakpoints)。
 
 ### 模型重试
 
-重试仅在运行时生效，且需要显式启用。除非你配置了 `modelSettings.retry` 并且策略返回重试决定，否则 SDK 不会重试模型请求。
+重试仅在运行时生效，且需显式启用。只有配置了 `modelSettings.retry`，且策略返回重试决定时，SDK 才会重试模型请求。
 
 <Code lang="typescript" code={retryExample} title="启用模型重试" />
 
-`ModelRetrySettings` 包含三个字段：
+`ModelRetrySettings` 有三个字段：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `maxRetries` | `number` | 初始请求之后允许的重试次数。 |
-| `backoff` | `{ initialDelayMs?, maxDelayMs?, multiplier?, jitter? }` | 策略决定重试但未返回 `delayMs` 时使用的默认延迟策略。`backoff.maxDelayMs` 仅限制此计算得出的退避延迟；它不限制策略返回的显式 `delayMs` 值或 retry-after 提示指定的延迟。 |
-| `policy` | `RetryPolicy` | 决定是否重试的回调。此函数仅在运行时生效，不会序列化到持久化的运行状态中。 |
+| `maxRetries` | `number` | 初次请求之后允许重试的次数。 |
+| `backoff` | `{ initialDelayMs?, maxDelayMs?, multiplier?, jitter? }` | 策略决定重试但未返回 `delayMs` 时使用的默认延迟策略。`backoff.maxDelayMs` 仅限制计算出的退避延迟，不限制策略显式返回的 `delayMs` 值或重试等待时间提示。 |
+| `policy` | `RetryPolicy` | 决定是否重试的回调。该函数仅在运行时使用，不会序列化到持久化的运行状态中。 |
 
 重试策略会收到一个 `RetryPolicyContext`，其中包含：
 
-- `attempt` 和 `maxRetries`，以便根据尝试次数做出决定。
-- `stream`，以便分别处理流式和非流式行为。
-- `error`，用于查看原始错误。
-- `normalized`，包含 `statusCode`、`retryAfterMs`、`errorCode`、`isNetworkError` 和 `isAbort` 等标准化信息。
-- `providerAdvice`，在底层模型或提供方能够提供重试指导时可用。
-- `replaySafety`、`responseStarted` 和 `statefulRequest`，使应用策略可以查看运行器的稳定重放分类，而无需重新解读提供方专属的错误。
+- `attempt` 和 `maxRetries`，便于根据当前尝试次数决定是否重试。
+- `stream`，便于分别处理流式和非流式运行。
+- `error`，用于检查原始错误。
+- `normalized`，包含规范化后的信息，例如 `statusCode`、`retryAfterMs`、`errorCode`、`isNetworkError` 和 `isAbort`。
+- `providerAdvice`，在底层模型或提供程序可以给出重试建议时提供。
+- `replaySafety`、`responseStarted` 和 `statefulRequest`，让应用策略可以直接查看运行器提供的稳定重放分类，无需重新解读提供程序特有的错误。
 
-策略可以返回以下任一种形式：
+策略可以返回以下任一形式：
 
-- `true` / `false`，用于简单的重试决定。
-- `{ retry, delayMs?, reason?, approveUnsafeReplay? }`，用于覆盖延迟、附加供日志记录的诊断原因，或明确授权提供方标记为不安全的非流式重放。
+- `true` / `false`，表示是否重试。
+- `{ retry, delayMs?, reason?, approveUnsafeReplay? }`，用于覆盖等待时间、附加供日志记录的诊断原因，或显式批准提供程序标记为不安全的非流式重放。
 
-SDK 通过 `retryPolicies` 导出现成的辅助函数：
+SDK 在 `retryPolicies` 上导出了可直接使用的辅助函数：
 
 | 辅助函数 | 行为 |
 | --- | --- |
-| `retryPolicies.never()` | 始终不重试。 |
-| `retryPolicies.providerSuggested()` | 在可用时遵循提供方的重试建议。 |
+| `retryPolicies.never()` | 从不重试。 |
+| `retryPolicies.providerSuggested()` | 在有提供程序重试建议时遵循该建议。 |
 | `retryPolicies.networkError()` | 匹配暂时性的传输或连接故障。 |
 | `retryPolicies.httpStatus([..])` | 匹配指定的 HTTP 状态码。 |
-| `retryPolicies.retryAfter()` | 仅在有 retry-after 提示时重试，并将该提示用作显式延迟，不受 `backoff.maxDelayMs` 限制。 |
-| `retryPolicies.any(...)` | 任一嵌套策略同意时重试。 |
-| `retryPolicies.all(...)` | 仅在所有嵌套策略都同意时重试。 |
+| `retryPolicies.retryAfter()` | 仅在有重试等待时间提示时重试，并将该提示用作不受 `backoff.maxDelayMs` 限制的显式延迟。 |
+| `retryPolicies.any(...)` | 任一嵌套策略决定重试时即重试。 |
+| `retryPolicies.all(...)` | 仅当所有嵌套策略都决定重试时才重试。 |
 
-组合策略时，`providerSuggested()` 是最安全的起始组件，因为在提供方能够区分这些情况时，它会保留提供方的否决决定和重放安全批准。
+组合策略时，最安全的做法是以 `providerSuggested()` 为基础，因为在提供程序能够判断重放是否安全时，它会保留提供程序的否决决定和安全重放批准。
 
 #### 安全边界
 
-某些失败绝不会自动重试：
+以下情况绝不会自动重试：
 
 - 中止错误。
-- 已发出任何可见事件或原始模型事件后的流式运行。
-- 提供方建议将重放标记为不安全的情况。
+- 已发出任何可见事件或原始模型事件的流式运行。
+- 提供程序建议将重放标记为不安全的情况。
 
-对于使用 `previousResponseId` 或 `conversationId` 的有状态后续请求，也会采取更保守的处理。对于这些请求，仅靠 `networkError()` 或 `httpStatus([500])` 等非提供方判定条件并不足够。重试策略必须包含提供方关于可安全重放的批准，通常通过 `retryPolicies.providerSuggested()` 获取。
+使用 `previousResponseId` 或 `conversationId` 的有状态后续请求也会受到更严格的限制。对于这类请求，仅使用 `networkError()` 或 `httpStatus([500])` 等不依赖提供程序的判断条件并不足够。重试策略必须包含由提供程序给出的安全重放批准，通常通过 `retryPolicies.providerSuggested()` 获得。
 
-应用可以通过返回 `{ retry: true, approveUnsafeReplay: true }`，覆盖提供方对非流式请求的不安全分类。这表示明确承认先前的请求可能已经被接受，重试可能导致重复响应或其他提供方端工作的重复执行。仅当应用能够接受这种结果时才使用它。该设置不会覆盖中止处理、已发出事件的流式请求限制，也不会允许不安全的流式重放。使用 `retryPolicies.any(...)` 或 `retryPolicies.all(...)` 组合策略时，只有返回的决定显式设置了 `approveUnsafeReplay: true`，该批准才会被保留。
+对于非流式请求，应用可以返回 `{ retry: true, approveUnsafeReplay: true }`，以覆盖提供程序对重放不安全的判定。这表示应用明确知晓：先前的请求可能已被接受，重试可能会重复生成响应或触发其他提供程序端操作。只有应用能够容忍此类结果时才应使用此选项。它无法覆盖中止处理，也无法使已发出事件的流式请求或不安全的流式重放获得重试资格。使用 `retryPolicies.any(...)` 或 `retryPolicies.all(...)` 组合策略时，只有返回的决定显式设置了 `approveUnsafeReplay: true`，该批准才会保留。
 
-#### 运行器与智能体的合并行为
+#### 运行器与智能体设置的合并行为
 
-运行器级别和智能体级别的 `modelSettings` 之间会对 `retry` 进行深度合并：
+SDK 会在运行器级和智能体级的 `modelSettings` 之间深度合并 `retry`：
 
-- 智能体可以仅覆盖 `retry.maxRetries`，同时仍继承运行器的 `policy`。
-- 智能体可以仅覆盖 `retry.backoff` 的一部分，同时保留来自运行器的其他同级退避字段。
-- 如果需要移除继承的 `policy` 或 `backoff`，请将该字段显式设为 `undefined`。
+- 智能体可以仅覆盖 `retry.maxRetries`，同时继承运行器的 `policy`。
+- 智能体可以只覆盖 `retry.backoff` 的部分字段，同时保留运行器在同一层级设置的其他退避字段。
+- 如果需要移除继承的 `policy` 或 `backoff`，请显式将相应字段设为 `undefined`。
 
-有关包含日志记录的更完整代码示例，请参阅 [`examples/basic/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/retry.ts) 和 [`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts)。
-
----
-
-### 提示词
-
-OpenAI 已于 2026 年 11 月 30 日停止支持已保存的提示词对象。如果你的智能体使用了 `prompt`，请移除该选项，并在应用代码中重新构建提示词。
-
-将可信指令放入 `instructions`。对于固定指令，使用字符串；对于依赖运行上下文的值，使用[函数](/openai-agents-js/zh/guides/agents#dynamic-instructions)。单独构建输入，并将其传给 `run(agent, input)`。保留消息角色，并将用户提供的值放在用户消息中。
-
-将此前由已保存的提示词提供的所有 `model`、`modelSettings` 和 `tools` 设置到智能体上。参阅 [OpenAI 迁移指南](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)。
+有关包含日志记录的更完整代码示例，请参见 [`examples/basic/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/retry.ts) 和 [`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts)。
 
 ---
 
-## 高级提供方与可观测性
+### 提示
 
-### 自定义模型提供方
+OpenAI 已于 2026 年 11 月 30 日停止支持已保存的提示对象。如果你的智能体使用 `prompt`，请移除该选项，并在应用代码中重新构建提示。
 
-实现自己的提供方很简单：实现 `ModelProvider` 和 `Model`，并将提供方传入 `Runner` 构造函数：
+将可信指令放入 `instructions`。固定指令使用字符串；如果指令的值取决于运行上下文，则使用[函数](/openai-agents-js/zh/guides/agents#dynamic-instructions)。单独构建输入，并将其传给 `run(agent, input)`。保留消息角色，并将用户提供的值放在用户消息中。
+
+将原先由已保存提示提供的 `model`、`modelSettings` 和 `tools` 设置到智能体上。请参阅 [OpenAI 迁移指南](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)。
+
+---
+
+## 高级提供程序与可观测性
+
+### 自定义模型提供程序
+
+要实现自己的提供程序，只需实现 `ModelProvider` 和 `Model`，并将提供程序传给 `Runner` 构造函数：
 
 <Code
   lang="typescript"
   code={modelCustomProviderExample}
-  title="最简自定义提供方"
+  title="最简自定义提供程序"
 />
 
-如果希望每次 `run()` 调用和每个新构建的 `Runner` 默认使用同一个提供方，请在应用启动时设置一次：
+如果希望每次调用 `run()` 和每个新建的 `Runner` 默认都使用同一个提供程序，可在应用启动时设置一次：
 
 <Code
   lang="typescript"
   code={setDefaultModelProviderExample}
-  title="设置默认模型提供方"
+  title="设置默认模型提供程序"
 />
 
-当应用统一使用非 OpenAI 提供方，而你又不想在各处传入自定义 `Runner` 时，这很有用。
+如果应用统一使用非 OpenAI 提供程序，且你不想在每处都传入自定义 `Runner`，这种方式很实用。
 
 #### AI SDK 集成
 
-如果希望使用非 OpenAI 模型而不自行实现 `ModelProvider`，请参阅 [AI SDK 集成](/openai-agents-js/zh/extensions/ai-sdk)。该适配器允许你将 AI SDK 模型直接接入智能体运行时，适合应用已经统一使用 AI SDK 提供方，或希望接入更广泛的提供方生态系统的情况。该文档还介绍了 Agents SDK 的 `providerData` 如何映射到 AI SDK 的 `providerMetadata`，以及可用于 AI SDK UI 路由的流式传输辅助函数。
+如果想使用非 OpenAI 模型而不自行实现 `ModelProvider`，请参阅 [AI SDK 集成](/openai-agents-js/zh/extensions/ai-sdk)。该适配器可将 AI SDK 模型直接接入 Agents 运行时，适用于应用已统一采用 AI SDK 提供程序，或希望接入更多提供程序的场景。该指南还介绍了 Agents SDK 的 `providerData` 如何映射到 AI SDK 的 `providerMetadata`，以及 AI SDK UI 路由可用的流式传输辅助函数。
 
 ---
 
-### 追踪凭证
+### 追踪凭据
 
-在受支持的服务器运行时中，追踪默认已启用。只有在追踪导出需要使用不同于默认 OpenAI API 密钥的凭证时，才使用 `setTracingExportApiKey()`：
+在受支持的服务器运行时中，追踪默认已启用。仅当导出追踪数据时需要使用不同于默认 OpenAI API 密钥的凭据，才需调用 `setTracingExportApiKey()`：
 
 <Code
   lang="typescript"
@@ -530,12 +538,12 @@ OpenAI 已于 2026 年 11 月 30 日停止支持已保存的提示词对象。�
   title="设置追踪导出 API 密钥"
 />
 
-这会使用该凭证将追踪发送到 [OpenAI 控制台](https://platform.openai.com/traces)。有关导出器自定义设置，例如自定义接收端点或重试调优，请参阅[追踪](/openai-agents-js/zh/guides/tracing#openai-tracing-exporter)指南。
+这会使用该凭据将追踪数据发送到 [OpenAI 控制面板](https://platform.openai.com/traces)。有关自定义数据接收端点或调整重试策略等导出器配置，请参阅[追踪](/openai-agents-js/zh/guides/tracing#openai-tracing-exporter)指南。
 
 ---
 
 ## 后续步骤
 
-- 探索[运行智能体](/openai-agents-js/zh/guides/running-agents)。
-- 使用[工具](/openai-agents-js/zh/guides/tools)为模型赋予强大能力。
-- 根据需要添加[护栏](/openai-agents-js/zh/guides/guardrails)或[追踪](/openai-agents-js/zh/guides/tracing)。
+- 了解如何[运行智能体](/openai-agents-js/zh/guides/running-agents)。
+- 使用[工具](/openai-agents-js/zh/guides/tools)扩展模型的能力。
+- 按需添加[护栏](/openai-agents-js/zh/guides/guardrails)或[追踪](/openai-agents-js/zh/guides/tracing)。
