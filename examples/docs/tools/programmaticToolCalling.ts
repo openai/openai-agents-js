@@ -31,7 +31,7 @@ const getDemand = tool({
 
 const agent = new Agent({
   name: 'Inventory planner',
-  model: 'gpt-5.6',
+  model: 'gpt-6.2-sol',
   instructions: `
 Use Programmatic Tool Calling to fetch inventory and demand concurrently.
 Return the source values and the calculated shortage in the final answer.

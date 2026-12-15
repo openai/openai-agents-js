@@ -2,7 +2,7 @@ import { Agent, run } from '@openai/agents';
 
 const agent = new Agent({
   name: 'Research assistant',
-  model: 'gpt-5.6',
+  model: 'gpt-5.6-sol',
   modelSettings: {
     reasoning: {
       mode: 'pro',
@@ -22,7 +22,7 @@ await run(agent, [
     content: [
       {
         type: 'input_text',
-        text: 'Treat this research brief as a reusable prompt prefix.',
+        text: 'Research brief: Invoice rounding errors have increased. We plan to check totals before each deployment.',
         promptCacheBreakpoint: { mode: 'explicit' },
       },
       {

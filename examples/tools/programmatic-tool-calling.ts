@@ -79,7 +79,7 @@ const getInboundUnits = tool({
 
 const agent = new Agent({
   name: 'Replenishment planner',
-  model: process.env.PTC_MODEL_NAME ?? 'gpt-5.6',
+  model: process.env.PTC_MODEL_NAME ?? 'gpt-6.2-sol',
   instructions: `
 <tool_orchestration>
 Use Programmatic Tool Calling to prepare a replenishment plan for desk-lamp,
