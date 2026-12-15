@@ -1,0 +1,536 @@
+import { createServer } from 'node:http';
+import { Agent, Runner, tool, ToolCallError } from '@openai/agents';
+import { ScriptedModel, functionCall } from '@openai/agents/testing';
+import { z } from 'zod';
+import { AgentCard, Part, TaskState } from '@a2a-js/sdk';
+import { describe, it, expect, vi } from 'vitest';
+import { A2AClient, A2AError } from '../src/a2a';
+
+const rpcUrl = 'https://warehouse.example/rpc';
+const cardUrl = 'https://warehouse.example/card';
+const route = {
+  url: rpcUrl,
+  protocolBinding: 'JSONRPC',
+  protocolVersion: '1.0.1',
+};
+const advertised = {
+  supportedInterfaces: [{ ...route, url: 'https://other.example' }, route],
+};
+const card = AgentCard.fromJSON(advertised);
+const task = { id: 'order/1', contextId: 'conversation', status: { state: 6 } };
+const message = {
+  role: 2,
+  messageId: 'reply',
+  contextId: 'conversation',
+  parts: [{ text: '7' }],
+};
+async function requestBody(init?: RequestInit) {
+  return JSON.parse(await new Response(init?.body).text());
+}
+function envelope(req: { id: string }, result: unknown) {
+  return Response.json({
+    jsonrpc: '2.0',
+    id: req.id,
+    result,
+  });
+}
+
+describe('A2AClient', () => {
+  it('negotiates every hop, checks input state and preserves structured content and opaque IDs', async () => {
+    const calls: RequestInit[] = [];
+    const requests: Awaited<ReturnType<typeof requestBody>>[] = [];
+    const data = { site: 'east', nested: ['東京', '9007199254740993'] };
+    const artifacts = [
+      {
+        artifactId: 'a',
+        parts: [{ text: 'inventory' }, { data, metadata: { unit: 'item' } }],
+      },
+      { artifactId: 'b', parts: [{ text: 'end' }] },
+    ];
+    const client = new A2AClient({
+      rpcUrl,
+      cardUrl,
+      cardHeaders: { 'X-Role': 'reader' },
+      rpcHeaders: { 'X-Role': 'writer' },
+      fetch: async (url, init = {}) => {
+        calls.push(init);
+        if (url === cardUrl) return Response.json(advertised);
+        const req = await requestBody(init);
+        requests.push(req);
+        return envelope(
+          req,
+          req.method === 'GetTask'
+            ? task
+            : req.params.message.taskId
+              ? {
+                  task: {
+                    ...task,
+                    status: { state: 'TASK_STATE_COMPLETED' },
+                    artifacts,
+                  },
+                }
+              : { message },
+        );
+      },
+    });
+    const modes = ['application/json'];
+    const first = await client.sendMessage('stock', {
+      acceptedOutputModes: modes,
+    });
+    expect(first).toMatchObject({
+      parts: [{ content: { $case: 'text', value: '7' } }],
+    });
+    const result = await client.continueTask(
+      task.id,
+      [Part.fromJSON({ data }), Part.fromJSON({ text: 'check' })],
+      {
+        messageId: 'answer',
+        acceptedOutputModes: modes,
+        returnImmediately: true,
+      },
+    );
+    expect(result).toMatchObject({
+      status: { state: TaskState.TASK_STATE_COMPLETED },
+      artifacts: [
+        {
+          parts: [
+            { content: { value: 'inventory' } },
+            { content: { value: data }, metadata: { unit: 'item' } },
+          ],
+        },
+        { artifactId: 'b' },
+      ],
+    });
+    await client.sendMessage('new', { contextId: result.contextId });
+    expect(calls.map((c) => c.method)).toEqual(
+      Array(4).fill(['GET', 'POST']).flat(),
+    );
+    for (const call of calls) {
+      expect(call).toMatchObject({ redirect: 'manual', credentials: 'omit' });
+      const headers = new Headers(call.headers);
+      expect(headers.get('a2a-version')).toBe('1.0');
+      expect(headers.get('x-role')).toBe(
+        call.method === 'GET' ? 'reader' : 'writer',
+      );
+    }
+    expect(requests.map((r) => r.method)).toEqual([
+      'SendMessage',
+      'GetTask',
+      'SendMessage',
+      'SendMessage',
+    ]);
+    expect(new Set(requests.map((r) => r.id)).size).toBe(4);
+    expect(requests[0].params.configuration).toEqual({
+      historyLength: 0,
+      acceptedOutputModes: modes,
+    });
+    expect(requests[1].params).toEqual({ id: task.id, historyLength: 0 });
+    expect(requests[2].params).toEqual({
+      message: {
+        messageId: 'answer',
+        role: 'ROLE_USER',
+        taskId: task.id,
+        contextId: task.contextId,
+        parts: [{ data }, { text: 'check' }],
+      },
+      configuration: {
+        historyLength: 0,
+        acceptedOutputModes: modes,
+        returnImmediately: true,
+      },
+    });
+    expect(requests[3].params.message).not.toHaveProperty('taskId');
+    expect(requests[3].params.message.contextId).toBe(task.contextId);
+    expect(requests[3].params.message.messageId).not.toBe(
+      requests[0].params.message.messageId,
+    );
+  });
+
+  it('copies fixed cards and rejects unsafe destinations', async () => {
+    const copy = structuredClone(card);
+    const fetch = vi.fn();
+    const client = new A2AClient({ rpcUrl, card: copy, fetch });
+    copy.supportedInterfaces.length = 0;
+    (await client.discover()).supportedInterfaces.length = 0;
+    expect(await client.discover()).toEqual(card);
+    expect(fetch).not.toHaveBeenCalled();
+    for (const url of [
+      'http://warehouse.example',
+      'https://x@warehouse.example',
+      rpcUrl + '?a',
+      rpcUrl + '#a',
+    ]) {
+      expect(() => new A2AClient({ rpcUrl: url, cardUrl: url })).toThrow();
+    }
+    expect(
+      () => new A2AClient({ rpcUrl, cardUrl: 'https://another.example' }),
+    ).toThrow();
+  });
+
+  it.each([
+    { ...route, tenant: 'other' },
+    { ...route, protocolVersion: '0.3' },
+    { ...route, url: rpcUrl + '/new' },
+    route,
+  ])('rechecks the card between read and write (%j)', async (next) => {
+    const calls: string[] = [];
+    const client = new A2AClient({
+      rpcUrl,
+      cardUrl,
+      fetch: async (url, init) => {
+        if (url !== cardUrl) {
+          const req = await requestBody(init);
+          calls.push(req.method);
+          return envelope(req, task);
+        }
+        calls.push('card');
+        return Response.json(
+          calls.length === 1
+            ? advertised
+            : {
+                supportedInterfaces: [next],
+                capabilities: {
+                  extensions: next === route ? [{ required: true }] : [],
+                },
+              },
+        );
+      },
+    });
+    await expect(client.continueTask(task.id, 'confirm')).rejects.toMatchObject(
+      { reason: 'protocol', outcomeUnknown: false },
+    );
+    expect(calls).toEqual(['card', 'GetTask', 'card']);
+  });
+
+  it.each([6.5, 42, 0, 8, 'TASK_STATE_COMPLETED'])(
+    'never answers state %s',
+    async (state) => {
+      const fetch = vi.fn(async (_url: unknown, init?: RequestInit) =>
+        envelope(await requestBody(init), { ...task, status: { state } }),
+      );
+      await expect(
+        new A2AClient({ rpcUrl, card, fetch }).continueTask(task.id, 'confirm'),
+      ).rejects.toMatchObject({ outcomeUnknown: false });
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('checks context across refresh, cancellation and readback', async () => {
+    const calls: string[] = [];
+    let current: unknown = task;
+    const client = new A2AClient({
+      rpcUrl,
+      card,
+      fetch: async (_url, init) => {
+        const req = await requestBody(init);
+        const { method } = req;
+        calls.push(method);
+        return envelope(
+          req,
+          method === 'CancelTask' ? { ...task, status: { state: 5 } } : current,
+        );
+      },
+    });
+    const original = await client.getTask(task.id);
+    current = { id: task.id, status: { state: 4 } };
+    await expect(client.refreshTask(original)).rejects.toMatchObject({
+      outcomeUnknown: false,
+    });
+    await expect(
+      client.cancelTask(task.id, { contextId: task.contextId }),
+    ).rejects.toMatchObject({ outcomeUnknown: false });
+    expect((await client.getTask(task.id)).status?.state).toBe(
+      TaskState.TASK_STATE_FAILED,
+    );
+    current = task;
+    expect(
+      (await client.cancelTask(task.id, { contextId: task.contextId })).status
+        ?.state,
+    ).toBe(TaskState.TASK_STATE_CANCELED);
+    expect(calls).toEqual([...Array(5).fill('GetTask'), 'CancelTask']);
+  });
+
+  it('rejects empty input, blank IDs and oversized UTF-8 before dispatch', async () => {
+    const fetch = vi.fn();
+    const client = new A2AClient({ rpcUrl, cardUrl, fetch });
+    for (const value of [' ', '東'.repeat(23000), [], [Part.fromJSON({})]]) {
+      await expect(client.sendMessage(value)).rejects.toMatchObject({
+        reason: 'request',
+        outcomeUnknown: false,
+      });
+    }
+    await expect(client.continueTask(' ', 'confirm')).rejects.toThrow(A2AError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [403, 'authorization'],
+    [307, 'protocol'],
+    [502, 'remote'],
+  ] as const)(
+    'distinguishes HTTP %i before and after dispatch',
+    async (status, reason) => {
+      const fetch = async () => new Response('private', { status });
+      for (const source of [{ cardUrl }, { card }]) {
+        await expect(
+          new A2AClient({ rpcUrl, ...source, fetch }).sendMessage('confirm'),
+        ).rejects.toMatchObject({ reason, outcomeUnknown: 'card' in source });
+      }
+    },
+  );
+
+  it.each([
+    { id: 'wrong' },
+    { jsonrpc: '1.0' },
+    { error: {} },
+    { result: {} },
+    { result: { message, task } },
+    { result: { message: { ...message, parts: [{ text: ' ' }] } } },
+    { result: { message: { ...message, role: 1 } } },
+    { result: { task: { ...task, contextId: 'other' } } },
+  ])('does not accept an ambiguous write reply (%j)', async (change) => {
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) =>
+      Response.json({
+        jsonrpc: '2.0',
+        id: (await requestBody(init)).id,
+        result: { message },
+        ...change,
+      }),
+    );
+    await expect(
+      new A2AClient({ rpcUrl, card, fetch }).sendMessage('confirm', {
+        contextId: task.contextId,
+      }),
+    ).rejects.toMatchObject({ reason: 'protocol', outcomeUnknown: true });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('bounds the stream without Content-Length and preserves failure if cleanup fails', async () => {
+    const cancel = vi.fn(() => Promise.reject(new Error('private')));
+    const response = new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(new Uint8Array(1048576));
+          c.enqueue(new Uint8Array(1));
+        },
+        cancel,
+      }),
+    );
+    await expect(
+      new A2AClient({ rpcUrl, card, fetch: async () => response }).getTask('t'),
+    ).rejects.toMatchObject({ reason: 'protocol', outcomeUnknown: false });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(response.body?.locked).toBe(false);
+  });
+
+  it('shares a single deadline across preflight and the second discovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetch = vi.fn(async (url: unknown, init?: RequestInit) => {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return url === cardUrl
+          ? Response.json(advertised)
+          : envelope(await requestBody(init), task);
+      });
+      const client = new A2AClient({ rpcUrl, cardUrl, timeoutMs: 100, fetch });
+      const check = expect(
+        client.continueTask(task.id, 'confirm'),
+      ).rejects.toMatchObject({ reason: 'timeout', outcomeUnknown: false });
+      await vi.advanceTimersByTimeAsync(150);
+      await check;
+      expect(fetch).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts just one operation and never retries or cancels remotely', async () => {
+    const controller = new AbortController();
+    const calls: string[] = [];
+    const cancel = vi.fn();
+    const client = new A2AClient({
+      rpcUrl,
+      card,
+      fetch: async (_url, init) => {
+        const req = await requestBody(init);
+        calls.push(req.method);
+        return calls.length === 1
+          ? new Response(new ReadableStream({ cancel }))
+          : envelope(req, { message });
+      },
+    });
+    const pending = client.sendMessage('confirm', {
+      signal: controller.signal,
+    });
+    await expect(client.sendMessage('stock')).resolves.toMatchObject({
+      messageId: 'reply',
+    });
+    controller.abort(new Error('interrupted'));
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(calls).toEqual(['SendMessage', 'SendMessage']);
+  });
+  it('propagates a lost confirmation through Runner and reconciles without another tool call', async () => {
+    const calls: string[] = [];
+    let reservations = 0;
+    const client = new A2AClient({
+      rpcUrl,
+      card,
+      fetch: async (_url, init) => {
+        const req = await requestBody(init);
+        const { method } = req;
+        calls.push(method);
+        if (method === 'SendMessage') {
+          reservations++;
+          throw new Error('private transport detail');
+        }
+        return envelope(req, {
+          ...task,
+          status: { state: reservations ? 3 : 6 },
+        });
+      },
+    });
+    const confirm = tool({
+      name: 'confirm',
+      description: 'Confirm one order.',
+      parameters: z.object({}),
+      errorFunction: null,
+      execute: async () =>
+        client.continueTask(task.id, 'confirm', { contextId: task.contextId }),
+    });
+    const model = new ScriptedModel([
+      [functionCall('confirm', {}, { callId: 'one' })],
+    ]);
+    const agent = new Agent({
+      name: 'Buyer',
+      model,
+      tools: [confirm],
+      toolUseBehavior: 'stop_on_first_tool',
+      modelSettings: { parallelToolCalls: false, toolChoice: 'required' },
+    });
+    const error = await new Runner({ tracingDisabled: true })
+      .run(agent, 'Confirm')
+      .catch((e) => e);
+    expect(error).toBeInstanceOf(ToolCallError);
+    expect(error.error).toBeInstanceOf(A2AError);
+    expect(error.error).toMatchObject({
+      reason: 'transport',
+      outcomeUnknown: true,
+    });
+    expect(String(error)).not.toContain('private');
+    expect((await client.getTask(task.id)).status?.state).toBe(
+      TaskState.TASK_STATE_COMPLETED,
+    );
+    expect(calls).toEqual(['GetTask', 'SendMessage', 'GetTask']);
+    expect(model.calls).toHaveLength(1);
+    expect(reservations).toBe(1);
+  });
+
+  it('keeps a deadline while reading the write response and releases the stream', async () => {
+    const cancel = vi.fn();
+    const fetch = vi.fn(
+      async () => new Response(new ReadableStream({ cancel })),
+    );
+    await expect(
+      new A2AClient({ rpcUrl, card, timeoutMs: 50, fetch }).cancelTask(task.id),
+    ).rejects.toMatchObject({ reason: 'timeout', outcomeUnknown: true });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('rejects an encoded card without dispatching the RPC', async () => {
+    const fetch = vi.fn(async () =>
+      Response.json(advertised, { headers: { 'Content-Encoding': 'gzip' } }),
+    );
+    await expect(
+      new A2AClient({ rpcUrl, cardUrl, fetch }).sendMessage('stock'),
+    ).rejects.toMatchObject({ reason: 'protocol', outcomeUnknown: false });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('checks the task identity before allowing writes and redacts RPC errors', async () => {
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const req = await requestBody(init);
+      if (req.method === 'GetTask')
+        return envelope(req, { ...task, id: 'other' });
+      return Response.json({
+        jsonrpc: '2.0',
+        id: req.id,
+        error: { code: -32603, message: 'private' },
+      });
+    });
+    const client = new A2AClient({ rpcUrl, card, fetch });
+    await expect(client.continueTask(task.id, 'confirm')).rejects.toMatchObject(
+      { reason: 'protocol', outcomeUnknown: false },
+    );
+    await expect(client.cancelTask(task.id)).rejects.toMatchObject({
+      reason: 'remote',
+      outcomeUnknown: true,
+      message: expect.not.stringContaining('private'),
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('sends each write only once when the peer responds with HTTP 421', async () => {
+    const received: string[] = [];
+    const server = createServer(async (request, response) => {
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      received.push(JSON.parse(body).method);
+      response.writeHead(421).end();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Missing test port.');
+      const url = `http://127.0.0.1:${address.port}/rpc`;
+      const client = new A2AClient({
+        rpcUrl: url,
+        card: AgentCard.fromJSON({ supportedInterfaces: [{ ...route, url }] }),
+      });
+      const expected = { reason: 'remote', outcomeUnknown: true };
+      await expect(client.sendMessage('confirm')).rejects.toMatchObject(
+        expected,
+      );
+      await expect(client.cancelTask(task.id)).rejects.toMatchObject(expected);
+      expect(received).toEqual(['SendMessage', 'CancelTask']);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('preserves explicit null data in messages and task results', async () => {
+    const parts = [{ data: null }];
+    const reply = { ...message, parts };
+    const client = new A2AClient({
+      rpcUrl,
+      card,
+      fetch: async (_url, init) => {
+        const req = await requestBody(init);
+        if (req.method === 'SendMessage')
+          return envelope(req, {
+            message: { ...message, parts: req.params.message.parts },
+          });
+        return envelope(req, {
+          ...task,
+          artifacts: [{ artifactId: 'lookup', parts }],
+          status: { state: 3, message: reply },
+          history: [reply],
+        });
+      },
+    });
+    const content = { $case: 'data', value: null } as const;
+    const input = { ...Part.fromJSON({}), content };
+    await expect(client.sendMessage([input])).resolves.toMatchObject({
+      parts: [{ content }],
+    });
+    const result = await client.getTask(task.id);
+    expect(result.status?.message?.parts[0].content).toEqual(content);
+    expect(result.artifacts[0].parts[0].content).toEqual(content);
+    expect(result.history[0].parts[0].content).toEqual(content);
+  });
+});

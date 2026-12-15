@@ -283,6 +283,21 @@ importers:
         specifier: ^1.4.3
         version: 1.4.3(typedoc@0.28.20(typescript@6.0.3))
 
+  examples/a2a:
+    dependencies:
+      '@a2a-js/sdk':
+        specifier: ^1.3.0
+        version: 1.3.0(@bufbuild/protobuf@2.17.0)(@grpc/grpc-js@1.14.5)(better-sqlite3@12.11.1)(express@5.2.1(supports-color@10.2.2))(mysql2@3.24.4(@types/node@22.19.13))
+      '@openai/agents':
+        specifier: workspace:*
+        version: link:../../packages/agents
+      '@openai/agents-extensions':
+        specifier: workspace:*
+        version: link:../../packages/agents-extensions
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
   examples/agent-patterns:
     dependencies:
       '@openai/agents':
@@ -913,6 +928,9 @@ importers:
         specifier: ^8.23.1
         version: 8.23.1
     devDependencies:
+      '@a2a-js/sdk':
+        specifier: ^1.3.0
+        version: 1.3.0(@bufbuild/protobuf@2.17.0)(@grpc/grpc-js@1.14.5)(better-sqlite3@12.11.1)(express@5.2.1(supports-color@10.2.2))(mysql2@3.24.4(@types/node@22.19.13))
       '@ai-sdk/provider':
         specifier: ^4.0.39
         version: 4.0.39
@@ -994,6 +1012,34 @@ packages:
       typescript: '>=5.8.0'
     peerDependenciesMeta:
       typescript:
+        optional: true
+
+  '@a2a-js/sdk@1.3.0':
+    resolution: {integrity: sha512-OpK4nygUnLKlpTFZlM2IrYu7f3c/B7c4u4Z14+vgMq24lEINTVCxH/BqZx+GL92rNf7CoBL5oTP5UhNsl75yyg==}
+    engines: {node: '>=20'}
+    hasBin: true
+    peerDependencies:
+      '@bufbuild/protobuf': ^2.10.2
+      '@grpc/grpc-js': ^1.11.0
+      better-sqlite3: ^12.0.0 || ^13.0.0
+      express: ^4.21.2 || ^5.1.0
+      kysely: ^0.28.17 || ^0.29.0
+      mysql2: ^3.0.0
+      pg: ^8.0.0
+    peerDependenciesMeta:
+      '@bufbuild/protobuf':
+        optional: true
+      '@grpc/grpc-js':
+        optional: true
+      better-sqlite3:
+        optional: true
+      express:
+        optional: true
+      kysely:
+        optional: true
+      mysql2:
+        optional: true
+      pg:
         optional: true
 
   '@ai-sdk/anthropic@4.0.111':
@@ -9409,6 +9455,16 @@ snapshots:
   2g@1.0.1(typescript@6.0.3):
     optionalDependencies:
       typescript: 6.0.3
+
+  '@a2a-js/sdk@1.3.0(@bufbuild/protobuf@2.17.0)(@grpc/grpc-js@1.14.5)(better-sqlite3@12.11.1)(express@5.2.1(supports-color@10.2.2))(mysql2@3.24.4(@types/node@22.19.13))':
+    dependencies:
+      jose: 6.2.3
+    optionalDependencies:
+      '@bufbuild/protobuf': 2.17.0
+      '@grpc/grpc-js': 1.14.5
+      better-sqlite3: 12.11.1
+      express: 5.2.1(supports-color@10.2.2)
+      mysql2: 3.24.4(@types/node@22.19.13)
 
   '@ai-sdk/anthropic@4.0.111(zod@4.6.7)':
     dependencies:
