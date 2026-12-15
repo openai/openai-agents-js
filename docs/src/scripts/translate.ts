@@ -13,7 +13,6 @@
 // ----------------------------------------------------------------------------------
 
 import fs from 'fs/promises';
-import { existsSync } from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -22,6 +21,7 @@ import {
   preserveCanonicalHeadingIds,
   refreshLocalizedHeadingIds,
   validateTranslationHeadingInputs,
+  withoutFrontmatter,
   writeCanonicalHeadingCopy,
 } from './headingAnchors.ts';
 
@@ -142,7 +142,7 @@ const languages: Record<string, string> = {
   zh: 'Chinese',
   // Add more languages here
 };
-const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-6-astra';
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-6.2-sol';
 setDefaultOpenAIKey(process.env.OPENAI_API_KEY || '');
 const ENABLE_CODE_SNIPPET_EXCLUSION = true;
 
@@ -631,14 +631,13 @@ const runner = new Runner({ tracingDisabled: true });
 async function callAgent(
   content: string,
   instructions: string,
-  model: string = OPENAI_MODEL,
 ): Promise<string> {
   const agent = new Agent({
     name: 'translator',
     instructions,
-    model,
+    model: OPENAI_MODEL,
     modelSettings: {
-      reasoning: { effort: 'high' },
+      reasoning: { effort: 'medium' },
       text: { verbosity: 'medium' },
     },
   });
@@ -747,7 +746,7 @@ export async function translateFile(
         langCode,
       );
       translatedTitle = sanitizeTitle(
-        await callAgent(titleValue, instructions, 'gpt-5.4-mini'),
+        await callAgent(titleValue, instructions),
       );
     }
     // Remove markdown heading if present as the first non-empty line after frontmatter
@@ -875,17 +874,54 @@ async function addMarkdownFilesFromDir(
   }
 }
 
+// Ignore localized heading metadata. Count repeated IDs independently of prose order.
+function modelReferences(markdown: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  const ids =
+    /(?<![A-Za-z0-9_#-])(?:gpt-[a-z0-9]+|o[134]|whisper-1|tts-1|dall-e-[23])(?:[.-][a-z0-9]+)*(?![A-Za-z0-9_-])/g;
+  for (const [id] of withoutFrontmatter(markdown).matchAll(ids)) {
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  return counts;
+}
+
+async function changedModelIds(
+  expected: Map<string, number>,
+  targetPath: string,
+): Promise<string[] | undefined> {
+  const current = await readExistingFile(targetPath);
+  if (current === undefined) return undefined;
+  const actual = modelReferences(current);
+  return [...new Set([...expected.keys(), ...actual.keys()])].filter(
+    (id) => actual.get(id) !== expected.get(id),
+  );
+}
+
 export async function translateSingleSourceFile(
   directory: string,
   filePath: string,
   { mode, resume }: { mode: TranslateMode; resume: boolean },
 ): Promise<void> {
   const rel = path.relative(directory, filePath);
+  const expected =
+    mode === 'full'
+      ? undefined
+      : modelReferences(await fs.readFile(filePath, 'utf8'));
   const sourceTimestamp =
     mode === 'only-changes' ? gitLastCommitTimestamp(directory, filePath) : 0;
   const refreshPaths: string[] = [];
   for (const langCode of Object.keys(languages)) {
     const targetPath = path.join(directory, langCode, rel);
+    if (mode === 'check-models') {
+      const changed = expected && (await changedModelIds(expected, targetPath));
+      if (changed?.length) {
+        const label = encodeURI(path.relative(directory, targetPath));
+        console.warn(
+          `::warning::Model drift in ${label}. Check ${changed.join(', ')}.`,
+        );
+      }
+      continue;
+    }
     if (
       resume &&
       execFileSync(
@@ -905,9 +941,10 @@ export async function translateSingleSourceFile(
       continue;
     }
     if (
+      expected &&
       sourceTimestamp &&
       gitLastCommitTimestamp(directory, targetPath) >= sourceTimestamp &&
-      existsSync(targetPath)
+      (await changedModelIds(expected, targetPath))?.length === 0
     ) {
       console.log(`Skipping translation of ${targetPath}: up-to-date.`);
       refreshPaths.push(targetPath);
@@ -925,10 +962,14 @@ export async function translateSingleSourceFile(
   }
 }
 
-type TranslateMode = 'only-changes' | 'full';
+type TranslateMode = 'only-changes' | 'full' | 'check-models';
 
 function parseModeValue(value: string): TranslateMode {
-  if (value === 'only-changes' || value === 'full') {
+  if (
+    value === 'only-changes' ||
+    value === 'full' ||
+    value === 'check-models'
+  ) {
     return value;
   }
   throw new Error(`Error: Invalid --mode value "${value}".`);
@@ -1058,7 +1099,11 @@ async function main() {
     );
     idx += concurrency;
   }
-  console.log('Translation completed.');
+  console.log(
+    mode === 'check-models'
+      ? 'Model check completed.'
+      : 'Translation completed.',
+  );
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {

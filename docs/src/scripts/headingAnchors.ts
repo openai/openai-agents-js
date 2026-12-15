@@ -47,7 +47,7 @@ function markdownProcessor() {
   return markdownProcessorPromise;
 }
 
-function withoutFrontmatter(markdown: string): string {
+export function withoutFrontmatter(markdown: string): string {
   const newline = markdown.includes('\r\n') ? '\r\n' : '\n';
   const lines = markdown.split(/\r?\n/);
   if (lines[0]?.trim() !== '---') {

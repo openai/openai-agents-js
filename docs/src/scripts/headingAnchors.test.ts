@@ -879,7 +879,8 @@ test('uses the Korean glossary and prose rules for title and body translation', 
     await translateFile(source, path.join(root, 'ko.md'), 'ko');
 
     expect(translationAgent).toHaveBeenCalledTimes(2);
-    for (const [{ instructions }] of translationAgent.mock.calls) {
+    for (const [{ instructions, model }] of translationAgent.mock.calls) {
+      expect(model).toBe(process.env.OPENAI_MODEL || 'gpt-6.2-sol');
       expect(instructions).toContain(
         'OAI hosted tools -> OpenAI가 호스팅하는 도구',
       );
@@ -960,6 +961,66 @@ test('resumes each locale independently and leaves local changes untouched', asy
     );
   } finally {
     log.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('reports drift offline and refreshes only the mismatched locale at equal timestamps', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'model-drift-'));
+  const source = path.join(root, 'models.mdx');
+  const target = (lang: string) => path.join(root, lang, 'models.mdx');
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  runTranslation.mockClear();
+  try {
+    const body = 'Use `openai/gpt-6.2-sol` or `gpt-6.2-sol`.';
+    const page = (text: string) => `---\ntitle: Models\n---\n\n${text}\n`;
+    await fs.writeFile(source, page(body));
+    for (const lang of ['ja', 'ko', 'zh']) {
+      await fs.mkdir(path.dirname(target(lang)));
+      await fs.writeFile(target(lang), page(`${lang} ${body}`));
+    }
+    const stale = page('Use `gpt-6.2-sol` or `gpt-6.2-sol-2026-01-01`.');
+    await fs.writeFile(target('ko'), stale);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root });
+    git('init', '-q');
+    git('add', '.');
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit',
+      '--no-gpg-sign',
+      '-qm',
+      'fixture',
+    );
+    await translateSingleSourceFile(root, source, {
+      mode: 'check-models',
+      resume: false,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(/ko.*gpt-6\.2-sol, gpt-6\.2-sol-2026-01-01/),
+    );
+    expect(git('status', '--porcelain').toString()).toBe('');
+    // This fixture uses the translator's offline copy path for pages without a description.
+    await translateSingleSourceFile(root, source, {
+      mode: 'only-changes',
+      resume: false,
+    });
+    expect(await fs.readFile(target('ko'), 'utf8')).toContain(body);
+    for (const lang of ['ja', 'zh']) {
+      expect(await fs.readFile(target(lang), 'utf8')).toContain(
+        `${lang} ${body}`,
+      );
+    }
+    expect(runTranslation).not.toHaveBeenCalled();
+  } finally {
+    log.mockRestore();
+    warn.mockRestore();
     await fs.rm(root, { recursive: true, force: true });
   }
 });

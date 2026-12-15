@@ -12,11 +12,13 @@ pnpm docs:dev
 
 ## Translating docs
 
-The translator updates the Japanese, Korean, and Chinese versions of authored pages. By default, it compares the last commit timestamp of each translation with the English source and refreshes heading IDs on pages it considers current.
+The translator updates the Japanese, Korean, and Chinese versions of authored pages. By default, it refreshes each translation if its last commit predates the English page or its literal model IDs differ. It refreshes heading IDs on pages it considers current.
 
 ```bash
 pnpm docs:translate
 ```
+
+Run `pnpm docs:translate -- --mode check-models` to compare model IDs and their counts in existing translations without API calls or file changes. The docs build runs this check and warns about mismatches. It ignores heading metadata. Verify meaning and links separately.
 
 To resume an interrupted run, repeat the same command with `--resume`. For example, after a default run, use
 
