@@ -43,6 +43,7 @@ canonicalHeadingIds:
     id: 'chat-completions-truncation'
     aliases:
       - 'chat-completions-の切り詰め'
+      - 'chat-completions-での打ち切り'
   - depth: 4
     id: 'chat-completions-audio'
     aliases:
@@ -51,11 +52,13 @@ canonicalHeadingIds:
     id: 'responses-websocket-transport'
     aliases:
       - 'responses-websocket-トランスポート'
+      - 'responses-の-websocket-トランスポート'
   - depth: 4
     id: 'responses-only-deferred-tool-loading'
     aliases:
       - 'responses-専用の遅延ツール読み込み'
       - 'responses-専用のツール遅延読み込み'
+      - 'responses-専用のツールの遅延読み込み'
   - depth: 3
     id: 'hosted-multi-agent-experimental'
     aliases:
@@ -71,6 +74,7 @@ canonicalHeadingIds:
       - 'ツールの実行と帰属情報'
       - 'ツールの実行と帰属'
       - 'ツール実行と呼び出し元の識別'
+      - 'ツールの実行と呼び出し元の識別'
   - depth: 4
     id: 'output-and-streaming-behavior'
     aliases:
@@ -95,15 +99,18 @@ canonicalHeadingIds:
     id: 'model-retries'
     aliases:
       - 'モデルの再試行'
+      - 'モデルのリトライ'
   - depth: 4
     id: 'safety-boundaries'
     aliases:
       - '安全性の境界'
+      - '安全上の制約'
   - depth: 4
     id: 'runner-and-agent-merge-behavior'
     aliases:
       - 'runner-とエージェントのマージ動作'
       - 'ランナーとエージェントのマージ動作'
+      - 'runner-とエージェント間のマージの動作'
   - depth: 3
     id: 'prompt'
     aliases:
@@ -113,6 +120,7 @@ canonicalHeadingIds:
     aliases:
       - '高度なプロバイダーと可観測性'
       - '高度なプロバイダーとオブザーバビリティ'
+      - '高度なプロバイダー設定と可観測性'
   - depth: 3
     id: 'custom-model-providers'
     aliases:
@@ -144,35 +152,35 @@ import retryExample from '../../../../../../examples/docs/models/retry.ts?raw';
 import hostedMultiAgentExample from '../../../../../../examples/docs/models/hostedMultiAgent.ts?raw';
 import gpt56RequestControlsExample from '../../../../../../examples/docs/models/gpt56RequestControls.ts?raw';
 
-すべてのエージェントは、最終的に LLM を呼び出します。SDK は、2 つの軽量なインターフェイスでモデルを抽象化しています。
+どのエージェントも、最終的には LLM を呼び出します。SDK は、2 つの軽量なインターフェースでモデルを抽象化します。
 
 - [`Model`](/openai-agents-js/openai/agents/interfaces/model) – 特定の API に対して _1 回_ のリクエストを行う方法を定義します。
-- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) – 人間が読みやすいモデルの **名前** （例：`'gpt-5.6-sol'`）を `Model` インスタンスに解決します。
+- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) – 人が読めるモデル **名**（例: `'gpt-6.2-sol'`）を `Model` インスタンスに解決します。
 
-通常の作業では、主にモデルの **名前** を扱い、必要に応じて `ModelSettings` を使用します。
+通常はモデル **名** だけを扱い、必要に応じて `ModelSettings` を使います。
 
 <Code
   lang="typescript"
   code={agentWithModelExample}
-  title="エージェントごとのモデルの指定"
+  title="エージェントごとのモデル指定"
 />
 
 ## モデルの選択
 
 ### デフォルトモデル
 
-`Agent` と `Runner` のどちらにもモデルが指定されていない場合、OpenAI プロバイダーはデフォルトモデルを使用します。現在のデフォルトは [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) で、大量のエージェントワークロードを効率的に処理するために `reasoning.effort: "none"` と `text.verbosity: "low"` が設定されています。
+`Agent` にも `Runner` にもモデルが指定されていない場合、OpenAI プロバイダーはデフォルトモデルを使用します。現在のデフォルトは [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) で、大量のエージェント処理を効率よく実行するために `reasoning.effort: "none"` と `text.verbosity: "low"` が設定されています。
 
-`gpt-5.6-sol` などの別のモデルに切り替える場合、エージェントを設定する方法は 2 つあります。
+`gpt-6.2-sol` などの別のモデルに切り替えるには、2 つの方法があります。
 
-まず、カスタムモデルを設定していないすべてのエージェントで特定のモデルを一貫して使用するには、エージェントを実行する前に環境変数 `OPENAI_DEFAULT_MODEL` を設定します。
+1 つ目は、エージェントを実行する前に、環境変数 `OPENAI_DEFAULT_MODEL` で OpenAI プロバイダーのデフォルトモデルを設定する方法です。
 
 ```bash
-export OPENAI_DEFAULT_MODEL=gpt-5.6-sol
+export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
 node my-awesome-agent.js
 ```
 
-もう 1 つの方法は、`Runner` インスタンスにデフォルトモデルを設定することです。エージェントにモデルを設定しなければ、この `Runner` のデフォルトモデルが使用されます。
+2 つ目は、`Runner` インスタンスにデフォルトモデルを設定する方法です。エージェントにモデルを設定していない場合は、この `Runner` のデフォルトモデルが使われます。
 
 <Code
   lang="typescript"
@@ -182,7 +190,7 @@ node my-awesome-agent.js
 
 #### GPT-5.x モデル
 
-[`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol) などの GPT-5.x モデルをこの方法で使用すると、SDK はデフォルトの `modelSettings` を適用します。ほとんどのユースケースに最適な設定が適用されます。デフォルトモデルの推論の労力を調整するには、独自の `modelSettings` を渡します。
+[`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol) などの GPT-5.x モデルをこの方法で使用すると、SDK はほとんどのユースケースに適したデフォルトの `modelSettings` を適用します。デフォルトモデルの推論の強度を調整するには、独自の `modelSettings` を渡します。
 
 <Code
   lang="typescript"
@@ -190,11 +198,11 @@ node my-awesome-agent.js
   title="GPT-5 のデフォルト設定のカスタマイズ"
 />
 
-レイテンシーとコストを重視する場合は、デフォルトの `gpt-5.6-luna` の設定から始めるか、別の GPT-5.x モデルで `reasoning.effort: "none"` を使用し、タスクにより慎重な推論が必要な場合にのみ推論の労力を増やしてください。
+レイテンシーやコストを重視する場合は、デフォルトの `gpt-5.6-luna` の設定を使うか、別の GPT-5.x モデルに `reasoning.effort: "none"` を設定するところから始め、より慎重な推論が必要なタスクでのみ推論の強度を上げてください。
 
 #### GPT-5 以外のモデル
 
-カスタムの `modelSettings` を指定せずに GPT-5 以外のモデル名を渡すと、SDK はどのモデルとも互換性のある汎用的な `modelSettings` に戻ります。
+GPT-6.2 Sol の場合、SDK はテキストの詳細度をデフォルトで低く設定し、推論の強度は API の選択に任せます。強度を明示的に設定するには、`modelSettings: { reasoning: { effort: 'low' } }` を使用します。GPT-5 以降の推論モデルファミリーに属さないモデルには、SDK は汎用の `modelSettings` を使用します。
 
 ---
 
@@ -202,209 +210,209 @@ node my-awesome-agent.js
 
 ### OpenAI プロバイダー
 
-デフォルトの `ModelProvider` は、OpenAI API を使用して名前を解決します。次の 2 つの異なるエンドポイントをサポートしています。
+デフォルトの `ModelProvider` は、OpenAI API を使ってモデル名を解決します。次の 2 種類のエンドポイントに対応しています。
 
 | API | 用途 | `setOpenAIAPI()` の呼び出し |
 | --- | --- | --- |
 | Chat Completions | 標準的なチャットと関数呼び出し | `setOpenAIAPI('chat_completions')` |
-| Responses | ストリーミングを重視した新しい生成 API（ツール呼び出し、柔軟な出力） | `setOpenAIAPI('responses')` _（デフォルト）_ |
+| Responses | ストリーミングを重視した新しい生成 API（ツール呼び出し、柔軟な出力形式） | `setOpenAIAPI('responses')` _（デフォルト）_ |
 
 #### 認証
 
 <Code
   lang="typescript"
   code={setDefaultOpenAIKeyExample}
-  title="デフォルトの OpenAI キーの設定"
+  title="デフォルトの OpenAI API キーの設定"
 />
 
-カスタムのネットワーク設定が必要な場合は、`setDefaultOpenAIClient(client)` を使って独自の `OpenAI` クライアントを組み込むこともできます。直接渡すクライアントは、`openai` 7.2 以降を使用する必要があります。
+ネットワーク設定をカスタマイズする必要がある場合は、`setDefaultOpenAIClient(client)` で独自の `OpenAI` クライアントを設定することもできます。クライアントを直接渡す場合は、`openai` 7.2 以降が必要です。
 
 #### プロバイダーオプションのリファレンス
 
-`OpenAIProvider` を直接インスタンス化する場合、以下のオプションでクライアントの構築、エンドポイントの選択、機能の検証を制御できます。
+`OpenAIProvider` を直接インスタンス化する場合、次のオプションでクライアントの生成、エンドポイントの選択、機能の検証を制御できます。
 
-| オプション | 目的 |
+| オプション | 用途 |
 | --- | --- |
-| `apiKey` | プロバイダーが独自の OpenAI クライアントを作成するときに使用する API キーです。デフォルトでは SDK 全体の OpenAI キーを使用します。 |
-| `baseURL` | OpenAI 互換エンドポイントの HTTP ベース URL です。`openAIClient` とは併用できません。 |
-| `websocketBaseURL` | Responses WebSocket トランスポートの WebSocket ベース URL です。`openAIClient` とは併用できません。 |
-| `openAIClient` | `openai` 7.2 以降の設定済みクライアントです。`apiKey`、`baseURL`、`websocketBaseURL`、`organization`、`project` とは併用できません。 |
-| `organization` / `project` | プロバイダーが独自の OpenAI クライアントを作成するときに渡す組織とプロジェクトの値です。`openAIClient` とは併用できません。 |
-| `useResponses` | このプロバイダーが解決する文字列のモデル名に対して、Responses API（`true`）または Chat Completions API（`false`）を選択します。デフォルトではプロセス全体の `setOpenAIAPI(...)` の設定を使用します。 |
-| `useResponsesWebSocket` | このプロバイダーが解決する Responses モデルに WebSocket トランスポートを使用します。デフォルトではプロセス全体の `setOpenAIResponsesTransport(...)` の設定を使用します。 |
-| `cacheResponsesWebSocketModels` | 接続を再利用するために、WebSocket を使用する Responses モデルラッパーを再利用します。デフォルトは `true` です。シャットダウン時に `provider.close()` を呼び出して、キャッシュされたラッパーを閉じてください。 |
+| `apiKey` | プロバイダーが独自の OpenAI クライアントを生成するときに使用する API キーです。デフォルトは SDK 全体で設定された OpenAI API キーです。 |
+| `baseURL` | OpenAI 互換エンドポイントの HTTP ベース URL です。`openAIClient` と併用できません。 |
+| `websocketBaseURL` | Responses の WebSocket トランスポートで使用する WebSocket ベース URL です。`openAIClient` と併用できません。 |
+| `openAIClient` | `openai` 7.2 以降で設定済みのクライアントです。`apiKey`、`baseURL`、`websocketBaseURL`、`organization`、`project` とは併用できません。 |
+| `organization` / `project` | プロバイダーが独自の OpenAI クライアントを生成するときに渡す組織とプロジェクトの値です。`openAIClient` と併用できません。 |
+| `useResponses` | このプロバイダーが文字列のモデル名を解決する際に、Responses API（`true`）と Chat Completions API（`false`）のどちらを使うか指定します。デフォルトはプロセス全体の `setOpenAIAPI(...)` の設定に従います。 |
+| `useResponsesWebSocket` | このプロバイダーが解決する Responses モデルで WebSocket トランスポートを使用します。デフォルトはプロセス全体の `setOpenAIResponsesTransport(...)` の設定に従います。 |
+| `cacheResponsesWebSocketModels` | WebSocket を使う Responses モデルのラッパーをキャッシュし、接続を再利用します。デフォルトは `true` です。終了時には `provider.close()` を呼び出し、キャッシュされたラッパーを閉じてください。 |
 | `responsesWebSocketOptions` | `pingIntervalMs` と `pingTimeoutMs` でクライアントのキープアライブを設定します。 |
-| `strictFeatureValidation` | Chat Completions モデルで、`previousResponseId`、`conversationId`、アシスタントメッセージのフェーズなど、Responses 専用の機能に対して `UserError` を発生させます。デフォルトでは、これらの機能について警告を出し、無視します。 |
+| `strictFeatureValidation` | Chat Completions モデルで `previousResponseId`、`conversationId`、アシスタントメッセージのフェーズなど、Responses 専用の機能が使われた場合に `UserError` を発生させます。デフォルトでは、警告を出してこれらの機能を無視します。 |
 
-`apiKey`、`baseURL`、`organization`、`project` のいずれかが指定されている場合、その `OpenAIProvider` は `setDefaultOpenAIClient(...)` で設定されたクライアントを再利用せず、プロバイダー固有の値を使って独自の OpenAI クライアントを構築します。これらのオプションも `openAIClient` も指定されていない場合、プロバイダーは SDK 全体のデフォルトクライアントを再利用できます。`websocketBaseURL` は Responses WebSocket の接続先を変更しますが、それだけで HTTP クライアントを置き換えることはありません。
+`apiKey`、`baseURL`、`organization`、`project` のいずれかが指定されている場合、その `OpenAIProvider` は `setDefaultOpenAIClient(...)` で設定されたクライアントを再利用せず、プロバイダー固有の値を使って独自の OpenAI クライアントを生成します。これらのオプションも `openAIClient` も指定されていない場合は、SDK 全体のデフォルトクライアントを再利用できます。`websocketBaseURL` は Responses の WebSocket 接続先を変更しますが、それだけでは HTTP クライアントは置き換わりません。
 
-Responses のアシスタントメッセージに `commentary` または `final_answer` の `phase` が含まれている場合、SDK はそれを履歴項目のトップレベルフィールドとして保持します。このフェーズは、`OpenAIConversationsSession` やシリアライズされた `RunState` を通じてセッションを再現するときも保持されます。Chat Completions には同等のフィールドがないため、デフォルトでは警告を出してフェーズを削除します。この変換を拒否するには、`strictFeatureValidation: true` を設定してください。
+Responses のアシスタントメッセージに `commentary` または `final_answer` の `phase` が含まれている場合、SDK はそれを履歴項目のトップレベルのフィールドとして保持します。このフェーズは、`OpenAIConversationsSession` やシリアル化された `RunState` からセッションを再現した場合も保持されます。Chat Completions には対応するフィールドがないため、デフォルトでは警告を出してフェーズを破棄します。この変換を拒否するには `strictFeatureValidation: true` を設定してください。
 
-#### Responses の終了状態
+#### Responses の終端状態
 
-[Responses のストリーミングプロトコル](https://developers.openai.com/api/reference/resources/responses/streaming-events) は、型付きの終了イベントを使用します。SDK は、レスポンスペイロードを持つ `response.completed` イベントを、成功したモデル実行結果として受け入れます。`failed` または `incomplete` のレスポンス、`response.failed`、`response.incomplete`、`response.error` のいずれかのイベント、`error` イベント、または必須のレスポンスペイロードを持たない `response.completed` イベントは、ストリーミング実行でも非ストリーミング実行でも `ModelBehaviorError` を発生させます。
+[Responses のストリーミングプロトコル](https://developers.openai.com/api/reference/resources/responses/streaming-events) では、種類の定義された終端イベントを使用します。SDK は、レスポンスペイロードを持つ `response.completed` イベントを、モデルの正常な実行結果として扱います。ステータスが `failed` または `incomplete` のレスポンス、`response.failed`、`response.incomplete`、`response.error`、`error` の各イベント、および必須のレスポンスペイロードがない `response.completed` イベントは、ストリーミング実行と非ストリーミング実行のどちらでも `ModelBehaviorError` を発生させます。
 
-SDK は、成功しなかった終了状態を、すでに開始されている可能性があり、安全に再実行できないレスポンスとして扱います。非ストリーミング実行では、デフォルトの再試行に関する助言に従ってリクエストが自動的に繰り返されることはありません。ランナーが再試行するには、カスタムの再試行ポリシーが安全でない再実行を明示的に承認する必要があります。ストリーミング実行では、カスタムの再試行ポリシーが安全でない再実行を承認していても、元の終了イベントを出力した後にランナーが再試行することはありません。成功しなかったレスポンスが使用量を報告している場合、ランナーはその使用量をトレーシングと実行時の使用量集計に含めます。ストリーミングの実行結果では、`result.completed` が拒否されても、`result.state.usage` に使用量が保持されます。
+SDK は、正常に完了しなかった終端状態について、レスポンスの生成がすでに始まっている可能性があり、リクエストを安全に再送できないと判断します。非ストリーミング実行では、デフォルトのリトライ推奨に従ってもリクエストは自動的には再送されません。Runner がリトライできるのは、カスタムのリトライポリシーが安全でない再送を明示的に承認した場合のみです。ストリーミング実行では、元の終端イベントを送出した後は、カスタムのリトライポリシーが安全でない再送を承認しても、Runner はリトライしません。正常に完了しなかったレスポンスに使用量が含まれている場合も、Runner はその使用量をトレーシングと実行時の集計に含めます。ストリーミング実行の結果では、`result.completed` が拒否されても、使用量は `result.state.usage` に保持されます。
 
-成功しなかったレスポンスが成功した `ModelResponse` になることはなく、`rawResponses` やセッション履歴に追加されることも、そのレスポンスの出力項目が実行されることもありません。ストリーミングを受け取る側は、`result.completed` が拒否される前に、元のモデルイベントストリームを通じて元の終了イベントを確認できます。終了時の部分的な出力を、再利用可能な履歴や最終出力として扱わないでください。
+正常に完了しなかったレスポンスは、有効な `ModelResponse` にはならず、`rawResponses` にもセッション履歴にも追加されません。そのレスポンスの出力項目も実行されません。ストリームの利用側は、`result.completed` が拒否される前に、モデルの元イベントのストリームから終端イベントを確認できます。終端時点の部分的な出力を、再利用可能な履歴や最終出力として扱わないでください。
 
-#### Chat Completions の切り詰め
+#### Chat Completions での打ち切り
 
-Chat Completions では、`finish_reason: 'length'` は、トークン数またはコンテキストの上限に達したためにプロバイダーが生成を停止したことを意味します。候補に有用なテキスト、拒否、音声、推論、または関数呼び出しが含まれている場合、SDK はその部分的なアシスタントペイロードを保持します。切り詰められた候補にこれらのペイロードがまったく含まれていない場合、SDK は空の候補を成功したレスポンスとして扱わず、ストリーミング実行でも非ストリーミング実行でも `ModelBehaviorError` を発生させます。
+Chat Completions で `finish_reason: 'length'` が返る場合、プロバイダーはトークンまたはコンテキストの上限に達したため生成を停止しています。選択肢に有用なテキスト、拒否応答、音声、推論、関数呼び出しのいずれかが含まれる場合、SDK はその部分的なアシスタント出力を保持します。打ち切られた選択肢にこれらの出力が一切含まれない場合、SDK は空の選択肢を正常なレスポンスとして扱わず、ストリーミング実行と非ストリーミング実行のどちらでも `ModelBehaviorError` を発生させます。
 
-SDK は、この出力のない切り詰めを、すでに開始されている可能性があり、安全に再実行できないレスポンスとして扱います。ストリーミングを受け取る側は、`result.completed` が拒否される前に、元のチャンクをすでに受信している可能性があります。失敗した試行が使用量を報告している場合、ランナーはその使用量をトレーシングと実行時の使用量集計に含めます。
+SDK は、この空の打ち切りについて、レスポンスの生成がすでに始まっている可能性があり、リクエストを安全に再送できないと判断します。ストリームの利用側では、`result.completed` が拒否される前に元のチャンクをすでに受信している場合があります。失敗した試行で使用量が報告された場合も、Runner はその使用量をトレーシングと実行時の集計に含めます。
 
 #### Chat Completions の音声
 
-音声対応の Chat Completions モデルは、`modelSettings.providerData` を通じて、エンドポイント固有のリクエストフィールド `modalities` と `audio` を受け取ります。音声対応モデルを使用し、サポートされているリクエスト値については公式の[音声とスピーチのガイド](https://developers.openai.com/api/docs/guides/audio#add-audio-to-your-existing-application)に従ってください。
+音声対応の Chat Completions モデルでは、`modelSettings.providerData` を通じて、エンドポイント固有のリクエストフィールド `modalities` と `audio` を指定できます。音声対応モデルを使用し、指定可能なリクエスト値については、公式の[音声と読み上げガイド](https://developers.openai.com/api/docs/guides/audio#add-audio-to-your-existing-application)を参照してください。
 
-非ストリーミング呼び出しでもストリーミング呼び出しでも、音声のみのアシスタント出力が保持されます。正規化された `ModelResponse.output` には `audio` コンテンツパートが含まれます。そのメッセージが実行項目になると、`RunMessageOutputItem.rawItem` に同じパートが含まれます。その `audio` フィールドには base64 データが含まれ、`providerData` には `id`、`transcript`、`format`、`expires_at` などのプロバイダーメタデータが保持されます。同じ候補にテキストや拒否も含まれる場合、正規化されたアシスタントメッセージにはそのテキストや拒否も保持されます。非ストリーミング呼び出しでは、音声を含む完全なプロバイダーレスポンスを `result.rawResponses[].providerData` で引き続き利用できます。ストリーミング呼び出しでは、元のモデルストリームイベントから、元の Chat Completions チャンクを到着するたびに受け取ってください。再構築された音声はトレーシング用に保持されますが、`result.rawResponses` には保持されません。null の音声フラグメントは無視されます。不正な形式または複製できない音声デルタや、音声データなしで終了するストリームは、`ModelBehaviorError` で失敗します。`toTextStream()` はアシスタントのテキストのみを出力します。低レイテンシーの双方向音声が必要なアプリケーションでは、代わりに Realtime API を使用してください。詳しくは[音声エージェントの概要](/openai-agents-js/ja/guides/voice-agents)を参照してください。
+ストリーミング呼び出しでも非ストリーミング呼び出しでも、音声のみのアシスタント出力は保持されます。正規化された `ModelResponse.output` には `audio` コンテンツパートが含まれます。そのメッセージが実行項目になると、`RunMessageOutputItem.rawItem` にも同じパートが含まれます。その `audio` フィールドには Base64 データが格納され、`providerData` には `id`、`transcript`、`format`、`expires_at` などのプロバイダーメタデータが保持されます。同じ選択肢にテキストや拒否応答も含まれる場合は、正規化されたアシスタントメッセージにそれらも保持されます。非ストリーミング呼び出しでは、音声を含むプロバイダーの完全なレスポンスを `result.rawResponses[].providerData` から取得できます。ストリーミング呼び出しでは、モデルストリームの元イベントから、到着した Chat Completions のチャンクを順に取得してください。再構成された音声はトレーシング用に保持されますが、`result.rawResponses` には保持されません。`null` の音声フラグメントは無視されます。音声の差分データが不正または複製できない場合や、音声データがないままストリームが終了した場合は、`ModelBehaviorError` が発生します。`toTextStream()` はアシスタントのテキストのみを送出します。アプリケーションで低レイテンシーの双方向音声が必要な場合は、代わりに [Realtime API](/openai-agents-js/ja/guides/voice-agents) を使用してください。
 
-#### Responses WebSocket トランスポート
+#### Responses の WebSocket トランスポート
 
-OpenAI プロバイダーで Responses API を使用する場合、デフォルトの HTTP トランスポートの代わりに WebSocket トランスポートでリクエストを送信できます。
+OpenAI プロバイダーを Responses API と組み合わせて使用する場合、デフォルトの HTTP トランスポートの代わりに WebSocket トランスポートでリクエストを送信できます。
 
-`setOpenAIResponsesTransport('websocket')` でグローバルに有効にするか、`new OpenAIProvider({ useResponses: true, useResponsesWebSocket: true })` でプロバイダーごとに有効にします。
+全体で有効にするには `setOpenAIResponsesTransport('websocket')` を使用し、プロバイダー単位で有効にするには `new OpenAIProvider({ useResponses: true, useResponsesWebSocket: true })` を使用します。
 
-WebSocket トランスポートを使用するだけなら、`withResponsesWebSocketSession(...)` やカスタムの `OpenAIProvider` は必要ありません。実行またはリクエストごとに再接続しても問題なければ、`setOpenAIResponsesTransport('websocket')` を有効にした後も、既存の `run()` / `Runner.run()` の使い方をそのまま継続できます。
+WebSocket トランスポートを使うだけであれば、`withResponsesWebSocketSession(...)` やカスタムの `OpenAIProvider` は必要ありません。実行またはリクエストのたびに再接続しても問題なければ、`setOpenAIResponsesTransport('websocket')` を有効にした後も、既存の `run()` / `Runner.run()` の呼び出しはそのまま使えます。
 
-トランスポートの選択はモデルの解決方法に従います。
+トランスポートは、モデルの解決方法に応じて選択されます。
 
-- `setOpenAIResponsesTransport('websocket')` は、Responses API の使用時に、その後 OpenAI プロバイダーを通じて解決される文字列のモデル名にのみ影響します。
-- 具体的な `Model` インスタンスを `Agent` または `Runner` に渡すと、そのインスタンスがそのまま使用されます。`OpenAIResponsesWSModel` は WebSocket、`OpenAIResponsesModel` は HTTP、`OpenAIChatCompletionsModel` は Chat Completions を使い続けます。
-- 独自の `modelProvider` を指定した場合は、そのプロバイダーがモデルの解決を制御します。グローバルな設定関数に頼らず、そのプロバイダーで WebSocket を有効にしてください。
-- プロキシ、ゲートウェイ、その他の OpenAI 互換エンドポイントを経由する場合、接続先が WebSocket の `/responses` エンドポイントをサポートしている必要があります。また、`websocketBaseURL` を明示的に設定する必要がある場合もあります。
+- `setOpenAIResponsesTransport('websocket')` が影響するのは、その設定後に、Responses API を使用する OpenAI プロバイダーが解決する文字列のモデル名のみです。
+- 選択されたモデルが `Model` インスタンスの場合、Runner はそのインスタンスをそのまま使用します。`OpenAIResponsesWSModel` は WebSocket、`OpenAIResponsesModel` は HTTP、`OpenAIChatCompletionsModel` は Chat Completions を引き続き使用します。
+- 独自の `modelProvider` を指定した場合、モデルの解決はそのプロバイダーが制御します。グローバルな設定関数に頼らず、そのプロバイダーで WebSocket を有効にしてください。
+- プロキシ、ゲートウェイ、その他の OpenAI 互換エンドポイントを経由する場合、接続先が WebSocket の `/responses` エンドポイントに対応している必要があります。`websocketBaseURL` の明示的な設定が必要な場合もあります。
 
-接続の再利用を最適化し、WebSocket プロバイダーのライフサイクルをより明示的に管理する場合にのみ、`withResponsesWebSocketSession(...)` またはカスタムの `OpenAIProvider` / `Runner` を使用してください。
+接続の再利用を最適化し、WebSocket プロバイダーのライフサイクルをより明示的に管理したい場合に限り、`withResponsesWebSocketSession(...)` またはカスタムの `OpenAIProvider` / `Runner` を使用してください。
 
-- `withResponsesWebSocketSession(...)`：コールバックの終了後に自動でクリーンアップする、便利なスコープ付きライフサイクル
-- カスタムの `OpenAIProvider` / `Runner`：独自のアプリケーションアーキテクチャでの明示的なライフサイクル制御（シャットダウン時のクリーンアップを含む）
+- `withResponsesWebSocketSession(...)`: コールバックのスコープ内でライフサイクルを管理し、コールバックの終了後に自動でクリーンアップします。
+- カスタムの `OpenAIProvider` / `Runner`: アプリのアーキテクチャに合わせて、終了時のクリーンアップも含めたライフサイクルを明示的に制御できます。
 
-その名前にかかわらず、`withResponsesWebSocketSession(...)` はトランスポートのライフサイクルヘルパーであり、[セッション](/openai-agents-js/ja/guides/sessions)で説明しているメモリ用の `Session` インターフェイスとは無関係です。
+名前は似ていますが、`withResponsesWebSocketSession(...)` はトランスポートのライフサイクルを管理するヘルパーであり、[セッション](/openai-agents-js/ja/guides/sessions)で説明されているメモリ用の `Session` インターフェースとは無関係です。
 
-WebSocket プロキシまたはゲートウェイを使用する場合は、`OpenAIProvider` の `websocketBaseURL` を設定するか、`OPENAI_WEBSOCKET_BASE_URL` を設定してください。
+WebSocket プロキシやゲートウェイを使用する場合は、`OpenAIProvider` の `websocketBaseURL` または `OPENAI_WEBSOCKET_BASE_URL` を設定してください。
 
-`responsesWebSocketOptions` では、`pingIntervalMs` がクライアントの ping 送信間隔を設定します。省略するか `null` に設定すると、ping が無効になります。`pingTimeoutMs` は、ソケットを強制終了またはクローズする前に pong を待つ時間を設定します。省略するか `null` に設定すると、ping を有効にしたままハートビートのタイムアウトを無効にできます。キープアライブには、ping と pong をサポートする WebSocket 実装が必要です。
+`responsesWebSocketOptions` の `pingIntervalMs` はクライアントからの ping の送信間隔を設定します。省略するか `null` に設定すると ping が無効になります。`pingTimeoutMs` は、ソケットを強制終了またはクローズするまで pong を待つ時間を設定します。省略するか `null` に設定すると、ping を有効にしたままハートビートのタイムアウトを無効にできます。キープアライブには、ping と pong を扱える WebSocket 実装が必要です。
 
-`OpenAIProvider` を自分でインスタンス化する場合、接続を再利用するために、WebSocket を使用する Responses モデルラッパーがデフォルトでキャッシュされることに注意してください。シャットダウン時に `await provider.close()` を呼び出して、キャッシュされた接続を解放してください。`withResponsesWebSocketSession(...)` は、主にこのライフサイクルを代わりに管理するためのものです。WebSocket が有効なプロバイダーとランナーを作成してコールバックに渡し、終了後は必ずプロバイダーを閉じます。一時的なプロバイダーには `providerOptions` を、コールバックのスコープ内で使うランナーのデフォルト設定には `runnerConfig` を使用してください。
+`OpenAIProvider` を独自にインスタンス化する場合、WebSocket を使う Responses モデルのラッパーは、接続を再利用するためにデフォルトでキャッシュされます。終了時に `await provider.close()` を呼び出して、キャッシュされた接続を解放してください。`withResponsesWebSocketSession(...)` は主にこのライフサイクルを管理するためのヘルパーです。WebSocket を有効にしたプロバイダーと Runner を作成してコールバックに渡し、コールバックの終了後は必ずプロバイダーを閉じます。一時的なプロバイダーの設定には `providerOptions` を、コールバックのスコープ内で使う Runner のデフォルト設定には `runnerConfig` を使用します。
 
-Responses WebSocket トランスポートを使ったストリーミングと HITL の完全なコード例については、[`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts) を参照してください。
+Responses の WebSocket トランスポートでストリーミングと人間の介入（HITL）を組み合わせる完全なコード例については、[`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts) を参照してください。
 
-#### Responses 専用のツール遅延読み込み
+#### Responses 専用のツールの遅延読み込み
 
-`toolSearchTool()`、`toolNamespace()`、および `deferLoading: true` を設定した関数ツールやリモート MCP ツールには、OpenAI Responses API が必要です。Chat Completions プロバイダーは、名前空間付きまたは遅延読み込みの関数ツールを拒否します。また、AI SDK アダプターは、Responses のツール遅延読み込みフローをサポートしていません。ツール検索が必要な場合は、Responses モデルを直接使用してください。
+`toolSearchTool()`、`toolNamespace()`、および `deferLoading: true` を設定した関数ツールや組み込み MCP ツールには、OpenAI Responses API が必要です。Chat Completions プロバイダーは、名前空間付きの関数ツールや遅延読み込みを設定した関数ツールを拒否します。AI SDK アダプターも、Responses のツールの遅延読み込みには対応していません。ツール検索が必要な場合は、Responses モデルを直接使用してください。
 
-ツール検索は、GPT-5.6 Sol と、それ以降にリリースされた、Responses API でツール検索をサポートするモデルでのみ利用できます。
+ツール検索に対応しているのは、GPT-5.6 Sol と、それ以降にリリースされたモデルのうち Responses API でこの機能をサポートするものだけです。
 
-実行に遅延読み込みツールが含まれる場合は、同じエージェントに `toolSearchTool()` を追加し、`modelSettings.toolChoice` を `'auto'` にしておいてください。これらの定義をいつ読み込むかはモデルが判断する必要があるため、SDK では組み込みの `tool_search` ツールや遅延読み込みの関数ツールを名前で指定して強制的に使用させることはできません。設定の詳細については、[ツール](/openai-agents-js/ja/guides/tools#deferred-tool-loading-with-tool-search)と公式の [OpenAI ツール検索ガイド](https://developers.openai.com/api/docs/guides/tools-tool-search)を参照してください。
+実行に遅延読み込み対象のツールを含める場合は、同じエージェントに `toolSearchTool()` を追加し、`modelSettings.toolChoice` を `'auto'` にしておきます。ツール定義をいつ読み込むかはモデルが判断する必要があるため、SDK では、組み込みの `tool_search` ツールや遅延読み込み対象の関数ツールを名前で指定して使用を強制することはできません。設定手順の全体については、[ツール](/openai-agents-js/ja/guides/tools#deferred-tool-loading-with-tool-search)と OpenAI 公式の[ツール検索ガイド](https://developers.openai.com/api/docs/guides/tools-tool-search)を参照してください。
 
 ### ホスト型マルチエージェント（実験的機能）
 
-<Aside type="caution" title="実験的ベータ版">
+<Aside type="caution" title="実験的なベータ機能">
   ホスト型マルチエージェントは、ベータ版の Responses API
-  項目スキーマを使用しており、 実験的な
+  の項目スキーマを使用し、 実験的なエクスポートである
   `@openai/agents-openai/experimental/hosted-multi-agent`
-  エクスポートを通じてのみ利用できます。API と SDK
-  のインターフェイスは変更される可能性があります。
+  からのみ利用できます。API と SDK
+  のインターフェースは変更される可能性があります。
 </Aside>
 
-このコード例では両方のパッケージを直接インポートするため、プロバイダーパッケージと OpenAI クライアントを直接の依存関係としてインストールしてください。
+コード例ではプロバイダーパッケージと OpenAI クライアントの両方を直接インポートするため、両方を直接の依存関係としてインストールしてください。
 
 ```bash
 npm install @openai/agents-openai openai
 ```
 
-ホスト型マルチエージェントでは、GPT-5.6 モデルが Responses API を通じてサブエージェントのツリーを作成し、連携を調整できます。これは SDK の[ハンドオフ](/openai-agents-js/ja/guides/handoffs/)や agents-as-tools とは異なり、アプリケーションがホスト型サブエージェントのためにローカルの `Agent` オブジェクトを作成したり、作業をスケジュールしたりすることはありません。ホスト型のルートエージェントが作業を委任し、サービスがサブエージェント間の連携を調整し、`/root` が最終回答をまとめます。ベータ版 API の動作とサポート対象モデルについては、公式の[マルチエージェントガイド](https://developers.openai.com/api/docs/guides/tools-multi-agent)を参照してください。
+ホスト型マルチエージェントでは、GPT-5.6 モデルが Responses API を通じてサブエージェントのツリーを作成し、連携を調整します。これは SDK の[ハンドオフ](/openai-agents-js/ja/guides/handoffs/)や agents-as-tools とは異なり、アプリケーションがホスト型サブエージェント用のローカルな `Agent` オブジェクトを作成したり、その作業をスケジュールしたりすることはありません。ホストされたルートエージェントが作業を委任し、サービスがサブエージェント間の連携を調整し、`/root` が最終回答をまとめます。ベータ版 API の動作と対応モデルについては、公式の[マルチエージェントガイド](https://developers.openai.com/api/docs/guides/tools-multi-agent)を参照してください。
 
 #### 実験的モデルの設定
 
-`OpenAIHostedMultiAgentModel` を明示的に構築し、SDK の `Agent` に渡します。モデルを構築することで利用が有効になるため、別途有効化フラグを設定する必要はありません。
+`OpenAIHostedMultiAgentModel` を明示的に生成し、SDK の `Agent` に渡します。モデルを生成することで機能が有効になるため、別途有効化フラグを設定する必要はありません。
 
-この実験的モデルは、永続的な Responses WebSocket 接続を使用します。ローカル関数の出力は `response.inject` によってアクティブなホスト型レスポンスに注入されるため、実行全体で同じモデルインスタンスを維持し、不要になったら閉じてください。
+この実験的モデルは、Responses の WebSocket 接続を維持して使用します。ローカル関数の出力は `response.inject` で進行中のホスト型レスポンスに注入されるため、実行中は同じモデルインスタンスを維持し、不要になった時点で閉じてください。
 
 <Code
   lang="typescript"
   code={hostedMultiAgentExample}
-  title="ホスト型マルチエージェントワークフローの実行"
+  title="ホスト型マルチエージェントのワークフローの実行"
 />
 
-ホスト側の連携レコードやサブエージェントのメッセージを含む、ストリーミングのオブザーバビリティについては、[完全なコード例](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/hosted-multi-agent-beta.ts)を参照してください。
+ホスト側の連携記録やサブエージェントのメッセージなどをストリーミングで観測する方法については、[完全なコード例](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/hosted-multi-agent-beta.ts)を参照してください。
 
-サービスのデフォルト値（現在は 3）を維持するには、`maxConcurrentSubagents` を省略してください。値を指定する場合は、正の整数でなければなりません。
+`maxConcurrentSubagents` を省略すると、サービスのデフォルト値（現在は 3）が使われます。値を指定する場合は、正の整数にしてください。
 
-#### ツール実行と呼び出し元の識別
+#### ツールの実行と呼び出し元の識別
 
-すべてのホスト型エージェントは、リクエストのモデルを使用し、同じローカルツール定義を参照します。いずれかのホスト型エージェントが通常の `function_call` を出力すると、既存の Agents SDK ランナーがアプリケーションのツールを実行します。Responses API の呼び出し ID がルーティング用のトークンとなり、SDK は、それを要求した呼び出し元に向けて、対応する `function_call_output` をアクティブなホスト型レスポンスに注入します。
+ホストされたすべてのエージェントは、リクエストで指定されたモデルを使い、同じローカルツール定義を参照します。いずれかのホスト型エージェントが通常の `function_call` を発行すると、既存の Agents SDK の Runner がアプリケーションのツールを実行します。Responses API の呼び出し ID がルーティングに使われます。SDK は対応する `function_call_output` を進行中のホスト型レスポンスに注入し、呼び出し元に返します。
 
-`getHostedAgentMetadata(details)` は、ツールコールバックの第 3 引数からホスト型エージェントの名前を読み取ります。このメタデータはログやアプリケーションの認可に役立ちますが、ルーティングを制御するものではありません。関数の実行結果をエージェント名で振り分けないでください。呼び出し ID を保持し、使用してください。
+`getHostedAgentMetadata(details)` は、ツールコールバックの第 3 引数からホスト型エージェントの名前を取得します。このメタデータはログやアプリケーションでの認可に役立ちますが、ルーティングを制御するものではありません。関数の実行結果をエージェント名で振り分けず、呼び出し ID を保持して使用してください。
 
-ツール引数は WebSocket を通じてサービスから届き、ツール出力はアクティブなホスト型レスポンスに注入されます。機密データに関するポリシー、ツールの認可、承認チェックは、アプリケーション側で管理してください。ツールに副作用がある場合は、呼び出し ID に基づいて冪等にし、中断された処理の再開時に同じ副作用が繰り返されないようにしてください。
+ツールの引数はサービスから WebSocket 経由で届き、ツールの出力は進行中のホスト型レスポンスに注入されます。機密データの取り扱いポリシー、ツールの認可、承認チェックは、アプリケーション内で管理してください。副作用のあるツールは、呼び出し ID を使って冪等にし、中断後に処理を再開しても同じ副作用が繰り返されないようにしてください。
 
 #### 出力とストリーミングの動作
 
-フェーズが `final_answer` である `/root` メッセージだけが通常のアシスタント出力となり、`finalOutput` に含まれます。関数呼び出しは、ランナーが実行できるよう通常の SDK ツール呼び出しのまま維持され、推論やホスト型ツール呼び出しなどの安定版 Responses 項目も、既存の SDK 表現を維持します。サブエージェントのメッセージ、ルートのコメント、ホスト側の連携レコードはアクティブな WebSocket レスポンス内にとどまり、SDK の履歴には追加されません。
+`/root` のメッセージのうち、フェーズが `final_answer` のものだけが通常のアシスタント出力になり、`finalOutput` に反映されます。関数呼び出しは、Runner が実行できるように通常の SDK のツール呼び出しとして扱われます。推論や組み込みツール（Hosted）の呼び出しなど、安定版の Responses 項目も、SDK での既存の表現を維持します。サブエージェントのメッセージ、ルートエージェントの途中経過、ホスト側の連携記録は、進行中の WebSocket レスポンス内に留まり、SDK の履歴には追加されません。
 
-ホスト側のレコードやサブエージェントのメッセージを含む元のストリーミングイベントは、引き続き `raw_model_stream_event` を通じて利用できます。上位レベルの項目ストリーミングでは、ベータ版専用の連携レコードを除外しつつ、安定版 Responses 項目を保持します。また、上位レベルのテキストストリーミングには、ルートの最終回答だけが含まれます。これにより、オブザーバビリティのためにホスト側の完全なイベントストリームを保持しつつ、RunState とセッション履歴をプロバイダーに依存しない状態に保ちます。
+ホスト側の記録やサブエージェントのメッセージも含め、元のストリーミングイベントは `raw_model_stream_event` から取得できます。高レベルの項目ストリーミングでは、安定版の Responses 項目は保持されますが、ベータ専用の連携記録は除外されます。高レベルのテキストストリーミングには、ルートエージェントの最終回答のみが含まれます。これにより、RunState とセッション履歴を特定のプロバイダーに依存させることなく、観測用にホスト側のイベントストリーム全体を確保できます。
 
-ストリーミング実行は、終了イベントまで受け取ってください。ストリームを受け取る側が途中で処理を停止すると、SDK は WebSocket を閉じ、アクティブなホスト型レスポンスを破棄します。後続の実行では、破棄したレスポンスを再開せず、新しいホスト型レスポンスを開始します。
+ストリーミング実行では、終端イベントまでストリームを読み取ってください。利用側が途中で読み取りをやめると、SDK は WebSocket を閉じ、進行中のホスト型レスポンスを破棄します。次回の実行では、破棄したレスポンスを再開するのではなく、新しいホスト型レスポンスを開始します。
 
 #### 現在の制限事項
 
-この実験的な SDK モデルは、Responses WebSocket トランスポートのみをサポートします。ベータ版 Responses API は HTTP 経由のホスト型マルチエージェントもサポートしていますが、`OpenAIHostedMultiAgentModel` は 1 つの WebSocket を開いたままにし、SDK ランナーが処理を続ける前に各ローカル関数の出力をアクティブなレスポンスに注入できるようにしています。
+実験的な SDK モデルが対応するのは、Responses の WebSocket トランスポートのみです。ベータ版の Responses API は HTTP 経由のホスト型マルチエージェントにも対応していますが、`OpenAIHostedMultiAgentModel` は、SDK の Runner がローカル関数の出力を 1 件ずつ進行中のレスポンスに注入してから処理を続けられるように、1 つの WebSocket 接続を開いたままにします。
 
-進行中のホスト型レスポンスの継続状態は、`OpenAIHostedMultiAgentModel` インスタンスが保持します。モデルは、保留中の関数出力を注入する前に、閉じられた WebSocket を再接続できます。ただし、承認や中断されたツールを再開する際は、同じモデルインスタンスと、同じ WebSocket トランスポートのヘッダーおよびクエリを使用する必要があります。モデルを再作成すると、継続状態が失われます。また、1 つのモデルインスタンスで同時にアクティブにできる実行は 1 つだけです。
+進行中のホスト型レスポンスの継続状態は、`OpenAIHostedMultiAgentModel` インスタンスが保持します。保留中の関数出力を注入する前に、モデルは閉じた WebSocket に再接続できます。ただし、承認待ちやツールの中断から再開するには、同じモデルインスタンスと、同じ WebSocket トランスポートのヘッダーおよびクエリを使用する必要があります。モデルを作り直すと、継続状態は失われます。また、1 つのモデルインスタンスで同時に進行できる実行は 1 件のみです。
 
-トランスポート障害後に安全に再実行できるのは、リクエストフレームが送信されていないことを SDK が把握している場合だけです。サーバーがフレームを受信した可能性がある場合、SDK はそのエラーを安全に再実行できないものとしてマークし、ホスト側のターンを自動的に繰り返しません。一般的な再試行ポリシーについては、[モデルの再試行](#model-retries)を参照してください。
+トランスポート障害でリクエストを安全に再送できるのは、リクエストフレームが送信されなかったと SDK が確認できる場合のみです。サーバーがフレームを受信した可能性がある場合、SDK はエラーを安全に再送できないものとして扱い、ホスト側のターンを自動的にやり直しません。一般的なリトライポリシーについては、[モデルのリトライ](#model-retries)を参照してください。
 
-このモデルを SDK のハンドオフ、`reasoning.summary`、`max_tool_calls` と組み合わせないでください。これらの組み合わせは、リクエストが送信される前に失敗します。`modelSettings.contextManagement` で設定するサーバー側のコンパクションしきい値は引き続きサポートされますが、Responses のコンパクションエンドポイントへの明示的な呼び出しは、このモデルのライフサイクルの対象外です。安定版の `OpenAIResponsesModel` では、SDK のハンドオフと agents-as-tools を引き続き使用できます。
+このモデルを SDK のハンドオフ、`reasoning.summary`、`max_tool_calls` と併用しないでください。これらを組み合わせると、リクエストを送信する前にエラーになります。`modelSettings.contextManagement` で設定するサーバー側の圧縮しきい値は引き続きサポートされますが、Responses の圧縮エンドポイントを明示的に呼び出す処理は、このモデルのライフサイクルの対象外です。安定版の `OpenAIResponsesModel` では、SDK のハンドオフと agents-as-tools を引き続き使用できます。
 
 ---
 
 ## モデルの動作とプロンプト
 
-### モデル設定（ModelSettings）
+### ModelSettings
 
-`ModelSettings` は OpenAI のパラメーターに対応していますが、プロバイダーには依存しません。
+`ModelSettings` は OpenAI のパラメーターを反映していますが、特定のプロバイダーには依存しません。
 
-| フィールド | 型 | 備考 |
+| フィールド | 型 | 注記 |
 | --- | --- | --- |
-| `temperature` | `number` | 創造性と決定性のバランスです。 |
-| `topP` | `number` | Nucleus sampling です。 |
-| `frequencyPenalty` | `number` | 繰り返されるトークンにペナルティを与えます。 |
-| `presencePenalty` | `number` | 新しいトークンを促します。 |
-| `toolChoice` | `'auto' \| 'required' \| 'none' \| string` | [エージェント](/openai-agents-js/ja/guides/agents#forcing-tool-use)のツール使用の強制に関する説明を参照してください。OpenAI Responses では、利用可能な場合に `toolChoice: 'computer'` が一般提供（GA）版の組み込みコンピュータツールの使用を強制します。 |
-| `parallelToolCalls` | `boolean` | サポートされている場合に、並列の関数呼び出しを許可します。 |
-| `truncation` | `'auto' \| 'disabled'` | トークンの切り詰め戦略です。 |
-| `maxTokens` | `number` | レスポンスの最大トークン数です。 |
-| `timeoutMs` | `number` | モデルリクエストの各試行に適用する協調的タイムアウト（ミリ秒）です。有限値で、`0` より大きく、`2147483647` 以下でなければなりません。 |
-| `store` | `boolean` | 検索 / RAG ワークフローのためにレスポンスを永続化します。 |
-| `promptCacheRetention` | `'in-memory' \| '24h' \| null` | サポートされている場合に、従来のプロンプトキャッシュの最大保持ポリシーを制御します。これは `promptCacheOptions.ttl` とは独立しています。 |
+| `temperature` | `number` | 出力の創造性と決定性のバランス |
+| `topP` | `number` | ニュークリアスサンプリング |
+| `frequencyPenalty` | `number` | トークンの繰り返しを抑制します。 |
+| `presencePenalty` | `number` | 新しいトークンの使用を促します。 |
+| `toolChoice` | `'auto' \| 'required' \| 'none' \| string` | [ツール使用の強制](/openai-agents-js/ja/guides/agents#forcing-tool-use)を参照してください。OpenAI Responses では、`toolChoice: 'computer'` を指定すると、一般提供（GA）の組み込みコンピューターツールが利用可能な場合に、その使用を強制します。 |
+| `parallelToolCalls` | `boolean` | 対応している場合、関数の並列呼び出しを許可します。 |
+| `truncation` | `'auto' \| 'disabled'` | トークンの切り詰め方法 |
+| `maxTokens` | `number` | 対応している場合の、レスポンスあたりの最大出力トークン数です。OpenAI の推論モデルでは推論トークンもこの上限に含まれるため、テキストが生成される前に上限に達することがあります。[Chat Completions での打ち切り](#chat-completions-truncation)を参照してください。 |
+| `timeoutMs` | `number` | モデルリクエストの試行ごとに適用される協調的なタイムアウトをミリ秒単位で指定します。`0` より大きく `2147483647` 以下の有限値である必要があります。 |
+| `store` | `boolean` | レスポンスを後で取得したり、RAG ワークフローで使用したりできるように保存します。 |
+| `promptCacheRetention` | `'in-memory' \| '24h' \| null` | 対応している場合、従来のプロンプトキャッシュの最大保持期間を制御します。`promptCacheOptions.ttl` とは独立した設定です。 |
 | `promptCacheOptions` | `{ mode?: 'implicit' \| 'explicit'; ttl?: '30m' }` | GPT-5.6 以降のモデルで、暗黙的または明示的なプロンプトキャッシュのブレークポイントを制御します。 |
-| `contextManagement` | `ModelSettingsContextManagement` | サーバー側のコンパクションなど、プロバイダーのコンテキスト管理を制御します。 |
-| `reasoning.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | 対応する gpt-5.x モデルの推論の労力です。`max` は GPT-5.6 でサポートされています。 |
+| `contextManagement` | `ModelSettingsContextManagement` | サーバー側での圧縮など、プロバイダーのコンテキスト管理を制御します。 |
+| `reasoning.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | 対応する gpt-5.x モデルの推論の強度です。GPT-5.6 は `max` に対応しています。 |
 | `reasoning.mode` | `'standard' \| 'pro' \| string` | 推論の実行モードを選択します。この設定には Responses API が必要です。 |
-| `reasoning.context` | `'auto' \| 'current_turn' \| 'all_turns' \| null` | 後続のターンで、どの推論項目をモデルに再提示するかを制御します。この設定には Responses API が必要です。 |
-| `reasoning.summary` | `'auto' \| 'concise' \| 'detailed'` | モデルが返す推論の要約の量を制御します。 |
-| `text.verbosity` | `'low' \| 'medium' \| 'high'` | gpt-5.x などのテキストの詳細度です。 |
-| `providerData` | `Record<string, any>` | 基盤となるモデルにそのまま転送される、プロバイダー固有のオプションです。 |
-| `preserveRawUsage` | `boolean` | 完了した各モデルレスポンスについて、SDK による正規化前のプロバイダー使用量を、元のデータから切り離した JSON 互換のスナップショットとして保持します。デフォルトでは無効です。 |
-| `retry` | `ModelRetrySettings` | 実行時のみ使用される、オプトイン方式の再試行設定です。[モデルの再試行](#model-retries)を参照してください。 |
+| `reasoning.context` | `'auto' \| 'current_turn' \| 'all_turns' \| null` | 後続のターンでどの推論項目をモデルに再提示するかを制御します。この設定には Responses API が必要です。 |
+| `reasoning.summary` | `'auto' \| 'concise' \| 'detailed'` | モデルが返す推論の要約の詳細度を制御します。 |
+| `text.verbosity` | `'low' \| 'medium' \| 'high'` | gpt-5.x などのテキストの詳細度 |
+| `providerData` | `Record<string, any>` | 基盤となるモデルにそのまま渡されるプロバイダー固有のオプション |
+| `preserveRawUsage` | `boolean` | モデルのレスポンスが正常に完了するたびに、SDK による正規化前のプロバイダーの使用量データを、元データから独立した JSON 互換のスナップショットとして保持します。デフォルトでは無効です。 |
+| `retry` | `ModelRetrySettings` | 実行時にのみ適用されるオプトインのリトライ設定です。[モデルのリトライ](#model-retries)を参照してください。 |
 
-設定はどちらのレベルにも適用できます。
+複数のエージェントでデフォルト設定を共有するには、Runner に `modelSettings` を設定します。次のエージェントでは、Runner が `temperature` を `0.3` に設定していても、`0.7` が使用されます。
 
 <Code lang="typescript" code={modelSettingsExample} title="モデル設定" />
 
-`Runner` レベルの設定は、競合するエージェントごとの設定を上書きします。`reasoning`、`text`、`promptCacheOptions`、`retry` のネストされたフィールドは、継承した値を `undefined` で明示的にクリアしない限り、ランナーとエージェントの設定間でマージされます。
+SDK は、`reasoning`、`text`、`promptCacheOptions`、`retry` をフィールド単位でマージします。フィールドを省略すると Runner の値を継承し、`undefined` を指定するとその値を解除できます。エージェントに `providerData` を設定すると、Runner の `providerData` オブジェクト全体が置き換わります。
 
-`timeoutMs` が経過すると、SDK は現在のモデルリクエストの試行を中止します。再試行処理が別の試行を開始せず、別の失敗も通知しない場合、SDK は [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror) を発生させます。実行レベルの中止シグナルは、引き続き実行全体をキャンセルします。モデルの再試行が有効な場合、再試行ポリシーはタイムアウトを他の失敗した試行と同様に評価します。SDK が再試行するのは、そのポリシーが再試行を選択し、かつリクエストを安全に再実行できるか、アプリケーションが安全でない再実行を明示的に承認した場合だけです。
+`timeoutMs` が経過すると、SDK は現在のモデルリクエストの試行を中止します。リトライ処理で次の試行が始まらず、別のエラーも発生しなければ、SDK は [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror) を発生させます。実行レベルの中止シグナルは、引き続き実行全体をキャンセルします。モデルのリトライが有効な場合、リトライポリシーはタイムアウトを他の試行の失敗と同様に評価します。SDK がリトライするのは、ポリシーがリトライを許可し、かつリクエストを安全に再送できる場合、またはアプリケーションが安全でない再送を明示的に承認した場合のみです。
 
-プロバイダー固有の使用量フィールドが必要な場合や、省略されたフィールドと正規化されたゼロを区別する必要がある場合は、`preserveRawUsage: true` を設定してください。OpenAI Responses、OpenAI Chat Completions、AI SDK ベースのモデルは、ストリーミング実行と非ストリーミング実行の両方でこれをサポートしています。保持はベストエフォートです。プロバイダーが使用量を返さない場合や、単純な JSON 互換データとして安全にコピーできない値を返す場合、`rawUsage` は `undefined` のままです。保持されたペイロードへのアクセス方法については、[エージェントの実行結果](/openai-agents-js/ja/guides/results#raw-responses)の元のレスポンスに関する説明を参照してください。
+プロバイダー固有の使用量フィールドが必要な場合や、省略されたフィールドと正規化で `0` になった値を区別したい場合は、`preserveRawUsage: true` を設定してください。OpenAI Responses、OpenAI Chat Completions、AI SDK を使うモデルでは、ストリーミング実行と非ストリーミング実行の両方で使用できます。データの保持はベストエフォートです。プロバイダーが使用量を返さない場合や、通常の JSON 互換データとして安全にコピーできない値を返した場合、`rawUsage` は `undefined` のままになります。保持されたデータにアクセスする方法については、[元のレスポンス](/openai-agents-js/ja/guides/results#raw-responses)を参照してください。
 
 #### GPT-5.6 の推論とプロンプトキャッシュの制御
 
-GPT-5.6 では、リクエストレベルの推論モードと、明示的なプロンプトキャッシュのブレークポイントが追加されています。`reasoning.mode` と `reasoning.context` は Responses 専用の設定です。`OpenAIChatCompletionsModel` は 1 度だけ警告を出してこれらを無視しますが、厳密な機能検証が有効な場合はリクエスト前に `UserError` を発生させます。`reasoning.effort` は、対応する Chat Completions モデルで引き続き利用できます。
+GPT-5.6 では、リクエスト単位の推論モードと、明示的なプロンプトキャッシュのブレークポイントが追加されました。`reasoning.mode` と `reasoning.context` は Responses 専用の設定です。`OpenAIChatCompletionsModel` はこれらの設定に対して一度だけ警告を出して無視するか、厳密な機能検証が有効な場合は、リクエストを送信する前に `UserError` を発生させます。`reasoning.effort` は、対応する Chat Completions モデルで引き続き利用できます。
 
-`promptCacheOptions` は、Responses と Chat Completions のどちらのモデル経路でも転送されます。デフォルトの `implicit` モードでは、明示的なブレークポイントに加えて、OpenAI が自動的なブレークポイントを選択できます。`promptCacheBreakpoint: { mode: 'explicit' }` でマークされたコンテンツパートだけを使用するには、`mode: 'explicit'` を設定してください。現在サポートされている最小キャッシュ有効期間は `30m` です。
+`promptCacheOptions` は、Responses と Chat Completions のどちらのモデルでも API に渡されます。デフォルトの `implicit` モードでは、明示的に指定されたブレークポイントに加えて、OpenAI が自動でブレークポイントを選択できます。`promptCacheBreakpoint: { mode: 'explicit' }` を指定したコンテンツパートだけをブレークポイントとして使うには、`mode: 'explicit'` を設定します。現在サポートされているキャッシュの最小有効期間は `30m` です。
 
 <Code
   lang="typescript"
@@ -412,115 +420,115 @@ GPT-5.6 では、リクエストレベルの推論モードと、明示的なプ
   title="GPT-5.6 のリクエスト制御の設定"
 />
 
-明示的なブレークポイントは、GPT-5.6 以降のモデルでサポートされています。サポートされるコンテンツパートの型やブレークポイントの上限は API によって異なります。最新の詳細については、公式の[プロンプトキャッシュのブレークポイントガイド](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-breakpoints)を参照してください。
+GPT-5.6 以降のモデルは、明示的なブレークポイントに対応しています。対応するコンテンツパートの種類とブレークポイントの上限は API によって異なります。最新の詳細については、公式の[プロンプトキャッシュのブレークポイントガイド](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-breakpoints)を参照してください。
 
-### モデルの再試行
+### モデルのリトライ
 
-再試行は実行時のみ使用され、オプトイン方式です。`modelSettings.retry` を設定し、ポリシーが再試行の判断を返さない限り、SDK はモデルリクエストを再試行しません。
+リトライは実行時にのみ適用されるオプトイン機能です。`modelSettings.retry` を設定し、ポリシーがリトライする判断を返さない限り、SDK はモデルリクエストをリトライしません。
 
-<Code lang="typescript" code={retryExample} title="モデルの再試行の有効化" />
+<Code lang="typescript" code={retryExample} title="モデルのリトライの有効化" />
 
-`ModelRetrySettings` には 3 つのフィールドがあります。
+`ModelRetrySettings` には、次の 3 つのフィールドがあります。
 
-| フィールド | 型 | 備考 |
+| フィールド | 型 | 注記 |
 | --- | --- | --- |
-| `maxRetries` | `number` | 初回リクエストの後に許可される再試行回数です。 |
-| `backoff` | `{ initialDelayMs?, maxDelayMs?, multiplier?, jitter? }` | ポリシーが `delayMs` を返さずに再試行する場合の、デフォルトの遅延戦略です。`backoff.maxDelayMs` が上限を設定するのは、この計算されたバックオフ遅延だけです。ポリシーが返す明示的な `delayMs` の値や、retry-after ヒントには上限を設定しません。 |
-| `policy` | `RetryPolicy` | 再試行するかどうかを決定するコールバックです。この関数は実行時のみ使用され、永続化された実行状態にはシリアライズされません。 |
+| `maxRetries` | `number` | 最初のリクエスト後に許可される最大リトライ回数 |
+| `backoff` | `{ initialDelayMs?, maxDelayMs?, multiplier?, jitter? }` | ポリシーが `delayMs` を返さずにリトライを選択したときのデフォルトの待機方法です。`backoff.maxDelayMs` は、計算されたバックオフの待機時間にのみ上限を設定します。ポリシーが明示的に返した `delayMs` や、リトライまでの待機時間を示すヒントには適用されません。 |
+| `policy` | `RetryPolicy` | リトライするかどうかを決めるコールバックです。この関数は実行時にのみ使われ、永続化される実行状態にはシリアル化されません。 |
 
-再試行ポリシーは、以下を含む `RetryPolicyContext` を受け取ります。
+リトライポリシーは、次の情報を含む `RetryPolicyContext` を受け取ります。
 
-- 試行回数を考慮した判断を行うための `attempt` と `maxRetries`
-- ストリーミングと非ストリーミングの動作を分岐させるための `stream`
-- 元のエラーを確認するための `error`
-- `statusCode`、`retryAfterMs`、`errorCode`、`isNetworkError`、`isAbort` などの `normalized` 情報
-- 基盤となるモデルまたはプロバイダーが再試行の指針を提供できる場合の `providerAdvice`
-- プロバイダー固有のエラーを再解釈することなく、アプリケーションのポリシーがランナーの安定した再実行分類を確認できるようにする `replaySafety`、`responseStarted`、`statefulRequest`
+- `attempt` と `maxRetries`: 試行回数に応じた判断に使う情報
+- `stream`: ストリーミング実行と非ストリーミング実行で処理を分けるための情報
+- `error`: 元のエラーを直接確認するための情報
+- `normalized`: `statusCode`、`retryAfterMs`、`errorCode`、`isNetworkError`、`isAbort` などの正規化された情報
+- `providerAdvice`: 基盤となるモデルやプロバイダーが提供できる場合のリトライ推奨
+- `replaySafety`、`responseStarted`、`statefulRequest`: アプリケーションのポリシーが、プロバイダー固有のエラーを独自に解釈し直さずに、Runner による一貫した再送安全性の判定を確認するための情報
 
-ポリシーは、次のいずれかを返せます。
+ポリシーは次のいずれかを返せます。
 
-- 単純な再試行の判断を示す `true` / `false`
-- 遅延を上書きしたり、ログ用の診断理由を付加したり、プロバイダーが安全でないと判断した非ストリーミングの再実行を明示的に許可したりする場合の `{ retry, delayMs?, reason?, approveUnsafeReplay? }`
+- `true` / `false`: リトライするかどうかだけを返す場合
+- `{ retry, delayMs?, reason?, approveUnsafeReplay? }`: 待機時間を上書きする場合、ログ用に判断理由を付ける場合、またはプロバイダーが安全でないと判定した非ストリーミングリクエストの再送を明示的に承認する場合
 
-SDK は、すぐに使えるヘルパーを `retryPolicies` でエクスポートしています。
+SDK は、`retryPolicies` に次のヘルパーを用意しています。
 
 | ヘルパー | 動作 |
 | --- | --- |
-| `retryPolicies.never()` | 常に再試行しません。 |
-| `retryPolicies.providerSuggested()` | プロバイダーの再試行に関する助言がある場合は、それに従います。 |
+| `retryPolicies.never()` | 常にリトライを拒否します。 |
+| `retryPolicies.providerSuggested()` | プロバイダーからリトライ推奨が得られる場合は、それに従います。 |
 | `retryPolicies.networkError()` | 一時的なトランスポート障害や接続障害に一致します。 |
 | `retryPolicies.httpStatus([..])` | 指定した HTTP ステータスコードに一致します。 |
-| `retryPolicies.retryAfter()` | retry-after ヒントがある場合にのみ再試行し、そのヒントを、`backoff.maxDelayMs` による上限が適用されない明示的な遅延として使用します。 |
-| `retryPolicies.any(...)` | ネストされたポリシーのいずれかが再試行を選択した場合に再試行します。 |
-| `retryPolicies.all(...)` | ネストされたすべてのポリシーが再試行を選択した場合にのみ再試行します。 |
+| `retryPolicies.retryAfter()` | リトライまでの待機時間を示すヒントがある場合にのみリトライし、そのヒントを明示的な待機時間として使用します。この待機時間には `backoff.maxDelayMs` による上限が適用されません。 |
+| `retryPolicies.any(...)` | 組み合わせたポリシーのうち、いずれかがリトライを許可した場合にリトライします。 |
+| `retryPolicies.all(...)` | 組み合わせたポリシーがすべてリトライを許可した場合にのみリトライします。 |
 
-ポリシーを組み合わせる場合、最初の基本コンポーネントとして最も安全なのは `providerSuggested()` です。プロバイダーが判断できる場合に、プロバイダーによる拒否や再実行の安全性に関する承認を保持するためです。
+ポリシーを組み合わせる場合は、`providerSuggested()` を起点にするのが最も安全です。プロバイダーが再送の安全性を判断できる場合に、その拒否や安全な再送の承認を尊重できるためです。
 
-#### 安全性の境界
+#### 安全上の制約
 
-次のような失敗は、自動的には再試行されません。
+次のような失敗は、自動でリトライされません。
 
 - 中止エラー
-- 可視イベントまたは元のモデルイベントがすでに出力された後のストリーミング実行
-- 再実行を安全でないとするプロバイダーの助言
+- ストリーミング実行で、外部から確認できるイベントやモデルの元イベントがすでに送出された後の失敗
+- プロバイダーの推奨情報で再送が安全でないと判定された失敗
 
-`previousResponseId` または `conversationId` を使用するステートフルな後続リクエストも、より慎重に扱われます。これらのリクエストでは、`networkError()` や `httpStatus([500])` などの、プロバイダーに基づかない判定だけでは不十分です。再試行ポリシーには、通常は `retryPolicies.providerSuggested()` を通じて、プロバイダーによる安全な再実行の承認を含める必要があります。
+`previousResponseId` や `conversationId` を使う、状態を持つ後続リクエストも、より慎重に扱われます。このようなリクエストの場合、`networkError()` や `httpStatus([500])` など、プロバイダーの判断に基づかない条件だけでは不十分です。リトライポリシーには、通常 `retryPolicies.providerSuggested()` を通じて、再送が安全であるというプロバイダーの承認を含める必要があります。
 
-アプリケーションは、`{ retry: true, approveUnsafeReplay: true }` を返すことで、非ストリーミングリクエストに対するプロバイダーの「安全でない」という分類を上書きできます。これは、先のリクエストがすでに受け付けられている可能性があり、再試行によってレスポンスやその他のプロバイダー側の処理が重複する可能性を明示的に認めるものです。アプリケーションがその結果を許容できる場合にのみ使用してください。これは、中止処理、イベントを出力済みのストリーミングリクエスト、安全でないストリーミングの再実行を上書きしません。`retryPolicies.any(...)` または `retryPolicies.all(...)` でポリシーを組み合わせる場合、返される判断が `approveUnsafeReplay: true` を明示的に設定している場合にのみ、承認が保持されます。
+非ストリーミングリクエストでは、アプリケーションは `{ retry: true, approveUnsafeReplay: true }` を返すことで、プロバイダーが再送を安全でないとした判定を上書きできます。これは、先のリクエストがすでに受理された可能性があり、リトライによってレスポンスやプロバイダー側のその他の処理が重複しうることを明示的に了承するものです。アプリケーションがその結果を許容できる場合にのみ使用してください。この承認で上書きできるのはそれ以外の条件に限られ、中止処理、すでにイベントを送出したストリーミングリクエスト、ストリーミングでの安全でない再送には適用されません。`retryPolicies.any(...)` や `retryPolicies.all(...)` でポリシーを組み合わせる場合は、返された判断に `approveUnsafeReplay: true` が明示されているときにのみ、承認が引き継がれます。
 
-#### ランナーとエージェントのマージ動作
+#### Runner とエージェント間のマージの動作
 
-`retry` は、ランナーレベルとエージェントレベルの `modelSettings` の間でディープマージされます。
+`retry` は、Runner とエージェントそれぞれの `modelSettings` の間で、ネストしたフィールドまでマージされます。
 
-- エージェントは `retry.maxRetries` だけを上書きし、ランナーの `policy` を引き続き継承できます。
-- エージェントは `retry.backoff` の一部だけを上書きし、同じ階層の他のバックオフフィールドをランナーから維持できます。
-- 継承された `policy` または `backoff` を削除する必要がある場合は、そのフィールドを明示的に `undefined` に設定してください。
+- エージェントは `retry.maxRetries` だけを上書きし、Runner の `policy` はそのまま継承できます。
+- エージェントは `retry.backoff` の一部だけを上書きし、その他の `backoff` フィールドは Runner の設定を維持できます。
+- 継承された `policy` や `backoff` を削除するには、そのフィールドに `undefined` を明示的に設定します。
 
-ログ出力を含む、より詳しいコード例については、[`examples/basic/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/retry.ts) と [`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts) を参照してください。
+ログ出力を含む、より詳しいコード例は、[`examples/basic/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/retry.ts) と [`examples/ai-sdk/retry.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/ai-sdk/retry.ts) を参照してください。
 
 ---
 
 ### プロンプト
 
-OpenAI は、2026 年 11 月 30 日に保存済みプロンプトオブジェクトのサポートを終了しました。エージェントが `prompt` を使用している場合は、そのオプションを削除し、アプリケーションコード内でプロンプトを再作成してください。
+OpenAI は 2026 年 11 月 30 日に、保存済みプロンプトオブジェクトのサポートを終了しました。エージェントが `prompt` を使用している場合は、そのオプションを削除し、アプリケーションコード内でプロンプトを再作成してください。
 
-信頼できる指示は `instructions` に配置してください。固定の指示には文字列を、実行コンテキストに依存する値には[エージェント](/openai-agents-js/ja/guides/agents#dynamic-instructions)で説明されている関数を使用してください。入力は別に構築し、`run(agent, input)` に渡してください。メッセージのロールを保持し、ユーザーが提供した値はユーザーメッセージ内に保持してください。
+信頼できる指示は `instructions` に記述します。固定の指示には文字列を使用し、実行時のコンテキストに応じて変わる値には[関数](/openai-agents-js/ja/guides/agents#dynamic-instructions)を使用します。入力は別に組み立て、`run(agent, input)` に渡します。メッセージのロールを維持し、ユーザーが指定した値はユーザーメッセージに含めてください。
 
-以前は保存済みプロンプトから提供されていた `model`、`modelSettings`、`tools` を、エージェントに設定してください。[OpenAI 移行ガイド](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)を参照してください。
+保存済みプロンプトで指定していた `model`、`modelSettings`、`tools` は、エージェントに設定してください。[OpenAI の移行ガイド](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)を参照してください。
 
 ---
 
-## 高度なプロバイダーとオブザーバビリティ
+## 高度なプロバイダー設定と可観測性
 
 ### カスタムモデルプロバイダー
 
-独自のプロバイダーを実装する方法はシンプルです。`ModelProvider` と `Model` を実装し、そのプロバイダーを `Runner` コンストラクターに渡します。
+独自のプロバイダーを作成するには、`ModelProvider` と `Model` を実装し、そのプロバイダーを `Runner` のコンストラクターに渡します。
 
 <Code
   lang="typescript"
   code={modelCustomProviderExample}
-  title="最小限のカスタムプロバイダー"
+  title="最小構成のカスタムプロバイダー"
 />
 
-すべての `run()` 呼び出しと新しく構築されるすべての `Runner` で、同じプロバイダーをデフォルトとして使用するには、アプリの起動時に 1 度設定します。
+すべての `run()` 呼び出しと、新しく生成するすべての `Runner` で同じプロバイダーをデフォルトで使うには、アプリの起動時に一度だけ設定します。
 
 <Code
   lang="typescript"
   code={setDefaultModelProviderExample}
-  title="デフォルトモデルプロバイダーの設定"
+  title="デフォルトのモデルプロバイダーの設定"
 />
 
-これは、アプリで OpenAI 以外のプロバイダーを標準として採用しており、すべての箇所でカスタムの `Runner` を渡したくない場合に便利です。
+この方法は、アプリ全体で OpenAI 以外のプロバイダーに統一し、各所でカスタムの `Runner` を渡さずに済ませたい場合に便利です。
 
 #### AI SDK 連携
 
-`ModelProvider` を自分で実装せずに OpenAI 以外のモデルを使用するには、[AI SDK 連携](/openai-agents-js/ja/extensions/ai-sdk)を参照してください。このアダプターを使うと、AI SDK モデルをエージェントのランタイムに直接組み込めます。アプリですでに AI SDK プロバイダーを標準として採用している場合や、より幅広いプロバイダーエコシステムを利用したい場合に便利です。また、Agents SDK の `providerData` が AI SDK の `providerMetadata` にどのように対応するかや、AI SDK UI ルートで利用できるストリームヘルパーについても説明しています。
+`ModelProvider` を実装せずに OpenAI 以外のモデルを使うには、[Vercel の AI SDK で任意のモデルを使用する方法](/openai-agents-js/ja/extensions/ai-sdk)を参照してください。このアダプターを使うと、AI SDK のモデルをエージェントのランタイムに直接組み込めます。アプリですでに AI SDK のプロバイダーを標準としている場合や、より幅広いプロバイダーを利用したい場合に便利です。このガイドでは、Agents SDK の `providerData` と AI SDK の `providerMetadata` の対応関係や、AI SDK の UI ルートで利用できるストリーミング用ヘルパーについても説明しています。
 
 ---
 
 ### トレーシングの認証情報
 
-対応するサーバーランタイムでは、トレーシングはデフォルトで有効になっています。トレースのエクスポートにデフォルトの OpenAI API キーとは異なる認証情報を使用する場合にのみ、`setTracingExportApiKey()` を使用してください。
+対応するサーバーランタイムでは、トレーシングはデフォルトですでに有効になっています。トレースのエクスポートにデフォルトの OpenAI API キーとは異なる認証情報を使用する場合にのみ、`setTracingExportApiKey()` を使用してください。
 
 <Code
   lang="typescript"
@@ -528,12 +536,12 @@ OpenAI は、2026 年 11 月 30 日に保存済みプロンプトオブジェク
   title="トレーシングのエクスポート用 API キーの設定"
 />
 
-これにより、その認証情報を使って [OpenAI ダッシュボード](https://platform.openai.com/traces)にトレースが送信されます。カスタムの取り込みエンドポイントや再試行の調整など、エクスポーターのカスタマイズについては、[トレーシング](/openai-agents-js/ja/guides/tracing#openai-tracing-exporter)を参照してください。
+この設定により、その認証情報を使ってトレースが [OpenAI ダッシュボード](https://platform.openai.com/traces)に送信されます。取り込み用のカスタムエンドポイントやリトライの調整など、エクスポーターのカスタマイズについては、[トレーシング](/openai-agents-js/ja/guides/tracing#openai-tracing-exporter)を参照してください。
 
 ---
 
 ## 次のステップ
 
-- [エージェントの実行](/openai-agents-js/ja/guides/running-agents)について詳しく学びます。
-- [ツール](/openai-agents-js/ja/guides/tools)でモデルの機能を拡張します。
-- 必要に応じて[ガードレール](/openai-agents-js/ja/guides/guardrails)や[トレーシング](/openai-agents-js/ja/guides/tracing)を追加します。
+- [エージェントの実行](/openai-agents-js/ja/guides/running-agents)について学ぶ
+- [ツール](/openai-agents-js/ja/guides/tools)でモデルに機能を追加する
+- 必要に応じて[ガードレール](/openai-agents-js/ja/guides/guardrails)や[トレーシング](/openai-agents-js/ja/guides/tracing)を追加する
