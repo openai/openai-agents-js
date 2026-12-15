@@ -89,8 +89,8 @@ export type OpenAIResponsesCompactionSessionOptions = {
    * The OpenAI model to use for `responses.compact`.
    *
    * Defaults to `DEFAULT_OPENAI_MODEL`. The final slash-delimited component must resemble an
-   * OpenAI model name (for example `gpt-4.1`, `o3`, or a fine-tuned `ft:gpt-*` identifier).
-   * For a namespaced ID such as `openai/gpt-4.1`, the client receives the full ID.
+   * OpenAI model name such as `gpt-6.2-sol` or a fine-tuned `ft:gpt-*` identifier.
+   * For a namespaced ID such as `openai/gpt-6.2-sol`, the client receives the full ID.
    */
   model?: OpenAI.ResponsesModel;
   /**
