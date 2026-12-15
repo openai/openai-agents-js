@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "astro dev",
     "start": "astro dev",
-    "build": "astro build",
+    "build": "node src/scripts/translate.ts --mode check-models && astro build",
     "preview": "astro preview",
     "astro": "astro",
     "translate": "node src/scripts/translate.ts"
