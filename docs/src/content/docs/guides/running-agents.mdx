@@ -90,7 +90,7 @@ If you are creating your own `Runner` instance, you can pass in a `RunConfig` ob
 | --- | --- | --- |
 | `model` | `string \| Model` | Default model for agents that omit `model`. An agent's own model name or `Model` instance takes precedence. After a handoff, the same rule applies to the receiving agent. |
 | `modelProvider` | `ModelProvider` | Resolves model names – defaults to the OpenAI provider. |
-| `modelSettings` | `ModelSettings` | Global tuning parameters that override per‑agent settings. See the [models guide](/openai-agents-js/guides/models#modelsettings) for details, including opt-in retry configuration. |
+| `modelSettings` | `ModelSettings` | Default model settings for agents. An agent's own model settings take precedence field by field. See the [models guide](/openai-agents-js/guides/models#modelsettings) for details, including opt-in retry configuration. |
 | `handoffInputFilter` | `HandoffInputFilter` | Mutates input items when performing handoffs (if the handoff itself doesn’t already define one). |
 | `inputGuardrails` | `InputGuardrail[]` | Guardrails applied to the _initial_ user input. |
 | `outputGuardrails` | `OutputGuardrail[]` | Guardrails applied to the _final_ output. |
