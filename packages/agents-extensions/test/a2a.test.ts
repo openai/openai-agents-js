@@ -16,6 +16,12 @@ const route = {
 const advertised = {
   supportedInterfaces: [{ ...route, url: 'https://other.example' }, route],
 };
+const skill = { id: 'stock', name: 'Inventory', description: 'Count mugs' };
+const cardLimit = 1024 * 1024;
+const emptySkill = { id: '', name: '', description: '' };
+const maxSkills = Math.floor(
+  cardLimit / (JSON.stringify(emptySkill).length + 1),
+);
 const card = AgentCard.fromJSON(advertised);
 const task = { id: 'order/1', contextId: 'conversation', status: { state: 6 } };
 const message = {
@@ -144,6 +150,103 @@ describe('A2AClient', () => {
     expect(requests[3].params.message.messageId).not.toBe(
       requests[0].params.message.messageId,
     );
+  });
+
+  it.each([
+    { skills: [0] },
+    { skills: [null] },
+    { skills: Array(maxSkills + 1).fill({}) },
+    { skills: [{ ...skill, description: 7 }] },
+    { supportedInterfaces: [route, 0] },
+    { signatures: [[]] },
+    { capabilities: { extensions: [false] } },
+    { securitySchemes: [0] },
+    { security_schemes: { auth: 0 } },
+    { securityRequirements: [{ schemes: [0] }] },
+    { skills: [{ ...skill, security_requirements: [0] }] },
+  ])(
+    'rejects malformed discovery entries before conversion and dispatch (%#)',
+    async (invalid) => {
+      const fetch = vi.fn(async () =>
+        Response.json({ ...advertised, ...invalid }),
+      );
+      const client = new A2AClient({ rpcUrl, cardUrl, fetch });
+      const decode = vi.spyOn(AgentCard, 'fromJSON');
+      try {
+        await expect(client.sendMessage('stock')).rejects.toMatchObject({
+          reason: 'protocol',
+          outcomeUnknown: false,
+        });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(decode).not.toHaveBeenCalled();
+      } finally {
+        decode.mockRestore();
+      }
+    },
+  );
+
+  it('keeps the order and defaults of skills serialized by the A2A SDK', async () => {
+    const source = AgentCard.fromJSON({
+      ...advertised,
+      skills: [
+        { ...skill, id: '' },
+        { ...skill, name: '' },
+        { ...skill, description: '' },
+        { id: 'other' },
+        emptySkill,
+      ],
+    });
+    const client = new A2AClient({
+      rpcUrl,
+      cardUrl,
+      fetch: async () => Response.json(AgentCard.toJSON(source)),
+    });
+    expect(await client.discover()).toEqual(source);
+  });
+
+  it('accepts a full card and the corresponding compact skill count', async () => {
+    const complete = { ...emptySkill, tags: ['stock'] };
+    const available =
+      cardLimit - JSON.stringify({ ...advertised, skills: [] }).length;
+    const count = Math.floor(
+      (available + 1) / (JSON.stringify(complete).length + 1),
+    );
+    for (const skills of [
+      Array(count).fill(complete),
+      Array(maxSkills).fill({}),
+    ]) {
+      const client = new A2AClient({
+        rpcUrl,
+        cardUrl,
+        fetch: async () => Response.json({ ...advertised, skills }),
+      });
+      expect((await client.discover()).skills).toHaveLength(skills.length);
+    }
+  });
+
+  it('preserves discovered skills, security requirements and extension data', async () => {
+    const requirements = [{ schemes: { auth: { list: ['read'] } } }];
+    const extensions = [{ uri: 'urn:stock', params: { values: [0, 1] } }];
+    const client = new A2AClient({
+      rpcUrl,
+      cardUrl,
+      fetch: async () =>
+        Response.json({
+          ...advertised,
+          skills: [
+            { ...skill, security_requirements: requirements },
+            { id: null, name: null, description: null },
+          ],
+          capabilities: { extensions },
+        }),
+    });
+    expect(await client.discover()).toMatchObject({
+      skills: [
+        { ...skill, tags: [], securityRequirements: requirements },
+        emptySkill,
+      ],
+      capabilities: { extensions },
+    });
   });
 
   it('copies fixed cards and rejects unsafe destinations', async () => {
