@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { Agent, Runner, tool, ToolCallError } from '@openai/agents';
 import { ScriptedModel, functionCall } from '@openai/agents/testing';
 import { z } from 'zod';
-import { AgentCard, Part, TaskState } from '@a2a-js/sdk';
+import { AgentCard, Message, Part, Task, TaskState } from '@a2a-js/sdk';
 import { describe, it, expect, vi } from 'vitest';
 import { A2AClient, A2AError } from '../src/a2a';
 
@@ -503,6 +503,79 @@ describe('A2AClient', () => {
     }
   });
 
+  it.each([{ text: 7 }, { raw: [1, 2] }])(
+    'rejects malformed direct replies before message conversion (%#)',
+    async (part) => {
+      const client = new A2AClient({
+        rpcUrl,
+        card,
+        fetch: async (_url, init) =>
+          envelope(await requestBody(init), {
+            message: { ...message, parts: [part] },
+          }),
+      });
+      const decode = vi.spyOn(Message, 'fromJSON');
+      try {
+        await expect(client.sendMessage('stock')).rejects.toMatchObject({
+          reason: 'protocol',
+          outcomeUnknown: true,
+        });
+        expect(decode).not.toHaveBeenCalled();
+      } finally {
+        decode.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    { artifacts: [{ artifactId: 'a', parts: [{ raw: 'not base64' }] }] },
+    { history: [{ ...message, parts: [{ url: 42 }] }] },
+    {
+      status: {
+        state: 6,
+        message: { ...message, parts: [{ text: '7', data: null }] },
+      },
+    },
+    { history: [{ ...message, messageId: 7 }] },
+    { artifacts: [{ artifactId: 'a', parts: [{ text: '7', mediaType: 7 }] }] },
+  ])(
+    'rejects malformed task content before task conversion (%#)',
+    async (invalid) => {
+      const fetch = vi.fn(async (_url: unknown, init?: RequestInit) =>
+        envelope(await requestBody(init), { ...task, ...invalid }),
+      );
+      const client = new A2AClient({ rpcUrl, card, fetch });
+      const decode = vi.spyOn(Task, 'fromJSON');
+      try {
+        await expect(
+          client.continueTask(task.id, 'confirm'),
+        ).rejects.toMatchObject({
+          reason: 'protocol',
+          outcomeUnknown: false,
+        });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(decode).not.toHaveBeenCalled();
+      } finally {
+        decode.mockRestore();
+      }
+    },
+  );
+
+  it('accepts padded and URL-safe unpadded bytes in a reply', async () => {
+    const client = new A2AClient({
+      rpcUrl,
+      card,
+      fetch: async (_url, init) =>
+        envelope(await requestBody(init), {
+          message: { ...message, parts: [{ raw: '/w==' }, { raw: '_w' }] },
+        }),
+    });
+    const bytes = { content: { $case: 'raw', value: Buffer.from([255]) } };
+    await expect(client.sendMessage('files')).resolves.toMatchObject({
+      parts: [bytes, bytes],
+    });
+  });
+
   it('preserves explicit null data in messages and task results', async () => {
     const parts = [{ data: null }];
     const reply = { ...message, parts };
@@ -519,7 +592,7 @@ describe('A2AClient', () => {
           ...task,
           artifacts: [{ artifactId: 'lookup', parts }],
           status: { state: 3, message: reply },
-          history: [reply],
+          history: [{ ...reply, role: 'ROLE_USER' }],
         });
       },
     });

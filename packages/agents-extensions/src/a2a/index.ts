@@ -3,8 +3,10 @@ import {
   Message,
   Part,
   Role,
+  roleFromJSON,
   Task,
   TaskState,
+  taskStateFromJSON,
 } from '@a2a-js/sdk';
 import {
   A2AError,
@@ -37,14 +39,26 @@ function id(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function checkParts(
-  parts: unknown,
-  reason: 'request' | 'protocol',
-  decoded?: Part[],
-) {
+function checkMetadata(value: unknown) {
+  if (value !== undefined) object(value);
+}
+
+function checkOptionalStrings(...values: unknown[]) {
+  for (const value of values)
+    requireValue(value === undefined || typeof value === 'string');
+}
+
+function checkStringList(value: unknown) {
+  if (value !== undefined)
+    requireValue(
+      Array.isArray(value) && value.every((item) => typeof item === 'string'),
+    );
+}
+
+function checkParts(parts: unknown, reason: 'request' | 'protocol') {
   requireValue(Array.isArray(parts), reason);
   let nonempty = false;
-  for (const [index, value] of parts.entries()) {
+  for (const value of parts) {
     const part = object(value);
     const fields = ['text', 'data', 'url', 'raw'].filter((key) => key in part);
     requireValue(fields.length === 1, reason);
@@ -53,12 +67,28 @@ function checkParts(
       key === 'data' ? part.data !== undefined : typeof part[key] === 'string',
       reason,
     );
-    // The official decoder treats an explicit JSON null as an absent oneof.
-    if (decoded && part.data === null)
-      decoded[index].content = { $case: 'data', value: null };
+    if (reason === 'protocol') {
+      checkMetadata(part.metadata);
+      checkOptionalStrings(part.filename, part.mediaType, part.media_type);
+      if (typeof part.raw === 'string') {
+        // ProtoJSON allows standard or URL-safe base64, with or without padding.
+        const raw = part.raw;
+        requireValue(
+          /^[a-zA-Z0-9+/_-]*={0,2}$/.test(raw) &&
+            (raw.endsWith('=') ? raw.length % 4 === 0 : raw.length % 4 !== 1),
+        );
+      }
+    }
     if (key !== 'text' || id(part.text)) nonempty = true;
   }
   requireValue(nonempty, reason);
+}
+
+// Only explicit JSON null can lose its content tag after validation.
+function restoreNullData({ parts }: { parts: Part[] }) {
+  for (const part of parts) {
+    part.content ??= { $case: 'data', value: null };
+  }
 }
 
 function checkContext(raw: Record<string, unknown>, contextId?: string) {
@@ -69,29 +99,61 @@ function checkContext(raw: Record<string, unknown>, contextId?: string) {
   requireValue(contextId === undefined || raw.contextId === contextId);
 }
 
+function checkMessage(
+  value: unknown,
+  direct = false,
+  taskId?: string,
+  contextId?: string,
+) {
+  const raw = object(value);
+  const role = roleFromJSON(raw.role);
+  requireValue(
+    id(raw.messageId) &&
+      (role === Role.ROLE_AGENT || (!direct && role === Role.ROLE_USER)),
+  );
+  requireValue(
+    !('task_id' in raw) && (raw.taskId === undefined || id(raw.taskId)),
+  );
+  requireValue(taskId === undefined || raw.taskId === taskId);
+  checkContext(raw, contextId);
+  checkMetadata(raw.metadata);
+  checkStringList(raw.extensions);
+  checkStringList(raw.referenceTaskIds);
+  checkStringList(raw.reference_task_ids);
+  checkParts(raw.parts, 'protocol');
+  return raw;
+}
+
 function parseTask(value: unknown, taskId?: string, contextId?: string): Task {
   const raw = object(value);
   requireValue(id(raw.id) && (taskId === undefined || raw.id === taskId));
   checkContext(raw, contextId);
-  const task = Task.fromJSON(raw);
+  checkMetadata(raw.metadata);
+  const status = object(raw.status);
   requireValue(
-    task.status && task.status.state > TaskState.TASK_STATE_UNSPECIFIED,
+    taskStateFromJSON(status.state) > TaskState.TASK_STATE_UNSPECIFIED,
   );
-  for (const key of ['artifacts', 'history'] as const) {
-    const items = raw[key];
-    if (items === undefined) continue;
-    requireValue(Array.isArray(items));
-    items.forEach((item, index) =>
-      checkParts(object(item).parts, 'protocol', task[key][index].parts),
-    );
+  checkOptionalStrings(status.timestamp);
+  if (status.message !== undefined) checkMessage(status.message);
+  if (raw.history !== undefined) {
+    requireValue(Array.isArray(raw.history));
+    for (const item of raw.history) checkMessage(item);
   }
-  if (task.status.message) {
-    checkParts(
-      object(object(raw.status).message).parts,
-      'protocol',
-      task.status.message.parts,
-    );
+  if (raw.artifacts !== undefined) {
+    requireValue(Array.isArray(raw.artifacts));
+    for (const item of raw.artifacts) {
+      const artifact = object(item);
+      requireValue(id(artifact.artifactId));
+      checkOptionalStrings(artifact.name, artifact.description);
+      checkMetadata(artifact.metadata);
+      checkStringList(artifact.extensions);
+      checkParts(artifact.parts, 'protocol');
+    }
   }
+  const task = Task.fromJSON(raw);
+  if (task.status?.message) restoreNullData(task.status.message);
+  task.history.forEach(restoreNullData);
+  task.artifacts.forEach(restoreNullData);
   return task;
 }
 
@@ -144,18 +206,9 @@ async function send(
   const result = await rpc('SendMessage', params);
   requireValue('task' in result !== 'message' in result);
   if ('task' in result) return parseTask(result.task, taskId, contextId);
-  const raw = object(result.message);
-  requireValue(
-    id(raw.messageId) &&
-      (raw.role === 'ROLE_AGENT' || raw.role === Role.ROLE_AGENT),
-  );
-  requireValue(
-    !('task_id' in raw) && (raw.taskId === undefined || id(raw.taskId)),
-  );
-  requireValue(taskId === undefined || raw.taskId === taskId);
-  checkContext(raw, contextId);
+  const raw = checkMessage(result.message, true, taskId, contextId);
   const reply = Message.fromJSON(raw);
-  checkParts(raw.parts, 'protocol', reply.parts);
+  restoreNullData(reply);
   return reply;
 }
 
