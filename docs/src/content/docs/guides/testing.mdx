@@ -39,7 +39,7 @@ The SDK provides deterministic, provider-neutral test doubles for Agent workflow
 | Test a `SandboxAgent` without starting a sandbox | `scriptedSandboxSession()` plus `ScriptedModel` | [Test a sandbox agent workflow](#test-a-sandbox-agent-workflow) |
 | Match sandbox calls or derive their results | `match` or `respond` on a sandbox step | [Configure sandbox steps](#configure-sandbox-steps) |
 | Inject a sandbox operation failure | `error` on a sandbox step | [Configure sandbox steps](#configure-sandbox-steps) |
-| Test a `RealtimeAgent` function tool | Emit `function_call` and expect `sendFunctionCallOutput` | [Test a Voice agent tool workflow](#test-a-realtime-agent-tool-workflow) |
+| Test a `RealtimeAgent` function tool | Emit `function_call` and expect `sendFunctionCallOutput` | [Test a Voice agent tool workflow](#test-a-voice-agent-tool-workflow) |
 | Match Realtime operations in order | `runScenario()` and `expectCall()` | [Test a Realtime session](#test-a-realtime-session) |
 | Emit an inbound Realtime event | `emit()` inside a scenario | [Test a Realtime session](#test-a-realtime-session) |
 | Test an interruption request and notification | `expectCall('interrupt')` plus `emit('audio_interrupted')` | [Test interruption](#test-interruption) |
