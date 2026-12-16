@@ -334,8 +334,8 @@ export type RunConfig = {
   modelProvider?: ModelProvider;
 
   /**
-   * Configure global model settings. Any non-null values will override the agent-specific model
-   * settings.
+   * Default model settings for agents. An agent's own model settings take precedence
+   * field by field.
    */
   modelSettings?: ModelSettings;
 
