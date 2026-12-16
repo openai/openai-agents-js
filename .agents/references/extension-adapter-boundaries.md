@@ -46,3 +46,7 @@ Use this reference for AI SDK model/UI adapters, provider metadata, usage transl
 - `packages/agents-extensions/test/ai-sdk-ui/textStream.test.ts`
 - `packages/agents-extensions/test/ai-sdk-ui/uiMessageStream.test.ts`
 - `docs/src/content/docs/extensions/ai-sdk.mdx`
+
+## A2A executor
+
+The optional `@openai/agents-extensions/a2a` executor intentionally uses non-streaming `Runner.run()` with `cooperativeCancellation: true` for initial and resumed runs. The official JS handler owns task storage and bus settlement. Publish a task first on every turn, including approval resumption. A2A progress and complete artifacts are independent of model token streaming. Keep publishers request-local, close them when the run settles, and recheck cancellation across awaits. Prepare runtime bindings before claiming a private approval. The application owns serialization, authorization and checkpoint freshness. A resumed Runner uses the returned state's context.

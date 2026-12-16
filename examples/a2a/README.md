@@ -50,3 +50,39 @@ The stock tool accepts a color and returns a validated count. Expect 7 blue mugs
 Each reservation run prepares one simulated order. The app chooses the authorized task and context. Parallel calls are disabled and the run stops at the first tool result. The tool uses `errorFunction: null` so a failure reaches the application through `ToolCallError.error`. Default tool error handling can let the model issue another call. The normal run prints Reservation confirmed. The second run discards the confirmation reply and reads the original task to observe TASK_STATE_COMPLETED.
 
 Persist the order, user, peer, context and task identifiers before confirming. If the reply disappears or the caller aborts, reconcile before taking further action. A waiting task alone cannot prove that a previous write failed. When the initial reply was lost before a task ID arrived, use a service-specific lookup with a saved business identifier or stop for manual review. Reusing a messageId alone does not guarantee deduplication.
+
+## Expose a local agent
+
+Run `pnpm -F a2a exec tsx executor.ts` after building the workspace. This in-process example needs no warehouse server or credentials. The official JS handler streams task events, including "Checking stock" and a final artifact containing "7 blue mugs". Replace the scripted model with your own configured agent for real work.
+
+Pass `new A2AExecutor(agent)` to the official `DefaultRequestHandler`. The default mapping joins decoded text and JSON parts with newlines and returns a text or JSON artifact. Use `inputMapper(message)` for other initial inputs and `outputMapper(result, request)` to choose your own accepted media types and complete artifacts. Each artifact needs a unique ID within the task. Only publish information intended for the caller.
+
+With the `@a2a-js/sdk` 1.3.0 JSON-RPC handler, send a nullable value inside an object, for example `{ "data": { "value": null } }`. The handler decodes `{ "data": null }` as a part with no content before the executor or `inputMapper` sees it. The default mapper fails a new task before preparation. On an approval follow-up, the task stays in `INPUT_REQUIRED` and the executor skips `claim`.
+
+The handler can save the empty part in task history. If you later cancel that task, `A2AClient.cancelTask()` can report a protocol error while reading the history even if cancellation succeeded. Call `getTask()` to confirm the outcome before retrying.
+
+With the default output mapper, omit `acceptedOutputModes` or include `text/plain` or `application/json`. If none of the requested formats are supported, a new task fails before preparation. A paused task stays in `INPUT_REQUIRED` without consuming the approval. Send a follow-up with a supported format on the same task.
+
+Use `prepare(request)` to select application context, session and Runner listeners per request. Wrap a context or hook factory in `withPublisher` to send progress or complete artifacts synchronously during the run. Pass a Session instance in `session`. Resolve lookup keys and await asynchronous setup in `prepare`. Keep publisher factories synchronous. The executor enables cooperative cancellation on every non-streaming run, including approval resumes. While the executor is active, cancellation stops new publications. Callers can see `CANCELED` before cleanup finishes. Cancellation cannot undo tool effects or stop a write that has already started.
+
+When a parallel tool fails, the task stays `WORKING` while the Runner waits for sibling tools to finish cleanup. A tool that ignores its abort signal can delay completion indefinitely, even past its timeout. An unhandled failure then produces `FAILED`. A parent agent that handles a delegated agent's error can still return a result and finish with `COMPLETED`. If the handler accepts cancellation during cleanup, the task stays `CANCELED` when Runner exits.
+
+Drain `sendMessageStream()` through completion or interruption even if a downstream client disconnects. In @a2a-js/sdk 1.3.0, stopping iteration stops the handler from storing subsequent events while the run can continue. If you only need the task ID, use `sendMessage()` with `returnImmediately` and poll the task.
+
+In `@a2a-js/sdk` 1.3.0, the handler can accept cancellation after the executor finishes but before the handler stores the last event. The stream can still deliver a buffered `COMPLETED` or `FAILED` event for a task stored as `CANCELED`. If cancellation races with delivery, drain the stream and use `getTask()` to determine the final task status. Check application side effects before retrying. Services that require the stream and store to agree must coordinate cancellation through the final store update.
+
+### Approval boundary
+
+Authenticate and authorize before dispatch. Serialize sends per task through the handler's final store update, including across workers. The JS handler can persist a follow-up message before calling the executor. Keep private data out of messages and task history. Use the same in-process bus manager for execution and cancellation. Route cancellation to the worker owning the run.
+
+The default handler retains the event bus at an approval pause. The executor uses it to detect cancellation while the handler saves a follow-up. After canceling a paused task, clean up the retained bus once all pending sends settle.
+
+Serialize cancellation of a paused task with follow-up dispatch if you replace the bus, route the follow-up to another worker, or set `taskPushNotificationConfig` on a streaming follow-up. A replacement bus loses the cancellation signal. In SDK 1.3.0, the stream can receive a cancellation status before its initial task event while the handler saves push settings, causing a stream error. You can also configure push notifications separately.
+
+If tools require approval, supply an `approvals` handler. Without one an interruption fails the task. In `save(request, state)`, privately persist the checkpoint for the authenticated owner, task, context and current approval generation before returning. Check task liveness and expire stale or canceled checkpoints in your service. In `claim(request, context)`, restore only trusted state, apply the authorized approval or rejection and atomically claim that generation before returning the state. To bind a fresh runtime context, use `RunState.fromStringWithContext(agent, snapshot, new RunContext(context), { contextStrategy: 'replace' })`. Return the restored `RunState` itself. A serialized checkpoint fails the task before it can become model input. The resumed Runner uses the context in the returned state. Never treat a message as an approval.
+
+Follow-ups must contain nonempty text or JSON. They trigger an approval check and never become a new model turn. Return `null` only while awaiting a decision. Keep preparation repeatable because it runs before every claim, even while approval is pending.
+
+During approval resumption, throw `A2ARetryableResumeError` from preparation (including publisher factories and hook registration) or `claim` only if no decision was consumed and both steps can safely run again. The task stays in `INPUT_REQUIRED` with a generic retry message. Other preparation and claim errors fail the task, including unknown claim outcomes. The exception has no special effect on new tasks or after a successful claim. The executor never retries or releases a claim automatically. Resolve conflicting sends before dispatch and reconcile uncertain operations in the application.
+
+For example, a warehouse can reserve stock before the approval store fails to save a new checkpoint for shipping. Throw from `save` if the checkpoint cannot be stored. The task reports `FAILED` and the executor never reuses the reservation approval. Check the original order in the warehouse before submitting new work.
