@@ -1,0 +1,14 @@
+{
+  "private": true,
+  "name": "a2a",
+  "type": "module",
+  "dependencies": {
+    "@a2a-js/sdk": "^1.3.0",
+    "@openai/agents": "workspace:*",
+    "@openai/agents-extensions": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "scripts": {
+    "build-check": "tsc --noEmit"
+  }
+}
