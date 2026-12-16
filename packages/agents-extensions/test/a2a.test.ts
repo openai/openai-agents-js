@@ -470,6 +470,35 @@ describe('A2AClient', () => {
     });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
+
+  it('closes an unfinished HTTP 205 even when fetch exposes no body', async () => {
+    const closed = vi.fn();
+    const server = createServer((_request, response) => {
+      response.once('close', closed);
+      response.writeHead(205, { 'Transfer-Encoding': 'chunked' });
+      response.write('x');
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Missing test port.');
+      const url = `http://127.0.0.1:${address.port}`;
+      const client = new A2AClient({ rpcUrl: url, cardUrl: url });
+      await expect(client.discover()).rejects.toMatchObject({
+        reason: 'protocol',
+        outcomeUnknown: false,
+      });
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('sends each write only once when the peer responds with HTTP 421', async () => {
     const received: string[] = [];
     const server = createServer(async (request, response) => {

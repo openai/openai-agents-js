@@ -172,6 +172,7 @@ export async function operate<T>(
   const controller = new AbortController();
   const { signal } = controller;
   let dispatched = false;
+  let cancelBodylessFetch = false;
   const abort = () => controller.abort();
   const timer = setTimeout(abort, config.timeoutMs);
   caller?.addEventListener('abort', abort, { once: true });
@@ -216,6 +217,8 @@ export async function operate<T>(
         dispatched,
       );
     }
+    // Fetch can hide an unfinished response body, leaving no reader to cancel.
+    cancelBodylessFetch = response.body === null;
     return readResponse(response, signal);
   }
   async function discover() {
@@ -271,5 +274,7 @@ export async function operate<T>(
     clearTimeout(timer);
     signal.removeEventListener('abort', interrupt);
     caller?.removeEventListener('abort', abort);
+    // Abort after classifying the failure so it does not become a timeout.
+    if (cancelBodylessFetch) abort();
   }
 }
