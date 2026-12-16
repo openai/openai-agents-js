@@ -1,5 +1,6 @@
 import type { Agent, AgentOutputType } from '../../agent';
 import { Handoff } from '../../handoff';
+import { buildAgentIdentityMap, isMemoryWorker } from '../../runStateIdentity';
 import type { SandboxAgent } from '../agent';
 import { SANDBOX_AGENT_BRAND } from '../brand';
 
@@ -17,11 +18,25 @@ export function allocateAgentKeys<TContext>(
   const keys = new Map<number, string>();
   const counts = new Map<string, number>();
   const usedKeys = new Set<string>();
-  for (const agent of collectReachableAgents(startingAgent)) {
+  const reachable = collectReachableAgents(startingAgent);
+  for (const agent of reachable) {
     keys.set(
       getObjectId(agent),
       allocateUniqueAgentKey(agent.name, counts, usedKeys),
     );
+  }
+  // Keep ordinal allocation for unaffected sessions, but bind competing memory
+  // workers to the same trusted routes used by RunState approvals.
+  // Tool-only peers are in the approval graph even when they own no session here.
+  if (reachable.some((agent) => isMemoryWorker(agent, startingAgent))) {
+    for (const [agent, key] of buildAgentIdentityMap(startingAgent).byAgent) {
+      if (
+        key.startsWith(agent.name + '#memory-v1:') &&
+        keys.has(getObjectId(agent))
+      ) {
+        keys.set(getObjectId(agent), key);
+      }
+    }
   }
   return keys;
 }

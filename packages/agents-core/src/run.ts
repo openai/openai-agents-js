@@ -1341,6 +1341,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        hasRunnerModelSettings: this.config.modelSettings !== undefined,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
           : undefined,
@@ -3711,6 +3712,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent: agent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        hasRunnerModelSettings: this.config.modelSettings !== undefined,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
           : undefined,

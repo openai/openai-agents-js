@@ -7,7 +7,10 @@ import {
   preparedAgentToolResumes,
   getAgentToolSourceAgent,
 } from './agentToolSourceRegistry';
-import { buildAgentIdentityMap } from './runStateIdentity';
+import {
+  buildAgentIdentityMap,
+  memoryCheckpointKeys,
+} from './runStateIdentity';
 import { getToolSearchAgentName } from './runner/toolSearchAttribution';
 import { rehydrateLegacyCompactionRunItems } from './runStateLegacyCompaction';
 export { buildAgentIdentityMap } from './runStateIdentity';
@@ -216,7 +219,7 @@ import {
  *   would resolve them in the runner process.
  * - 1.25: Distinguishes callback-facing JSON values from display-only tool outputs on approval resume.
  * - 1.26: Preserves exact approval decisions independently of tool defaults.
- * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
+ * - 1.27: Protects local MCP approvals, opted-in handoff checks and same-name memory workers.
  */
 export const CURRENT_SCHEMA_VERSION = '1.27' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
@@ -2093,6 +2096,9 @@ const functionApprovalContextSchema = z.object({
 });
 
 export const SerializedRunState = z.object({
+  memoryAgentIdentitiesV1: z
+    .object({ keys: z.array(z.string()), current: serializedAgentSchema })
+    .optional(),
   $schemaVersion,
   mcpApprovalAgents: z
     .array(
@@ -3721,7 +3727,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
-   * or JSON.stringify(state) for local MCP approvals or handoff input guardrails.
+   * or JSON.stringify(state) for local MCP approvals, handoff checks or competing memory workers.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
   toJSON(options?: { includeTracingApiKey?: boolean }): CompatibleRunStateJSON;
@@ -3733,6 +3739,11 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       return this.#serialize();
     }
     const snapshot = this.#serialize(options);
+    if (snapshot.memoryAgentIdentitiesV1) {
+      throw new UserError(
+        'Use state.toString() or JSON.stringify(state) to save a run with competing sandbox memory workers.',
+      );
+    }
     if (snapshot.$schemaVersion === '1.27') {
       throw new UserError(
         'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals or handoff input guardrails.',
@@ -3757,6 +3768,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     this.#assertHandoffCheckSettled();
     assertSandboxStateUsesCurrentSessionEnvelope(this._sandbox);
     const agentIdentity = buildAgentIdentityMap(this.#startingAgent);
+    const memoryKeys = memoryCheckpointKeys(agentIdentity, this.#startingAgent);
     const completedToolInvocations = new Map(
       [...this._completedToolInvocations].map(([agent, invocations]) => [
         agent,
@@ -3881,14 +3893,23 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
           : [];
       },
     );
+    const currentAgent = serializeAgentReference(
+      this._currentAgent,
+      agentIdentity.byAgent,
+    );
     const output = {
       $schemaVersion: CURRENT_SCHEMA_VERSION,
+      ...(memoryKeys.length
+        ? {
+            memoryAgentIdentitiesV1: {
+              keys: memoryKeys,
+              current: { ...currentAgent },
+            },
+          }
+        : {}),
       ...(mcpApprovalAgents.length ? { mcpApprovalAgents } : {}),
       currentTurn: this._currentTurn,
-      currentAgent: serializeAgentReference(
-        this._currentAgent,
-        agentIdentity.byAgent,
-      ),
+      currentAgent,
       originalInput: this._originalInput as any,
       pendingInput:
         this._pendingInput.length > 0 ? this._pendingInput : undefined,
@@ -4050,7 +4071,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
           ).data,
       ),
     );
-    if (state.requiresHandoffInputGuardrails) return state;
+    if (state.requiresHandoffInputGuardrails || state.memoryAgentIdentitiesV1)
+      return state;
     if (
       mcpApprovalAgents.length ||
       nestedVersions.has(CURRENT_SCHEMA_VERSION)
@@ -6415,12 +6437,70 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   if (schemaVersionSupportsV118State(schemaVersion)) {
     validateCurrentApprovalInvocationRecords(stateJson.context);
   }
+  const identities = buildAgentIdentityMap(initialAgent);
+  const memoryKeys = memoryCheckpointKeys(identities, initialAgent);
+  // A checkpoint cannot supply a route or replace the active worker.
+  const binding = stateJson.memoryAgentIdentitiesV1;
+  const current = stateJson.currentAgent;
+  if (binding || memoryKeys.length) {
+    const worker = identities.byIdentity.get(current.identity ?? current.name);
+    if (
+      !binding ||
+      schemaVersion !== CURRENT_SCHEMA_VERSION ||
+      !memoryKeys.length ||
+      JSON.stringify(memoryKeys) !== JSON.stringify(binding.keys) ||
+      !worker ||
+      worker.name !== current.name ||
+      current.name !== binding.current.name ||
+      current.identity !== binding.current.identity
+    ) {
+      throw new UserError(
+        'Cannot safely restore sandbox memory workers. Finish on the original SDK or start a new run with unique agent names.',
+      );
+    }
+  }
+  if (binding && stateJson.sandbox) {
+    // Check the envelope before any provider can resume a saved worker session.
+    const sandbox = stateJson.sandbox;
+    const protectedKeys = new Set(memoryKeys);
+    const validateSession = (
+      key: string,
+      entry: { currentAgentKey: string; currentAgentName: string },
+    ) => {
+      if (!protectedKeys.has(key) && !protectedKeys.has(entry.currentAgentKey))
+        return;
+      if (
+        entry.currentAgentKey !== key ||
+        identities.byIdentity.get(key)?.name !== entry.currentAgentName
+      ) {
+        throw new UserError(
+          'The saved sandbox session does not match its memory worker.',
+        );
+      }
+    };
+    // The summary names a retained session, not necessarily the next worker.
+    // A handoff can update currentAgent before the destination is prepared.
+    const retained = sandbox.sessionsByAgent[sandbox.currentAgentKey];
+    if (
+      !retained ||
+      retained.currentAgentName !== sandbox.currentAgentName ||
+      retained.backendId !== sandbox.backendId
+    ) {
+      throw new UserError(
+        'The saved sandbox session does not match its memory worker.',
+      );
+    }
+    validateSession(sandbox.currentAgentKey, sandbox);
+    for (const [key, entry] of Object.entries(sandbox.sessionsByAgent))
+      validateSession(key, entry);
+  }
   const agentMap = schemaVersionSupportsAgentIdentity(schemaVersion)
-    ? buildAgentIdentityMap(initialAgent).byIdentity
+    ? identities.byIdentity
     : buildAgentMap(initialAgent);
   if (
     (schemaVersion === CURRENT_SCHEMA_VERSION) !==
     (stateJson.mcpApprovalAgents !== undefined ||
+      binding !== undefined ||
       stateJson.requiresHandoffInputGuardrails === true)
   ) {
     throw new UserError(

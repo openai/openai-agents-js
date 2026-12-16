@@ -332,8 +332,8 @@ describe('Memory', () => {
     expect(capability.generate).toMatchObject({
       enabled: true,
       maxRawMemoriesForConsolidation: 256,
-      phaseOneModel: 'gpt-5.4-mini',
-      phaseTwoModel: 'gpt-5.4',
+      phaseOneModel: 'gpt-6-luna',
+      phaseTwoModel: 'gpt-6.2-sol',
       phaseTwoMaxTurns: 500,
     });
     expect(() => memory({ read: false, generate: false })).toThrow(
@@ -349,6 +349,60 @@ describe('Memory', () => {
     ).toThrow(
       'MemoryGenerateConfig.maxRawMemoriesForConsolidation must be an integer between 1 and 4096.',
     );
+  });
+
+  it('keeps the previous model only for a phase with custom settings', () => {
+    expect(
+      memory({ generate: { phaseOneModelSettings: { temperature: 0 } } })
+        .generate,
+    ).toMatchObject({
+      phaseOneModel: 'gpt-5.4-mini',
+      phaseTwoModel: 'gpt-6.2-sol',
+    });
+    expect(
+      memory({
+        generate: { phaseTwoModelSettings: { reasoning: { effort: 'none' } } },
+      }).generate,
+    ).toMatchObject({
+      phaseOneModel: 'gpt-6-luna',
+      phaseTwoModel: 'gpt-5.4',
+    });
+  });
+
+  it('isolates settings edits before a run and respects later pins', () => {
+    const original = memory();
+    const generate = original.clone().generate!;
+    generate.phaseOneModelSettings!.temperature = 0;
+    expect(generate.phaseOneModel).toBe('gpt-5.4-mini');
+    expect(generate.phaseTwoModel).toBe('gpt-6.2-sol');
+    generate.phaseTwoModelSettings = { reasoning: { effort: 'none' } };
+    expect(generate.phaseTwoModel).toBe('gpt-5.4');
+    generate.phaseOneModel = 'gpt-6-luna';
+    expect(generate.phaseOneModel).toBe('gpt-6-luna');
+    const pinned = memory({
+      generate: { phaseTwoModel: 'gpt-6.2-sol' },
+    }).clone();
+    pinned.generate!.phaseTwoModelSettings = {};
+    expect(pinned.generate!.phaseTwoModel).toBe('gpt-6.2-sol');
+    expect(original.generate?.phaseOneModelSettings).toEqual({
+      reasoning: { effort: 'medium' },
+    });
+  });
+
+  it('respects phase and shared models even with custom settings', () => {
+    expect(
+      memory({
+        generate: {
+          model: 'shared',
+          phaseOneModel: 'gpt-6-luna',
+          phaseOneModelSettings: {},
+          phaseTwoModelSettings: {},
+        },
+      }).generate,
+    ).toMatchObject({
+      phaseOneModel: 'gpt-6-luna',
+      phaseTwoModel: 'shared',
+    });
   });
 
   it.each([undefined, true, {}, { phaseTwoMaxTurns: 2 }])(

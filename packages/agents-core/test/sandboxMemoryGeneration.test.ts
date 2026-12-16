@@ -11,6 +11,7 @@ import type {
 import { Agent } from '../src/agent';
 import { handoff } from '../src/handoff';
 import { run, Runner } from '../src/run';
+import { RunState } from '../src/runState';
 import { setDefaultModelProvider } from '../src';
 import { tool, type HostedTool } from '../src/tool';
 import type { Model, ModelProvider } from '../src/model';
@@ -18,6 +19,7 @@ import {
   Manifest,
   InMemoryMemoryStore,
   memory,
+  shell,
   SandboxAgent,
   type Entry,
   type ExecCommandArgs,
@@ -43,6 +45,7 @@ import { Usage } from '../src/usage';
 import { ScriptedModelProvider, fakeModelMessage } from './stubs';
 import {
   ScriptedModel,
+  functionCall,
   modelResponse,
   scriptedSandboxSession,
 } from '../src/testing';
@@ -58,7 +61,11 @@ class MemoryPhaseModelProvider implements ModelProvider {
 
   async getModel(modelName: string): Promise<Model> {
     this.calls.push(modelName);
-    if (modelName === 'phase-one-model') {
+    if (
+      ['phase-one-model', 'gpt-5.4-mini', 'gpt-5.5', 'gpt-6-luna'].includes(
+        modelName,
+      )
+    ) {
       return new ScriptedModel([
         modelResponse({
           output: [
@@ -74,7 +81,7 @@ class MemoryPhaseModelProvider implements ModelProvider {
         }),
       ]);
     }
-    if (modelName === 'phase-two-model') {
+    if (['phase-two-model', 'gpt-5.4', 'gpt-6.2-sol'].includes(modelName)) {
       return new ScriptedModel([
         modelResponse({
           output: [fakeModelMessage('Consolidated memory.')],
@@ -1299,6 +1306,274 @@ describe('Sandbox memory generation', () => {
     );
   });
 
+  it.each(['handoff', 'agent tool', 'partial persistence', 'return handoff'])(
+    'preserves sandbox ownership across a %s',
+    async (mode) => {
+      const scripted = (name: string) =>
+        new ScriptedModel([
+          modelResponse({
+            output: [
+              functionCall(
+                name,
+                name === 'exec_command' ? { cmd: 'pwd' } : {},
+                {
+                  callId: name,
+                },
+              ),
+            ],
+            usage: new Usage(),
+          }),
+        ]);
+      const graph = (wrapFirst = false) => {
+        const first = new SandboxAgent({
+          name: 'worker',
+          model: scripted('peer'),
+          capabilities: [memory({ read: false })],
+        });
+        const second = new SandboxAgent({
+          name: 'worker',
+          model: scripted(mode === 'return handoff' ? 'back' : 'exec_command'),
+          toolUseBehavior: 'stop_on_first_tool',
+          capabilities: [
+            memory({ read: false }),
+            shell({
+              configureTools: (tools) =>
+                tools.map((t) => ({ ...t, needsApproval: async () => true })),
+            }),
+          ],
+        });
+        if (mode === 'agent tool') {
+          return new Agent({
+            name: 'root',
+            model: scripted('viaB'),
+            handoffs: [handoff(second, { toolNameOverride: 'viaB' })],
+            tools: [
+              first.asTool({
+                toolName: 'viaA',
+                toolDescription: 'Delegate to A',
+              }),
+            ],
+          });
+        }
+        if (mode === 'return handoff') {
+          second.handoffs = [handoff(first, { toolNameOverride: 'back' })];
+        }
+        first.handoffs = [handoff(second, { toolNameOverride: 'peer' })];
+        return new Agent({
+          name: 'root',
+          model: scripted('transfer_to_worker'),
+          handoffs: [
+            wrapFirst ? handoff(first) : first,
+            handoff(second, { toolNameOverride: 'worker' }),
+          ],
+        });
+      };
+      const sessions: MemorySession[] = [];
+      const client = {
+        backendId: 'memory-workers',
+        async create() {
+          const session = new MemorySession();
+          session.state.worker = sessions.length;
+          sessions.push(session);
+          return session;
+        },
+        canPersistOwnedSessionState(state: SandboxSessionState) {
+          return mode !== 'partial persistence' || state.worker === 0;
+        },
+        async serializeSessionState(state: SandboxSessionState) {
+          return { worker: state.worker };
+        },
+        async deserializeSessionState(saved: Record<string, unknown>) {
+          return { ...saved, manifest: new Manifest() };
+        },
+        async resume(state: SandboxSessionState) {
+          return sessions[Number(state.worker)];
+        },
+      };
+      const runner = new Runner({
+        tracingDisabled: true,
+        modelProvider: new MemoryPhaseModelProvider(),
+      });
+      const options = { sandbox: { client } };
+      if (mode === 'return handoff') {
+        const result = await runner.run(graph(), 'start', {
+          ...options,
+          maxTurns: 3,
+          errorHandlers: { maxTurns: () => ({ finalOutput: 'stop' }) },
+        });
+        expect(result.finalOutput).toBe('stop');
+        const saved = result.state.toString();
+        const { sandbox, currentAgent } = JSON.parse(saved);
+        expect(Object.keys(sandbox.sessionsByAgent)).toHaveLength(2);
+        expect(currentAgent.identity).not.toBe(sandbox.currentAgentKey);
+        await expect(
+          RunState.fromString(graph(true), saved),
+        ).resolves.toBeDefined();
+        return;
+      }
+      const paused = await runner.run(graph(), 'start', options);
+      expect(sessions).toHaveLength(mode === 'agent tool' ? 1 : 2);
+      paused.state.approve(paused.interruptions[0]);
+      const root = graph(true);
+      root.handoffs.reverse();
+      if (mode === 'partial persistence') {
+        const completed = await runner.run(root, paused.state, options);
+        const saved = completed.state.toString();
+        expect(
+          Object.keys(JSON.parse(saved).sandbox.sessionsByAgent),
+        ).toHaveLength(1);
+        await expect(RunState.fromString(root, saved)).resolves.toBeDefined();
+        return;
+      }
+      const snapshot = paused.state.toString();
+      if (mode === 'handoff') {
+        const swapped = JSON.parse(snapshot);
+        const entries = swapped.sandbox.sessionsByAgent;
+        const [a, b] = Object.keys(entries);
+        [entries[a], entries[b]] = [entries[b], entries[a]];
+        await expect(
+          RunState.fromString(root, JSON.stringify(swapped)),
+        ).rejects.toThrow('sandbox session');
+      }
+      const restored = await RunState.fromString(root, snapshot);
+      await runner.run(root, restored, options);
+      expect(
+        sessions.map(
+          (session) =>
+            session.execCalls.filter((call) => call.cmd === 'pwd').length,
+        ),
+      ).toEqual(mode === 'handoff' ? [0, 1] : [1]);
+      const containsCommand = (session: MemorySession) =>
+        [...session.files].some(
+          ([path, text]) => path.endsWith('.jsonl') && text.includes('pwd'),
+        );
+      expect(sessions.map(containsCommand)).toEqual(
+        mode === 'handoff' ? [false, true] : [true],
+      );
+    },
+  );
+
+  it('preserves the pending approval owner when memory defaults change', async () => {
+    const calls: string[] = [];
+    const scriptedCall = (name: string) =>
+      new ScriptedModel([
+        modelResponse({
+          output: [functionCall(name, {}, { callId: name })],
+          usage: new Usage(),
+        }),
+      ]);
+    function graph(released: boolean) {
+      const first = released
+        ? { phaseOneModel: 'gpt-5.4-mini', phaseTwoModel: 'gpt-5.4' }
+        : true;
+      const second = { phaseOneModel: 'gpt-5.5', phaseTwoModel: 'gpt-5.4' };
+      return new Agent({
+        name: 'root',
+        model: scriptedCall('viaB'),
+        handoffs: ['A', 'B'].map((label) =>
+          handoff(
+            new SandboxAgent({
+              name: 'worker',
+              model: scriptedCall('check'),
+              capabilities: [
+                memory({
+                  read: false,
+                  generate: label === 'A' ? first : second,
+                }),
+              ],
+              toolUseBehavior: 'stop_on_first_tool',
+              tools: [
+                tool({
+                  name: 'check',
+                  description: 'check',
+                  parameters: z.object({}),
+                  needsApproval: true,
+                  execute: () => {
+                    calls.push(label);
+                    return label;
+                  },
+                }),
+              ],
+            }),
+            { toolNameOverride: 'via' + label },
+          ),
+        ),
+      });
+    }
+    const session = new MemorySession();
+    const runner = new Runner({
+      tracingDisabled: true,
+      modelProvider: new MemoryPhaseModelProvider(),
+    });
+    const paused = await runner.run(graph(true), 'start', {
+      sandbox: { session },
+    });
+    paused.state.approve(paused.interruptions[0]);
+    const snapshot = paused.state.toString();
+    const legacy = JSON.parse(snapshot);
+    expect(legacy.$schemaVersion).toBe('1.27');
+    expect(legacy.currentAgent.identity).toContain('viaB');
+    delete legacy.currentAgent.identity;
+    await expect(
+      RunState.fromString(graph(false), JSON.stringify(legacy)),
+    ).rejects.toThrow('original SDK');
+    delete legacy.memoryAgentIdentitiesV1;
+    legacy.$schemaVersion = '1.26';
+    legacy.currentAgent.identity = 'worker#2';
+    const current = graph(false);
+    current.handoffs.reverse();
+    await expect(
+      RunState.fromString(current, JSON.stringify(legacy)),
+    ).rejects.toThrow('original SDK');
+    expect(calls).toEqual([]);
+    const restored = await RunState.fromString(current, snapshot);
+    await runner.run(current, restored, {
+      sandbox: { session: new MemorySession() },
+    });
+    expect(calls).toEqual(['B']);
+  });
+
+  it.each([false, true])(
+    'preserves unpinned memory models with inherited Runner settings (stream=%s)',
+    async (stream) => {
+      const capability = memory({ read: false });
+      const agent = new SandboxAgent({
+        name: 'sandbox',
+        model: new ScriptedModel([
+          modelResponse({
+            output: [fakeModelMessage('done')],
+            usage: new Usage(),
+          }),
+        ]),
+        capabilities: [capability],
+      });
+      const session = new MemorySession();
+      const provider = new MemoryPhaseModelProvider();
+      const runner = new Runner({
+        modelProvider: provider,
+        modelSettings: { maxTokens: 512 },
+      });
+      if (stream) {
+        const result = await runner.run(agent, 'Remember this.', {
+          stream: true,
+          sandbox: { session },
+        });
+        await result.completed;
+      } else {
+        await runner.run(agent, 'Remember this.', { sandbox: { session } });
+      }
+      await session.close();
+      expect(provider.calls).toEqual([
+        'gpt-5.4-mini',
+        'gpt-5.4-mini',
+        'gpt-5.4',
+        'gpt-5.4',
+      ]);
+      expect(capability.generate?.phaseOneModel).toBe('gpt-6-luna');
+      expect(capability.generate?.phaseTwoModel).toBe('gpt-6.2-sol');
+    },
+  );
+
   it('uses the invoking Runner model provider for memory generation phases', async () => {
     const session = new MemorySession();
     const provider = new MemoryPhaseModelProvider();
@@ -1323,6 +1598,7 @@ describe('Sandbox memory generation', () => {
     });
     const runner = new Runner({
       modelProvider: provider,
+      modelSettings: { maxTokens: 512 },
     });
 
     const result = await runner.run(agent, 'Remember the model provider.', {

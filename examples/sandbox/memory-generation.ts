@@ -15,6 +15,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   DEFAULT_MODEL,
+  getOptionalStringArg,
   getStringArg,
   requireOpenAIKey,
   runExampleMain,
@@ -70,8 +71,8 @@ async function main() {
   requireOpenAIKey();
 
   const model = getStringArg('--model', DEFAULT_MODEL);
-  const phaseOneModel = getStringArg('--phase-one-model', 'gpt-5.4-mini');
-  const phaseTwoModel = getStringArg('--phase-two-model', 'gpt-5.4');
+  const phaseOneModel = getOptionalStringArg('--phase-one-model');
+  const phaseTwoModel = getOptionalStringArg('--phase-two-model');
   const manifest = buildManifest();
   const client = new UnixLocalSandboxClient();
   const session: SandboxSession<UnixLocalSandboxSessionState> =

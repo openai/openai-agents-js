@@ -7,7 +7,10 @@ import type { AgentInputItem } from '../../types';
 import type { Span, Trace } from '../../tracing';
 import type { SandboxAgent } from '../agent';
 import type { Memory } from '../capabilities/memory';
-import { isMemoryCapability } from '../capabilities/memory';
+import {
+  applyRunnerMemoryDefaults,
+  isMemoryCapability,
+} from '../capabilities/memory';
 import type {
   SandboxClient,
   SandboxClientCreateArgs,
@@ -142,6 +145,7 @@ const sandboxAgentIdentitiesByRunState = new WeakMap<
 
 export class SandboxRuntimeManager<TContext> {
   private readonly sandboxConfig?: SandboxRunConfig;
+  private readonly hasRunnerModelSettings: boolean;
   private readonly workspaceScope: SandboxWorkspaceScope;
   private readonly runState?: RunState<
     TContext,
@@ -186,9 +190,12 @@ export class SandboxRuntimeManager<TContext> {
   constructor(args: {
     startingAgent: Agent<TContext, AgentOutputType>;
     sandboxConfig?: SandboxRunConfig;
+    /** @internal */
+    hasRunnerModelSettings?: boolean;
     runState?: RunState<TContext, Agent<TContext, AgentOutputType>>;
   }) {
     this.sandboxConfig = args.sandboxConfig;
+    this.hasRunnerModelSettings = args.hasRunnerModelSettings ?? false;
     this.workspaceScope = new SandboxWorkspaceScope(args.sandboxConfig?.cwd);
     this.runState = args.runState;
     const existingIdentityRegistry = args.runState
@@ -259,6 +266,9 @@ export class SandboxRuntimeManager<TContext> {
         );
         const memory = executionAgent.capabilities.find(isMemoryCapability);
         if (memory) {
+          if (memory.generate && this.hasRunnerModelSettings) {
+            applyRunnerMemoryDefaults(memory.generate);
+          }
           this.activeMemory = {
             session,
             memory,

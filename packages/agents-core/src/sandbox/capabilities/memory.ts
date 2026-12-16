@@ -20,11 +20,8 @@ import { Capability, requireBoundSession } from './base';
 
 const MEMORY_SUMMARY_FILE = 'memory_summary.md';
 const MEMORY_SUMMARY_MAX_BYTES = 1_000_000;
-const DEFAULT_PHASE_ONE_MODEL = 'gpt-5.4-mini';
-const DEFAULT_PHASE_TWO_MODEL = 'gpt-5.4';
-const DEFAULT_MEMORY_MODEL_SETTINGS: ModelSettings = {
-  reasoning: { effort: 'medium' },
-};
+const DEFAULT_PHASE_ONE_MODEL = 'gpt-6-luna';
+const DEFAULT_PHASE_TWO_MODEL = 'gpt-6.2-sol';
 const MEMORY_BEGIN_MARKER = '__OPENAI_AGENTS_MEMORY_SUMMARY_BEGIN__';
 const MEMORY_END_MARKER = '__OPENAI_AGENTS_MEMORY_SUMMARY_END__';
 
@@ -36,8 +33,10 @@ export type MemoryReadConfig = {
 export type MemoryGenerateConfig = {
   enabled?: boolean;
   maxRawMemoriesForConsolidation?: number;
+  /** Defaults to `gpt-6-luna`, or `gpt-5.4-mini` with custom phase or Runner settings and no shared model. */
   phaseOneModel?: string | Model;
   phaseOneModelSettings?: ModelSettings;
+  /** Defaults to `gpt-6.2-sol`, or `gpt-5.4` with custom phase or Runner settings and no shared model. */
   phaseTwoModel?: string | Model;
   phaseTwoModelSettings?: ModelSettings;
   /**
@@ -90,6 +89,15 @@ class MemoryCapability extends Capability {
         'Memory requires at least one of `read` or `generate`.',
       );
     }
+  }
+
+  override clone(): this {
+    const copy = super.clone();
+    if (copy.generate && this.generate) {
+      // The base clone copies enumerable values, which would pin implicit models.
+      applyMemoryDefaults(copy.generate, this.generate);
+    }
+    return copy;
   }
 
   override requiredCapabilityTypes(): Set<string> {
@@ -238,15 +246,7 @@ function normalizeGenerateConfig(
     return null;
   }
   if (config === undefined || config === true) {
-    return {
-      enabled: true,
-      maxRawMemoriesForConsolidation: 256,
-      phaseOneModel: DEFAULT_PHASE_ONE_MODEL,
-      phaseOneModelSettings: DEFAULT_MEMORY_MODEL_SETTINGS,
-      phaseTwoModel: DEFAULT_PHASE_TWO_MODEL,
-      phaseTwoModelSettings: DEFAULT_MEMORY_MODEL_SETTINGS,
-      phaseTwoMaxTurns: 500,
-    };
+    config = {};
   }
   rejectKnownSnakeCaseConfigKeys(
     config,
@@ -278,24 +278,86 @@ function normalizeGenerateConfig(
   }
 
   const sharedModel = normalizeMemoryModel(config.model);
-  const phaseOneModel = config.phaseOneModel ?? sharedModel;
-  const phaseTwoModel = config.phaseTwoModel ?? sharedModel;
   const extraPrompt = config.extraPrompt ?? config.instructions;
-  const phaseOneModelSettings =
-    config.phaseOneModelSettings ?? DEFAULT_MEMORY_MODEL_SETTINGS;
-  const phaseTwoModelSettings =
-    config.phaseTwoModelSettings ?? DEFAULT_MEMORY_MODEL_SETTINGS;
-
-  return {
+  const generate: MemoryGenerateConfig = {
     enabled: true,
     maxRawMemoriesForConsolidation,
-    phaseOneModel: phaseOneModel ?? DEFAULT_PHASE_ONE_MODEL,
-    phaseTwoModel: phaseTwoModel ?? DEFAULT_PHASE_TWO_MODEL,
-    phaseOneModelSettings,
-    phaseTwoModelSettings,
+    phaseOneModel: config.phaseOneModel ?? sharedModel,
+    phaseTwoModel: config.phaseTwoModel ?? sharedModel,
+    phaseOneModelSettings: config.phaseOneModelSettings,
+    phaseTwoModelSettings: config.phaseTwoModelSettings,
     phaseTwoMaxTurns: config.phaseTwoMaxTurns ?? 500,
     ...(extraPrompt ? { extraPrompt } : {}),
   };
+  applyMemoryDefaults(generate);
+  return generate;
+}
+
+const MEMORY_PHASES = [
+  [
+    'phaseOneModel',
+    'phaseOneModelSettings',
+    DEFAULT_PHASE_ONE_MODEL,
+    'gpt-5.4-mini',
+  ],
+  [
+    'phaseTwoModel',
+    'phaseTwoModelSettings',
+    DEFAULT_PHASE_TWO_MODEL,
+    'gpt-5.4',
+  ],
+] as const;
+
+// The Runner merges its settings into both agents after memory generation is queued.
+// Resolve the models on the bound capability before comparing generation configs.
+export function applyRunnerMemoryDefaults(config: MemoryGenerateConfig): void {
+  for (const [model, , , previous] of MEMORY_PHASES) {
+    if (Object.getOwnPropertyDescriptor(config, model)?.get) {
+      config[model] = previous;
+    }
+  }
+}
+
+function applyMemoryDefaults(
+  config: MemoryGenerateConfig,
+  source?: MemoryGenerateConfig,
+): void {
+  for (const [model, settings, current, previous] of MEMORY_PHASES) {
+    if (source) {
+      // Only reinstall live defaults. Explicit pins (even to the same ID) are data properties.
+      if (
+        !Object.getOwnPropertyDescriptor(source, model)?.get ||
+        source[model] !== current
+      ) {
+        continue;
+      }
+    } else {
+      const custom = config[settings] !== undefined;
+      config[settings] ??= { reasoning: { effort: 'medium' } };
+      if (config[model] !== undefined || custom) {
+        config[model] ??= previous;
+        continue;
+      }
+    }
+
+    const defaults = config[settings];
+    Object.defineProperty(config, model, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        const value = config[settings];
+        return value === defaults &&
+          value?.reasoning?.effort === 'medium' &&
+          Object.keys(value).length === 1 &&
+          Object.keys(value.reasoning).length === 1
+          ? current
+          : previous;
+      },
+      set(value: string | Model | undefined) {
+        Object.defineProperty(config, model, { value, writable: true });
+      },
+    });
+  }
 }
 
 function normalizeMemoryModel(
