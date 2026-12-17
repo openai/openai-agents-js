@@ -509,9 +509,8 @@ function convertResponseFunctionCallOutputItemToStructured(
     return structured;
   }
 
-  const exhaustive: never = item;
   throw new UserError(
-    `Unsupported structured tool output: ${JSON.stringify(exhaustive)}`,
+    `Unsupported structured tool output: ${JSON.stringify(item)}`,
   );
 }
 
