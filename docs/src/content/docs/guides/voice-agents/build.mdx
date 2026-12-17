@@ -273,7 +273,7 @@ As the conversation changes the session emits `history_updated`. If you need to 
 
 #### Limitations
 
-1. You cannot currently edit function tool calls after the fact.
+1. With the built-in OpenAI transports, `updateHistory()` lets you keep or remove existing function calls. You can't add or edit calls. Passing saved history to a new session won't restore the calls or their results.
 2. Assistant text in history depends on available transcripts, including `output_audio.transcript`.
 3. Responses truncated by interruption do not retain a final transcript.
 4. Input audio transcription is best treated as a rough guide to what the user said, not an exact copy of how the model interpreted the audio.
