@@ -670,7 +670,7 @@ it('creates a speech-wake session with both tools and forwards the SDP unchanged
           delegation: {
             type: 'responses',
             responses: expect.objectContaining({
-              model: 'gpt-5.6-luna',
+              model: 'gpt-6-luna',
               parallel_tool_calls: false,
               tools: [
                 expect.objectContaining({
