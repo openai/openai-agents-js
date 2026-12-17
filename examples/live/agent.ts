@@ -52,7 +52,7 @@ export async function askOrderAgent(
   return result.finalOutput ?? 'The specialist returned no answer.';
 }
 
-export function sessionConfig(backendModel = 'gpt-5.6-luna') {
+export function sessionConfig(backendModel = 'gpt-6-luna') {
   return {
     model: 'gpt-live-1.1',
     wake_policy: { type: 'speech' },
