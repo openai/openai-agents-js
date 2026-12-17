@@ -4,7 +4,13 @@ import { UserError } from '../errors';
 import { Handoff } from '../handoff';
 import logger from '../logger';
 import type { RunState } from '../runState';
-import { ComputerTool, Tool, resolveComputer } from '../tool';
+import { withIndependentInspection } from '../runContext';
+import {
+  ComputerTool,
+  Tool,
+  resolveComputer,
+  trackComputerStartup,
+} from '../tool';
 import {
   getFunctionToolNamespace,
   getFunctionToolQualifiedName,
@@ -69,8 +75,12 @@ async function initComputerOnce(
     return;
   }
   const initPromise = (async () => {
-    await computer.initRun?.(state._context);
+    const context = state._context._applicationContext();
+    await withIndependentInspection(context, async () =>
+      computer.initRun?.(context),
+    );
   })();
+  trackComputerStartup(computer, initPromise);
   initMap.set(computer, initPromise);
   try {
     await initPromise;
@@ -92,9 +102,25 @@ export async function prepareAgentArtifacts<
   executionAgent: Agent<TContext, AgentOutputType> = state._currentAgent,
   toolNameCollisionPolicy: ToolNameCollisionPolicy = 'warn',
 ): Promise<AgentArtifacts<TContext>> {
+  const snapshot = await prepareAgentSnapshot(
+    state,
+    executionAgent,
+    toolNameCollisionPolicy,
+  );
+  return snapshot.finish();
+}
+
+/** @internal Discover tools without acquiring computers for an unclaimed child. */
+export async function prepareAgentSnapshot<TContext>(
+  state: RunState<TContext, Agent<TContext, AgentOutputType>>,
+  executionAgent: Agent<TContext, AgentOutputType>,
+  toolNameCollisionPolicy: ToolNameCollisionPolicy = 'warn',
+  caller = state._context._applicationContext(),
+) {
   const collectedCapabilities = await collectAgentCapabilities(
     state,
     executionAgent,
+    caller,
   );
   const capabilities = resolveModelVisibleToolNameCollisions(
     collectedCapabilities.tools,
@@ -122,52 +148,60 @@ export async function prepareAgentArtifacts<
     );
   }
   validateClientToolSearchSupport(capabilities.tools);
-  await warmUpComputerTools(capabilities.tools, state._context);
-  await initializeComputerTools(capabilities.tools, state);
-  state.setCurrentAgentSpan(
-    ensureAgentSpan({
-      agent: executionAgent,
-      handoffs: capabilities.handoffs,
-      tools: capabilities.tools,
-      currentSpan: state._currentAgentSpan,
-    }),
-  );
-
   return {
-    ...capabilities,
-    serializedHandoffs: capabilities.handoffs.map((handoff) =>
-      serializeHandoff(handoff),
-    ),
-    serializedTools: await Promise.all(
-      capabilities.tools.map(async (tool) =>
-        serializeTool(
-          tool.type === 'computer'
-            ? {
-                ...tool,
-                // Another run may replace tool.computer while preparation awaits.
-                computer: await resolveComputer({
-                  tool,
-                  runContext: state._context,
-                }),
-              }
-            : tool,
+    tools: capabilities.tools,
+    handoffs: capabilities.handoffs,
+    async finish(): Promise<AgentArtifacts<TContext>> {
+      await warmUpComputerTools(capabilities.tools, state);
+      await initializeComputerTools(capabilities.tools, state);
+      state.setCurrentAgentSpan(
+        ensureAgentSpan({
+          agent: executionAgent,
+          handoffs: capabilities.handoffs,
+          tools: capabilities.tools,
+          currentSpan: state._currentAgentSpan,
+        }),
+      );
+
+      return {
+        ...capabilities,
+        serializedHandoffs: capabilities.handoffs.map((handoff) =>
+          serializeHandoff(handoff),
         ),
-      ),
-    ),
-    toolsExplicitlyProvided: executionAgent.hasExplicitToolConfig(),
+        serializedTools: await Promise.all(
+          capabilities.tools.map(async (tool) =>
+            serializeTool(
+              tool.type === 'computer'
+                ? {
+                    ...tool,
+                    // Another run may replace tool.computer while preparation awaits.
+                    computer: await resolveComputer({
+                      owner: state._computerOwner,
+                      tool,
+                      runContext: state._context._applicationContext(),
+                    }),
+                  }
+                : tool,
+            ),
+          ),
+        ),
+        toolsExplicitlyProvided: executionAgent.hasExplicitToolConfig(),
+      };
+    },
   };
 }
 
 async function collectAgentCapabilities<TContext>(
   state: RunState<TContext, Agent<TContext, AgentOutputType>>,
   executionAgent: Agent<TContext, AgentOutputType>,
+  caller: typeof state._context,
 ): Promise<{
   handoffs: Handoff<any, any>[];
   tools: Tool<TContext>[];
 }> {
-  const handoffs = await executionAgent.getEnabledHandoffs(state._context);
+  const handoffs = await executionAgent.getEnabledHandoffs(caller);
   const configuredTools = (await executionAgent.getAllTools(
-    state._context,
+    caller,
     state._currentAgentSpan,
   )) as Tool<TContext>[];
   const runtimeLoadedTools = state.getToolSearchRuntimeTools(
@@ -179,7 +213,7 @@ async function collectAgentCapabilities<TContext>(
         tool,
         enabled:
           tool.type !== 'function' ||
-          (await tool.isEnabled(state._context, state._currentAgent)),
+          (await tool.isEnabled(caller, state._currentAgent)),
       })),
     )
   )
@@ -372,7 +406,7 @@ function formatToolKinds(kinds: readonly ModelVisibleToolKind[]): string {
 
 async function warmUpComputerTools<TContext>(
   tools: Tool<TContext>[],
-  runContext: RunState<TContext, Agent<TContext, AgentOutputType>>['_context'],
+  state: RunState<TContext, Agent<TContext, AgentOutputType>>,
 ): Promise<void> {
   const computerTools = tools.filter(
     (tool) => tool.type === 'computer',
@@ -382,11 +416,27 @@ async function warmUpComputerTools<TContext>(
     return;
   }
 
-  await Promise.all(
-    computerTools.map(async (tool) => {
-      await resolveComputer({ tool, runContext });
-    }),
-  );
+  // Keep the first rejection prompt. Another provider may still be
+  // waiting for the caller to handle that failure before it can finish.
+  const startup = new AbortController();
+  const runContext = state._context._applicationContext();
+  try {
+    await Promise.all(
+      computerTools.map((tool) =>
+        withIndependentInspection(runContext, () =>
+          resolveComputer({
+            owner: state._computerOwner,
+            tool,
+            runContext,
+            startup: startup.signal,
+          }),
+        ),
+      ),
+    );
+  } catch (error) {
+    startup.abort();
+    throw error;
+  }
 }
 
 async function initializeComputerTools<TContext>(
@@ -404,8 +454,9 @@ async function initializeComputerTools<TContext>(
   await Promise.all(
     computerTools.map(async (tool) => {
       const computer = await resolveComputer({
+        owner: state._computerOwner,
         tool,
-        runContext: state._context,
+        runContext: state._context._applicationContext(),
       });
       await initComputerOnce(computer, state);
     }),

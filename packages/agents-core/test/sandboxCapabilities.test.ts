@@ -389,6 +389,24 @@ describe('Memory', () => {
     });
   });
 
+  it('treats cleared settings as omitted before and after cloning', () => {
+    const implicit = memory();
+    const customized = memory({
+      generate: {
+        phaseOneModelSettings: { temperature: 0 },
+        phaseTwoModelSettings: {},
+      },
+    }).clone();
+    for (const capability of [implicit, customized]) {
+      capability.generate!.phaseOneModelSettings = undefined;
+      delete capability.generate!.phaseTwoModelSettings;
+      for (const config of [capability.generate, capability.clone().generate]) {
+        expect(config?.phaseOneModel).toBe('gpt-6-luna');
+        expect(config?.phaseTwoModel).toBe('gpt-6.2-sol');
+      }
+    }
+  });
+
   it('respects phase and shared models even with custom settings', () => {
     expect(
       memory({

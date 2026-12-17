@@ -16,7 +16,7 @@ import {
   SandboxMemoryStorage,
   type MemoryStore,
 } from '../memory/storage';
-import { Capability, requireBoundSession } from './base';
+import { Capability, cloneCapabilityValue, requireBoundSession } from './base';
 
 const MEMORY_SUMMARY_FILE = 'memory_summary.md';
 const MEMORY_SUMMARY_MAX_BYTES = 1_000_000;
@@ -282,8 +282,9 @@ function normalizeGenerateConfig(
   const generate: MemoryGenerateConfig = {
     enabled: true,
     maxRawMemoriesForConsolidation,
-    phaseOneModel: config.phaseOneModel ?? sharedModel,
-    phaseTwoModel: config.phaseTwoModel ?? sharedModel,
+    model: sharedModel,
+    phaseOneModel: config.phaseOneModel,
+    phaseTwoModel: config.phaseTwoModel,
     phaseOneModelSettings: config.phaseOneModelSettings,
     phaseTwoModelSettings: config.phaseTwoModelSettings,
     phaseTwoMaxTurns: config.phaseTwoMaxTurns ?? 500,
@@ -313,39 +314,61 @@ const MEMORY_PHASES = [
 export function applyRunnerMemoryDefaults(config: MemoryGenerateConfig): void {
   for (const [model, , , previous] of MEMORY_PHASES) {
     if (Object.getOwnPropertyDescriptor(config, model)?.get) {
-      config[model] = previous;
+      if (normalizeMemoryModel(config.model) === undefined)
+        config[model] = previous;
     }
   }
 }
+
+// A caller can clear an explicit model before the next run. Keep the
+// original settings references even while the corresponding model is pinned.
+const defaultMemorySettings = new WeakMap<
+  MemoryGenerateConfig,
+  MemoryGenerateConfig
+>();
 
 function applyMemoryDefaults(
   config: MemoryGenerateConfig,
   source?: MemoryGenerateConfig,
 ): void {
+  // The shared alias stays editable but only the two resolved phase IDs
+  // participate in session equality and generic copies.
+  const alias = normalizeMemoryModel((source ?? config).model);
+  const initial = source ? cloneCapabilityValue(alias) : alias;
+  Object.defineProperty(config, 'model', {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: initial,
+  });
+  const implicit: MemoryGenerateConfig = {};
+  defaultMemorySettings.set(config, implicit);
   for (const [model, settings, current, previous] of MEMORY_PHASES) {
-    if (source) {
-      // Only reinstall live defaults. Explicit pins (even to the same ID) are data properties.
-      if (
-        !Object.getOwnPropertyDescriptor(source, model)?.get ||
-        source[model] !== current
-      ) {
-        continue;
-      }
-    } else {
-      const custom = config[settings] !== undefined;
-      config[settings] ??= { reasoning: { effort: 'medium' } };
-      if (config[model] !== undefined || custom) {
-        config[model] ??= previous;
-        continue;
-      }
-    }
-
-    const defaults = config[settings];
+    // The base clone copies resolved model values. Only the source knows
+    // whether the caller explicitly pinned the model or supplied settings.
+    const automatic = source
+      ? source[model] === undefined ||
+        Boolean(Object.getOwnPropertyDescriptor(source, model)?.get)
+      : config[model] === undefined;
+    const defaultSettings = source
+      ? source[settings] === defaultMemorySettings.get(source)?.[settings]
+      : config[settings] === undefined;
+    if (!source) config[settings] ??= { reasoning: { effort: 'medium' } };
+    if (defaultSettings) implicit[settings] = config[settings];
+    if (!automatic) continue;
+    const defaults = implicit[settings];
+    // The base clone already isolated each plain-object adapter. Use its
+    // phase copy until the caller explicitly reassigns the shared alias.
+    const phaseCopy = source ? config[model] : undefined;
     Object.defineProperty(config, model, {
       enumerable: true,
       configurable: true,
       get() {
+        const shared = normalizeMemoryModel(config.model);
+        if (shared !== undefined)
+          return shared === initial ? (phaseCopy ?? shared) : shared;
         const value = config[settings];
+        if (value === undefined) return current;
         return value === defaults &&
           value?.reasoning?.effort === 'medium' &&
           Object.keys(value).length === 1 &&

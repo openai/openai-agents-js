@@ -1,8 +1,16 @@
 import type { Agent, AgentOutputType } from '../../agent';
 import { Handoff } from '../../handoff';
-import { buildAgentIdentityMap, isMemoryWorker } from '../../runStateIdentity';
+import {
+  checkpointIdentities,
+  isMemoryWorker,
+  routeSource,
+} from '../../runStateIdentity';
 import type { SandboxAgent } from '../agent';
 import { SANDBOX_AGENT_BRAND } from '../brand';
+
+// Internal handoff between sandbox preparation and the scheduled invocation.
+export const rebindSandboxAgent = Symbol('rebindSandboxAgent');
+export const endSandboxPreparation = Symbol('endSandboxPreparation');
 
 type SandboxConcurrencyGuard = {
   activeRuns: number;
@@ -14,28 +22,37 @@ let nextObjectId = 1;
 
 export function allocateAgentKeys<TContext>(
   startingAgent: Agent<TContext, AgentOutputType>,
+  inheritedMemoryRoutes?: Agent<any, any>,
 ): Map<number, string> {
   const keys = new Map<number, string>();
   const counts = new Map<string, number>();
   const usedKeys = new Set<string>();
   const reachable = collectReachableAgents(startingAgent);
-  for (const agent of reachable) {
-    keys.set(
-      getObjectId(agent),
-      allocateUniqueAgentKey(agent.name, counts, usedKeys),
+  // Reserve every routed owner before assigning ordinals. Even a locally
+  // unique name such as worker_2 can collide with an unrelated worker.
+  if (
+    inheritedMemoryRoutes ||
+    reachable.some(
+      (agent) =>
+        isMemoryWorker(agent, startingAgent) || agent.tools.some(routeSource),
+    )
+  ) {
+    const identities = checkpointIdentities(
+      startingAgent,
+      inheritedMemoryRoutes,
     );
+    // Tool-only ancestors share the checkpoint namespace even though
+    // their workspaces belong to separate child runs.
+    for (const [agent, key] of identities.byAgent) {
+      if (!identities.memoryOwners?.has(agent)) continue;
+      keys.set(getObjectId(agent), key);
+      usedKeys.add(key);
+    }
   }
-  // Keep ordinal allocation for unaffected sessions, but bind competing memory
-  // workers to the same trusted routes used by RunState approvals.
-  // Tool-only peers are in the approval graph even when they own no session here.
-  if (reachable.some((agent) => isMemoryWorker(agent, startingAgent))) {
-    for (const [agent, key] of buildAgentIdentityMap(startingAgent).byAgent) {
-      if (
-        key.startsWith(agent.name + '#memory-v1:') &&
-        keys.has(getObjectId(agent))
-      ) {
-        keys.set(getObjectId(agent), key);
-      }
+  for (const agent of reachable) {
+    const id = getObjectId(agent);
+    if (!keys.has(id)) {
+      keys.set(id, allocateUniqueAgentKey(agent.name, counts, usedKeys));
     }
   }
   return keys;

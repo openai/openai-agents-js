@@ -1,5 +1,9 @@
 import { Agent, AgentOutputType } from './agent';
-import { RunContext } from './runContext';
+import {
+  isAmbiguousApprovalError,
+  RunContext,
+  withIndependentInspection,
+} from './runContext';
 import {
   AgentInputItem,
   JsonObjectSchema,
@@ -418,6 +422,7 @@ export function handoff<
       try {
         parsed = await parser(inputJsonString);
       } catch (error) {
+        if (isAmbiguousApprovalError(error)) throw error;
         addErrorToCurrentSpan({
           message: `Invalid JSON provided`,
           data: {},
@@ -446,16 +451,18 @@ export function handoff<
     return agent;
   }
 
-  const handoff = new Handoff(agent, onInvokeHandoff);
+  const handoff = new Handoff(agent, (context, input) =>
+    withIndependentInspection(context, () => onInvokeHandoff(context, input)),
+  );
 
   handoff.errorFunction = config.errorFunction;
 
   if (typeof config.isEnabled === 'function') {
     const predicate = config.isEnabled as HandoffEnabledPredicate<TContext>;
-    handoff.isEnabled = async ({ runContext, agent }) => {
-      const result = await predicate({ runContext, agent });
-      return Boolean(result);
-    };
+    handoff.isEnabled = ({ runContext, agent }) =>
+      withIndependentInspection(runContext, async () =>
+        Boolean(await predicate({ runContext, agent })),
+      );
   } else if (typeof config.isEnabled === 'boolean') {
     handoff.isEnabled = async () => config.isEnabled as boolean;
   }

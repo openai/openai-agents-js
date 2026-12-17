@@ -103,7 +103,7 @@ export async function handleHostedMcpApprovals<TContext>({
 
     if (toolData?.on_approval && approvalRequestId) {
       const approvalResult = await toolData.on_approval(
-        state._context,
+        state._context._applicationContext(),
         approvalRequest.requestItem,
       );
       if (approvalResult.approve) {

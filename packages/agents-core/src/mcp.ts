@@ -1,5 +1,7 @@
 import {
   FunctionTool,
+  publicApprovalPolicy,
+  runnerApprovalPolicy,
   tool,
   Tool,
   type FunctionToolCustomDataContext,
@@ -40,7 +42,7 @@ import type {
   MCPToolMetaResolver,
 } from './mcpUtil';
 import { getMcpServerExternalName } from './mcpLogging';
-import type { RunContext } from './runContext';
+import { type RunContext, withIndependentInspection } from './runContext';
 import type { Agent } from './agent';
 import { maybeExtractToolOutputCustomData } from './utils/customData';
 import {
@@ -197,11 +199,9 @@ export async function applyMcpToolApprovalPolicy<TContext>(
         'The MCP tool approval policy must return a boolean.',
       );
     }
-    const originalDecision = await candidate.needsApproval(
-      context,
-      input,
-      callId,
-    );
+    const originalDecision = await runnerApprovalPolicy(
+      candidate.needsApproval,
+    ).call(candidate, context, input, callId);
     return decision || originalDecision;
   };
   const descriptors = Object.getOwnPropertyDescriptors(candidate);
@@ -209,7 +209,10 @@ export async function applyMcpToolApprovalPolicy<TContext>(
   const converted = Object.create(Object.getPrototypeOf(candidate), {
     ...descriptors,
     invoke: { ...descriptors.invoke, value: invoke },
-    needsApproval: { ...descriptors.needsApproval, value: needsApproval },
+    needsApproval: {
+      ...descriptors.needsApproval,
+      value: publicApprovalPolicy(needsApproval),
+    },
   }) as FunctionTool<TContext, any, any>;
   return bindMcpTool(converted, {
     ...binding,
@@ -952,7 +955,7 @@ function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
     const binding = getMcpToolBinding(converted)!;
     if (approval) {
       const { policy } = approval;
-      converted.needsApproval = async (context) => {
+      converted.needsApproval = publicApprovalPolicy(async (context) => {
         const decision =
           typeof policy === 'function'
             ? await policy(context, {
@@ -967,7 +970,7 @@ function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
           );
         }
         return decision;
-      };
+      });
     }
     return bindMcpTool(converted, {
       ...binding,
@@ -1048,7 +1051,14 @@ export async function getAllMcpTools<TContext = UnknownContext>(
         convertSchemasToStrict,
       }
     : mcpServersOrOpts;
+  return withIndependentInspection(opts.runContext, () =>
+    listAllMcpTools(opts),
+  );
+}
 
+async function listAllMcpTools<TContext>(
+  opts: GetAllMcpToolsOptions<TContext>,
+): Promise<Tool<TContext>[]> {
   const {
     mcpServers,
     convertSchemasToStrict: convertSchemasToStrictFromOpts = false,
@@ -1068,13 +1078,15 @@ export async function getAllMcpTools<TContext = UnknownContext>(
       mcpServers.map(async (server, serverIndex) => ({
         server,
         serverIndex,
-        ...(await getMcpToolsFromServer({
-          server,
-          runContext: runContextFromOpts,
-          agent: agentFromOpts,
-          generateMCPToolCacheKey,
-          tracingParent,
-        })),
+        ...(await withIndependentInspection(runContextFromOpts, () =>
+          getMcpToolsFromServer({
+            server,
+            runContext: runContextFromOpts,
+            agent: agentFromOpts,
+            generateMCPToolCacheKey,
+            tracingParent,
+          }),
+        )),
       })),
     );
     const toolNameOverrides = buildPrefixedToolNameOverrides(

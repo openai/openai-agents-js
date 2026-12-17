@@ -1,3 +1,4 @@
+import { isBrowserEnvironment } from '@openai/agents-core/_shims';
 import type { Agent } from './agent';
 import type { MCPTool } from './mcpShared';
 import type { Computer } from './computer';
@@ -18,7 +19,11 @@ import {
   isAbortError,
   isSiblingCancellationSignal,
 } from './utils/abortSignals';
-import { RunContext } from './runContext';
+import {
+  isAmbiguousApprovalError,
+  type RunContext,
+  withIndependentInspection,
+} from './runContext';
 import type { RunConfig } from './run';
 import type { RunResult } from './result';
 import { ToolTimeoutError, UserError } from './errors';
@@ -126,6 +131,47 @@ const FUNCTION_TOOL_OUTPUT_VALIDATOR = Symbol(
 const STATIC_FUNCTION_TOOL_APPROVAL_POLICIES = new WeakSet<
   ToolApprovalFunction<any>
 >();
+// A policy retrieved from a public tool may be called directly, even
+// while the same receiver is inspecting a private approval. Only the
+// runner can associate that callback with a particular invocation.
+type ApprovalPolicy = (
+  context: RunContext<any>,
+  ...args: any[]
+) => Promise<boolean>;
+// A runner and a callback may come from different builds (ESM/CJS).
+// Keep only the original function on the wrapper, never a caller or decision.
+const ORIGINAL_APPROVAL_POLICY = Symbol.for(
+  'openai.agents.core.toolApprovalPolicy',
+);
+function originalApprovalPolicy(
+  fn: ApprovalPolicy,
+): ApprovalPolicy | undefined {
+  return Object.getOwnPropertyDescriptor(fn, ORIGINAL_APPROVAL_POLICY)?.value;
+}
+
+/** @internal */
+export function publicApprovalPolicy<T extends ApprovalPolicy>(policy: T): T {
+  if (!isBrowserEnvironment() || originalApprovalPolicy(policy)) return policy;
+  const standalone = function (
+    this: unknown,
+    context: RunContext<any>,
+    ...args: any[]
+  ) {
+    return withIndependentInspection(context, () =>
+      policy.call(this, context, ...args),
+    );
+  };
+  Object.defineProperty(standalone, ORIGINAL_APPROVAL_POLICY, {
+    value: policy,
+  });
+  return standalone as T;
+}
+
+/** @internal */
+export function runnerApprovalPolicy<T extends ApprovalPolicy>(policy: T): T {
+  return (originalApprovalPolicy(policy) ?? policy) as T;
+}
+
 type FunctionToolInputParserRegistration = {
   parser: (input: string) => any;
   token: object;
@@ -160,6 +206,7 @@ function parseFunctionToolInput(
   try {
     return { success: true, value: parser(input) };
   } catch (error) {
+    if (isAmbiguousApprovalError(error)) throw error;
     return { success: false, error };
   }
 }
@@ -740,7 +787,7 @@ export function computerTool<
 
   const needsApproval: ComputerApprovalFunction =
     typeof options.needsApproval === 'function'
-      ? options.needsApproval
+      ? publicApprovalPolicy(options.needsApproval)
       : async () =>
           typeof options.needsApproval === 'boolean'
             ? options.needsApproval
@@ -768,7 +815,21 @@ export function computerTool<
   return tool;
 }
 
+// A failed parallel startup can leave another provider inside initRun.
+// Detach its cache immediately but wait for that callback before closing.
+const startingComputers = new WeakMap<Computer, Set<Promise<void>>>();
+
+/** @internal */
+export function trackComputerStartup(computer: Computer, init: Promise<void>) {
+  const pending = startingComputers.get(computer) ?? new Set<Promise<void>>();
+  startingComputers.set(computer, pending);
+  pending.add(init);
+  const done = () => pending.delete(init);
+  void init.then(done, done);
+}
+
 type ResolvedComputer<Context> = {
+  owners: Set<string>;
   computer: Computer;
   dispose?: ComputerDispose<Context, Computer>;
 };
@@ -790,6 +851,49 @@ const computersByRunContext = new WeakMap<
   RunContext<any>,
   Map<AnyComputerTool, ResolvedComputer<any>>
 >();
+
+// Each lease belongs to one concrete receiver and one invocation. A
+// replacement context can use the same saved call ID with a new device.
+export type ComputerLease = {
+  caller: RunContext<any>;
+  release: () => Promise<void>;
+  onRelease: Set<() => void>;
+};
+const computerLeases = new WeakMap<
+  RunContext<any>,
+  Map<string, ComputerLease>
+>();
+
+/** @internal */
+export function pendingComputerCleanup(
+  runContext: RunContext<any>,
+  owner: string,
+) {
+  const leases =
+    computerLeases.get(runContext) ?? new Map<string, ComputerLease>();
+  const previous = leases.get(owner);
+  if (previous) return previous;
+  const devices = computersByRunContext.get(runContext);
+  if (
+    !devices ||
+    !Array.from(devices.values()).some((device) => device.owners.has(owner))
+  )
+    return;
+  const lease: ComputerLease = {
+    caller: runContext,
+    onRelease: new Set(),
+    release: async () => {
+      if (leases.get(owner) === lease) {
+        await withIndependentInspection(runContext, () =>
+          disposeResolvedComputers({ runContext, owner }),
+        );
+      }
+    },
+  };
+  leases.set(owner, lease);
+  computerLeases.set(runContext, leases);
+  return lease;
+}
 
 function getComputerInitializer<Context>(
   tool: ComputerTool<Context, any>,
@@ -831,6 +935,8 @@ export async function resolveComputer<
 >(args: {
   tool: ComputerTool<Context, TComputer>;
   runContext: RunContext<Context>;
+  owner?: string;
+  startup?: AbortSignal;
 }): Promise<TComputer> {
   const { tool, runContext } = args;
   // Cache instances per RunContext so a single Computer is not shared across simultaneous runs.
@@ -843,6 +949,7 @@ export async function resolveComputer<
 
   const cached = perContext.get(runContext);
   if (cached) {
+    if (args.owner) cached.owners.add(args.owner);
     trackResolvedComputer(tool, runContext, cached);
     return cached.computer as TComputer;
   }
@@ -874,7 +981,21 @@ export async function resolveComputer<
     );
   }
 
+  // Another run may have won the cache while create() was pending.
+  // A late result belongs to this attempt alone. Never publish it over
+  // a receiver that is already using a different device.
+  const current = perContext.get(runContext);
+  if (args.startup?.aborted || current) {
+    if (current && !args.startup?.aborted && args.owner)
+      current.owners.add(args.owner);
+    if (current?.computer !== computer) {
+      await disposer?.({ runContext, computer });
+    }
+    return (current?.computer ?? computer) as TComputer;
+  }
+
   const resolved: ResolvedComputer<Context> = {
+    owners: new Set(args.owner ? [args.owner] : []),
     computer,
     dispose: disposer,
   };
@@ -890,18 +1011,30 @@ export async function resolveComputer<
  */
 export async function disposeResolvedComputers<Context>({
   runContext,
+  owner,
 }: {
   runContext: RunContext<Context>;
+  owner?: string;
 }): Promise<void> {
   const resolvedByRun = computersByRunContext.get(runContext);
   if (!resolvedByRun) {
     return;
   }
-  computersByRunContext.delete(runContext);
+
+  const leases = computerLeases.get(runContext);
+  for (const [key, lease] of leases ?? []) {
+    if (owner && key !== owner) continue;
+    leases?.delete(key);
+    for (const forget of lease.onRelease) forget();
+    lease.onRelease.clear();
+  }
 
   const disposers: Array<() => Promise<void>> = [];
 
   for (const [tool, resolved] of resolvedByRun.entries()) {
+    if (owner && (!resolved.owners.delete(owner) || resolved.owners.size))
+      continue;
+    resolvedByRun.delete(tool);
     const perContext = computerCache.get(tool);
     perContext?.delete(runContext);
 
@@ -912,15 +1045,39 @@ export async function disposeResolvedComputers<Context>({
 
     if (resolved.dispose) {
       disposers.push(async () => {
-        await resolved.dispose?.({ runContext, computer: resolved.computer });
+        const dispose = () =>
+          withIndependentInspection(runContext, async () =>
+            resolved.dispose?.({ runContext, computer: resolved.computer }),
+          );
+        const pending = startingComputers.get(resolved.computer);
+        if (pending?.size) {
+          void Promise.allSettled(pending)
+            .then(dispose)
+            .catch((error) =>
+              logToolActionWarning(
+                logger,
+                'Failed to dispose computer after startup:',
+                error,
+              ),
+            );
+        } else {
+          await dispose();
+        }
       });
     }
   }
 
+  if (!resolvedByRun.size) computersByRunContext.delete(runContext);
+
+  let conflict: unknown;
   for (const dispose of disposers) {
     try {
       await dispose();
     } catch (error) {
+      if (isAmbiguousApprovalError(error)) {
+        conflict ??= error;
+        continue;
+      }
       logToolActionWarning(
         logger,
         'Failed to dispose computer for run context:',
@@ -928,6 +1085,7 @@ export async function disposeResolvedComputers<Context>({
       );
     }
   }
+  if (conflict) throw conflict;
 }
 
 type ShellToolBase = {
@@ -1106,7 +1264,7 @@ export function shellTool(
   );
   const needsApproval: ShellApprovalFunction =
     typeof options.needsApproval === 'function'
-      ? options.needsApproval
+      ? publicApprovalPolicy(options.needsApproval)
       : async () =>
           typeof options.needsApproval === 'boolean'
             ? options.needsApproval
@@ -1203,7 +1361,7 @@ export function applyPatchTool(
   );
   const needsApproval: ApplyPatchApprovalFunction =
     typeof options.needsApproval === 'function'
-      ? options.needsApproval
+      ? publicApprovalPolicy(options.needsApproval)
       : async () =>
           typeof options.needsApproval === 'boolean'
             ? options.needsApproval
@@ -1711,8 +1869,11 @@ const FUNCTION_TOOL_TIMEOUT_BEHAVIORS = [
   'error_as_result',
   'raise_exception',
 ] as const satisfies ReadonlyArray<FunctionToolTimeoutBehavior>;
-const FUNCTION_TOOL_TIMEOUT_ALREADY_ENFORCED = Symbol(
-  'functionToolTimeoutAlreadyEnforced',
+// A runner and an ordinary function tool may use different module formats.
+// Share the invocation boundary so the factory does not time out or
+// establish an independent approval reader twice.
+const FUNCTION_TOOL_TIMEOUT_ALREADY_ENFORCED = Symbol.for(
+  '@openai/agents-core/functionToolTimeoutAlreadyEnforced',
 );
 
 type ToolGuardrailOptions<Context = UnknownContext> = {
@@ -2173,6 +2334,15 @@ async function invokeFunctionToolWithTimeout<
       new Promise<never>((_, reject) => {
         timeoutId = setTimeout(() => {
           timeoutTriggered = true;
+          // A timeout ends the wait for the tool, not the handler itself.
+          // Keep its receiver independent until asynchronous cleanup settles.
+          const pending = invocationPromise;
+          if (pending && typeof runContext?._withRunInspection === 'function') {
+            void runContext
+              ._applicationContext()
+              ._withRunInspection(() => pending)
+              .catch(() => undefined);
+          }
           reject(timeoutError);
           timeoutController.abort(timeoutError);
         }, timeoutMs);
@@ -2252,6 +2422,22 @@ export function validateFunctionToolOutput<
  * Invoke a function tool while enforcing optional per-tool timeout settings.
  */
 export async function invokeFunctionTool<
+  Context = UnknownContext,
+  TParameters extends ToolInputParameters = ToolInputParameters,
+  Result = unknown,
+>(
+  args: FunctionToolInvocationArgs<Context, TParameters, Result>,
+): Promise<string | Result> {
+  const work = () => invokeRunnerFunctionTool(args);
+  return typeof args.runContext?._withRunInspection === 'function'
+    ? args.runContext._withRunInspection(work)
+    : work();
+}
+
+// The runner has already installed its per-call inspection. A direct
+// invocation above must instead run as an independent reader.
+/** @internal */
+export async function invokeRunnerFunctionTool<
   Context = UnknownContext,
   TParameters extends ToolInputParameters = ToolInputParameters,
   Result = unknown,
@@ -2391,6 +2577,7 @@ export function tool<
         Result
       >;
     } catch (error) {
+      if (isAmbiguousApprovalError(error)) throw error;
       throw createInvalidToolOutputError(
         `Invalid output for function tool '${name}'.`,
         error,
@@ -2507,6 +2694,7 @@ export function tool<
     error: any,
     details?: ToolCallDetails,
   ): Promise<ToolExecuteResult<TOutputSchema, Result>> {
+    if (isAmbiguousApprovalError(error)) throw error;
     const invalidOutputFailure = getInvalidToolOutputFailure(error);
     if (invalidOutputFailure) {
       details?.[FUNCTION_TOOL_INVALID_OUTPUT_FAILURE_CALLBACK]?.(
@@ -2585,6 +2773,7 @@ export function tool<
       }
       return validatedOutput;
     } catch (callbackFailure) {
+      if (isAmbiguousApprovalError(callbackFailure)) throw callbackFailure;
       if (
         invalidInputFailure &&
         refreshInvalidToolInputFailure(invalidInputFailure)
@@ -2622,24 +2811,28 @@ export function tool<
       return invokeWithoutTimeout(runContext, input, details);
     }
 
-    return invokeFunctionToolWithTimeout<
-      Context,
-      ToolExecuteResult<TOutputSchema, Result>
-    >({
-      toolName: name,
-      invoke: invokeWithoutTimeout,
-      runContext,
-      input,
-      details,
-      timeoutMs,
-      timeoutBehavior,
-      timeoutErrorFunction,
-    });
+    const work = () =>
+      invokeFunctionToolWithTimeout<
+        Context,
+        ToolExecuteResult<TOutputSchema, Result>
+      >({
+        toolName: name,
+        invoke: invokeWithoutTimeout,
+        runContext,
+        input,
+        details,
+        timeoutMs,
+        timeoutBehavior,
+        timeoutErrorFunction,
+      });
+    return typeof runContext?._withRunInspection === 'function'
+      ? runContext._withRunInspection(work)
+      : work();
   }
 
   const needsApproval: ToolApprovalFunction<TParameters> =
     typeof options.needsApproval === 'function'
-      ? options.needsApproval
+      ? publicApprovalPolicy(options.needsApproval)
       : async () =>
           typeof options.needsApproval === 'boolean'
             ? options.needsApproval
@@ -2661,8 +2854,9 @@ export function tool<
     typeof options.isEnabled === 'function'
       ? async (runContext, agent) => {
           const predicate = options.isEnabled as ToolEnabledPredicate<Context>;
-          const result = await predicate({ runContext, agent });
-          return Boolean(result);
+          return withIndependentInspection(runContext, async () =>
+            Boolean(await predicate({ runContext, agent })),
+          );
         }
       : async () =>
           typeof options.isEnabled === 'boolean' ? options.isEnabled : true;

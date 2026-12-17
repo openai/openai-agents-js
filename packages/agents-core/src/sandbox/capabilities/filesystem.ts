@@ -1,3 +1,4 @@
+import { isAmbiguousApprovalError } from '../../utils/approvalError';
 import { z } from 'zod';
 import type {
   ApplyPatchResult,
@@ -96,7 +97,8 @@ function toErrorMessage(error: unknown): string {
   }
   try {
     return JSON.stringify(error);
-  } catch {
+  } catch (conversionError) {
+    if (isAmbiguousApprovalError(conversionError)) throw conversionError;
     return String(error);
   }
 }
@@ -473,6 +475,7 @@ async function applyPatchOperation(
         return 'Unsupported apply_patch operation.';
     }
   } catch (error) {
+    if (isAmbiguousApprovalError(error)) throw error;
     return `Failed to apply patch: ${toErrorMessage(error)}`;
   }
 
@@ -572,6 +575,7 @@ class FilesystemCapability extends Capability {
           this.tracingParent(details),
         );
       } catch (error) {
+        if (isAmbiguousApprovalError(error)) throw error;
         return renderViewImageError(path, error);
       }
     };

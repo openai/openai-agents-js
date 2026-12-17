@@ -488,7 +488,15 @@ function checkpointPreparedResumedSessionWrite(options: {
     terminalToolFinalization:
       capturePendingSessionWriteTerminalFinalization(state),
   };
-  state._pendingSessionWrite = structuredClone(pending);
+  const prepared = structuredClone(pending);
+  // The previous prefix was already compacted. Only retire its marker
+  // after the new, longer append has been reconstructed and checked.
+  if (
+    state._currentTurnSessionWriteCompactedItemCount === alreadyPersistedCount
+  ) {
+    state._currentTurnSessionWriteCompactedItemCount = undefined;
+  }
+  state._pendingSessionWrite = prepared;
   assertPendingSessionWriteOwnership(state, pending);
   return pending;
 }
@@ -579,7 +587,10 @@ async function appendPreparedResumedSessionWrite(options: {
       'A prepared Session write belongs to a different session and cannot be resumed safely.',
     );
   }
-  const storedItems = await getSessionItems(session, state._context);
+  const storedItems = await getSessionItems(
+    session,
+    state._context._applicationContext(),
+  );
   const { appendItems } = promotePreparedSessionWrite(
     session,
     state,
@@ -588,7 +599,7 @@ async function appendPreparedResumedSessionWrite(options: {
   await addSessionItems(
     session,
     appendItems,
-    state._context,
+    state._context._applicationContext(),
     getSessionCompactionState(session, state),
   );
 }
@@ -787,7 +798,10 @@ export async function reconcilePendingSessionWriteBeforeRun(
       );
     }
 
-    const storedItems = await getSessionItems(session, state._context);
+    const storedItems = await getSessionItems(
+      session,
+      state._context._applicationContext(),
+    );
     const currentItems = getComparablePendingWriteItems(session, storedItems);
     if (currentItems.length !== storedItems.length) {
       throw new UserError(
@@ -835,7 +849,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
       await addSessionItems(
         session,
         appendItems,
-        state._context,
+        state._context._applicationContext(),
         getSessionCompactionState(session, state),
       );
     }
@@ -1085,7 +1099,10 @@ async function completePendingApprovedToolInputCompaction(
     );
   }
   if (range) {
-    const stored = await getSessionItems(session, state._context);
+    const stored = await getSessionItems(
+      session,
+      state._context._applicationContext(),
+    );
     const history = range.inAppend
       ? stored
       : stored.slice(
@@ -1146,7 +1163,10 @@ async function assertBlockedSessionSuffixMatches(
   const expectedSuffix = normalizeItemsForSessionPersistence(
     extractOutputItemsFromRunItems(suffixRunItems, reasoningItemIdPolicy),
   );
-  const currentItems = await getSessionItems(session, state._context);
+  const currentItems = await getSessionItems(
+    session,
+    state._context._applicationContext(),
+  );
   const comparableCurrentItems =
     session.prepareHistoryItemsForPersistenceComparison?.(currentItems) ??
     currentItems;
@@ -2048,7 +2068,7 @@ export async function reconcileLegacyCompactionSessionBeforeResume(
   await reconcileLegacyCompactionSessionItems(
     session,
     sanitizedPendingItems,
-    state._context,
+    state._context._applicationContext(),
   );
   state._pendingLegacyCompactionSessionItems = undefined;
 }
@@ -2574,7 +2594,10 @@ async function persistRunItemsToSession(options: {
   }
   assertPersistableCompactionBoundary(compactedItems);
   if (compactedItems[0]?.type === 'compaction') {
-    const previousItems = await getSessionItems(session, state._context);
+    const previousItems = await getSessionItems(
+      session,
+      state._context._applicationContext(),
+    );
     await replaceSessionItemsWithRecovery(
       session,
       previousItems,
@@ -2584,7 +2607,7 @@ async function persistRunItemsToSession(options: {
         compactedItems,
         newRunItems,
       ),
-      state._context,
+      state._context._applicationContext(),
     );
   } else {
     if (resumedSessionWritePreparation) {
@@ -2602,7 +2625,7 @@ async function persistRunItemsToSession(options: {
           sanitizedItems,
           newRunItems,
         ),
-        state._context,
+        state._context._applicationContext(),
         getSessionCompactionState(session, state),
       );
     }
@@ -2668,7 +2691,10 @@ async function flushPendingSessionHistoryTransaction(
     transaction: buildPendingSessionHistoryTransaction(state),
   };
   if (isRunContextAwareSession(session)) {
-    await session.applyHistoryTransaction(transactionArgs, state._context);
+    await session.applyHistoryTransaction(
+      transactionArgs,
+      state._context._applicationContext(),
+    );
   } else {
     await session.applyHistoryTransaction(transactionArgs);
   }
@@ -2876,12 +2902,15 @@ async function runCompactionOnSession(
     compactionResult = isOpenAIResponsesCompactionOwnershipAwareSession(session)
       ? await session.runCompaction(
           compactionArgs,
-          state._context,
+          state._context._applicationContext(),
           getSessionCompactionState(session, state)?.ownership ?? null,
           getSessionCompactionState(session, state)?.modelExchange,
         )
       : isRunContextAwareSession(session)
-        ? await session.runCompaction(compactionArgs, state._context)
+        ? await session.runCompaction(
+            compactionArgs,
+            state._context._applicationContext(),
+          )
         : await session.runCompaction(compactionArgs);
   } catch (error) {
     const usage = consumeModelFailureUsage(error);

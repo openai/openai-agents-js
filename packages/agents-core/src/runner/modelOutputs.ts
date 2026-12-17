@@ -1162,7 +1162,7 @@ export async function processModelResponseAsync<TContext>(
       handoffs,
       modelResponse,
       replaceableRuntimeToolKeys,
-      runContext: state._context,
+      runContext: state._context._applicationContext(),
       tools,
     });
   let hasGeneratedClientToolSearchOutputs = false;

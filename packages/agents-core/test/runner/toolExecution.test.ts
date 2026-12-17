@@ -469,7 +469,12 @@ describe('checkForFinalOutputFromTools', () => {
     expect(interruptions.map((item) => item.agent)).toEqual([root, child]);
   });
 
-  const state: RunState<any, any> = {} as any;
+  const state = new RunState<any, any>(
+    new RunContext(),
+    '',
+    new Agent({ name: 'Weather' }),
+    1,
+  );
 
   const weatherTool = tool({
     name: 'weather',
@@ -765,11 +770,14 @@ describe('checkForFinalOutputFromTools', () => {
   it('Function based toolUseBehavior delegates decision', async () => {
     const agent = new Agent({
       name: 'Func',
-      toolUseBehavior: async (_ctx, _results) => ({
-        isFinalOutput: true,
-        finalOutput: 'sunny',
-        isInterrupted: undefined,
-      }),
+      toolUseBehavior: async (ctx, _results) => {
+        expect(ctx).toBe(state._context);
+        return {
+          isFinalOutput: true,
+          finalOutput: 'sunny',
+          isInterrupted: undefined,
+        };
+      },
     });
     const res = await checkForFinalOutputFromTools(agent, [toolResult], state);
     expect(res.isFinalOutput).toBe(true);

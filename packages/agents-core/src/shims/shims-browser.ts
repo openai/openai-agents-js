@@ -2,6 +2,7 @@
 
 export { EventEmitter, EventEmitterEvents } from './interface';
 import { EventEmitter, Timeout, Timer } from './interface';
+import { isAmbiguousApprovalError } from '../utils/approvalError';
 export { isBrowserEnvironment, loadEnv } from './config-browser';
 
 type EventMap = Record<string, any[]>;
@@ -10,6 +11,7 @@ export class BrowserEventEmitter<
   EventTypes extends EventMap = Record<string, any[]>,
 > implements EventEmitter<EventTypes> {
   #target = new EventTarget();
+  #approvalFailures = new WeakMap<Event, Error>();
   #listenerWrappers = new Map<
     string,
     Map<(...args: EventTypes[any]) => void, Set<EventListener>>
@@ -30,8 +32,17 @@ export class BrowserEventEmitter<
       wrappers = new Set();
       listenersForType.set(listener, wrappers);
     }
-    const wrapper = ((event: CustomEvent) =>
-      listener(...(event.detail ?? []))) as EventListener;
+    const wrapper = ((event: CustomEvent) => {
+      try {
+        listener(...(event.detail ?? []));
+      } catch (error) {
+        // EventTarget otherwise reports a global error and continues
+        // dispatch. A failed approval check must reach the invoking run.
+        if (!isAmbiguousApprovalError(error)) throw error;
+        event.stopImmediatePropagation();
+        this.#approvalFailures.set(event, error);
+      }
+    }) as EventListener;
     wrappers.add(wrapper);
     this.#target.addEventListener(eventType, wrapper);
     return this;
@@ -58,7 +69,10 @@ export class BrowserEventEmitter<
 
   emit<K extends keyof EventTypes>(type: K, ...args: EventTypes[K]) {
     const event = new CustomEvent(type as string, { detail: args });
-    return this.#target.dispatchEvent(event);
+    const result = this.#target.dispatchEvent(event);
+    const failure = this.#approvalFailures.get(event);
+    if (failure) throw failure;
+    return result;
   }
 
   once<K extends keyof EventTypes>(

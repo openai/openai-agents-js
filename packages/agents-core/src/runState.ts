@@ -1,15 +1,32 @@
 import { z } from 'zod';
+import { getFunctionToolApprovalInput } from './utils/functionToolApproval';
 import { randomUUID } from '@openai/agents-core/_shims';
 import { Agent, type ToolUseBehavior } from './agent';
-import type { Handoff } from './handoff';
+import { getHandoff, type Handoff } from './handoff';
+import { hasToolStartHooks } from './lifecycle';
+import { getPublicAgent } from './agentToolConfiguration';
 import {
+  failedAgentToolStates,
+  pendingAgentToolSessions,
+  saveComputerCheckpoint,
+  restoreComputerCheckpoint,
   getAgentToolHandoffConfig,
   preparedAgentToolResumes,
+  declinedChildResumes,
+  deferredAgentToolResumes,
+  preparedWorkspaceChecks,
+  awaitingParentInput,
+  deferredChildWorkspaces,
   getAgentToolSourceAgent,
 } from './agentToolSourceRegistry';
 import {
-  buildAgentIdentityMap,
+  checkpointChecksum,
+  checkpointIdentities,
   memoryCheckpointKeys,
+  MemoryCheckpointError,
+  memoryOwnerRoutes,
+  routeSource,
+  type AgentIdentityMap,
 } from './runStateIdentity';
 import { getToolSearchAgentName } from './runner/toolSearchAttribution';
 import { rehydrateLegacyCompactionRunItems } from './runStateLegacyCompaction';
@@ -87,9 +104,11 @@ import {
   type FunctionToolPreparedInput,
   prepareFunctionToolInput,
   hasDynamicFunctionToolApprovalPolicy,
+  hasInspectableFunctionToolArguments,
   ShellTool,
   ApplyPatchTool,
   Tool,
+  runnerApprovalPolicy,
 } from './tool';
 import { getMcpToolApprovalPolicy } from './mcp';
 import type { AgentToolInvocation } from './agentToolInvocation';
@@ -109,6 +128,7 @@ import {
   matchesFunctionToolRecipient,
   getHostedMcpApprovalRequestIdentity,
   getHostedMcpApprovalRequestKey,
+  getHostedMcpApprovalStateKey,
   getToolCallName,
   getToolCallNamespace,
   getToolCallDisplayName,
@@ -128,12 +148,14 @@ import {
   validateClientToolSearchSupport,
 } from './runner/toolSearch';
 import { resolveModelVisibleToolNameCollisions } from './runner/modelPreparation';
+import { isSandboxAgent } from './sandbox/runtime/agentKeys';
 import { ensureToolCallerAllowed } from './runner/toolCaller';
 import {
   getSerializedApplyPatchToolPlaceholder,
   getSerializedComputerToolPlaceholder,
   getSerializedFunctionToolPlaceholder,
   getSerializedShellToolPlaceholder,
+  isSerializedExecutionToolPlaceholder,
 } from './sandbox/runtime/toolRehydration';
 import {
   getToolResultCorrelationForCall,
@@ -458,6 +480,9 @@ export function clearPendingSessionWriteTerminalProducer(
 
 type RunStateContextOverrideOptions<TContext> = {
   contextOverride?: RunContext<TContext>;
+  deferCallerApprovals?: boolean;
+  prepareLocalInput?: boolean;
+  memoryRoot?: Agent<any, any>;
   contextStrategy?: ContextOverrideStrategy;
 };
 
@@ -2042,6 +2067,42 @@ const approvalRecordSchema = z.object({
   rejected: z.array(z.string()).or(z.boolean()),
   messages: z.record(z.string(), z.string()).optional(),
   stickyRejectMessage: z.string().optional(),
+  defaultApprovalCallId: z.string().optional(),
+  defaultExclusions: z.array(z.string()).optional(),
+  heldApprovals: z
+    .array(
+      z.object({
+        callId: z.string(),
+        owners: z
+          .array(
+            z.object({
+              path: z.string(),
+              standing: z.boolean().optional(),
+              vetoRevision: z.string().optional(),
+              rejected: z.boolean().optional(),
+              message: z.string().optional(),
+            }),
+          )
+          .optional(),
+      }),
+    )
+    .optional(),
+  deferredDefault: z
+    .object({
+      callId: z.string(),
+      vetoRevision: z.string().optional(),
+      receivers: z.array(z.string()).optional(),
+    })
+    .optional(),
+  beforeAdmission: z
+    .object({
+      pending: z.array(z.string()),
+      vetoRevision: z.string().optional(),
+      decision: z.boolean().optional(),
+      origin: z.string().optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
   defaultDecision: z.boolean().optional(),
 });
 
@@ -2095,9 +2156,92 @@ const functionApprovalContextSchema = z.object({
     .optional(),
 });
 
+// Check the serialized, credential-redacted workspaces and pending approvals
+// together. Each child can use an older schema and has its own agent graph,
+// so the parent binds the entire pending snapshot to its canonical call key.
+function memoryOwnershipChecksum(
+  state: z.infer<typeof SerializedRunState>,
+): string {
+  return checkpointChecksum([
+    state.memoryAgentIdentitiesV1?.targets,
+    state.context.approvals,
+    state.context.functionApprovals,
+    state.context.legacyFunctionApprovals,
+    state.context.approvalInvocations,
+    state.context.hostedMcpApprovals,
+    state.currentStep,
+    state.lastProcessedResponse,
+    state.currentResponseGeneratedItemOwnership,
+    state.pendingAgentToolRuns,
+    state.pendingAgentToolRunAliases,
+    state.sandbox,
+  ]);
+}
+
+// Rediscover a prepared turn using the ordinary restore path. Only
+// child turns prepared before parent callbacks need a second admission.
+type WorkspaceDiscovery = (caller: RunContext<any>) => Promise<{
+  tools: Tool<any>[];
+  handoffs: Handoff<any, any>[];
+  finish(): Promise<unknown>;
+}>;
+const preparedChildResponses = new WeakMap<
+  object,
+  { discover?: WorkspaceDiscovery; finish?: () => Promise<unknown> }
+>();
+const executionOnlyCalls = new WeakSet<object>();
+// A sandbox capability can supply a delegate only after the workspace is bound.
+// Its non-executable placeholder must keep the saved route across another save.
+const pendingCapabilityOwners = new WeakMap<object, Agent<any, any>>();
+
+function memoryToolOwner(tool: FunctionTool<any>) {
+  return routeSource(tool) ?? pendingCapabilityOwners.get(tool);
+}
+
+// Resolve the actual source chosen by tool discovery. A shared tool name can
+// select a different worker after reordering or changing the run context.
+function memoryToolTargets(
+  functions: ToolRunFunction<any>[] | undefined,
+  identities: AgentIdentityMap,
+  completed: ReadonlyMap<string, unknown> | undefined,
+): [string, string][] {
+  const targets: [string, string][] = [];
+  for (const { tool, toolCall } of functions ?? []) {
+    // Completed sibling calls keep their output if a conditional tool disappears.
+    if (completed?.has(toolCall.callId)) continue;
+    const owner = memoryToolOwner(tool);
+    const route = owner && identities.memoryOwners?.get(owner);
+    if (route) targets.push([toolCall.callId, route]);
+  }
+  return targets;
+}
+
+function checkMemoryToolTargets(
+  expected: [string, string][],
+  functions: ToolRunFunction<any>[] | undefined,
+  identities: AgentIdentityMap,
+  completed: ReadonlyMap<string, unknown> | undefined,
+): void {
+  if (
+    JSON.stringify(expected) !==
+    JSON.stringify(memoryToolTargets(functions, identities, completed))
+  ) {
+    throw new MemoryCheckpointError(
+      'Cannot resume a sandbox memory call with a different agent tool target.',
+    );
+  }
+}
+
 export const SerializedRunState = z.object({
   memoryAgentIdentitiesV1: z
-    .object({ keys: z.array(z.string()), current: serializedAgentSchema })
+    .object({
+      keys: z.array(z.string()),
+      routes: z.array(z.string()),
+      inherited: z.literal(true).optional(),
+      ownership: z.string(),
+      targets: z.array(z.tuple([z.string(), z.string()])),
+      current: serializedAgentSchema,
+    })
     .optional(),
   $schemaVersion,
   mcpApprovalAgents: z
@@ -2199,6 +2343,7 @@ export const SerializedRunState = z.object({
       }),
     )
     .optional(),
+  computerOwner: z.string().min(1).optional(),
   pendingLegacyCompactionSessionItems: z.array(protocol.ModelItem).optional(),
   conversationId: z.string().optional(),
   previousResponseId: z.string().optional(),
@@ -2221,19 +2366,41 @@ function readChildSnapshot(serialized: string) {
 }
 
 // Local MCP approvals share this version. Only descend into a pending run
-// when it actually contains a handoff guardrail requirement.
-function hasHandoffRequirement(serialized: string): boolean {
+// for a handoff guardrail or a protected memory checkpoint.
+function requiresChildPreflight(serialized: string): boolean {
   const child = readChildSnapshot(serialized);
   if (child?.$schemaVersion !== CURRENT_SCHEMA_VERSION) return false;
-  const { requiresHandoffInputGuardrails, pendingAgentToolRuns } =
-    handoffRequirement.parse(child);
+  const {
+    requiresHandoffInputGuardrails,
+    pendingAgentToolRuns,
+    memoryAgentIdentitiesV1,
+  } = childRequirements.parse(child);
   return (
     requiresHandoffInputGuardrails === true ||
-    Object.values(pendingAgentToolRuns).some(hasHandoffRequirement)
+    memoryAgentIdentitiesV1 !== undefined ||
+    Object.values(pendingAgentToolRuns).some(requiresChildPreflight)
   );
 }
 
-const handoffRequirement = SerializedRunState.pick({
+// Bind cleanup to the saved turn and actual child calls, independently
+// of the decisions a caller may add while this interruption is pending.
+function computerCheckpointSignature(
+  state: z.infer<typeof SerializedRunState>,
+) {
+  return checkpointChecksum([
+    state.originalInput,
+    state.currentAgent,
+    state.currentTurn,
+    state.lastProcessedResponse,
+    state.pendingAgentToolRuns,
+  ]);
+}
+
+const childRequirements = SerializedRunState.pick({
+  currentAgent: true,
+  lastProcessedResponse: true,
+  currentStep: true,
+  memoryAgentIdentitiesV1: true,
   requiresHandoffInputGuardrails: true,
   pendingAgentToolRuns: true,
 });
@@ -2535,6 +2702,11 @@ type ToolSearchRuntimeToolState<TContext = UnknownContext> = {
   nextOrder: number;
 };
 
+// A snapshot of a repeated child request only identifies its invocation
+// within the interruption list that issued it. Never reassign it to the
+// remaining child when a peer has already finished.
+const repeatedChildRequests = new WeakSet<RunToolApprovalItem>();
+
 function cloneInterruptionSnapshot(
   interruption: RunToolApprovalItem,
 ): RunToolApprovalItem {
@@ -2641,7 +2813,12 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   /** @internal Live admission only. Cancelled model turns keep their own turn count. */
   public _checkingHandoffInput = false;
 
-  #assertHandoffCheckSettled(): void {
+  #assertCheckpointUsable(): void {
+    if (failedAgentToolStates.has(this)) {
+      throw new UserError(
+        'A child checkpoint failed after execution advanced. Saving or resuming this state could repeat a tool call. Reconcile completed actions before starting a new run.',
+      );
+    }
     if (this._checkingHandoffInput) {
       throw new UserError(
         'Cannot save or resume a handoff in progress. Wait for the input guardrails to settle.',
@@ -2649,9 +2826,21 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     }
   }
 
+  #runnerBuildsInput = false;
+
   /** @internal */
-  async _assertHandoffGuardrails(enabled: boolean): Promise<void> {
-    this.#assertHandoffCheckSettled();
+  async _assertHandoffGuardrails(
+    enabled: boolean,
+    runnerBuildsInput = false,
+  ): Promise<void> {
+    this.#runnerBuildsInput = runnerBuildsInput;
+    awaitingParentInput.delete(this);
+    this.#assertCheckpointUsable();
+    // Freeze application data only for the duration of this attempt.
+    const data = this.#callerData();
+    if (data) Object.assign(this._context, data);
+    this._context._syncCallerApprovals();
+    this._assertMemoryOwners();
     if (this._requiresHandoffInputGuardrails && !enabled) {
       throw new UserError(
         'This RunState requires runHandoffInputGuardrails: true. Enable it and retry the same state.',
@@ -2663,12 +2852,829 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const prepared = this.#preparedChildGuardrails;
     this.#preparedChildGuardrails = undefined;
     if (prepared) return prepared();
+    this.#parentPolicies = new WeakMap();
+    this.#unadmittedChildren.clear();
     await this._assertPendingChildGuardrails(
       this._lastProcessedResponse?.functions,
     );
   }
 
+  /** @internal A restored workspace can change even a concrete delegate. */
+  _hasProtectedActions(): boolean {
+    return Boolean(
+      this.#memoryOwners?.size &&
+      this._lastProcessedResponse?.hasToolsOrApprovalsToRun(),
+    );
+  }
+
+  /** @internal A nested run can count its parent as a non-root memory worker. */
+  _hasPreparedMemoryCalls(): boolean {
+    return (
+      this._hasProtectedActions() ||
+      Boolean(
+        this._lastProcessedResponse?.functions.some((run) =>
+          preparedAgentToolResumes.get(run)?.state._hasPreparedMemoryCalls(),
+        ),
+      )
+    );
+  }
+
   #preparedChildGuardrails?: () => void;
+
+  /** @internal Isolate saved decisions until the actual recipients are known. */
+  _pendingCallerContext?: {
+    caller: RunContext<TContext>;
+    mirroredVetoes: Set<symbol>;
+    filtered?: boolean;
+  };
+
+  /** @internal Keep nested and public caller grants private until the turn succeeds. */
+  _deferCallerApprovals(
+    caller: RunContext<TContext>,
+    savedInput: unknown,
+    parent?: RunContext<TContext>,
+    filtered = false,
+  ): void {
+    // Restore missing application input as part of a successful merge.
+    // Only approval authority remains staged until recipient checks finish.
+    if (caller.toolInput === undefined && savedInput !== undefined) {
+      caller.toolInput = savedInput;
+      const application = caller._applicationContext();
+      if (application.toolInput === undefined)
+        application.toolInput = savedInput;
+    }
+    this.#approvalPath =
+      parent?._approvalPath ?? caller._approvalPath ?? this.#approvalPath;
+    this.#approvalPeers =
+      parent?._approvalPeers ?? caller._approvalPeers ?? this.#approvalPeers;
+    this._pendingCallerContext = {
+      caller,
+      mirroredVetoes: new Set(),
+      filtered,
+    };
+    this._context._followApprovalDecisions(caller, parent);
+  }
+
+  #callerData() {
+    const pending = this._pendingCallerContext;
+    if (!pending) return;
+    const { context, usage, toolInput } = pending.caller;
+    return { context, usage, toolInput };
+  }
+
+  // A parent can finish without invoking its child, or pause for its own
+  // approval. Neither outcome admits the saved child's recipient.
+  // Encode complete invocation paths so a relay can forward two requests
+  // that share both an agent and a provider call ID. JSON string boundaries
+  // keep colon-bearing keys and repeated segments unambiguous.
+  #approvalPath = '';
+  #approvalPeers: RunToolApprovalItem[] = [];
+  #visiblePaths = new WeakMap<RunToolApprovalItem, string>();
+  #requestPaths = new WeakMap<RunToolApprovalItem, string>();
+  #unadmittedChildren = new Map<string, RunToolApprovalItem[]>();
+  #interruptionSources = new WeakMap<
+    RunToolApprovalItem,
+    RunToolApprovalItem
+  >();
+
+  #sameApprovalTarget(a: RunToolApprovalItem, b: RunToolApprovalItem) {
+    // Mirror RunContext's storage scopes. Functions have per-agent keys,
+    // hosted MCP defaults include the server, and local actions such as
+    // shell share their default across agents reached by a handoff.
+    if (
+      a.rawItem.type === 'function_call' ||
+      b.rawItem.type === 'function_call'
+    ) {
+      return (
+        a.agent === b.agent &&
+        a.rawItem.type === b.rawItem.type &&
+        a.functionToolStateKey === b.functionToolStateKey &&
+        a.name === b.name
+      );
+    }
+    const left = getHostedMcpApprovalRequestIdentity(a);
+    const right = getHostedMcpApprovalRequestIdentity(b);
+    if (left || right)
+      return Boolean(
+        left &&
+        right &&
+        getHostedMcpApprovalStateKey(left) ===
+          getHostedMcpApprovalStateKey(right) &&
+        a.name === b.name,
+      );
+    return RunContext._sameLocalApprovalName(a.name, b.name);
+  }
+
+  #sameRequest(a: RunToolApprovalItem, b: RunToolApprovalItem) {
+    return (
+      a.agent === b.agent &&
+      this.#sameApprovalTarget(a, b) &&
+      getToolInvocationCallId(a.rawItem) === getToolInvocationCallId(b.rawItem)
+    );
+  }
+
+  #resolvedCallKey(toolCall: protocol.FunctionCallItem, tool: unknown) {
+    // An unqualified call may have selected a deferred tool.
+    const raw = getFunctionToolStateKeyForCall(toolCall);
+    const declared = getToolCallNamespace(toolCall)
+      ? raw
+      : getFunctionToolStateKey(tool);
+    return declared
+      ? getFunctionToolStateKeyForResolvedCall(toolCall, tool, declared)
+      : raw;
+  }
+
+  #checkChildOwnership(
+    agent: Agent<any, any> | undefined,
+    response:
+      | ProcessedResponse<TContext>
+      | z.infer<typeof childRequirements>['lastProcessedResponse'],
+    nested: RunToolApprovalItem[],
+  ): void {
+    // A renewed delegate gate can hide a child's request. Compare every
+    // pending descendant with the actual calls in this turn, regardless
+    // of how many interruptions are currently visible.
+    if (!response || !nested.length) return;
+    for (const item of nested) {
+      // Independent agents can still own separate exact requests even
+      // when a local tool shares a standing default across those agents.
+      if (item.agent !== agent) continue;
+      const id = getToolInvocationCallId(item.rawItem);
+      const conflict =
+        item.rawItem.type === 'function_call'
+          ? response.functions.some(
+              ({ tool, toolCall }) =>
+                toolCall.callId === id &&
+                this.#resolvedCallKey(toolCall, tool) ===
+                  item.functionToolStateKey,
+            )
+          : [
+              ...response.computerActions,
+              ...(response.shellActions ?? []),
+              ...(response.applyPatchActions ?? []),
+            ].some(
+              ({ toolCall }) =>
+                toolCall.type === item.rawItem.type &&
+                getToolInvocationCallId(toolCall) === id,
+            ) ||
+            (response.mcpApprovalRequests ?? []).some(({ requestItem }) => {
+              const child = getHostedMcpApprovalRequestIdentity(item);
+              const direct = getHostedMcpApprovalRequestIdentity(requestItem);
+              return (
+                child &&
+                direct &&
+                getHostedMcpApprovalRequestKey(child) ===
+                  getHostedMcpApprovalRequestKey(direct)
+              );
+            });
+      if (conflict)
+        throw new UserError(
+          'Ambiguous parent and child approval. Restart with distinct call IDs or separate agent instances.',
+        );
+    }
+  }
+
+  /** @internal Ordinary relays can also carry grants for a protected ancestor. */
+  _isolatesChildApprovals = false;
+
+  #withholdChild(
+    key: string,
+    child: z.infer<typeof childRequirements>,
+    sourceAgent: Agent<any, any>,
+  ) {
+    const requests: RunToolApprovalItem[] = [];
+    const collect = (
+      snapshot: z.infer<typeof childRequirements>,
+      source: Agent<any, any>,
+      path: string,
+    ): RunToolApprovalItem[] => {
+      if (snapshot.currentStep?.type !== 'next_step_interruption') return [];
+      const visible: RunToolApprovalItem[] = [];
+      const identities = checkpointIdentities(
+        source,
+        this._memoryRootFor(source),
+      );
+      for (const item of snapshot.currentStep.data.interruptions ?? []) {
+        const request = itemSchema.parse(item);
+        if (request.type !== 'tool_approval_item') continue;
+        const agent = identities.byIdentity.get(
+          request.agent.identity ?? request.agent.name,
+        );
+        if (agent)
+          visible.push(
+            new RunToolApprovalItem(
+              request.rawItem,
+              agent,
+              request.toolName,
+              request.functionToolStateKey,
+            ),
+          );
+      }
+      // A new approval higher in the call chain can temporarily hide
+      // a descendant's original interruption. Its decision stays in
+      // the enclosing context until the whole chain is admitted.
+      requests.push(...visible);
+      const firstDescendant = requests.length;
+      const descendants = new Map<string, RunToolApprovalItem[]>();
+      for (const [pending, value] of Object.entries(
+        snapshot.pendingAgentToolRuns,
+      )) {
+        const nested = childRequirements.safeParse(
+          readChildSnapshot(value),
+        ).data;
+        if (!nested) continue;
+        const route = snapshot.memoryAgentIdentitiesV1?.targets.find(
+          // Call IDs can contain colons. A suffix alone is ambiguous.
+          ([id]) =>
+            pending.endsWith(':' + id) &&
+            getFunctionToolLegacyStateKeyFromStateKey(
+              pending.slice(0, -id.length - 1),
+            ) !== undefined,
+        )?.[1];
+        const target =
+          route &&
+          [...(identities.memoryOwners ?? [])].find(
+            ([, role]) => role === route,
+          )?.[0];
+        descendants.set(
+          pending,
+          collect(nested, target || source, path + JSON.stringify(pending)),
+        );
+      }
+      const current = identities.byIdentity.get(
+        snapshot.currentAgent.identity ?? snapshot.currentAgent.name,
+      );
+      const ordered: RunToolApprovalItem[] = [];
+      for (const { toolCall, tool } of snapshot.lastProcessedResponse
+        ?.functions ?? []) {
+        const name = this.#resolvedCallKey(toolCall, tool);
+        const key =
+          name && this.getPendingAgentToolRunKey(name, toolCall.callId);
+        if (
+          !key ||
+          visible.some(
+            (item) =>
+              item.agent === current &&
+              item.functionToolStateKey === name &&
+              item.rawItem.type === 'function_call' &&
+              item.rawItem.callId === toolCall.callId,
+          )
+        )
+          continue;
+        ordered.push(...(descendants.get(key) ?? []));
+      }
+      this.#checkChildOwnership(
+        current,
+        snapshot.lastProcessedResponse,
+        requests.slice(firstDescendant),
+      );
+      for (const item of visible) {
+        const position = ordered.findIndex((next) =>
+          this.#sameRequest(item, next),
+        );
+        const nested =
+          position < 0 ? undefined : ordered.splice(position, 1)[0];
+        const origin = nested ? (this.#visiblePaths.get(nested) ?? path) : path;
+        this.#visiblePaths.set(item, origin);
+        this.#requestPaths.set(item, origin);
+      }
+      return visible;
+    };
+    const visible = collect(
+      child,
+      sourceAgent,
+      this.#approvalPath + JSON.stringify(key),
+    );
+    // Only the direct child's visible requests have positions in our
+    // interruption list. Hidden descendants are still withheld from peers.
+    for (const item of requests)
+      if (!visible.includes(item)) this.#visiblePaths.delete(item);
+
+    if (requests.length) this.#unadmittedChildren.set(key, requests);
+  }
+
+  #pendingChildRun<T>(
+    key: string,
+    functions: ToolRunFunction<T>[] | undefined,
+  ) {
+    return functions?.find(({ tool, toolCall }) => {
+      const owner = getFunctionToolStateKey(tool);
+      return (
+        owner && this.getPendingAgentToolRunKey(owner, toolCall.callId) === key
+      );
+    });
+  }
+
+  /** @internal Resolve the saved recipients before application discovery can
+   * observe a standing grant or use one to select a different handler. */
+  _stageChildApprovals(
+    targets?: ReadonlyMap<string, Agent<any, any>>,
+    supplied?: RunContext<TContext>,
+  ): void {
+    if (!this._pendingAgentToolRuns.size) return;
+    for (const [key, serialized] of this._pendingAgentToolRuns) {
+      const child = childRequirements.safeParse(
+        readChildSnapshot(serialized),
+      ).data;
+      if (!child) continue;
+      const owner =
+        targets &&
+        [...targets].find(
+          ([id]) =>
+            key.endsWith(':' + id) &&
+            getFunctionToolLegacyStateKeyFromStateKey(
+              key.slice(0, -id.length - 1),
+            ) !== undefined,
+        )?.[1];
+      if (
+        owner ||
+        this.#memoryOwners?.size ||
+        this._isolatesChildApprovals ||
+        requiresChildPreflight(serialized)
+      ) {
+        const run = targets
+          ? undefined
+          : this.#pendingChildRun(key, this._lastProcessedResponse?.functions);
+        const source = run && getAgentToolHandoffConfig(run.tool)?.sourceAgent;
+        this.#withholdChild(key, child, owner ?? source ?? this._currentAgent);
+      }
+    }
+    this.#stageApplicationContext(targets !== undefined, supplied);
+  }
+
+  #stageApplicationContext(loading = false, supplied?: RunContext<TContext>) {
+    if (
+      !this.#unadmittedChildren.size ||
+      this._pendingCallerContext ||
+      this._context._applicationContext() !== this._context
+    )
+      return;
+    // During deserialization the context is already private. A live
+    // resume must instead keep the application's original receiver for
+    // policies and resources keyed by its identity, and fork the grants.
+    const fork = this._context._cloneForRunStateDeserialization();
+    const caller = loading ? fork : this._context;
+    if (!loading) {
+      // Held requests are routed to the private fork before the first
+      // edit. Existing grants on a live or replacement caller belong to
+      // that caller, even if another run used the same agent and call ID.
+      this._context = fork;
+    } else {
+      for (const items of this.#unadmittedChildren.values())
+        for (const item of items)
+          caller._discardUnclaimedGrant(item, this._context, { supplied });
+    }
+    this._deferCallerApprovals(
+      caller,
+      this._context.toolInput,
+      undefined,
+      true,
+    );
+  }
+
+  /** @internal A renewed parent approval may hide a decided child call. */
+  _pendingToolDecisions() {
+    return this.#unadmittedChildren.size
+      ? [
+          ...this.getInterruptions(),
+          ...[...this.#unadmittedChildren.values()].flat(),
+        ]
+      : this.getInterruptions();
+  }
+
+  /** @internal Parent decisions and siblings cannot use another branch's
+   * pending grants. Only the nested runner receives its saved decisions. */
+  _toolApprovalContext(
+    child?: ToolRunFunction<TContext>,
+  ): RunContext<TContext> {
+    if (!this.#unadmittedChildren.size) return this._context;
+    const owner = child && getFunctionToolStateKey(child.tool);
+    const key =
+      owner &&
+      child &&
+      this.getPendingAgentToolRunKey(owner, child.toolCall.callId);
+    const path = key ? this.#approvalPath + JSON.stringify(key) : undefined;
+    this._context._syncCallerApprovals();
+    const view = this._context._cloneForRunStateDeserialization({
+      forAgentTool: true,
+    });
+    const withheld = [...this.#unadmittedChildren].flatMap(
+      ([pending, items]) => (pending === key ? [] : items),
+    );
+    view._shareApplicationContext(this._context);
+    view._approvalPath = path;
+    // Each relay can have just one pending child while two invocations
+    // of the relay share the leaf caller. Only their common ancestor
+    // can publish a standing decision once both children settle.
+    if (path) view._approvalPeers = [...this.#approvalPeers, ...withheld];
+    view._followApprovalDecisions(this._context, undefined, withheld, path);
+    if (key) {
+      for (const item of this.#unadmittedChildren.get(key) ?? []) {
+        view._discardUnclaimedGrant(item, this._context, {
+          receiving: path,
+          routedOnly: true,
+        });
+      }
+    }
+    return view;
+  }
+
+  /** @internal Called only when the parent invocation is terminal. */
+  _finishChildAdmission(
+    run: ToolRunFunction<TContext>,
+    child: RunState<any, any> | undefined,
+  ): void {
+    if (!this.#unadmittedChildren.size) return;
+    const owner = getFunctionToolStateKey(run.tool);
+    if (!owner) return;
+    const key = this.getPendingAgentToolRunKey(owner, run.toolCall.callId);
+    const requests = this.#unadmittedChildren.get(key);
+    if (!requests) return;
+    // Settle each decision independently. A relay can finish one call
+    // and return a different interruption in the very same turn.
+    const pending = child?._pendingToolDecisions() ?? [];
+    const retained = requests.filter((item) =>
+      pending.some((next) => this.#sameRequest(next, item)),
+    );
+    this._context._syncCallerApprovals();
+    for (const item of requests) {
+      if (!retained.includes(item))
+        this._context._discardUnclaimedGrant(item, this._context, {
+          admitted: child?._context,
+          settling: {
+            key: this.#approvalPath + JSON.stringify(key),
+            // A different alias may settle last. The live receiver ID
+            // recorded at admission identifies which caller can inherit.
+            configuredCallers: () =>
+              this.#configuredCallers(
+                this._lastProcessedResponse?.functions ?? [run],
+              ),
+            hasPeer:
+              this.#approvalPeers.some((peer) =>
+                this.#sameApprovalTarget(peer, item),
+              ) ||
+              [...this.#unadmittedChildren].some(([other, requests]) =>
+                (other === key ? retained : requests).some((next) =>
+                  this.#sameApprovalTarget(next, item),
+                ),
+              ),
+          },
+        });
+    }
+    if (retained.length) {
+      this.#unadmittedChildren.set(key, retained);
+      return;
+    }
+    this.#unadmittedChildren.delete(key);
+  }
+
+  /** @internal A failed child admission must leave the caller's grants unchanged. */
+  _publishCallerApprovals(): void {
+    const pending = this._pendingCallerContext;
+    if (!pending) return;
+    const { caller } = pending;
+    if (this.#unadmittedChildren.size) {
+      // A checkpoint's own public view can reflect unrelated completed
+      // decisions. A supplied caller remains untouched until commit.
+      if (pending.filtered) {
+        caller._replaceApprovalState(this._toolApprovalContext());
+        // This was our own publication, not a new caller edit. Resume
+        // watching from the published view so a previous veto cannot
+        // reappear as a later rejection of a still-paused child.
+        this._context._followApprovalDecisions(caller);
+      }
+      return;
+    }
+    this._context._syncCallerApprovals(true);
+    if (this.#approvalPath && caller._approvalPath !== this.#approvalPath) {
+      // A configured child caller can be shared by independent invocations.
+      // Publishing a parent's per-invocation grant would authorize its peer.
+      const published = this._context._cloneForRunStateDeserialization();
+      for (const item of this.getInterruptions()) {
+        published._discardUnclaimedGrant(item, this._context, {
+          supplied: caller,
+          routedOnly: true,
+        });
+      }
+      caller._replaceApprovalState(published);
+    } else {
+      caller._replaceApprovalState(this._context);
+      this._context = caller;
+    }
+    this._pendingCallerContext = undefined;
+  }
+
+  /** @internal Only the child claiming the workspace may start its devices. */
+  async _finishPreparedActions(): Promise<void> {
+    const response = this._lastProcessedResponse;
+    if (response) await preparedChildResponses.get(response)?.finish?.();
+  }
+
+  /** @internal Recheck a complete prepared turn after yielding to application code. */
+  async _checkPreparedCalls(
+    caller = this._context._applicationContext(),
+    enabledBeforeSession?: Set<ToolRunFunction<any>>,
+  ): Promise<void> {
+    const response = this._lastProcessedResponse;
+    if (!response) return;
+    // The parent can select a different caller context for each invocation.
+    // The child runner rechecks the actual enabled handlers after input setup.
+    if (awaitingParentInput.has(this)) {
+      // A delegate can still be waiting for its parent to supply input. If
+      // it was already available, a session callback must not revoke it
+      // between preflight and the execution of an approved sibling.
+      if (enabledBeforeSession) {
+        for (const run of response.functions) {
+          if (
+            !routeSource(run.tool) ||
+            this._completedToolInvocations
+              .get(this._currentAgent)
+              ?.has(run.toolCall.callId)
+          )
+            continue;
+          if (
+            await run.tool.isEnabled(caller, getPublicAgent(this._currentAgent))
+          ) {
+            enabledBeforeSession.add(run);
+          } else if (enabledBeforeSession.has(run)) {
+            throw new MemoryCheckpointError(
+              'Cannot resume a sandbox memory call with a different agent tool target.',
+            );
+          }
+        }
+      }
+      return;
+    }
+    // Deferring a connection does not defer the recipients we already
+    // know. Check those after application callbacks and before siblings
+    // execute. The child rebinds workspace-only actions at activation.
+    const deferred = deferredChildWorkspaces.has(this);
+    const completed = this._completedToolInvocations.get(this._currentAgent);
+    const pending = response.functions.filter(
+      (run) =>
+        !completed?.has(run.toolCall.callId) &&
+        !pendingCapabilityOwners.has(run.tool) &&
+        !(deferred && isSerializedExecutionToolPlaceholder(run.tool)) &&
+        run.tool.invoke !== unavailableHistoryToolInvoke,
+    );
+    const child = preparedChildResponses.get(response);
+    if (child) {
+      const snapshot = await child.discover?.(caller);
+      // History and completed callbacks stay untouched. Only the queued
+      // handoffs require agent references for this in-memory round trip.
+      const targets = new Map(
+        response.handoffs.map(({ handoff }, i) => [handoff.agent, String(i)]),
+      );
+      const serialized = serializeProcessedResponse(
+        {
+          ...response,
+          newItems: [],
+          functions: pending,
+          ...(deferred && {
+            computerActions: response.computerActions.filter(
+              ({ computer }) => !isSerializedExecutionToolPlaceholder(computer),
+            ),
+            shellActions: response.shellActions.filter(
+              ({ shell }) => !isSerializedExecutionToolPlaceholder(shell),
+            ),
+            applyPatchActions: response.applyPatchActions.filter(
+              ({ applyPatch }) =>
+                !isSerializedExecutionToolPlaceholder(applyPatch),
+            ),
+          }),
+        },
+        targets,
+      );
+      // A later search can remove or replace the result that supplied this
+      // call. Recheck the original result, even when a capability now
+      // offers a function with the same name.
+      const executionFunctionToolsByCallId = new Map<
+        string,
+        FunctionTool<TContext>
+      >();
+      for (const run of pending) {
+        if (!run.preserveToolOnExecutionRehydration) continue;
+        if (!(await run.tool.isEnabled(caller, this._currentAgent))) {
+          throw new MemoryCheckpointError(
+            'Cannot resume a disabled function tool. Restore its original context.',
+          );
+        }
+        executionFunctionToolsByCallId.set(run.toolCall.callId, run.tool);
+      }
+      const rebound = await deserializeProcessedResponse<TContext>(
+        new Map([...targets].map(([agent, key]) => [key, agent])),
+        this,
+        serialized,
+        {
+          caller,
+          executionTools: snapshot?.tools,
+          executionFunctionToolsByCallId,
+          executionHandoffs: snapshot?.handoffs,
+          allowSerializedExecutionToolPlaceholder: false,
+        },
+      ).catch((error: unknown) => {
+        if (!(error instanceof UserError)) throw error;
+        throw new MemoryCheckpointError(
+          'Cannot resume a disabled function or unavailable action. ' +
+            error.message,
+        );
+      });
+      for (const [i, run] of pending.entries()) {
+        const current = rebound.functions[i].tool;
+        const target = routeSource(run.tool);
+        const binding = run.mcpToolBinding ?? null;
+        const configured =
+          this._currentAgent.tools.includes(current) ||
+          this.getToolSearchRuntimeTools(this._currentAgent).includes(current);
+        const recipientChanged = !matchesFunctionToolRecipient(
+          binding,
+          current,
+        );
+        // A mismatched MCP recipient is usable only to report a rejection.
+        // The dispatch path skips argument parsing and both implementations.
+        const rejected =
+          recipientChanged &&
+          this._toolApprovalContext().isToolApproved({
+            toolName: getFunctionToolStateKey(run.tool) ?? run.tool.name,
+            callId: run.toolCall.callId,
+            agent: this._currentAgent,
+            functionTool: false,
+          }) === false;
+        if (
+          routeSource(current) !== target ||
+          (!rejected &&
+            (recipientChanged ||
+              (binding === null &&
+                current !== run.tool &&
+                (!executionOnlyCalls.has(run) || configured))))
+        ) {
+          throw new MemoryCheckpointError(
+            target
+              ? 'Cannot resume a sandbox memory call with a different agent tool target.'
+              : 'Cannot resume a disabled function tool. Restore its original context.',
+          );
+        }
+        const prepared = preparedAgentToolResumes.get(run);
+        if (prepared && current.invoke !== run.tool.invoke) {
+          // Capability factories can create equivalent invocations. Reparse
+          // input and verify the original policy, caller and workspace.
+          const previous = getAgentToolHandoffConfig(run.tool);
+          const next = getAgentToolHandoffConfig(current);
+          const before = previous?.childConfig({}).sandbox;
+          const after = next?.childConfig({}).sandbox;
+          const input = prepareFunctionToolInput(
+            current,
+            run.toolCall.arguments,
+          );
+          if (
+            !previous ||
+            !next ||
+            previous.checksHandoffs() !== next.checksHandoffs() ||
+            before?.session !== after?.session ||
+            before?.client !== after?.client ||
+            before?.sessionState !== after?.sessionState ||
+            (input && !input.result.success) ||
+            !next.contextMatches(caller, prepared.state)
+          ) {
+            throw new MemoryCheckpointError(
+              'Cannot resume a changed agent tool configuration.',
+            );
+          }
+          prepared.input = input;
+        }
+        // A validated capability factory may have rebuilt this wrapper.
+        // Let dispatch evaluate its own policy with its newly parsed input.
+        if (
+          current !== run.tool &&
+          (current.invoke !== run.tool.invoke ||
+            current.needsApproval !== run.tool.needsApproval)
+        ) {
+          this.#parentPolicies.delete(run);
+        }
+        // Keep the call object and its nested resume cache, but use the
+        // enabled definition including all callbacks and guardrails.
+        run.tool = current;
+      }
+      response.handoffs = rebound.handoffs;
+      if (!deferred) {
+        response.computerActions = rebound.computerActions;
+        response.shellActions = rebound.shellActions;
+        response.applyPatchActions = rebound.applyPatchActions;
+      }
+      response.mcpApprovalRequests = rebound.mcpApprovalRequests;
+      child.finish = snapshot?.finish;
+    }
+    for (const run of pending) {
+      const prepared = preparedAgentToolResumes.get(run);
+      if (!child && (prepared || this.#memoryOwners?.size)) {
+        const enabled = run.tool.isEnabled;
+        if (
+          !(typeof enabled === 'function'
+            ? await enabled(caller, getPublicAgent(this._currentAgent))
+            : enabled !== false)
+        )
+          throw new MemoryCheckpointError(
+            routeSource(run.tool)
+              ? 'Cannot resume a sandbox memory call with a different agent tool target.'
+              : 'Cannot resume a disabled function tool. Restore its original context.',
+          );
+      }
+      if (!prepared) continue;
+      const config = getAgentToolHandoffConfig(run.tool);
+      if (!config?.contextMatches(caller, prepared.state)) {
+        throw new MemoryCheckpointError(
+          'The agent tool context changed after preparation. Retry with the original context.',
+        );
+      }
+      const input = prepared.input?.result;
+      const childState = prepared.state;
+      const receiver =
+        config.resolveCaller(
+          caller,
+          input?.success ? input.value : undefined,
+        ) ?? childState._context._applicationContext();
+      // An explicit child caller can already be executing an unrelated
+      // protected turn. Preflight invokes application predicates before
+      // that child's runner can install its own inspection boundary.
+      const inspect = () =>
+        childState._checkPreparedCalls(receiver, enabledBeforeSession);
+      await (receiver === caller
+        ? inspect()
+        : receiver._withRunInspection(inspect));
+    }
+  }
+
+  /** @internal A later provider may have invalidated an earlier sibling. */
+  _assertPreparedMemoryOwners(): void {
+    const data = this.#callerData();
+    if (
+      data &&
+      (!Object.is(data.context, this._context.context) ||
+        !Object.is(data.toolInput, this._context.toolInput) ||
+        data.usage !== this._context.usage)
+    ) {
+      throw new MemoryCheckpointError(
+        'The caller context changed during sandbox memory preparation. Retry with the intended context.',
+      );
+    }
+    this._assertMemoryOwners();
+    this.#preparedChildGuardrails?.();
+    preparedWorkspaceChecks.get(this)?.();
+    for (const run of this._lastProcessedResponse?.functions ?? []) {
+      const child = preparedAgentToolResumes.get(run)?.state;
+      if (!child) continue;
+      if (
+        !getAgentToolHandoffConfig(run.tool)?.contextMatches(
+          this._context,
+          child,
+        )
+      ) {
+        throw new MemoryCheckpointError(
+          'The agent tool context changed after preparation. Retry with the original context.',
+        );
+      }
+      child._assertPreparedMemoryOwners();
+    }
+  }
+
+  // A pending delegate can acquire a new approval requirement between
+  // turns. Check it before touching the child. Keep this result only for
+  // this resume, including any rebinding of the same parent workspace.
+  #parentPolicies = new WeakMap<
+    ToolRunFunction<TContext>,
+    {
+      invoke: ToolRunFunction<TContext>['tool']['invoke'];
+      policy: ToolRunFunction<TContext>['tool']['needsApproval'];
+      invocation: string;
+      input: FunctionToolPreparedInput | undefined;
+      required: boolean;
+    }
+  >();
+
+  /** @internal Reuse prepared input and required pauses for this invocation. */
+  _preparedParentPolicy(run: ToolRunFunction<TContext>, previous = run) {
+    const { tool, toolCall } = run;
+    const prior = this.#parentPolicies.get(previous);
+    if (!prior) return;
+    if (
+      prior.invoke !== tool.invoke ||
+      prior.policy !== tool.needsApproval ||
+      prior.invocation !==
+        getToolInvocationFingerprint(
+          getFunctionToolQualifiedName(tool) ?? tool.name,
+          toolCall,
+        )
+    ) {
+      // A rebound call gets a full preflight with the new definition.
+      // Mutating an already prepared call in place is not a rebind.
+      if (previous !== run) return;
+      throw new UserError(
+        'The pending parent tool changed during approval. Retry the saved run.',
+      );
+    }
+    if (previous !== run) this.#parentPolicies.set(run, prior);
+    return prior;
+  }
 
   /** @internal Reuse the approved input only for the same invocation and implementation. */
   _retainedFunctionToolInput(
@@ -2696,69 +3702,222 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const publish: (() => void)[] = [];
     const validate = await this.#prepareChildGuardrails(functions, publish);
     validate();
+    if (this.#preparedChildGuardrails) this.#preparedChildGuardrails = validate;
     for (const commit of publish) commit();
+  }
+
+  /** @internal Recover only a checkpoint recorded on a participating caller. */
+  _restoreComputers(
+    caller: RunContext<any> | undefined,
+    owner: string,
+    signature: () => string,
+  ) {
+    restoreComputerCheckpoint(this, caller, owner, signature, () =>
+      this.#configuredCallers([]),
+    );
+  }
+
+  // A descendant can use an explicitly supplied receiver other than its
+  // immediate parent's. Inspect declared agent tools without invoking them.
+  #configuredCallers(runs: ToolRunFunction<TContext>[]) {
+    const callers = new Set<RunContext<TContext>>();
+    const candidates = new Set(runs.map(({ tool }) => tool));
+    for (const agent of checkpointIdentities(
+      this.#startingAgent,
+      this.#inheritedMemory,
+    ).byAgent.keys()) {
+      for (const tool of agent.tools)
+        if (tool.type === 'function') candidates.add(tool);
+    }
+    for (const tool of candidates) {
+      const context = getAgentToolHandoffConfig(tool)?.configuredCaller();
+      if (context) callers.add(context);
+    }
+    return callers;
   }
 
   async #prepareChildGuardrails(
     functions: ToolRunFunction<TContext>[] | undefined,
     publish: (() => void)[],
   ): Promise<() => void> {
+    const isolate = this.#memoryOwners?.size || this._isolatesChildApprovals;
+    // Collect all pending recipients before restoring the first sibling.
+    const prepare: (() => Promise<void>)[] = [];
     const checks: (() => void)[] = [];
     for (const [key, serialized] of this._pendingAgentToolRuns) {
       const snapshot = readChildSnapshot(serialized);
-      if (snapshot?.$schemaVersion !== CURRENT_SCHEMA_VERSION) continue;
-      const child = handoffRequirement.parse(snapshot);
+      // A protected relay can own a pending request from a child
+      // saved on the ordinary schema. Its grant still needs isolation,
+      // without preflighting opaque legacy state or changing its format.
+      const child =
+        snapshot?.$schemaVersion === CURRENT_SCHEMA_VERSION
+          ? childRequirements.parse(snapshot)
+          : snapshot
+            ? childRequirements.safeParse(snapshot).data
+            : undefined;
+      if (!child) continue;
       const nested = Object.values(child.pendingAgentToolRuns).some(
-        hasHandoffRequirement,
+        requiresChildPreflight,
       );
-      if (!child.requiresHandoffInputGuardrails && !nested) continue;
-      const run = functions?.find(({ tool, toolCall }) => {
-        const owner = getFunctionToolStateKey(tool);
-        return (
-          owner &&
-          this.getPendingAgentToolRunKey(owner, toolCall.callId) === key
-        );
-      });
+      const restoreBeforeDispatch =
+        child.memoryAgentIdentitiesV1 !== undefined || nested;
+      const preflight =
+        restoreBeforeDispatch || child.requiresHandoffInputGuardrails;
+      if (!preflight && !isolate) continue;
+      const run = this.#pendingChildRun(key, functions);
+      // Rehydration checks the concrete recipient and re-runs this preflight
+      // before dispatch. Only SDK-created placeholders can defer it.
+      if (run && pendingCapabilityOwners.has(run.tool)) continue;
       const config = run && getAgentToolHandoffConfig(run.tool);
       if (!run || !config) {
+        if (!preflight) continue;
         throw new UserError(
           'Restore the enabled agent tool for this pending run before resuming.',
         );
       }
-      preparedAgentToolResumes.delete(run);
-      if (child.requiresHandoffInputGuardrails) {
-        checks.push(() => {
-          if (!config.checksHandoffs()) {
-            throw new UserError(
-              'This pending agent tool requires runHandoffInputGuardrails: true. Configure the child run and retry the same state.',
-            );
+      // Reconnection replaces the run object, but retains the pending key.
+      if (restoreBeforeDispatch || isolate) {
+        this.#withholdChild(key, child, config.sourceAgent);
+      }
+      // An ordinary helper beneath a protected relay can carry a
+      // withheld grant. Restore it privately at the usual invocation point.
+      if (!restoreBeforeDispatch && this.#unadmittedChildren.has(key)) {
+        publish.push(() => deferredAgentToolResumes.set(run, serialized));
+      }
+      if (!preflight) continue;
+      prepare.push(async () => {
+        preparedAgentToolResumes.delete(run);
+        declinedChildResumes.delete(run);
+        deferredAgentToolResumes.delete(run);
+        // Rejecting the parent is terminal for this invocation. No child
+        // tool discovery, guardrails or workspace connection is required.
+        const readDecision = () =>
+          this._toolApprovalContext().isToolApproved({
+            toolName: getFunctionToolStateKey(run.tool) ?? run.tool.name,
+            callId: run.toolCall.callId,
+            agent: this._currentAgent,
+            functionTool: false,
+          });
+        const decision = restoreBeforeDispatch ? readDecision() : undefined;
+        if (decision === false) {
+          declinedChildResumes.add(run);
+          return;
+        }
+        const requireHandoffChecks = () => {
+          if (child.requiresHandoffInputGuardrails) {
+            checks.push(() => {
+              if (!config.checksHandoffs()) {
+                throw new UserError(
+                  'This pending agent tool requires runHandoffInputGuardrails: true. Configure the child run and retry the same state.',
+                );
+              }
+            });
           }
-        });
-      }
-      if (!nested) continue;
-      const input =
-        this._retainedFunctionToolInput(this._currentAgent, run) ??
-        prepareFunctionToolInput(run.tool, run.toolCall.arguments);
-      if (input && !input.result.success) {
-        throw new UserError(
-          'Cannot restore the pending agent tool with its current input schema.',
+        };
+        if (!restoreBeforeDispatch) {
+          requireHandoffChecks();
+          return;
+        }
+        // Rehydration replaces the run object for this pending call. Only
+        // transfer its policy from the response we are currently rebinding.
+        const previous = this._lastProcessedResponse?.functions.find(
+          (candidate) => candidate.toolCall.callId === run.toolCall.callId,
         );
-      }
-      const state = await config.restore(
-        serialized,
-        this._context,
-        input?.result.success ? input.result.value : undefined,
-      );
-      const validate = await state.#prepareChildGuardrails(
-        state._lastProcessedResponse?.functions,
-        publish,
-      );
-      checks.push(validate);
-      publish.push(() => {
-        state.#preparedChildGuardrails = validate;
-        preparedAgentToolResumes.set(run, { serialized, state, input });
+        const prepared = this._preparedParentPolicy(run, previous);
+        const input =
+          prepared?.input ??
+          this._retainedFunctionToolInput(this._currentAgent, run) ??
+          prepareFunctionToolInput(run.tool, run.toolCall.arguments);
+        if (input && !input.result.success) {
+          throw new UserError(
+            'Cannot restore the pending agent tool with its current input schema.',
+          );
+        }
+        if (decision === undefined) {
+          const { tool, toolCall } = run;
+          let policy = prepared;
+          if (!policy) {
+            const dynamic = hasDynamicFunctionToolApprovalPolicy(tool);
+            const value = input?.result.success
+              ? input.result.value
+              : JSON.parse(toolCall.arguments);
+            const args = dynamic ? getFunctionToolApprovalInput(value) : value;
+            const invocation = getToolInvocationFingerprint(
+              getFunctionToolQualifiedName(tool) ?? tool.name,
+              toolCall,
+            );
+            const invoke = tool.invoke;
+            const check = tool.needsApproval;
+            const required =
+              (dynamic && !hasInspectableFunctionToolArguments(args)) ||
+              (await this._toolApprovalContext()._withFunctionCalls(
+                this._currentAgent,
+                [
+                  {
+                    toolName: getFunctionToolStateKey(tool) ?? tool.name,
+                    callId: toolCall.callId,
+                  },
+                ],
+                async () =>
+                  runnerApprovalPolicy(tool.needsApproval).call(
+                    tool,
+                    this._context._applicationContext(),
+                    args,
+                    toolCall.callId,
+                  ),
+              ));
+            policy = { invoke, policy: check, invocation, input, required };
+            this.#parentPolicies.set(run, policy);
+          }
+          checks.push(() => this._preparedParentPolicy(run));
+          // The caller can reject the parent while its policy is pending.
+          // Do not discover the child or reopen its workspace after that veto.
+          if (policy.required || readDecision() === false) {
+            // Keep the interruption intact until a later resume admits it.
+            // A late change to approved still needs child validation.
+            declinedChildResumes.add(run);
+            return;
+          }
+        }
+        requireHandoffChecks();
+        const state = await config
+          .restore(
+            serialized,
+            this._toolApprovalContext(run),
+            input?.result.success ? input.result.value : undefined,
+            this._memoryRootFor(config.sourceAgent),
+            config.buildsInput ||
+              Boolean(run.tool.inputGuardrails?.length) ||
+              this.#runnerBuildsInput ||
+              hasToolStartHooks(this._currentAgent),
+          )
+          .catch((error: unknown) => {
+            if (error instanceof NeedsParentInput) return undefined;
+            throw error;
+          });
+        if (!state) {
+          publish.push(() => deferredAgentToolResumes.set(run, serialized));
+          return;
+        }
+        // Descendants can use the same per-invocation context. Let the child
+        // runner prepare their policies and recipients once its input exists.
+        const validate = awaitingParentInput.has(state)
+          ? undefined
+          : await state.#prepareChildGuardrails(
+              state._lastProcessedResponse?.functions,
+              publish,
+            );
+        if (validate) checks.push(validate);
+        publish.push(() => {
+          state.#preparedChildGuardrails = validate;
+          if (state._lastProcessedResponse)
+            preparedChildResponses.set(state._lastProcessedResponse, {});
+          preparedAgentToolResumes.set(run, { serialized, state, input });
+        });
       });
     }
+    this.#stageApplicationContext();
+    for (const restore of prepare) await restore();
     // Validate all policies together after asynchronous tool selection settles.
     return () => {
       for (const check of checks) check();
@@ -2772,6 +3931,55 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * The root agent that started the run.
    */
   #startingAgent: TAgent;
+  #memoryOwners: AgentIdentityMap['memoryOwners'];
+  #inheritedMemory?: Agent<any, any>;
+
+  /** @internal A caller can retain devices for several live interruptions. */
+  _computerOwner: string = randomUUID();
+
+  /** @internal Session keys and execution tools belong to the same local graph. */
+  get _memoryStartingAgent(): TAgent | undefined {
+    return this.#memoryOwners?.size ? this.#startingAgent : undefined;
+  }
+
+  /** @internal */
+  _memoryRootFor(agent: Agent<any, any>) {
+    return this.#memoryOwners?.has(agent)
+      ? (this.#inheritedMemory ?? this.#startingAgent)
+      : undefined;
+  }
+
+  /** @internal */
+  get _inheritedMemoryRoutes() {
+    return this.#inheritedMemory;
+  }
+
+  /** @internal Called once, before a nested runner can select a tool. */
+  _inheritMemoryRoutes(root: Agent<any, any> | undefined) {
+    if (!root) return;
+    this.#inheritedMemory = root;
+    this.#memoryOwners = memoryOwnerRoutes(this.#startingAgent, root);
+  }
+
+  /** @internal Recheck after awaiting application code, including sandbox providers. */
+  _assertMemoryOwners(identities?: AgentIdentityMap) {
+    const owners = identities
+      ? identities.memoryOwners
+      : memoryOwnerRoutes(this.#startingAgent, this.#inheritedMemory);
+    // A newly competing worker has no prior binding. A subset check
+    // would allow an empty original map to authorize a reassignment.
+    if (
+      owners?.size !== this.#memoryOwners?.size ||
+      (this.#memoryOwners &&
+        Array.from(this.#memoryOwners).some(
+          ([agent, route]) => owners?.get(agent) !== route,
+        ))
+    ) {
+      throw new MemoryCheckpointError(
+        'Cannot reassign a sandbox memory worker in a pending run. Restore the original agent graph.',
+      );
+    }
+  }
   /**
    * Original user input prior to any processing.
    */
@@ -3018,6 +4226,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     this._currentAgentSpan = undefined;
     this._currentAgent = startingAgent;
     this.#startingAgent = startingAgent;
+    this.#memoryOwners = memoryOwnerRoutes(startingAgent);
     this._reasoningItemIdPolicy = undefined;
     this._toolUseTracker = new AgentToolUseTracker();
     this._pendingAgentToolRuns = new Map();
@@ -3264,7 +4473,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     originalInput: string | AgentInputItem[],
     generatedItems: RunItem[],
   ): NonNullable<PendingSessionWrite['handoffInput']> {
-    const identities = buildAgentIdentityMap(this.#startingAgent);
+    const identities = checkpointIdentities(
+      this.#startingAgent,
+      this.#inheritedMemory,
+    );
     return structuredClone(
       handoffInputSnapshotSchema.parse({
         originalInput,
@@ -3279,7 +4491,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   _deserializeHandoffInput(
     input: NonNullable<PendingSessionWrite['handoffInput']>,
   ): { originalInput: string | AgentInputItem[]; generatedItems: RunItem[] } {
-    const identities = buildAgentIdentityMap(this.#startingAgent);
+    const identities = checkpointIdentities(
+      this.#startingAgent,
+      this.#inheritedMemory,
+    );
     return {
       originalInput: structuredClone(input.originalInput),
       generatedItems: input.generatedItems.map((item) =>
@@ -3292,7 +4507,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   _getToolSearchAgentName(agent: Agent<any, any>): string | undefined {
     return getToolSearchAgentName(
       agent,
-      buildAgentIdentityMap(this.#startingAgent).byAgent.keys(),
+      checkpointIdentities(
+        this.#startingAgent,
+        this.#inheritedMemory,
+      ).byAgent.keys(),
     );
   }
 
@@ -3532,13 +4750,182 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     }
     const interruptions = this._currentStep.data.interruptions;
     return Array.isArray(interruptions)
-      ? (interruptions as RunToolApprovalItem[]).map((item) =>
-          this._context._bindMcpApprovalRequest(
+      ? (interruptions as RunToolApprovalItem[]).map((item) => {
+          const snapshot = this._context._bindMcpApprovalRequest(
             cloneInterruptionSnapshot(item),
             item,
-          ),
-        )
+          );
+          if (this._pendingAgentToolRuns.size) {
+            this.#interruptionSources.set(snapshot, item);
+            if (
+              (interruptions as RunToolApprovalItem[]).some(
+                (peer) => peer !== item && this.#sameRequest(peer, item),
+              )
+            ) {
+              repeatedChildRequests.add(snapshot);
+            }
+            this._context
+              ._applicationContext()
+              ._bindPendingRequest(snapshot, (alwaysApprove, rejection) => {
+                const held = this.#heldRequest(snapshot);
+                if (
+                  !held &&
+                  !(alwaysApprove && this.#standingPeers(snapshot).length)
+                )
+                  return false;
+                if (rejection) {
+                  if (!held?.owner) return false;
+                  this.reject(snapshot, rejection);
+                } else this.approve(snapshot, { alwaysApprove });
+                return true;
+              });
+          }
+          return snapshot;
+        })
       : [];
+  }
+
+  #standingPeers(
+    item: RunToolApprovalItem,
+    owner?: string,
+  ): RunToolApprovalItem[] {
+    if (!this.#unadmittedChildren.size) return [];
+    const step = this._currentStep;
+    const requests =
+      step?.type === 'next_step_interruption' &&
+      Array.isArray(step.data.interruptions)
+        ? (step.data.interruptions as RunToolApprovalItem[])
+        : [];
+    const children = [...this.#unadmittedChildren.values()].flat();
+    const child = (request: RunToolApprovalItem) =>
+      children.find((candidate) => this.#sameRequest(request, candidate));
+    const selected = child(item);
+    const origin =
+      owner ??
+      (selected && this.#requestPaths.get(selected)) ??
+      this.#approvalPath;
+    // A relay can carry both parent and child requests. Only calls in
+    // the issuing batch share its default immediately. Local actions on
+    // different agents may also reuse a call ID with separate exact grants.
+    const excluded = new Set<RunToolApprovalItem>();
+    const consider = (peer: RunToolApprovalItem, path: string | undefined) => {
+      if (path === origin || !this.#sameApprovalTarget(item, peer)) return;
+      const id = getToolInvocationCallId(peer.rawItem);
+      if (id) excluded.add(peer);
+    };
+    for (const peer of requests)
+      if (!child(peer)) consider(peer, this.#approvalPath);
+    for (const peer of children) consider(peer, this.#requestPaths.get(peer));
+    return [...excluded];
+  }
+
+  #heldRequest(
+    approvalItem: RunToolApprovalItem,
+  ): { owner?: string } | undefined {
+    const original = this.#interruptionSources.get(approvalItem);
+    const step = this._currentStep;
+    const visible =
+      step?.type === 'next_step_interruption'
+        ? step.data.interruptions
+        : undefined;
+    const requests = Array.isArray(visible)
+      ? (visible as RunToolApprovalItem[])
+      : [];
+    if (
+      repeatedChildRequests.has(approvalItem) &&
+      (!original || !requests.includes(original))
+    ) {
+      throw new UserError(
+        'Use the current interruptions for repeated calls to a child agent.',
+      );
+    }
+    // A caller may save immediately and merge the checkpoint back into
+    // this same receiver. Keep pending child grants off that receiver
+    // before the first edit, so they cannot return as independent grants.
+    // A sibling can keep the original caller pending while another
+    // child pauses on a new call. Use the latest committed requests.
+    if (this._pendingAgentToolRuns.size) this._stageChildApprovals();
+    const owners = [...this.#unadmittedChildren].filter(([, items]) =>
+      items.some((item) => this.#sameRequest(item, approvalItem)),
+    );
+    if (!owners.length) return;
+    this.#checkChildOwnership(this._currentAgent, this._lastProcessedResponse, [
+      approvalItem,
+    ]);
+    if (
+      owners.length === 1 &&
+      owners[0][1].filter((item) => this.#sameRequest(item, approvalItem))
+        .length === 1
+    ) {
+      // A standing choice for one request must not answer a different
+      // outstanding call for the same tool, even with distinct inner IDs.
+      const [key, items] = owners[0];
+      const recipient = items.find((item) =>
+        this.#sameRequest(item, approvalItem),
+      )!;
+      const path = this.#requestPaths.get(recipient);
+      if (
+        items.some(
+          (peer) =>
+            this.#requestPaths.get(peer) !== path &&
+            this.#sameApprovalTarget(peer, approvalItem),
+        ) ||
+        [...this.#unadmittedChildren].some(
+          ([other, peers]) =>
+            key !== other &&
+            peers.some((peer) => this.#sameApprovalTarget(peer, approvalItem)),
+        )
+      ) {
+        return { owner: path ?? this.#approvalPath + JSON.stringify(key) };
+      }
+      return {};
+    }
+    // collectInterruptions appends nested results in response order.
+    // A child can finish before its sibling so the pending map is unordered.
+    const matches = requests.filter((item) =>
+      this.#sameRequest(item, approvalItem),
+    );
+    // A renewed approval for the outer call temporarily replaces that
+    // child's interruptions. Only visible children contribute positions.
+    const blocked = new Set(
+      requests.flatMap((item) =>
+        item.agent === this._currentAgent &&
+        item.rawItem.type === 'function_call'
+          ? [item.rawItem.callId]
+          : [],
+      ),
+    );
+    const candidates = new Map(owners);
+    const functions = this._lastProcessedResponse?.functions ?? [];
+    const ordered = functions.flatMap(({ tool, toolCall }) => {
+      const name = getFunctionToolStateKey(tool);
+      const key = name && this.getPendingAgentToolRunKey(name, toolCall.callId);
+      return key && !blocked.has(toolCall.callId)
+        ? (candidates.get(key) ?? []).flatMap((item) => {
+            const path = this.#visiblePaths.get(item);
+            return path && this.#sameRequest(item, approvalItem) ? [path] : [];
+          })
+        : [];
+    });
+    const selected = original && ordered[matches.indexOf(original)];
+    if (
+      !selected ||
+      matches.length !== ordered.length ||
+      new Set(ordered).size !== ordered.length
+    ) {
+      throw new UserError(
+        'Approve the individual interruptions returned by this run for repeated calls to a child agent.',
+      );
+    }
+    return { owner: selected };
+  }
+
+  /** @internal Copied delegates are identifiable only on protected memory routes. */
+  _nestedApprovalSource(tool: ToolRunFunction<TContext>['tool']) {
+    const source = memoryToolOwner(tool);
+    return source && this.#memoryOwners?.has(source)
+      ? source
+      : getAgentToolSourceAgent(tool);
   }
 
   /** @internal Proves a propagated approval belongs to exactly one pending child invocation. */
@@ -3562,12 +4949,15 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     // An asTool source is the root of its own identity map, including when names collide.
     const expected = itemSchema.safeParse({
       ...interruption.toJSON(),
-      agent: { name: agent.name },
+      agent: serializeAgentReference(
+        agent,
+        checkpointIdentities(agent, this._memoryRootFor(agent)).byAgent,
+      ),
     });
     if (!expected.success) return false;
     let found = false;
     for (const run of this._lastProcessedResponse?.functions ?? []) {
-      if (getAgentToolSourceAgent(run.tool) !== agent) continue;
+      if (this._nestedApprovalSource(run.tool) !== agent) continue;
       const [key] = getFunctionToolStateKeys(
         run.tool,
         run.availableFunctionTools ?? [run.tool],
@@ -3652,6 +5042,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     aliases: readonly string[] = [],
   ) {
     const canonicalKey = this.resolvePendingAgentToolRunKey(toolName, callId);
+    pendingAgentToolSessions.get(this)?.delete(callId);
     this._pendingAgentToolRuns.set(canonicalKey, serializedState);
     for (const alias of aliases) {
       const aliasKey = this.getPendingAgentToolRunKey(alias, callId);
@@ -3664,6 +5055,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   }
 
   clearPendingAgentToolRun(toolName: string, callId: string) {
+    pendingAgentToolSessions.get(this)?.delete(callId);
     const requestedKey = this.getPendingAgentToolRunKey(toolName, callId);
     const canonicalKey = this.resolvePendingAgentToolRunKey(toolName, callId);
     this._pendingAgentToolRuns.delete(canonicalKey);
@@ -3695,7 +5087,36 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       alwaysApprove: false,
     },
   ) {
-    this._context.approveTool(approvalItem, options);
+    const held = this.#heldRequest(approvalItem);
+    this._context._syncCallerApprovals();
+    const pending = this._pendingCallerContext;
+    // A rejection may predate the first restore. Capture its revision
+    // before replacing it, so the same caller cannot revive it on reload.
+    if (pending)
+      this._context._syncMirroredVeto(
+        approvalItem,
+        pending.mirroredVetoes,
+        'record',
+        !held && options.alwaysApprove === true,
+      );
+    const exclusions = options.alwaysApprove
+      ? this.#standingPeers(approvalItem, held?.owner)
+      : [];
+    if (held || exclusions.length)
+      this._context._approveRequest(
+        approvalItem,
+        options.alwaysApprove === true,
+        held,
+        exclusions,
+      );
+    else this._context.approveTool(approvalItem, options);
+    if (pending?.mirroredVetoes.size)
+      pending.caller._syncMirroredVeto(
+        approvalItem,
+        pending.mirroredVetoes,
+        'retire',
+        !held && options.alwaysApprove === true,
+      );
   }
 
   /**
@@ -3722,7 +5143,32 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       alwaysReject: false,
     },
   ) {
-    this._context.rejectTool(approvalItem, options);
+    const held = this.#heldRequest(approvalItem);
+    this._context._syncCallerApprovals();
+    // Only a repeated child invocation needs an owner-specific veto.
+    this._context._rejectRequest(
+      approvalItem,
+      options,
+      held?.owner ? { owner: held.owner } : undefined,
+    );
+    if (!options.alwaysReject && held?.owner) return;
+    // An explicit veto revokes any prior caller grant immediately. Otherwise
+    // saving again before dispatch lets the stale grant override this decision.
+    // Imported approvals still stay private until recipient validation.
+    const pending = this._pendingCallerContext;
+    if (pending) {
+      pending.caller._rejectRequest(
+        approvalItem,
+        options,
+        held?.owner ? { owner: held.owner, defaultOnly: true } : undefined,
+      );
+      pending.caller._syncMirroredVeto(
+        approvalItem,
+        pending.mirroredVetoes,
+        'record',
+        options.alwaysReject === true,
+      );
+    }
   }
 
   /**
@@ -3765,10 +5211,15 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   #serialize(
     options: { includeTracingApiKey?: boolean } = {},
   ): z.infer<typeof SerializedRunState> {
-    this.#assertHandoffCheckSettled();
+    this.#assertCheckpointUsable();
+    this._context._syncCallerApprovals();
     assertSandboxStateUsesCurrentSessionEnvelope(this._sandbox);
-    const agentIdentity = buildAgentIdentityMap(this.#startingAgent);
-    const memoryKeys = memoryCheckpointKeys(agentIdentity, this.#startingAgent);
+    const agentIdentity = checkpointIdentities(
+      this.#startingAgent,
+      this.#inheritedMemory,
+    );
+    const memoryKeys = memoryCheckpointKeys(agentIdentity);
+    this._assertMemoryOwners(agentIdentity);
     const completedToolInvocations = new Map(
       [...this._completedToolInvocations].map(([agent, invocations]) => [
         agent,
@@ -3871,7 +5322,13 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     }
 
     const includeTracingApiKey = options.includeTracingApiKey === true;
-    const contextJson = this._context._toJSONForRunState(agentIdentity.byAgent);
+    const contextJson = this._context._toJSONForRunState(
+      agentIdentity.byAgent,
+      Boolean(agentIdentity.memoryRoutes),
+    );
+    // Saving during preflight must not replace the data used by its checks.
+    const data = this.#callerData();
+    if (data) Object.assign(contextJson, data);
     const currentResponseGeneratedItemOwnership =
       captureCurrentResponseGeneratedItemOwnership(this);
     const callbackOutputs = new Set(interruptedCallbackOutputs(this).values());
@@ -3899,10 +5356,18 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     );
     const output = {
       $schemaVersion: CURRENT_SCHEMA_VERSION,
-      ...(memoryKeys.length
+      ...(agentIdentity.memoryRoutes
         ? {
             memoryAgentIdentitiesV1: {
               keys: memoryKeys,
+              routes: agentIdentity.memoryRoutes,
+              ...(this.#inheritedMemory && { inherited: true as const }),
+              ownership: '',
+              targets: memoryToolTargets(
+                this._lastProcessedResponse?.functions,
+                agentIdentity,
+                completedToolInvocations.get(this._currentAgent),
+              ),
               current: { ...currentAgent },
             },
           }
@@ -4058,6 +5523,13 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     // Keep snapshots readable by earlier releases when their features allow it.
     // Each nested writer also selects the version its parent must support.
     const state = parsed.data;
+    const owner = saveComputerCheckpoint(this, () =>
+      computerCheckpointSignature(state),
+    );
+    if (owner) state.computerOwner = owner;
+    if (state.memoryAgentIdentitiesV1) {
+      state.memoryAgentIdentitiesV1.ownership = memoryOwnershipChecksum(state);
+    }
     const usages = [
       state.context.usage,
       ...state.modelResponses.map((response) => response.usage),
@@ -4164,6 +5636,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * context. A matching live approval still applies unless it would override
    * a pending local MCP rejection. If the supplied context would discard that
    * rejection, restore with fromString() and decide on the restored request.
+   * For interrupted sandbox memory workers, the runner validates the actual
+   * recipients before sharing restored approvals with the supplied context.
    */
   static async fromStringWithContext<TContext, TAgent extends Agent<any, any>>(
     initialAgent: TAgent,
@@ -4173,18 +5647,31 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   ): Promise<RunState<TContext, TAgent>> {
     return buildRunStateFromString(initialAgent, str, {
       contextOverride: context,
+      deferCallerApprovals: true,
       contextStrategy: options.contextStrategy,
     });
   }
 }
 
-async function buildRunStateFromString<
+/** @internal */
+export async function buildRunStateFromString<
   TContext,
   TAgent extends Agent<any, any>,
 >(
   initialAgent: TAgent,
   str: string,
   options: RunStateContextOverrideOptions<TContext> = {},
+): Promise<RunState<TContext, TAgent>> {
+  const restore = () => restoreRunState(initialAgent, str, options);
+  return options.contextOverride
+    ? options.contextOverride._withRunInspection(restore)
+    : restore();
+}
+
+async function restoreRunState<TContext, TAgent extends Agent<any, any>>(
+  initialAgent: TAgent,
+  str: string,
+  options: RunStateContextOverrideOptions<TContext>,
 ): Promise<RunState<TContext, TAgent>> {
   const [parsingError, jsonResult] = await safeExecute(() => JSON.parse(str));
   if (parsingError) {
@@ -5982,6 +7469,11 @@ function assertDeferredFunctionCallProvenance<TContext>(args: {
   }
 }
 
+// The graph has been validated but a dynamic recipient cannot be restored
+// until the parent supplies this invocation's context. Do not publish a
+// partially prepared state. Agent.asTool will restore it after input setup.
+class NeedsParentInput extends Error {}
+
 async function rehydrateToolSearchRuntimeTools<
   TContext,
   TAgent extends Agent<any, any>,
@@ -5994,6 +7486,8 @@ async function rehydrateToolSearchRuntimeTools<
       typeof serializedProcessedResponseSchema
     >;
     prepareCurrentAgentForLegacyApprovals?: boolean;
+    prepareLocalInput?: boolean;
+    expectedDelegates: ReadonlyMap<string, Agent<any, any>>;
   },
 ): Promise<Map<Agent<TContext, any>, RunStateCapabilitySnapshot<TContext>>> {
   const deferredFunctionCallExpectations = assertUnambiguousFunctionCallIds(
@@ -6100,6 +7594,11 @@ async function rehydrateToolSearchRuntimeTools<
     );
   }
 
+  // Replaying client search can create a new handler closing over the
+  // current caller. Never cache it under another invocation's approval.
+  if (options.prepareLocalInput && effectiveToolSearchOutputs.length) {
+    throw new NeedsParentInput();
+  }
   const agentsToPrepare = new Set(
     effectiveToolSearchOutputs.map(
       (item) => item.agent as Agent<TContext, any>,
@@ -6113,9 +7612,99 @@ async function rehydrateToolSearchRuntimeTools<
   }
 
   for (const agent of agentsToPrepare) {
+    // A parent hook or input builder can select the context for each
+    // invocation. Bind only the queued local recipients by declaration
+    // here. Activation still requires normal enabled discovery, including
+    // the handoff target, after the parent supplies that context.
+    const pending = options.serializedProcessedResponse;
+    let declaredHandoffs: Handoff<any, any>[] | undefined;
+    let checkWrapper = false;
+    if (
+      options.prepareLocalInput &&
+      pending &&
+      agent === state._currentAgent &&
+      !pending.mcpApprovalRequests?.length &&
+      !agent.mcpServers.length &&
+      !state.getToolSearchRuntimeTools(agent).length &&
+      !effectiveToolSearchOutputs.length
+    ) {
+      const local = agent.tools.filter(
+        (tool): tool is FunctionTool<TContext> => tool.type === 'function',
+      );
+      const routes = agent.handoffs.map((entry) => getHandoff(entry));
+      const tools = new Set<FunctionTool<TContext>>();
+      const handoffs = new Set<Handoff<any, any>>();
+      if (
+        pending.functions.every(({ toolCall, tool: saved, mcpToolBinding }) => {
+          // More than one registration may share this name. Use the saved
+          // recipient to prepare the call without running enablement early.
+          const owner = options.expectedDelegates.get(toolCall.callId);
+          const candidates = local.filter(
+            (tool) =>
+              getFunctionToolStateKeyForResolvedCall(toolCall, tool) &&
+              (!owner || routeSource(tool) === owner),
+          );
+          // Workspace-only tools use the existing inert placeholder
+          // until activation can check the real capability.
+          if (!candidates.length && !mcpToolBinding && isSandboxAgent(agent))
+            return true;
+          // A disabled alias may have the same name and a different
+          // definition. Never break ties by registration order. Activation
+          // checks the enabled object itself before any invocation.
+          const matches =
+            candidates.length > 1
+              ? candidates.filter((candidate) =>
+                  serializedValuesEqual(saved, candidate),
+                )
+              : candidates;
+          const [tool] = matches;
+          // Copies of the same invocation can have distinct policies.
+          // Preserve the enabled wrapper through the builder so that a
+          // change of guardrails cannot inherit its approval.
+          if (
+            matches.length > 1 &&
+            matches.every((other) => other.invoke === tool.invoke)
+          ) {
+            checkWrapper = true;
+            return false;
+          }
+          if (matches.length !== 1 || mcpToolBinding || getMcpToolBinding(tool))
+            return false;
+          tools.add(tool);
+          return true;
+        }) &&
+        pending.handoffs.every(({ handoff, targetAgent }) => {
+          if (!targetAgent) return false;
+          const owner = resolveSerializedAgent(targetAgent, options.agentMap);
+          const matches = routes.filter(
+            (route) =>
+              route.toolName === handoff.toolName && route.agent === owner,
+          );
+          if (matches.length !== 1) return false;
+          handoffs.add(matches[0]);
+          return true;
+        }) &&
+        (pending.functions.length || handoffs.size)
+      ) {
+        configuredToolsByAgent.set(agent, [
+          ...tools,
+          ...agent.tools.filter((tool) => tool.type !== 'function'),
+        ]);
+        declaredHandoffs = [...handoffs];
+        if (tools.size || handoffs.size) awaitingParentInput.add(state);
+      }
+    }
+    if (
+      options.prepareLocalInput &&
+      pending &&
+      !declaredHandoffs &&
+      !checkWrapper
+    ) {
+      throw new NeedsParentInput();
+    }
     const configuredTools = await getConfiguredAgentTools({
       agent,
-      context: state._context,
+      context: state._context._applicationContext(),
       configuredToolsByAgent,
     });
     const existingRuntimeTools = state.getToolSearchRuntimeTools(agent);
@@ -6125,7 +7714,8 @@ async function rehydrateToolSearchRuntimeTools<
     );
     const capabilities = resolveModelVisibleToolNameCollisions(
       [...configuredTools, ...enabledRuntimeTools],
-      await agent.getEnabledHandoffs(state._context),
+      declaredHandoffs ??
+        (await agent.getEnabledHandoffs(state._context._applicationContext())),
       'warn',
     );
     const availableTools = [...capabilities.tools];
@@ -6289,7 +7879,7 @@ async function rehydrateToolSearchRuntimeTools<
     const { runtimeTools, callbackRuntimeTools } =
       await executeCustomClientToolSearch({
         agent,
-        runContext: state._context,
+        runContext: state._context._applicationContext(),
         toolSearchCall: record.pendingCall.toolSearchCall,
         toolSearchTool: record.toolSearchTool,
         tools: snapshot.callbackTools,
@@ -6437,32 +8027,44 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   if (schemaVersionSupportsV118State(schemaVersion)) {
     validateCurrentApprovalInvocationRecords(stateJson.context);
   }
-  const identities = buildAgentIdentityMap(initialAgent);
-  const memoryKeys = memoryCheckpointKeys(identities, initialAgent);
   // A checkpoint cannot supply a route or replace the active worker.
   const binding = stateJson.memoryAgentIdentitiesV1;
+  const identities = checkpointIdentities(initialAgent, options.memoryRoot);
+  const memoryKeys = memoryCheckpointKeys(identities);
   const current = stateJson.currentAgent;
-  if (binding || memoryKeys.length) {
+  if (binding || identities.memoryRoutes) {
     const worker = identities.byIdentity.get(current.identity ?? current.name);
     if (
       !binding ||
       schemaVersion !== CURRENT_SCHEMA_VERSION ||
-      !memoryKeys.length ||
+      !identities.memoryRoutes ||
+      Boolean(binding.inherited) !== Boolean(options.memoryRoot) ||
       JSON.stringify(memoryKeys) !== JSON.stringify(binding.keys) ||
+      JSON.stringify(identities.memoryRoutes) !==
+        JSON.stringify(binding.routes) ||
       !worker ||
       worker.name !== current.name ||
       current.name !== binding.current.name ||
       current.identity !== binding.current.identity
     ) {
-      throw new UserError(
+      throw new MemoryCheckpointError(
         'Cannot safely restore sandbox memory workers. Finish on the original SDK or start a new run with unique agent names.',
       );
     }
   }
+  if (binding && binding.ownership !== memoryOwnershipChecksum(stateJson)) {
+    throw new MemoryCheckpointError(
+      'The saved sandbox session does not match its memory worker.',
+    );
+  }
   if (binding && stateJson.sandbox) {
     // Check the envelope before any provider can resume a saved worker session.
     const sandbox = stateJson.sandbox;
-    const protectedKeys = new Set(memoryKeys);
+    const protectedKeys = new Set(
+      Array.from(identities.memoryOwners?.keys() ?? [], (agent) =>
+        identities.byAgent.get(agent)!,
+      ),
+    );
     const validateSession = (
       key: string,
       entry: { currentAgentKey: string; currentAgentName: string },
@@ -6473,7 +8075,7 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         entry.currentAgentKey !== key ||
         identities.byIdentity.get(key)?.name !== entry.currentAgentName
       ) {
-        throw new UserError(
+        throw new MemoryCheckpointError(
           'The saved sandbox session does not match its memory worker.',
         );
       }
@@ -6484,9 +8086,10 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     if (
       !retained ||
       retained.currentAgentName !== sandbox.currentAgentName ||
-      retained.backendId !== sandbox.backendId
+      retained.backendId !== sandbox.backendId ||
+      !serializedValuesEqual(retained.sessionState, sandbox.sessionState)
     ) {
-      throw new UserError(
+      throw new MemoryCheckpointError(
         'The saved sandbox session does not match its memory worker.',
       );
     }
@@ -6662,6 +8265,12 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     initialAgent,
     stateJson.maxTurns,
   );
+  if (stateJson.computerOwner)
+    state._restoreComputers(contextOverride, stateJson.computerOwner, () =>
+      computerCheckpointSignature(stateJson),
+    );
+  state._inheritMemoryRoutes(options.memoryRoot);
+  state._assertMemoryOwners(identities);
   state._currentAgent = currentAgent as TAgent;
   state._currentTurn = stateJson.currentTurn;
   state._currentTurnInProgress = stateJson.currentTurnInProgress ?? false;
@@ -6829,34 +8438,70 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         stateJson.sandbox as SerializedSandboxState,
       )
     : undefined;
-  const capabilitySnapshotsByAgent = await rehydrateToolSearchRuntimeTools(
-    state,
-    {
-      agentMap,
-      schemaVersion,
-      serializedProcessedResponse: stateJson.lastProcessedResponse,
-      prepareCurrentAgentForLegacyApprovals:
-        !schemaVersionSupportsV116State(schemaVersion) &&
-        shouldRestoreSerializedContext &&
-        Object.keys(stateJson.context.approvals).length > 0,
-    },
-  );
-  const currentCapabilitySnapshot = capabilitySnapshotsByAgent.get(
-    state._currentAgent as Agent<TContext, any>,
-  );
-  state._lastProcessedResponse = stateJson.lastProcessedResponse
-    ? await deserializeProcessedResponse(
+  const expectedDelegates = new Map<string, Agent<any, any>>();
+  if (binding?.targets.length) {
+    const owners = new Map(
+      Array.from(
+        identities.memoryOwners ?? [],
+        ([agent, route]) => [route, agent] as const,
+      ),
+    );
+    for (const [callId, route] of binding.targets) {
+      const owner = owners.get(route);
+      if (owner) expectedDelegates.set(callId, owner);
+    }
+  }
+  state._stageChildApprovals(expectedDelegates, contextOverride);
+  // Discovery can expose its own receiver even when the caller supplied
+  // a context. Keep the staged receiver independent of any overlapping
+  // run started from an enablement or handoff callback.
+  const capabilitySnapshotsByAgent = await state._context
+    ._applicationContext()
+    ._withRunInspection(async () => {
+      const snapshots = await rehydrateToolSearchRuntimeTools(state, {
         agentMap,
-        state,
-        stateJson.lastProcessedResponse,
-        {
-          executionTools: currentCapabilitySnapshot!.availableTools,
-          executionHandoffs: currentCapabilitySnapshot!.handoffs,
-          executionFunctionToolsByCallId:
-            currentCapabilitySnapshot!.functionToolsByCallId,
-        },
-      )
-    : undefined;
+        schemaVersion,
+        serializedProcessedResponse: stateJson.lastProcessedResponse,
+        expectedDelegates,
+        prepareLocalInput: Boolean(
+          options.prepareLocalInput &&
+          (binding ||
+            Object.values(stateJson.pendingAgentToolRuns ?? {}).some(
+              requiresChildPreflight,
+            )),
+        ),
+        prepareCurrentAgentForLegacyApprovals:
+          !schemaVersionSupportsV116State(schemaVersion) &&
+          shouldRestoreSerializedContext &&
+          Object.keys(stateJson.context.approvals).length > 0,
+      });
+      const currentCapabilitySnapshot = snapshots.get(
+        state._currentAgent as Agent<TContext, any>,
+      );
+      state._lastProcessedResponse = stateJson.lastProcessedResponse
+        ? await deserializeProcessedResponse(
+            agentMap,
+            state,
+            stateJson.lastProcessedResponse,
+            {
+              expectedDelegates,
+              executionTools: currentCapabilitySnapshot!.availableTools,
+              executionHandoffs: currentCapabilitySnapshot!.handoffs,
+              executionFunctionToolsByCallId:
+                currentCapabilitySnapshot!.functionToolsByCallId,
+            },
+          )
+        : undefined;
+      return snapshots;
+    });
+  if (binding) {
+    checkMemoryToolTargets(
+      binding.targets,
+      state._lastProcessedResponse?.functions,
+      identities,
+      state._completedToolInvocations.get(state._currentAgent),
+    );
+  }
   restoreCurrentResponseProcessedOwnership(state, stateJson);
   restorePendingAgentToolRunAliases(
     state,
@@ -7031,9 +8676,24 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
       state._pendingFunctionToolApprovals.set(owner, (records = new Map()));
     records.set(call.callId, { invocation });
   }
+  // Finish validation before publishing any saved grants to a caller's
+  // context. Tool discovery can yield while the agent graph is edited.
+  state._serializedCurrentStep = state._currentStep;
+  if (hasPendingApprovedToolInputCompaction(state)) {
+    assertPendingSessionCompactionTerminalAuthority(state);
+  }
+  state._assertMemoryOwners();
   if (contextOverride) {
-    const commitCandidate = contextOverride._cloneForRunStateDeserialization();
-    commitCandidate._mergeApprovalState(context);
+    const defer =
+      options.deferCallerApprovals &&
+      contextStrategy === 'merge' &&
+      state._currentStep?.type === 'next_step_interruption' &&
+      (state._hasProtectedActions() ||
+        [...state._pendingAgentToolRuns.values()].some(requiresChildPreflight));
+    const commitCandidate = defer
+      ? context._withLiveDecisions(contextOverride)
+      : contextOverride._cloneForRunStateDeserialization();
+    if (!defer) commitCandidate._mergeApprovalState(context);
     // A replacement context can discard a saved denial even if it contains
     // no grants of its own. A nested agent can retain a separate live grant.
     for (const item of interruptions) {
@@ -7058,6 +8718,17 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         );
       }
     }
+    if (defer) {
+      // Tool placeholders and pending children can still fail recipient
+      // checks in Runner.run(). Do not leak grants into unrelated runs.
+      // Share the request identity so the caller can respond. Do not
+      // publish any decisions until session and child preflight finish.
+      for (const item of interruptions)
+        contextOverride._adoptMcpApprovalRequest(item);
+      state._deferCallerApprovals(contextOverride, stateJson.context.toolInput);
+      context._replaceApprovalState(commitCandidate);
+      return state;
+    }
     contextOverride._replaceApprovalState(commitCandidate);
     if (
       contextStrategy === 'merge' &&
@@ -7067,10 +8738,7 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
       contextOverride.toolInput = context.toolInput;
     }
     state._context = contextOverride;
-  }
-  state._serializedCurrentStep = state._currentStep;
-  if (hasPendingApprovedToolInputCompaction(state)) {
-    assertPendingSessionCompactionTerminalAuthority(state);
+    state._pendingCallerContext = undefined;
   }
   return state;
 }
@@ -7085,12 +8753,18 @@ export async function rehydrateProcessedResponseTools<
   initialAgent: TAgent,
   state: RunState<TContext, TAgent>,
   executionTools: Tool<TContext>[],
+  discover?: WorkspaceDiscovery,
 ): Promise<void> {
   if (!state._lastProcessedResponse) {
     return;
   }
 
-  const agentIdentity = buildAgentIdentityMap(initialAgent);
+  const agentIdentity = checkpointIdentities(
+    initialAgent,
+    state._inheritedMemoryRoutes,
+  );
+  memoryCheckpointKeys(agentIdentity);
+  state._assertMemoryOwners(agentIdentity);
   const serializedProcessedResponse = serializeProcessedResponse(
     state._lastProcessedResponse,
     agentIdentity.byAgent,
@@ -7122,7 +8796,38 @@ export async function rehydrateProcessedResponseTools<
   );
   // Validate the replacement before publishing it so callers can correct the
   // configuration and retry the same interrupted state.
+  if (agentIdentity.memoryRoutes) {
+    const completed = state._completedToolInvocations.get(state._currentAgent);
+    checkMemoryToolTargets(
+      memoryToolTargets(
+        state._lastProcessedResponse.functions,
+        agentIdentity,
+        completed,
+      ),
+      rebound.functions,
+      agentIdentity,
+      completed,
+    );
+  }
   await state._assertPendingChildGuardrails(rebound.functions);
+  state._assertMemoryOwners();
+  if (discover || preparedChildResponses.has(state._lastProcessedResponse)) {
+    preparedChildResponses.set(rebound, { discover });
+    const configured = new Set(
+      [
+        ...(state._currentAgent.tools as Tool<TContext>[]),
+        ...state.getToolSearchRuntimeTools(state._currentAgent),
+      ].filter((t) => t.type === 'function'),
+    );
+    for (const run of rebound.functions) {
+      if (
+        !run.preserveToolOnExecutionRehydration &&
+        !getMcpToolBinding(run.tool) &&
+        !configured.has(run.tool)
+      )
+        executionOnlyCalls.add(run);
+    }
+  }
   state._lastProcessedResponse = rebound;
 }
 
@@ -7806,7 +9511,7 @@ function findNestedInterruptionFunctionToolStateKey<TContext>(
 
   const serializedPendingStates = new Set<string>();
   for (const functionCall of state._lastProcessedResponse?.functions ?? []) {
-    if (getAgentToolSourceAgent(functionCall.tool) !== interruption.agent) {
+    if (state._nestedApprovalSource(functionCall.tool) !== interruption.agent) {
       continue;
     }
     const stateKeys = getFunctionToolStateKeys(
@@ -8122,9 +9827,11 @@ function migrateLegacyFunctionToolState<TContext>(
 }
 
 type DeserializeProcessedResponseOptions<TContext> = {
+  caller?: RunContext<TContext>;
   executionTools?: Tool<TContext>[];
   executionHandoffs?: Handoff<any, any>[];
   executionFunctionToolsByCallId?: Map<string, FunctionTool<TContext>>;
+  expectedDelegates?: ReadonlyMap<string, Agent<any, any>>;
   allowSerializedExecutionToolPlaceholder?: boolean;
 };
 
@@ -8183,13 +9890,16 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
   options: DeserializeProcessedResponseOptions<TContext> = {},
 ): Promise<ProcessedResponse<TContext>> {
   const currentAgent = state._currentAgent;
+  const caller = options.caller ?? state._context._applicationContext();
   const allTools = options.executionTools
     ? options.executionTools
     : [
-        ...((await currentAgent.getAllTools(
-          state._context,
-        )) as Tool<TContext>[]),
-        ...(await getEnabledToolSearchRuntimeTools(state, currentAgent)),
+        ...((await currentAgent.getAllTools(caller)) as Tool<TContext>[]),
+        ...(await getEnabledToolSearchRuntimeTools(
+          state,
+          currentAgent,
+          caller,
+        )),
       ];
   const baseAgentTools = currentAgent.tools as Tool<TContext>[];
   const allowSerializedExecutionToolPlaceholder =
@@ -8240,7 +9950,7 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
   );
   const enabledHandoffs = options.executionHandoffs
     ? options.executionHandoffs
-    : await currentAgent.getEnabledHandoffs(state._context);
+    : await currentAgent.getEnabledHandoffs(caller);
   const handoffs = new Map(
     enabledHandoffs.map((entry) => [entry.toolName, entry]),
   );
@@ -8306,17 +10016,28 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
           functionCall.mcpToolBinding === undefined
             ? ('unknown' as const)
             : functionCall.mcpToolBinding;
-        const resolvedTool =
+        const concrete =
           exactRuntimeTool ??
-          resolveFunctionToolCall(functionCall.toolCall, tools) ??
-          getSerializedFunctionToolPlaceholder({
-            agent: currentAgent,
-            baseAgentTools,
-            serializedTool: functionCall.tool,
-            toolCall: functionCall.toolCall,
-            toolIdentity,
-            allowSerializedExecutionToolPlaceholder,
-          }) ??
+          resolveFunctionToolCall(functionCall.toolCall, tools);
+        const placeholder = concrete
+          ? undefined
+          : getSerializedFunctionToolPlaceholder({
+              agent: currentAgent,
+              baseAgentTools,
+              serializedTool: functionCall.tool,
+              toolCall: functionCall.toolCall,
+              toolIdentity,
+              allowSerializedExecutionToolPlaceholder,
+            });
+        if (placeholder) {
+          const owner = options.expectedDelegates?.get(
+            functionCall.toolCall.callId,
+          );
+          if (owner) pendingCapabilityOwners.set(placeholder, owner);
+        }
+        const resolvedTool =
+          concrete ??
+          placeholder ??
           (mcpToolBinding !== null ||
           state._completedToolInvocations
             .get(currentAgent)
@@ -8483,10 +10204,11 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
 async function getEnabledToolSearchRuntimeTools<TContext>(
   state: RunState<TContext, Agent<any, any>>,
   agent: Agent<any, any>,
+  caller = state._context._applicationContext(),
 ): Promise<Tool<TContext>[]> {
   return filterEnabledToolSearchRuntimeTools({
     runtimeTools: state.getToolSearchRuntimeTools(agent),
-    runContext: state._context,
+    runContext: caller,
     agent,
   });
 }

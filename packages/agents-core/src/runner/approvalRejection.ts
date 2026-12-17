@@ -1,7 +1,7 @@
 import logger, { getSafeErrorType } from '../logger';
 import type { Agent } from '../agent';
 import type { RunToolApprovalItem } from '../items';
-import { RunContext } from '../runContext';
+import { isAmbiguousApprovalError, RunContext } from '../runContext';
 import type { ToolErrorFormatter, ToolErrorFormatterArgs } from '../run';
 
 export const TOOL_APPROVAL_REJECTION_MESSAGE =
@@ -63,16 +63,21 @@ export async function resolveApprovalRejectionMessage<TContext>({
     return TOOL_APPROVAL_REJECTION_MESSAGE;
   }
 
+  // Local actions can be rejected before their execution span starts.
   try {
-    const formattedMessage = await toolErrorFormatter({
-      kind: 'approval_rejected',
-      toolType,
-      toolName,
-      callId,
-      defaultMessage: TOOL_APPROVAL_REJECTION_MESSAGE,
-      runContext,
-    });
+    const format = async () =>
+      toolErrorFormatter({
+        kind: 'approval_rejected',
+        toolType,
+        toolName,
+        callId,
+        defaultMessage: TOOL_APPROVAL_REJECTION_MESSAGE,
+        runContext: runContext._applicationContext(),
+      });
 
+    const formattedMessage = approvalItem
+      ? await runContext._withLocalCall(approvalItem, toolName, callId, format)
+      : await format();
     if (typeof formattedMessage === 'string') {
       return formattedMessage;
     }
@@ -82,6 +87,7 @@ export async function resolveApprovalRejectionMessage<TContext>({
       );
     }
   } catch (error) {
+    if (isAmbiguousApprovalError(error)) throw error;
     const errorDetails = logger.dontLogToolData
       ? getSafeErrorType(error)
       : toErrorMessage(error);

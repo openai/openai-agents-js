@@ -1,3 +1,4 @@
+import { isAmbiguousApprovalError } from '../../utils/approvalError';
 import { renderManifestDescription } from '../manifest';
 import type { Manifest } from '../manifest';
 import { WorkspacePathPolicy } from '../workspacePaths';
@@ -112,7 +113,8 @@ function renderRemoteMountEditInstructions(
       try {
         pathPolicy.resolve(mountPath, { forWrite: true });
         return canEditorAccessPath?.(mountPath) ?? false;
-      } catch {
+      } catch (error) {
+        if (isAmbiguousApprovalError(error)) throw error;
         return false;
       }
     })

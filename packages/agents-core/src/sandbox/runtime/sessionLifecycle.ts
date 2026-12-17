@@ -1,3 +1,4 @@
+import { isAmbiguousApprovalError } from '../../utils/approvalError';
 import type {
   SandboxPreStopHook,
   SandboxSessionLifecycleOptions,
@@ -69,7 +70,8 @@ export async function runSandboxSessionPreStop(
     try {
       await preStop();
     } catch (error) {
-      preStopError ??= error;
+      if (isAmbiguousApprovalError(error)) preStopError = error;
+      else preStopError ??= error;
     }
   };
 
@@ -99,7 +101,8 @@ export async function cleanupSandboxSession(
     try {
       await cleanup();
     } catch (error) {
-      cleanupError ??= error;
+      if (isAmbiguousApprovalError(error)) cleanupError = error;
+      else cleanupError ??= error;
     }
   };
   if (
@@ -275,7 +278,8 @@ async function runManagedPreStopHooks(
     try {
       await hook();
     } catch (error) {
-      firstError ??= error;
+      if (isAmbiguousApprovalError(error)) firstError = error;
+      else firstError ??= error;
     }
   }
   if (firstError) {

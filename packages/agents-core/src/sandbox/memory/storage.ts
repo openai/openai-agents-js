@@ -1,3 +1,4 @@
+import { isAmbiguousApprovalError } from '../../utils/approvalError';
 import { UserError } from '../../errors';
 import type { Span, Trace } from '../../tracing';
 import { dir, file } from '../entries';
@@ -279,7 +280,8 @@ export class SandboxMemoryStorage {
           } satisfies ListDirectoryArgs),
           await this.listStoreDirectory(normalizedPath),
         );
-      } catch {
+      } catch (error) {
+        if (isAmbiguousApprovalError(error)) throw error;
         return await this.listStoreDirectory(normalizedPath);
       }
     }

@@ -29,7 +29,8 @@ function markSerializedExecutionToolPlaceholder<T extends object>(tool: T): T {
   return tool;
 }
 
-function isSerializedExecutionToolPlaceholder(tool: unknown): boolean {
+/** @internal Pending workspace tools cannot be checked until the child starts. */
+export function isSerializedExecutionToolPlaceholder(tool: unknown): boolean {
   return Boolean(
     tool &&
     typeof tool === 'object' &&

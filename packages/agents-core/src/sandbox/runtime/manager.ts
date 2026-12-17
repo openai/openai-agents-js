@@ -1,3 +1,4 @@
+import { isAmbiguousApprovalError } from '../../utils/approvalError';
 import { refreshPreparedAgentTools } from '../../agentToolConfiguration';
 import type { Agent, AgentOutputType } from '../../agent';
 import logger, { logModelAndToolActionWarning } from '../../logger';
@@ -6,6 +7,7 @@ import type { RunState } from '../../runState';
 import type { AgentInputItem } from '../../types';
 import type { Span, Trace } from '../../tracing';
 import type { SandboxAgent } from '../agent';
+import { Capability } from '../capabilities/base';
 import type { Memory } from '../capabilities/memory';
 import {
   applyRunnerMemoryDefaults,
@@ -20,7 +22,10 @@ import type {
 import { SandboxLifecycleError, SandboxMountError } from '../errors';
 import {
   cloneManifest,
+  Environment,
   isEnvValueReference,
+  isSerializedEnvValueReference,
+  type ManifestInput,
   manifestAcknowledgesInContainerMountCredentialExposure,
   Manifest,
   replaceManifestMountCredentialExposurePolicy,
@@ -57,6 +62,8 @@ import {
 import {
   acquireSandboxAgent,
   allocateAgentKeys,
+  endSandboxPreparation,
+  rebindSandboxAgent,
   getObjectId,
   indexAgentsByKey,
   isSandboxAgent,
@@ -110,6 +117,8 @@ import { manifestWithRunAsUser, sandboxRunAsName } from './runAsManifest';
 import { SandboxWorkspaceScope } from '../workspacePaths';
 
 type SandboxPreparedAgent<TContext> = {
+  /** @internal */
+  [rebindSandboxAgent]?: () => Agent<TContext, AgentOutputType>;
   executionAgent: Agent<TContext, AgentOutputType>;
   turnInput: AgentInputItem[];
 };
@@ -145,7 +154,12 @@ const sandboxAgentIdentitiesByRunState = new WeakMap<
 
 export class SandboxRuntimeManager<TContext> {
   private readonly sandboxConfig?: SandboxRunConfig;
-  private readonly hasRunnerModelSettings: boolean;
+  private hasRunnerModelSettings: boolean;
+  private readonly retryPreparation: boolean;
+  private readonly onOwnedSession?: (
+    key: string,
+    created?: SandboxSessionLike<SandboxSessionState>,
+  ) => void;
   private readonly workspaceScope: SandboxWorkspaceScope;
   private readonly runState?: RunState<
     TContext,
@@ -192,10 +206,21 @@ export class SandboxRuntimeManager<TContext> {
     sandboxConfig?: SandboxRunConfig;
     /** @internal */
     hasRunnerModelSettings?: boolean;
+    /** @internal */
+    retryPreparation?: boolean;
+    /** @internal */
+    inheritedMemoryRoutes?: Agent<any, any>;
+    /** @internal */
+    onOwnedSession?: (
+      key: string,
+      created?: SandboxSessionLike<SandboxSessionState>,
+    ) => void;
     runState?: RunState<TContext, Agent<TContext, AgentOutputType>>;
   }) {
     this.sandboxConfig = args.sandboxConfig;
     this.hasRunnerModelSettings = args.hasRunnerModelSettings ?? false;
+    this.onOwnedSession = args.onOwnedSession;
+    this.retryPreparation = args.retryPreparation === true;
     this.workspaceScope = new SandboxWorkspaceScope(args.sandboxConfig?.cwd);
     this.runState = args.runState;
     const existingIdentityRegistry = args.runState
@@ -212,7 +237,10 @@ export class SandboxRuntimeManager<TContext> {
       this.agentKeys = new Map();
       this.agentsByKey = new Map();
     } else {
-      this.agentKeys = allocateAgentKeys(args.startingAgent);
+      this.agentKeys = allocateAgentKeys(
+        args.startingAgent,
+        args.inheritedMemoryRoutes,
+      );
       this.agentsByKey = indexAgentsByKey(args.startingAgent, this.agentKeys);
       if (args.runState) {
         sandboxAgentIdentitiesByRunState.set(args.runState, {
@@ -258,28 +286,38 @@ export class SandboxRuntimeManager<TContext> {
         );
         // Bind a clone to the live session so capability tools and instructions can carry
         // per-session state without mutating the public SandboxAgent instance.
-        const executionAgent = this.getPreparedAgent(
-          currentAgent,
-          session,
-          runConfigModel,
-          tracingParent,
-        );
-        const memory = executionAgent.capabilities.find(isMemoryCapability);
-        if (memory) {
-          if (memory.generate && this.hasRunnerModelSettings) {
-            applyRunnerMemoryDefaults(memory.generate);
-          }
-          this.activeMemory = {
+        const bind = () => {
+          const executionAgent = this.getPreparedAgent(
+            currentAgent,
             session,
-            memory,
-            runAs: sandboxRunAsName(currentAgent.runAs),
-          };
-        } else {
-          this.activeMemory = undefined;
-        }
+            runConfigModel,
+            tracingParent,
+          );
+          const memory = executionAgent.capabilities.find(isMemoryCapability);
+          if (memory) {
+            if (memory.generate && this.hasRunnerModelSettings) {
+              applyRunnerMemoryDefaults(memory.generate);
+            }
+            this.activeMemory = {
+              session,
+              memory,
+              runAs: sandboxRunAsName(currentAgent.runAs),
+            };
+          } else {
+            this.activeMemory = undefined;
+          }
 
+          return executionAgent;
+        };
+        const executionAgent = bind();
         return {
           executionAgent,
+          // A pending call can yield to application code after preparation.
+          // Retain only the session, never a stale copy of a capability.
+          [rebindSandboxAgent]: () => {
+            this.preparedAgents.delete(getObjectId(currentAgent));
+            return bind();
+          },
           turnInput: executionAgent.capabilities.reduce(
             (input, capability) => capability.processContext(input),
             turnInput,
@@ -294,18 +332,59 @@ export class SandboxRuntimeManager<TContext> {
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
     options: {
       preserveOwnedSessions?: boolean;
+      /** @internal */
+      unusedPreparation?: {
+        retain?: (
+          sessions: ReadonlyMap<
+            string,
+            SandboxSessionLike<SandboxSessionState>
+          >,
+        ) => void;
+        released?: WeakSet<SandboxSessionLike<SandboxSessionState>>;
+        created: ReadonlySet<SandboxSessionLike<SandboxSessionState>>;
+      };
       tracingParent?: Span<any> | Trace;
     } = {},
   ): Promise<void> {
+    const unused = options.unusedPreparation;
+    const original = unused && getSerializedSandboxState(state);
     const preserveOwnedSessions = options.preserveOwnedSessions ?? false;
     const runCleanup = async (cleanupSpan?: Span<any> | Trace) => {
       let preserveCleanupHandles = false;
       try {
-        const cleanupPlan = await this.planCleanup(
-          state,
-          { preserveOwnedSessions },
-          cleanupSpan,
-        );
+        let cleanupPlan: SandboxCleanupPlan;
+        if (unused) {
+          // Never serialize an unpublished preparation. A provider can
+          // replace the only snapshot backing the original interruption.
+          const close = new Set<string>();
+          const kept = new Map<
+            string,
+            SandboxSessionLike<SandboxSessionState>
+          >();
+          for (const key of this.ownedSessionAgentKeys) {
+            const session = this.sessionsByAgentKey.get(key);
+            if (!session || unused.released?.has(session)) continue;
+            const entry = getSerializedSessionEntryForAgent(original, key);
+            if (
+              preserveOwnedSessions &&
+              entry?.preservedOwnedSession &&
+              entry.reuseLiveSession !== false &&
+              !unused.created.has(session)
+            ) {
+              kept.set(key, session);
+            } else {
+              close.add(key);
+            }
+          }
+          if (preserveOwnedSessions) unused.retain?.(kept);
+          cleanupPlan = { ownedSessionCloseTarget: close };
+        } else {
+          cleanupPlan = await this.planCleanup(
+            state,
+            { preserveOwnedSessions },
+            cleanupSpan,
+          );
+        }
         await this.executeCleanupPlan(state, cleanupPlan, {
           onCloseError: () => {
             preserveCleanupHandles = true;
@@ -431,9 +510,9 @@ export class SandboxRuntimeManager<TContext> {
       }
     } catch (error) {
       cleanupPlan.deferredError = cleanupPlan.deferredError
-        ? new SandboxLifecycleError(
+        ? lifecycleErrorForCloseErrors(
             'Failed to clean up rejected live sessions and serialize active sandbox sessions.',
-            { errors: [cleanupPlan.deferredError, error] },
+            [cleanupPlan.deferredError, error],
           )
         : error;
       if (this.ownedSessionAgentKeys.size > 0) {
@@ -481,13 +560,10 @@ export class SandboxRuntimeManager<TContext> {
           sandboxState = undefined;
         }
       }
-      if (closeErrors.length === 1) {
-        throw closeErrors[0];
-      }
-      if (closeErrors.length > 1) {
-        throw new SandboxLifecycleError(
+      if (closeErrors.length) {
+        throw lifecycleErrorForCloseErrors(
           'Failed to close one or more live preserved owned sandbox sessions.',
-          { errors: closeErrors },
+          closeErrors,
         );
       }
 
@@ -710,6 +786,7 @@ export class SandboxRuntimeManager<TContext> {
         },
       });
     } catch (error) {
+      if (isAmbiguousApprovalError(error)) throw error;
       logModelAndToolActionWarning(
         logger,
         'Failed to enqueue sandbox memory generation:',
@@ -747,20 +824,17 @@ export class SandboxRuntimeManager<TContext> {
     // Validate the whole Docker handoff before adopting any session. Partial
     // adoption would drop unprocessed live handles when cleanup saves the run.
     const isDocker = client.backendId === 'docker';
-    const preservedEntries = Object.entries(
-      getPreviousSerializedSessionsByAgent(sandboxState, client),
-    )
-      .filter(
-        ([key, entry]) =>
-          entry.preservedOwnedSession && !this.sessionsByAgentKey.has(key),
-      )
-      .map(([agentKey]) => ({
+    const preservedEntries = this.preservedOwnerKeys(client).map(
+      (agentKey) => ({
         agentKey,
         dockerManifest: isDocker
           ? this.resolveTrustedManifestForAgentKey(agentKey)
           : undefined,
-      }));
-    let resumedSession = false;
+      }),
+    );
+    // A retained provider handle still belongs to a freshly restored child.
+    // Revalidate its tools and acquire the current workspace on every retry.
+    let resumedSession = this.retryPreparation;
 
     for (const { agentKey, dockerManifest } of preservedEntries) {
       if (this.sessionsByAgentKey.has(agentKey)) {
@@ -811,7 +885,7 @@ export class SandboxRuntimeManager<TContext> {
           agentKey,
           liveDecision.entry.currentAgentName,
         );
-        this.ownedSessionAgentKeys.add(agentKey);
+        this.trackOwnedSession(agentKey);
         continue;
       }
       if (liveDecision?.mountAuthorityChanged) {
@@ -892,13 +966,38 @@ export class SandboxRuntimeManager<TContext> {
         rejectedLiveEntry,
         session,
       );
-      this.applyArchiveLimits(session);
+      try {
+        this.applyArchiveLimits(session);
+      } catch (error) {
+        await this.releaseUnregisteredSession(session);
+        throw error;
+      }
       this.sessionsByAgentKey.set(agentKey, session);
       this.sessionAgentNamesByKey.set(agentKey, entry.currentAgentName);
-      this.ownedSessionAgentKeys.add(agentKey);
+      this.trackOwnedSession(agentKey);
       resumedSession = true;
     }
     return resumedSession;
+  }
+
+  private trackOwnedSession(
+    agentKey: string,
+    created?: SandboxSessionLike<SandboxSessionState>,
+  ) {
+    this.ownedSessionAgentKeys.add(agentKey);
+    this.onOwnedSession?.(agentKey, created);
+  }
+
+  /** @internal Keep the bound session while a queued call waits its turn. */
+  [endSandboxPreparation](): (hasRunnerModelSettings: boolean) => void {
+    const agents = Array.from(this.acquiredAgents.values());
+    this.releaseAgents();
+    return (hasRunnerModelSettings) => {
+      // The child runner is constructed after its input builder. Its
+      // settings determine the model defaults when capabilities rebind.
+      this.hasRunnerModelSettings = hasRunnerModelSettings;
+      for (const agent of agents) this.acquireAgent(agent);
+    };
   }
 
   private acquireAgent(agent: SandboxAgent<TContext, AgentOutputType>): void {
@@ -1047,23 +1146,41 @@ export class SandboxRuntimeManager<TContext> {
         },
       );
     } catch (error) {
-      // An unready session must not be serialized. Registered aliases already
-      // belong to the run's cleanup path.
-      if (![...this.sessionsByAgentKey.values()].includes(session)) {
-        try {
-          await cleanupSandboxSession(session);
-        } catch (cleanupError) {
-          logModelAndToolActionWarning(
-            logger,
-            'Failed to clean up sandbox after startup failure:',
-            cleanupError,
-          );
-        }
-      }
+      await this.releaseUnregisteredSession(session);
       throw error;
     }
     this.registerSessionForAgent(agent, session, { owned: true });
     return session;
+  }
+
+  private async releaseUnregisteredSession(
+    session: SandboxSessionLike<SandboxSessionState>,
+  ): Promise<void> {
+    // An unready session must not be serialized. Registered aliases already
+    // belong to the run's cleanup path.
+    if (![...this.sessionsByAgentKey.values()].includes(session)) {
+      try {
+        await cleanupSandboxSession(session);
+      } catch (cleanupError) {
+        logModelAndToolActionWarning(
+          logger,
+          'Failed to clean up sandbox after startup failure:',
+          cleanupError,
+        );
+      }
+    }
+  }
+
+  /** @internal Only inspect an already running workspace in preflight. */
+  requiresWorkspaceActivation(
+    current: SandboxAgent<TContext, AgentOutputType>,
+  ): boolean {
+    const session =
+      this.sandboxConfig?.session ??
+      this.sessionsByAgentKey.get(this.agentKey(current));
+    // An earlier gateway can be running even if the current worker
+    // needs a fresh session because its mounts cannot be restored.
+    return !session || Boolean(session.start);
   }
 
   private applyArchiveLimits(
@@ -1089,7 +1206,7 @@ export class SandboxRuntimeManager<TContext> {
     this.sessionsByAgentKey.set(agentKey, session);
     this.sessionAgentNamesByKey.set(agentKey, agent.name);
     if (options.owned) {
-      this.ownedSessionAgentKeys.add(agentKey);
+      this.trackOwnedSession(agentKey, session);
       captureLiveMountCredentialAuthorityIfAbsent(
         session.state.manifest,
         session.state.environment,
@@ -2020,11 +2137,9 @@ export class SandboxRuntimeManager<TContext> {
           session: replacement,
         });
       } catch (replacementCleanupError) {
-        throw new SandboxLifecycleError(
+        throw lifecycleErrorForCloseErrors(
           'Failed to close the rejected live sandbox session and its replacement.',
-          {
-            errors: [rejectedCleanupError, replacementCleanupError],
-          },
+          [rejectedCleanupError, replacementCleanupError],
         );
       }
       throw rejectedCleanupError;
@@ -2167,6 +2282,78 @@ export class SandboxRuntimeManager<TContext> {
       suffix += 1;
     }
     return `${agentName}_${suffix}`;
+  }
+
+  private preservedOwnerKeys(client: SandboxClient): string[] {
+    const entries = getPreviousSerializedSessionsByAgent(
+      getSerializedSandboxState(this.runState),
+      client,
+    );
+    return Object.keys(entries).filter(
+      (key) =>
+        entries[key].preservedOwnedSession && !this.sessionsByAgentKey.has(key),
+    );
+  }
+
+  /** @internal Avoid resolving another invocation's environment during parent preflight. */
+  requiresInvocationEnvironment(
+    current: SandboxAgent<TContext, AgentOutputType>,
+  ): boolean {
+    const config = this.sandboxConfig;
+    if (
+      config?.client &&
+      !config.session &&
+      (config.sessionState !== undefined ||
+        config.archiveLimits !== undefined ||
+        config.client.environmentPreparation === 'client' ||
+        config.client.validateSessionStateForResume ||
+        config.client.rebindPreservedOwnedSessionState ||
+        config.client.resolveTrustedManifestForResume ||
+        config.client.resolveTrustedEnvironmentForResume)
+    )
+      return true;
+    // Preflight may inspect an already running, unchanged session.
+    // Starting a session, setting limits or writing even a static
+    // manifest must wait until this invocation has built its input.
+    if (
+      config?.session &&
+      (config.manifest ||
+        current.defaultManifest ||
+        config.session.start ||
+        config.archiveLimits !== undefined)
+    )
+      return true;
+    const dependsOnInput = (agent: SandboxAgent<TContext, AgentOutputType>) => {
+      // Match resolveConfiguredManifest. Even a provided session with
+      // no new files may resolve its environment to validate a mount.
+      const manifest =
+        config?.manifest ??
+        agent.defaultManifest ??
+        config?.session?.state.manifest;
+      // Agent and Runner hooks can configure the environment even when
+      // there is no input builder. Do not invoke processors to predict it.
+      return (
+        Boolean(manifest && manifestHasDeferredEnvironmentValues(manifest)) ||
+        agent.capabilities.some(
+          (capability) =>
+            capability.processManifest !== Capability.prototype.processManifest,
+        )
+      );
+    };
+    if (dependsOnInput(current)) return true;
+    const explicit = config?.sessionState;
+    if (explicit !== undefined) {
+      return Boolean(
+        explicit.manifest &&
+        manifestHasDeferredEnvironmentValues(explicit.manifest),
+      );
+    }
+    if (!config?.client) return false;
+    // Restoring a child may reconnect its earlier handoff owners, too.
+    return this.preservedOwnerKeys(config.client).some((key) => {
+      const owner = this.agentsByKey.get(key);
+      return owner && isSandboxAgent(owner) && dependsOnInput(owner);
+    });
   }
 
   private resolveConfiguredManifest(
@@ -2397,10 +2584,19 @@ function manifestWithTrustedRuntimePolicies(
   return merged;
 }
 
-function manifestHasDeferredEnvironmentValues(manifest: Manifest): boolean {
-  return Object.values(manifest.environment).some(
-    (value) => isEnvValueReference(value) || value.resolver !== undefined,
-  );
+/** @internal Inspect both raw and normalized manifests without resolving credentials. */
+function manifestHasDeferredEnvironmentValues(
+  manifest: ManifestInput,
+): boolean {
+  return Object.values(manifest.environment ?? {}).some((value) => {
+    if (isEnvValueReference(value) || isSerializedEnvValueReference(value))
+      return true;
+    if (value instanceof Environment) return value.resolver !== undefined;
+    return (
+      typeof value === 'function' ||
+      (typeof value === 'object' && typeof value.resolve === 'function')
+    );
+  });
 }
 
 async function resumeSandboxSession(
@@ -2566,9 +2762,15 @@ function lifecycleErrorForCloseErrors(
   message: string,
   errors: unknown[],
 ): unknown {
-  return errors.length === 1
-    ? errors[0]
-    : new SandboxLifecycleError(message, { errors });
+  if (errors.length === 1) return errors[0];
+  const conflict = errors.find(isAmbiguousApprovalError);
+  if (conflict) {
+    // All closes settled. A delegate must not turn this into generic
+    // failure output and let the model continue after a disputed lookup.
+    logger.warn(message);
+    return conflict;
+  }
+  return new SandboxLifecycleError(message, { errors });
 }
 
 function removeClosedSerializedSessions(

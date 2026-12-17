@@ -271,11 +271,15 @@ export async function prepareTurn<
   if (state._noActiveAgentRun) {
     state._currentAgent.emit(
       'agent_start',
-      state._context,
+      state._context._applicationContext(),
       state._currentAgent,
       turnInput,
     );
-    emitAgentStart?.(state._context, state._currentAgent, turnInput);
+    emitAgentStart?.(
+      state._context._applicationContext(),
+      state._currentAgent,
+      turnInput,
+    );
   }
 
   return {

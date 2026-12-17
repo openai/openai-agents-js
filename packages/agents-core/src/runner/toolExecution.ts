@@ -14,7 +14,22 @@ import {
 } from '../agentToolRunConfig';
 import { consumeAgentToolRunResult } from '../agentToolRunResults';
 import {
+  getAgentToolHandoffConfig,
+  agentToolCheckpoints,
+  startAgentToolBatch,
+  advancedApprovalSteps,
+  discardAgentToolBatch,
+  rememberAgentToolSessions,
+  pendingAgentToolSessions,
+  checkpointKey,
+  type AgentToolCheckpoint,
+  type AgentToolBatch,
   preparedAgentToolResumes,
+  declinedChildResumes,
+  deferredAgentToolResumes,
+  collectFinishedChildSessions,
+  releaseUnclaimedChildSessions,
+  releaseUnpublishedDevices,
   preparedAgentToolState,
 } from '../agentToolSourceRegistry';
 import {
@@ -65,7 +80,7 @@ import {
   FUNCTION_TOOL_INVALID_OUTPUT_FAILURE_CALLBACK,
   FUNCTION_TOOL_PARSED_INPUT_CALLBACK,
   ApplyPatchToolCustomDataContext,
-  invokeFunctionTool,
+  invokeRunnerFunctionTool,
   prepareFunctionToolInput,
   hasDynamicFunctionToolApprovalPolicy,
   hasInspectableFunctionToolArguments,
@@ -73,9 +88,10 @@ import {
   validateFunctionToolOutput,
   resolveComputer,
   Tool,
+  runnerApprovalPolicy,
 } from '../tool';
 import type { ShellResult } from '../shell';
-import { RunContext } from '../runContext';
+import { isAmbiguousApprovalError, RunContext } from '../runContext';
 import {
   REDACTED_TOOL_ERROR_MESSAGE,
   setFunctionToolTracePolicy,
@@ -112,8 +128,8 @@ import {
   normalizeStructuredToolOutputs,
 } from './toolOutputNormalization';
 import {
-  runToolInputGuardrails,
-  runToolOutputGuardrails,
+  runToolInputGuardrailsForRunner as runToolInputGuardrails,
+  runToolOutputGuardrailsForRunner as runToolOutputGuardrails,
 } from '../utils/toolGuardrails';
 import type {
   ToolInputGuardrailResult,
@@ -148,6 +164,8 @@ import { runWithSiblingCancellation } from './siblingCancellation';
 import { invalidateOutputItemNormalization } from './items';
 
 type FunctionToolCallDeps<TContext = UnknownContext> = {
+  suspendInspection?: () => () => void;
+  batch: AgentToolBatch;
   agent: Agent<TContext, any>;
   runner: Runner;
   state: RunState<TContext, Agent<TContext, any>>;
@@ -215,6 +233,22 @@ function getFunctionToolTraceName<TContext>(
   toolRun: ToolRunFunction<TContext>,
 ): string {
   return getFunctionToolIdentity(toolRun);
+}
+
+/** @internal A foreign module cannot return its nested approval and sandbox handles. */
+export function foreignAgentToolError<TContext>(
+  state: RunState<TContext, Agent<TContext, any>>,
+  run: ToolRunFunction<TContext>,
+) {
+  if (
+    state._nestedApprovalSource(run.tool) &&
+    !getAgentToolHandoffConfig(run.tool)
+  ) {
+    return new UserError(
+      'Create the protected agent tool and its runner from the same SDK module to preserve nested approvals and sandbox ownership.',
+      state,
+    );
+  }
 }
 
 function getFunctionToolApprovalStateKey<TContext>(
@@ -300,6 +334,7 @@ export function getToolCallOutputItem(
       }
       textOutput = serializedOutput;
     } catch (error) {
+      if (isAmbiguousApprovalError(error)) throw error;
       throw createInvalidToolOutputError(
         `Function tool '${toolCall.name}' outputSchema requires a JSON-serializable output.`,
         error,
@@ -354,7 +389,10 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
       trackInvalidOutputFailure(failure);
     }
   };
+  const parent = agentToolCheckpoints.get(runner);
+  const batch: AgentToolBatch = parent?.batch ?? startAgentToolBatch(state);
   const deps: FunctionToolCallDeps<TContext> = {
+    batch,
     agent,
     runner,
     state,
@@ -364,14 +402,17 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     onInvalidOutputFailure: trackInvalidOutputFailure,
   };
 
-  const executePreparedToolRun = async (
+  const runWithPolicy = async (
     toolRun: ToolRunFunction<TContext>,
+    suspendInspection: () => () => void,
     executionSignal = signal,
+    blocked?: UserError,
   ) => {
-    const executionDeps =
-      executionSignal === deps.signal
-        ? deps
-        : { ...deps, signal: executionSignal };
+    const executionDeps = {
+      ...deps,
+      signal: executionSignal,
+      suspendInspection,
+    };
     if (executionSignal?.aborted) {
       return buildFunctionCancellationResult(executionDeps, toolRun);
     }
@@ -384,7 +425,7 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
       // Rejection is safe even when the original recipient is unavailable. Do not
       // parse input or invoke output-schema callbacks belonging to a replacement.
       const rejected =
-        state._context.isToolApproved({
+        state._toolApprovalContext().isToolApproved({
           toolName: getFunctionToolApprovalStateKey(toolRun),
           callId: toolRun.toolCall.callId,
           functionTool: false,
@@ -418,7 +459,8 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     }
     const parseResult = parseToolArguments(
       toolRun,
-      preparedAgentToolResumes.get(toolRun)?.input ??
+      state._preparedParentPolicy(toolRun)?.input ??
+        preparedAgentToolResumes.get(toolRun)?.input ??
         state._retainedFunctionToolInput(agent, toolRun),
     );
     let failure: InvalidToolInputFailure | undefined;
@@ -428,7 +470,7 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
         state: deps.state,
         originalError: parseResult.error,
         toolInvocation: {
-          runContext: deps.state._context,
+          runContext: deps.state._context._applicationContext(),
           input: toolRun.toolCall.arguments,
           details: { toolCall: toolRun.toolCall },
         },
@@ -510,6 +552,19 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     if (executionSignal?.aborted) {
       return buildFunctionCancellationResult(executionDeps, toolRun);
     }
+    if (declinedChildResumes.has(toolRun)) {
+      const error = new UserError(
+        'The parent approval changed after declining the child. Retry the checkpoint to validate its workspace.',
+        state,
+      );
+      batch.failure ??= { error };
+      throw error;
+    }
+    const failureToTransfer = blocked ?? foreignAgentToolError(state, toolRun);
+    if (failureToTransfer) {
+      batch.failure ??= { error: failureToTransfer };
+      throw failureToTransfer;
+    }
     try {
       return await runApprovedFunctionTool(
         executionDeps,
@@ -531,15 +586,54 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     }
   };
 
+  // Approval policies, rejection formatters and handlers all inspect the
+  // same call. Keep the caller's other decisions private until commit.
+  const executePreparedToolRun = (
+    toolRun: ToolRunFunction<TContext>,
+    executionSignal = signal,
+    blocked?: UserError,
+  ) => {
+    return state._toolApprovalContext()._withFunctionCalls(
+      agent,
+      [
+        {
+          toolName: getFunctionToolApprovalStateKey(toolRun),
+          callId: toolRun.toolCall.callId,
+        },
+      ],
+      (suspend) => runWithPolicy(toolRun, suspend, executionSignal, blocked),
+    );
+  };
+
+  const checked = new Map<
+    ToolRunFunction<TContext>,
+    FunctionToolResult<TContext>
+  >();
   const executeToolRun = async (
     toolRun: ToolRunFunction<TContext>,
     executionSignal = signal,
   ) => {
-    const result = await executePreparedToolRun(toolRun, executionSignal);
+    const result =
+      checked.get(toolRun) ??
+      (await executePreparedToolRun(toolRun, executionSignal));
+    // An invoked relay can itself be waiting for admission further down
+    // the chain. Keep its caller private until that pause is resolved.
+    const child =
+      result.type === 'function_output' ? result.agentRunResult : undefined;
+    if (result.type !== 'function_approval') {
+      state._finishChildAdmission(toolRun, child?.state);
+    }
     if (
       result.type !== 'function_approval' &&
       (result.type !== 'function_output' || !result.interruptions?.length)
     ) {
+      // A handled failure (for example, a throwing input builder) can
+      // finish the call without ever claiming its retained child workspace.
+      // Collect it before the invocation ledger drops the pending entry.
+      // The batch only closes unclaimed handles once it commits.
+      if (result.type === 'function_output' && !result.agentRunResult) {
+        collectFinishedChildSessions(batch, state, toolRun.toolCall.callId);
+      }
       const records = state._pendingFunctionToolApprovals.get(agent);
       records?.delete(toolRun.toolCall.callId);
       if (records?.size === 0)
@@ -548,7 +642,35 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     return result;
   };
 
+  const releaseFinished = async (succeeded: boolean) => {
+    if (
+      !parent &&
+      !batch.failure &&
+      (batch.finishedSessions || batch.finishedDevices)
+    ) {
+      const released = await releaseUnclaimedChildSessions(batch);
+      for (const result of released) {
+        if (result.status !== 'rejected') continue;
+        if (succeeded && isAmbiguousApprovalError(result.reason)) {
+          // This run cannot publish its pending siblings. A closed child
+          // also makes it unsafe to roll back to the previous checkpoint.
+          batch.advanced = true;
+          throw result.reason;
+        }
+        logger.warn('Failed to release an unclaimed child sandbox.');
+      }
+    }
+  };
   try {
+    // A foreign agent tool cannot transfer a protected interruption.
+    // Its policy can allow execution without a stored approval. Resolve it
+    // before any siblings act and reuse pending or rejected outcomes in
+    // model order, without calling policy or schema callbacks twice.
+    for (const run of toolRuns) {
+      const blocked = foreignAgentToolError(state, run);
+      if (blocked)
+        checked.set(run, await executePreparedToolRun(run, signal, blocked));
+    }
     const results = await executeToolRunsWithConcurrency(
       toolRuns,
       getMaxFunctionToolConcurrency(
@@ -558,8 +680,29 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
       signal,
       onFatalFailure,
     );
+    if (batch.finishedSessions || batch.finishedDevices)
+      await releaseFinished(true);
     return results;
   } catch (e: unknown) {
+    // Sibling cancellation has settled. No interrupted child can publish
+    // its checkpoint after a nested identity failure. The outermost batch
+    // owns cleanup, including descendants already preserved by a sibling.
+    // Ambiguity can also escape from an ordinary sibling's policy or
+    // handler. Settle the whole batch before surfacing it to the caller.
+    if (isAmbiguousApprovalError(e)) batch.failure ??= { error: e };
+    if (!parent && batch.failure) {
+      const released = await discardAgentToolBatch(batch, state);
+      if (released.some((result) => result.status === 'rejected')) {
+        logger.warn(
+          'Failed to release an interrupted child sandbox after checkpoint failure.',
+        );
+      }
+    } else if (!parent) {
+      if (batch.finishedSessions || batch.finishedDevices)
+        await releaseFinished(false);
+      if (batch.unpublishedDevices?.size)
+        await releaseUnpublishedDevices(batch);
+    }
     // A failed batch cannot publish newly collected interruptions. Keep only
     // records owned by an existing interruption or a surviving nested run.
     const interruptions = state.getInterruptions();
@@ -594,6 +737,7 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     if (redactInvalidInputFailure || redactInvalidOutputFailure) {
       clearToolErrorState(e, state);
     }
+    if (isAmbiguousApprovalError(e)) throw e;
     if (isToolTimeoutError(e)) {
       if (redactInvalidInputFailure || redactInvalidOutputFailure) {
         e.state = undefined;
@@ -613,6 +757,9 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
         ? undefined
         : state,
     );
+  } finally {
+    if (batch.advanced && state._currentStep)
+      advancedApprovalSteps.add(state._currentStep);
   }
 }
 
@@ -723,6 +870,7 @@ function parseToolArguments<TContext>(
     }
     return { success: true, approvalArgs, preparedInput };
   } catch (error) {
+    if (isAmbiguousApprovalError(error)) throw error;
     if (error instanceof FunctionToolApprovalInputError) throw error;
     if (logger.dontLogToolData) {
       logger.debug(`Failed to parse tool arguments for ${toolName}`);
@@ -824,7 +972,7 @@ async function resolveFunctionFailureOutput<TContext>(
     : { toolCall: toolRun.toolCall };
   try {
     const output = await toolRun.tool.errorFunction(
-      deps.state._context,
+      deps.state._context._applicationContext(),
       callbackError,
       details,
     );
@@ -840,7 +988,7 @@ async function resolveFunctionFailureOutput<TContext>(
       validatedOutput = validateFunctionToolOutput({
         tool: toolRun.tool,
         output,
-        runContext: deps.state._context,
+        runContext: deps.state._context._applicationContext(),
         details,
       });
     } catch (error) {
@@ -859,6 +1007,7 @@ async function resolveFunctionFailureOutput<TContext>(
     }
     return validatedOutput;
   } catch (callbackFailure) {
+    if (isAmbiguousApprovalError(callbackFailure)) throw callbackFailure;
     if (
       redactionBoundary &&
       refreshInvalidToolInputFailure(redactionBoundary.failure)
@@ -1020,12 +1169,7 @@ async function handlePreparedFunctionApproval<TContext>(
   );
   const records = state._pendingFunctionToolApprovals.get(agent);
   const pending = records?.get(callId);
-  const approval = state._context.isToolApproved({
-    toolName: getFunctionToolApprovalStateKey(toolRun),
-    callId,
-    functionTool: false,
-    agent,
-  });
+  const approval = functionDecision(deps, toolRun);
   // Once the runner has asked, refreshed server hints cannot replace the user's decision.
   if (
     pending &&
@@ -1054,8 +1198,9 @@ async function handlePreparedFunctionApproval<TContext>(
       // the policy against refreshed normalized input before honoring it. Either
       // result is satisfied by the existing approval; a thrown policy stops the
       // call. The handler below re-reads decisions after this await.
-      await toolRun.tool.needsApproval(
-        state._context,
+      await runnerApprovalPolicy(toolRun.tool.needsApproval).call(
+        toolRun.tool,
+        state._context._applicationContext(),
         parsed.approvalArgs,
         callId,
       );
@@ -1084,6 +1229,32 @@ async function handlePreparedFunctionApproval<TContext>(
   return outcome;
 }
 
+function functionDecision<TContext>(
+  { state, agent }: FunctionToolCallDeps<TContext>,
+  toolRun: ToolRunFunction<TContext>,
+) {
+  return state._toolApprovalContext().isToolApproved({
+    toolName: getFunctionToolApprovalStateKey(toolRun),
+    callId: toolRun.toolCall.callId,
+    functionTool: false,
+    agent,
+  });
+}
+
+function rejectPendingFunction<TContext>(
+  deps: FunctionToolCallDeps<TContext>,
+  toolRun: ToolRunFunction<TContext>,
+  invalidInputFailure?: InvalidToolInputFailure,
+) {
+  // A rejection can arrive after discovery. The call may still own
+  // sessions from earlier agents, even after a handoff out of a sandbox.
+  collectFinishedChildSessions(deps.batch, deps.state, toolRun.toolCall.callId);
+  for (const stateKey of getFunctionToolPendingStateKeys(toolRun)) {
+    deps.state.clearPendingAgentToolRun(stateKey, toolRun.toolCall.callId);
+  }
+  return buildApprovalRejectionResult(deps, toolRun, invalidInputFailure);
+}
+
 async function handleFunctionApproval<TContext>(
   deps: FunctionToolCallDeps<TContext>,
   toolRun: ToolRunFunction<TContext>,
@@ -1092,39 +1263,27 @@ async function handleFunctionApproval<TContext>(
   invalidInputFailure?: InvalidToolInputFailure,
 ): Promise<'approved' | FunctionToolResult<TContext>> {
   const { agent, state } = deps;
-  const approvalStateKey = getFunctionToolApprovalStateKey(toolRun);
-  const pendingStateKeys = getFunctionToolPendingStateKeys(toolRun);
-  const approval = state._context.isToolApproved({
-    toolName: approvalStateKey,
-    callId: toolRun.toolCall.callId,
-    functionTool: false,
-    agent,
-  });
-
+  const approval = functionDecision(deps, toolRun);
   if (approval === false) {
-    for (const stateKey of pendingStateKeys) {
-      state.clearPendingAgentToolRun(stateKey, toolRun.toolCall.callId);
-    }
-    return await buildApprovalRejectionResult(
-      deps,
-      toolRun,
-      invalidInputFailure,
-    );
+    return rejectPendingFunction(deps, toolRun, invalidInputFailure);
   }
-
-  if (approval === true) {
-    return 'approved';
-  }
+  if (approval === true) return 'approved';
 
   let needsApproval = forceApproval;
   if (!needsApproval) {
     try {
-      needsApproval = await toolRun.tool.needsApproval(
-        state._context,
-        parsedArgs,
-        toolRun.toolCall.callId,
-      );
+      // Preflight can require a pause. It cannot authorize dispatch:
+      // an earlier tool or hook may have tightened the caller's policy.
+      needsApproval =
+        state._preparedParentPolicy(toolRun)?.required ||
+        (await runnerApprovalPolicy(toolRun.tool.needsApproval).call(
+          toolRun.tool,
+          state._context._applicationContext(),
+          parsedArgs,
+          toolRun.toolCall.callId,
+        ));
     } catch (error) {
+      if (isAmbiguousApprovalError(error)) throw error;
       if (
         invalidInputFailure &&
         refreshInvalidToolInputFailure(invalidInputFailure)
@@ -1139,9 +1298,12 @@ async function handleFunctionApproval<TContext>(
     return buildFunctionCancellationResult(deps, toolRun);
   }
 
-  if (!needsApproval) {
-    return 'approved';
+  // An awaited policy can outlive the decision we read at entry. An
+  // explicit rejection takes precedence even when policy now permits it.
+  if (functionDecision(deps, toolRun) === false) {
+    return rejectPendingFunction(deps, toolRun, invalidInputFailure);
   }
+  if (!needsApproval) return 'approved';
 
   if (shouldRunPreApprovalInputGuardrails(deps)) {
     const redactedBeforeGuardrails = invalidInputFailure
@@ -1154,7 +1316,7 @@ async function handleFunctionApproval<TContext>(
     try {
       inputGuardrailResult = await runFunctionToolInputGuardrails({
         guardrails: toolRun.tool.inputGuardrails,
-        context: state._context,
+        context: state._context._applicationContext(),
         agent,
         toolCall: getFunctionToolCallbackToolCall(
           toolRun.toolCall,
@@ -1165,6 +1327,7 @@ async function handleFunctionApproval<TContext>(
         },
       });
     } catch (error) {
+      if (isAmbiguousApprovalError(error)) throw error;
       guardrailFailed = true;
       guardrailError = error;
     }
@@ -1191,6 +1354,9 @@ async function handleFunctionApproval<TContext>(
       throw guardrailError;
     }
 
+    if (functionDecision(deps, toolRun) === false) {
+      return rejectPendingFunction(deps, toolRun, invalidInputFailure);
+    }
     if (inputGuardrailResult.type === 'reject') {
       return buildInputGuardrailRejectionResult(
         deps,
@@ -1281,8 +1447,10 @@ async function runApprovedFunctionTool<TContext>(
       span.spanData.input = toolRun.toolCall.arguments;
     }
 
+    const applicationContext = state._context._applicationContext();
     let toolStarted = false;
     let invocationPending = false;
+    let checkpoint: AgentToolCheckpoint | undefined;
     let cancellationFinalizationAttempted = false;
     let committedOutputOnFailure = false;
     const buildSiblingCancellationResult = () => {
@@ -1294,7 +1462,7 @@ async function runApprovedFunctionTool<TContext>(
         }
         emitFunctionToolEnd(
           runner,
-          state._context,
+          applicationContext,
           agent,
           toolRun.tool,
           'aborted',
@@ -1317,7 +1485,7 @@ async function runApprovedFunctionTool<TContext>(
       try {
         inputGuardrailResult = await runFunctionToolInputGuardrails({
           guardrails: toolRun.tool.inputGuardrails,
-          context: state._context,
+          context: applicationContext,
           agent,
           toolCall: getFunctionToolCallbackToolCall(
             toolRun.toolCall,
@@ -1356,19 +1524,24 @@ async function runApprovedFunctionTool<TContext>(
         throw inputGuardrailError;
       }
 
+      // The input guardrails are the last asynchronous step before start.
+      if (functionDecision(deps, toolRun) === false) {
+        return await rejectPendingFunction(deps, toolRun, invalidInputFailure);
+      }
       const redactedBeforeToolStart = refreshRedaction();
       // Set before the hooks run so a throwing start hook still gets its end.
       toolStarted = true;
       try {
         emitFunctionToolStart(
           runner,
-          state._context,
+          applicationContext,
           agent,
           toolRun.tool,
           toolRun.toolCall,
           refreshRedaction,
         );
       } catch (hookError) {
+        if (isAmbiguousApprovalError(hookError)) throw hookError;
         if (
           !redactedBeforeToolStart &&
           refreshRedaction() &&
@@ -1462,14 +1635,46 @@ async function runApprovedFunctionTool<TContext>(
           toolDetails,
           runner.config.traceIncludeSensitiveData,
         );
+        const nestedAgent = getAgentToolHandoffConfig(
+          toolRun.tool,
+        )?.sourceAgent;
+        checkpoint = nestedAgent
+          ? {
+              agent: nestedAgent,
+              suspendInspection: deps.suspendInspection,
+              deferredRestore: Boolean(
+                resumeState &&
+                deferredAgentToolResumes.get(toolRun) === resumeState,
+              ),
+              memoryRoot: state._memoryRootFor(nestedAgent),
+              previous: pendingAgentToolSessions
+                .get(state)
+                ?.get(toolRun.toolCall.callId),
+              parent: agentToolCheckpoints.get(runner),
+              batch: deps.batch,
+            }
+          : undefined;
+        if (checkpoint)
+          Object.defineProperty(toolDetails, checkpointKey, {
+            value: checkpoint,
+          });
         invocationPending = true;
         signal?.throwIfAborted();
-        const invokedToolOutput = await invokeFunctionTool({
+        // A child waiting on an unanswered approval can be retried. Once
+        // a local handler starts, a failed batch may have external effects.
+        if (!checkpoint) deps.batch.advanced = true;
+        const invokedToolOutput = await invokeRunnerFunctionTool({
           tool: toolRun.tool,
-          runContext: state._context,
+          // Only the SDK's agent-tool bridge consumes the staged decisions.
+          runContext: checkpoint
+            ? state._toolApprovalContext(toolRun)
+            : applicationContext,
           input: toolRun.toolCall.arguments,
           details: toolDetails,
         });
+        // A nested checkpoint failure must escape the normal tool error
+        // formatter even if the child also failed to close a session.
+        if (checkpoint?.batch.failure) throw checkpoint.batch.failure.error;
         executionStatus = 'executed';
         invocationPending = false;
         throwIfRedactionPromoted(redactedBeforeInvocation);
@@ -1481,7 +1686,7 @@ async function runApprovedFunctionTool<TContext>(
         try {
           toolOutput = await runToolOutputGuardrails({
             guardrails: toolRun.tool.outputGuardrails,
-            context: state._context,
+            context: applicationContext,
             agent,
             toolCall: getFunctionToolCallbackToolCall(
               toolRun.toolCall,
@@ -1515,7 +1720,7 @@ async function runApprovedFunctionTool<TContext>(
         toolOutput = validateFunctionToolOutput({
           tool: toolRun.tool,
           output: toolOutput,
-          runContext: state._context,
+          runContext: applicationContext,
           details: toolDetails,
         });
         throwIfRedactionPromoted(redactedBeforeOutputValidation);
@@ -1539,7 +1744,7 @@ async function runApprovedFunctionTool<TContext>(
         // Keep the await before rechecking redaction and sibling cancellation.
         customData = await (extractor
           ? maybeExtractToolOutputCustomData(extractor, {
-              runContext: state._context,
+              runContext: applicationContext,
               tool: toolRun.tool,
               toolCall: cloneForCustomDataContext(
                 getFunctionToolCallbackToolCall(
@@ -1581,20 +1786,32 @@ async function runApprovedFunctionTool<TContext>(
       const nestedRunResult = consumeAgentToolRunResult(toolRun.toolCall) as
         RunResult<TContext, Agent<TContext, any>> | undefined;
       const nestedInterruptions = nestedRunResult?.interruptions;
+      if (checkpoint && !nestedInterruptions?.length)
+        deps.batch.advanced = true;
       let saveNestedCheckpoint: (() => void) | undefined;
       if (nestedRunResult && nestedInterruptions?.length) {
-        const checkpoint = nestedRunResult.state._serializeForCheckpoint();
+        // A provider can yield after the child checks its graph. Only the
+        // completed snapshot transfers responsibility for the saved sessions.
+        let snapshot;
+        let serialized: string;
+        try {
+          snapshot = nestedRunResult.state._serializeForCheckpoint();
+          serialized = JSON.stringify(snapshot);
+        } catch (error) {
+          deps.batch.failure ??= { error };
+          throw error;
+        }
         const [stateKey, ...aliases] =
           stateKeys.length > 0 ? stateKeys : [toolName];
         saveNestedCheckpoint = () =>
           state.setPendingAgentToolRun(
             stateKey,
             toolRun.toolCall.callId,
-            JSON.stringify(checkpoint),
+            serialized,
             aliases,
           );
         if (
-          checkpoint.generatedItems.some(
+          snapshot.generatedItems.some(
             (item) =>
               item.type === 'tool_call_output_item' &&
               item.callbackOutputFormat === 'display',
@@ -1609,10 +1826,13 @@ async function runApprovedFunctionTool<TContext>(
       }
 
       const redactedBeforeToolEnd = refreshRedaction();
+      // The end hook itself may fail, including on an ambiguous approval
+      // lookup. Failure cleanup must not deliver a second end event.
+      toolStarted = false;
       try {
         emitFunctionToolEnd(
           runner,
-          state._context,
+          applicationContext,
           agent,
           toolRun.tool,
           stringResult,
@@ -1621,6 +1841,7 @@ async function runApprovedFunctionTool<TContext>(
         );
         throwIfRedactionPromoted(redactedBeforeToolEnd);
       } catch (hookError) {
+        if (isAmbiguousApprovalError(hookError)) throw hookError;
         if (
           state._currentStep?.type !== 'next_step_interruption' ||
           state._currentStep.data?.responseAccepted !== true
@@ -1666,7 +1887,21 @@ async function runApprovedFunctionTool<TContext>(
           }
           functionResult.interruptions = nestedInterruptions;
           saveNestedCheckpoint();
+          rememberAgentToolSessions(
+            state,
+            toolRun.toolCall.callId,
+            nestedRunResult.state,
+            checkpoint,
+          );
         } else {
+          // An explicit workspace can replace the current session without
+          // claiming an earlier gateway's retained handle. Collect it before
+          // removing the checkpoint and release it only on batch commit.
+          collectFinishedChildSessions(
+            deps.batch,
+            state,
+            toolRun.toolCall.callId,
+          );
           for (const stateKey of stateKeys) {
             state.clearPendingAgentToolRun(stateKey, toolRun.toolCall.callId);
           }
@@ -1705,7 +1940,7 @@ async function runApprovedFunctionTool<TContext>(
         try {
           emitFunctionToolEnd(
             runner,
-            state._context,
+            applicationContext,
             agent,
             toolRun.tool,
             errorResult,
@@ -1713,6 +1948,7 @@ async function runApprovedFunctionTool<TContext>(
             refreshRedaction,
           );
         } catch (hookError) {
+          if (isAmbiguousApprovalError(hookError)) throw hookError;
           if (refreshRedaction() && invalidInputFailure) {
             throw invalidInputFailure.error;
           }
@@ -1721,6 +1957,7 @@ async function runApprovedFunctionTool<TContext>(
       }
 
       if (
+        !isAmbiguousApprovalError(error) &&
         refreshRedaction() &&
         invalidInputFailure &&
         !isToolTimeoutError(error) &&
@@ -1831,6 +2068,21 @@ function markToolSpanCancelled(span?: Span<FunctionSpanData>): void {
   if (span?.error === null) {
     span.setError({ message: 'Function span cancelled' });
   }
+}
+
+function withLocalActionSpan<T>(
+  runContext: RunContext,
+  approval: RunToolApprovalItem,
+  toolName: string,
+  runner: Runner,
+  traceName: string,
+  fn: (span?: Span<FunctionSpanData>) => Promise<T>,
+): Promise<T> {
+  const callId = getToolCallKey(approval.rawItem);
+  const work = () => withToolFunctionSpan(runner, traceName, fn);
+  return callId
+    ? runContext._withLocalCall(approval, toolName, callId, work)
+    : work();
 }
 
 async function withToolFunctionSpan<T>(
@@ -1957,21 +2209,26 @@ async function resolveToolApproval(options: {
   }
 
   if (onApproval) {
-    const decision = await onApproval(runContext, approvalItem);
+    const decision = await onApproval(
+      runContext._applicationContext(),
+      approvalItem,
+    );
     if (isCancelled?.()) {
       return 'cancelled';
     }
     if (decision.approve === true) {
-      runContext.approveTool(approvalItem);
+      runContext._localDecisionOwner().approveTool(approvalItem);
     } else if (decision.approve === false) {
       const reason =
         typeof decision.reason === 'string' && decision.reason.length > 0
           ? decision.reason
           : undefined;
-      runContext.rejectTool(
-        approvalItem,
-        reason === undefined ? undefined : { message: reason },
-      );
+      runContext
+        ._localDecisionOwner()
+        .rejectTool(
+          approvalItem,
+          reason === undefined ? undefined : { message: reason },
+        );
     }
   }
 
@@ -2021,15 +2278,21 @@ async function handleToolApprovalDecision(options: {
     buildCancellationItem,
   } = options;
 
-  const approvalState = await resolveToolApproval({
-    runContext,
-    toolName,
+  const approvalState = await runContext._withLocalCall(
     approvalItem,
-    needsApproval,
-    onApproval,
-    isCancelled,
-    cancelOnNeedsApprovalError: options.cancelOnNeedsApprovalError,
-  });
+    toolName,
+    getToolCallKey(approvalItem.rawItem) ?? '',
+    () =>
+      resolveToolApproval({
+        runContext,
+        toolName,
+        approvalItem,
+        needsApproval,
+        onApproval,
+        isCancelled,
+        cancelOnNeedsApprovalError: options.cancelOnNeedsApprovalError,
+      }),
+  );
 
   if (isCancelled?.()) {
     return {
@@ -2065,6 +2328,12 @@ function emitToolStart(
   }
 }
 
+function markActionStarted(runner: Runner, state?: RunState<any, any>): void {
+  if (state?._currentStep) advancedApprovalSteps.add(state._currentStep);
+  const checkpoint = agentToolCheckpoints.get(runner);
+  if (checkpoint) checkpoint.batch.advanced = true;
+}
+
 function startLocalAction(
   runner: Runner,
   runContext: RunContext,
@@ -2073,6 +2342,7 @@ function startLocalAction(
   toolCall: protocol.ToolCallItem,
   signal?: AbortSignal,
   span?: Span<FunctionSpanData>,
+  state?: RunState<any, any>,
 ): boolean {
   if (signal?.aborted) {
     markToolSpanCancelled(span);
@@ -2088,6 +2358,7 @@ function startLocalAction(
     markToolSpanCancelled(span);
     return false;
   }
+  markActionStarted(runner, state);
   return true;
 }
 
@@ -2179,7 +2450,9 @@ export async function executeShellActions(
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
+  state?: RunState<any, any>,
 ): Promise<RunItem[]> {
+  const applicationContext = runContext._applicationContext();
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
 
@@ -2213,7 +2486,12 @@ export async function executeShellActions(
       toolName: shellTool.name,
       approvalItem,
       needsApproval: () =>
-        shellTool.needsApproval(runContext, toolCall.action, toolCallKey),
+        runnerApprovalPolicy(shellTool.needsApproval).call(
+          shellTool,
+          applicationContext,
+          toolCall.action,
+          toolCallKey,
+        ),
       onApproval: shellTool.onApproval,
       isCancelled: () => signal?.aborted ?? false,
       buildCancellationItem,
@@ -2249,7 +2527,10 @@ export async function executeShellActions(
       continue;
     }
 
-    const shellItem = await withToolFunctionSpan(
+    const shellItem = await withLocalActionSpan(
+      runContext,
+      approvalItem,
+      shellTool.name,
       runner,
       shellTool.name,
       async (span) => {
@@ -2260,12 +2541,13 @@ export async function executeShellActions(
         if (
           !startLocalAction(
             runner,
-            runContext,
+            applicationContext,
             agent,
             shellTool,
             toolCall,
             signal,
             span,
+            state,
           )
         ) {
           return buildCancellationItem();
@@ -2287,6 +2569,7 @@ export async function executeShellActions(
             maxOutputLength = shellResult.maxOutputLength;
           }
         } catch (err) {
+          if (isAmbiguousApprovalError(err)) throw err;
           const errorText = toErrorMessage(err);
           const traceError = getTraceToolError(
             runner.config.traceIncludeSensitiveData,
@@ -2311,7 +2594,14 @@ export async function executeShellActions(
 
         shellOutputs = shellOutputs ?? [];
         const output = JSON.stringify(shellOutputs);
-        emitToolEnd(runner, runContext, agent, shellTool, output, toolCall);
+        emitToolEnd(
+          runner,
+          applicationContext,
+          agent,
+          shellTool,
+          output,
+          toolCall,
+        );
 
         if (span && runner.config.traceIncludeSensitiveData) {
           span.spanData.output = output;
@@ -2356,7 +2646,9 @@ export async function executeApplyPatchOperations(
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
+  state?: RunState<any, any>,
 ): Promise<RunItem[]> {
+  const applicationContext = runContext._applicationContext();
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
 
@@ -2374,7 +2666,10 @@ export async function executeApplyPatchOperations(
       continue;
     }
     const toolCallKey = getToolCallKey(toolCall) ?? toolCall.callId;
-    const editorContext = { runContext, toolCallId: toolCallKey };
+    const editorContext = {
+      runContext: applicationContext,
+      toolCallId: toolCallKey,
+    };
     const approvalItem = new RunToolApprovalItem(
       toolCall,
       agent,
@@ -2385,8 +2680,9 @@ export async function executeApplyPatchOperations(
       toolName: applyPatchTool.name,
       approvalItem,
       needsApproval: () =>
-        applyPatchTool.needsApproval(
-          runContext,
+        runnerApprovalPolicy(applyPatchTool.needsApproval).call(
+          applyPatchTool,
+          applicationContext,
           toolCall.operation,
           toolCallKey,
         ),
@@ -2421,7 +2717,10 @@ export async function executeApplyPatchOperations(
       continue;
     }
 
-    const applyPatchItem = await withToolFunctionSpan(
+    const applyPatchItem = await withLocalActionSpan(
+      runContext,
+      approvalItem,
+      applyPatchTool.name,
       runner,
       applyPatchTool.name,
       async (span) => {
@@ -2432,12 +2731,13 @@ export async function executeApplyPatchOperations(
         if (
           !startLocalAction(
             runner,
-            runContext,
+            applicationContext,
             agent,
             applyPatchTool,
             toolCall,
             signal,
             span,
+            state,
           )
         ) {
           return buildCancellationItem();
@@ -2479,6 +2779,7 @@ export async function executeApplyPatchOperations(
             output = result.output;
           }
         } catch (err) {
+          if (isAmbiguousApprovalError(err)) throw err;
           status = 'failed';
           output = toErrorMessage(err);
           const traceError = getTraceToolError(
@@ -2513,7 +2814,7 @@ export async function executeApplyPatchOperations(
         const customData = await maybeExtractToolOutputCustomData(
           applyPatchTool.customDataExtractor,
           {
-            runContext,
+            runContext: applicationContext,
             tool: applyPatchTool,
             operation: cloneForCustomDataContext(toolCall.operation),
             output,
@@ -2524,7 +2825,7 @@ export async function executeApplyPatchOperations(
 
         emitToolEnd(
           runner,
-          runContext,
+          applicationContext,
           agent,
           applyPatchTool,
           output,
@@ -2565,7 +2866,9 @@ export async function executeComputerActions(
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
   onFatalFailure?: (error?: unknown) => void,
+  state?: RunState<any, any>,
 ): Promise<RunItem[]> {
+  const applicationContext = runContext._applicationContext();
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
   for (const action of actions) {
@@ -2633,13 +2936,13 @@ export async function executeComputerActions(
         const approvalResults = await Promise.allSettled(
           computerActions.map(async (computerAction) => {
             try {
-              return await (
+              return await runnerApprovalPolicy(
                 needsApprovalCandidate as (
                   runContext: RunContext,
                   action: protocol.ComputerAction,
                   callId?: string,
-                ) => Promise<boolean>
-              )(runContext, computerAction, toolCall.callId);
+                ) => Promise<boolean>,
+              )(applicationContext, computerAction, toolCall.callId);
             } catch (error) {
               if (!firstError) {
                 firstError = { value: error };
@@ -2692,7 +2995,10 @@ export async function executeComputerActions(
       continue;
     }
 
-    const computerItem = await withToolFunctionSpan(
+    const computerItem = await withLocalActionSpan(
+      runContext,
+      approvalItem,
+      computerTool.name,
       runner,
       COMPUTER_TRACE_NAME,
       async (span) => {
@@ -2708,7 +3014,13 @@ export async function executeComputerActions(
         }
 
         // Hooks: on_tool_start (global + agent)
-        emitToolStart(runner, runContext, agent, computerTool, toolCall);
+        emitToolStart(
+          runner,
+          applicationContext,
+          agent,
+          computerTool,
+          toolCall,
+        );
 
         let cancellationFinalizationAttempted = false;
         const buildStartedCancellationItem = () => {
@@ -2719,7 +3031,7 @@ export async function executeComputerActions(
           }
           emitToolEnd(
             runner,
-            runContext,
+            applicationContext,
             agent,
             computerTool,
             'aborted',
@@ -2734,7 +3046,7 @@ export async function executeComputerActions(
           acknowledgedSafetyChecks =
             pendingSafetyChecks && pendingSafetyChecks.length > 0
               ? await resolveSafetyCheckAcknowledgements({
-                  runContext,
+                  runContext: applicationContext,
                   toolCall,
                   pendingSafetyChecks,
                   onSafetyCheck: computerTool.onSafetyCheck,
@@ -2767,7 +3079,7 @@ export async function executeComputerActions(
           const rejectionItem = buildRejectionItem(rejectionMessage);
           emitToolEnd(
             runner,
-            runContext,
+            applicationContext,
             agent,
             computerTool,
             rejectionMessage,
@@ -2786,16 +3098,18 @@ export async function executeComputerActions(
         let output: string;
         try {
           const computer = await resolveComputer({
+            owner: state?._computerOwner,
             tool: computerTool,
-            runContext,
+            runContext: applicationContext,
           });
           if (signal?.aborted) {
             return buildStartedCancellationItem();
           }
+          markActionStarted(runner, state);
           const actionResult = await _runComputerActionAndScreenshot(
             computer,
             toolCall,
-            runContext,
+            applicationContext,
             signal,
           );
           if (signal?.aborted || actionResult.type === 'cancelled') {
@@ -2803,7 +3117,10 @@ export async function executeComputerActions(
           }
           output = actionResult.output;
         } catch (err) {
-          if (cancellationFinalizationAttempted) {
+          if (
+            isAmbiguousApprovalError(err) ||
+            cancellationFinalizationAttempted
+          ) {
             throw err;
           }
           if (signal?.aborted) {
@@ -2850,7 +3167,7 @@ export async function executeComputerActions(
           customData = await maybeExtractToolOutputCustomData(
             computerTool.customDataExtractor,
             {
-              runContext,
+              runContext: applicationContext,
               tool: computerTool,
               toolCall: cloneForCustomDataContext(toolCall),
               output: imageUrl,
@@ -2869,7 +3186,14 @@ export async function executeComputerActions(
         }
 
         // Hooks: on_tool_end (global + agent)
-        emitToolEnd(runner, runContext, agent, computerTool, output, toolCall);
+        emitToolEnd(
+          runner,
+          applicationContext,
+          agent,
+          computerTool,
+          output,
+          toolCall,
+        );
 
         if (span && runner.config.traceIncludeSensitiveData) {
           span.spanData.output = imageUrl;
@@ -2921,6 +3245,7 @@ export async function executeHandoffCalls<
   validateHandoffAgent?: (agent: Agent<any, any>) => void,
   beforeInputFilter?: (input: HandoffInputData) => void,
   signal?: AbortSignal,
+  state?: RunState<any, any>,
 ): Promise<import('./steps').SingleStepResult> {
   newStepItems = [...newStepItems];
 
@@ -2972,12 +3297,18 @@ export async function executeHandoffCalls<
       validateHandoffAgent?.(handoff.agent);
       let newAgent: Agent<any, any>;
       try {
+        // Handoff callbacks can commit external work before the child pauses.
+        markActionStarted(runner, state);
         newAgent = await handoff.onInvokeHandoff(
           runContext,
           actualHandoff.toolCall.arguments,
         );
       } catch (error) {
-        if (!handoff.errorFunction || isAbortError(error)) {
+        if (
+          !handoff.errorFunction ||
+          isAbortError(error) ||
+          isAmbiguousApprovalError(error)
+        ) {
           throw error;
         }
         signal?.throwIfAborted();
@@ -3240,10 +3571,27 @@ export async function checkForFinalOutputFromTools<
   }
 
   if (typeof toolUseBehavior === 'function') {
-    const outcome = await toolUseBehavior(
-      state._context,
-      finalizationResults as FunctionToolResult[],
+    // The finalizer receives completed results after their individual
+    // callbacks have returned. Expose just those decisions for its lifetime.
+    const calls = finalizationResults.flatMap((result) =>
+      result.type === 'function_output' && result.runItem.rawItem?.callId
+        ? [
+            {
+              toolName:
+                getFunctionToolStateKey(result.tool) ?? result.tool.name,
+              callId: result.runItem.rawItem.callId,
+            },
+          ]
+        : [],
     );
+    const outcome = await state
+      ._toolApprovalContext()
+      ._withFunctionCalls(agent, calls, async () =>
+        toolUseBehavior(
+          state._context._applicationContext(),
+          finalizationResults as FunctionToolResult[],
+        ),
+      );
     if (outcome.isFinalOutput) {
       const resultCallIds = finalizationResults.flatMap((result) =>
         result.type === 'function_output' && result.runItem.rawItem?.callId

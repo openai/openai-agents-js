@@ -1,3 +1,4 @@
+import { isAmbiguousApprovalError } from '../../utils/approvalError';
 import { randomUUID } from '@openai/agents-core/_shims';
 import { z } from 'zod';
 import type { Agent, AgentOutputType } from '../../agent';
@@ -275,6 +276,7 @@ export class SandboxMemoryGenerationManager {
               await this.persistPhaseOneArtifacts(rolloutId, extraction);
               wroteArtifacts = true;
             } catch (error) {
+              if (isAmbiguousApprovalError(error)) throw error;
               logModelAndToolActionWarning(
                 logger,
                 'Sandbox memory phase 1 failed:',
@@ -288,6 +290,7 @@ export class SandboxMemoryGenerationManager {
             try {
               await this.runPhaseTwo();
             } catch (error) {
+              if (isAmbiguousApprovalError(error)) throw error;
               logModelAndToolActionWarning(
                 logger,
                 'Sandbox memory phase 2 failed:',

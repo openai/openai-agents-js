@@ -1,3 +1,5 @@
+import { isAmbiguousApprovalError } from './approvalError';
+
 const BYTE_PREVIEW_LIMIT = 20;
 
 export function toSmartString(value: unknown): string {
@@ -24,7 +26,8 @@ export function toSmartString(value: unknown): string {
   if (typeof value === 'object') {
     try {
       return JSON.stringify(value, smartStringReplacer);
-    } catch (_e) {
+    } catch (error) {
+      if (isAmbiguousApprovalError(error)) throw error;
       return '[object with circular references]';
     }
   }

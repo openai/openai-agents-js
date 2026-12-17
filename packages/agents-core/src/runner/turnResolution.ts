@@ -1,6 +1,7 @@
 import { getLocalCompactionPairKey } from './toolResultCorrelation';
 import { z } from 'zod';
 import { Agent } from '../agent';
+import { isAmbiguousApprovalError } from '../runContext';
 import { getAgentToolSourceAgent } from '../agentToolSourceRegistry';
 import type { RunResult } from '../result';
 import type { Handoff, HandoffInputData } from '../handoff';
@@ -47,6 +48,7 @@ import {
   executeApplyPatchOperations,
   executeComputerActions,
   executeFunctionToolCalls,
+  foreignAgentToolError,
   executeHandoffCalls,
   executeShellActions,
   collectInterruptions,
@@ -238,11 +240,24 @@ export function preflightToolInvocations<TContext>(
       getFunctionToolStateKey(run.tool) ??
       getFunctionToolStateKeyForCall(run.toolCall, run.tool.name);
     const observation = observe(toolName, run.toolCall);
+    if (observation && !observation.shouldSuppress) {
+      const blocked = foreignAgentToolError(state, run);
+      if (blocked) {
+        const decision = state._toolApprovalContext().isToolApproved({
+          toolName: toolName!,
+          callId: observation.callId,
+          functionTool: false,
+          agent,
+        });
+        // Preserve pending requests and allow callers to reject the tool.
+        if (decision === true) throw blocked;
+      }
+    }
     if (
       observation &&
       !observation.shouldSuppress &&
       !matchesFunctionToolRecipient(run.mcpToolBinding ?? null, run.tool) &&
-      state._context.isToolApproved({
+      state._toolApprovalContext().isToolApproved({
         toolName: toolName!,
         callId: observation.callId,
         agent,
@@ -394,7 +409,7 @@ async function resolveToolNotFoundMessage<TContext>(
       toolName: toolRun.toolName,
       callId: toolRun.toolCall.callId,
       defaultMessage,
-      runContext: state._context,
+      runContext: state._context._applicationContext(),
     });
 
     if (typeof formattedMessage === 'string') {
@@ -406,6 +421,7 @@ async function resolveToolNotFoundMessage<TContext>(
       );
     }
   } catch (error) {
+    if (isAmbiguousApprovalError(error)) throw error;
     logToolActionWarning(
       logger,
       'toolErrorFormatter threw while formatting tool not found:',
@@ -508,11 +524,9 @@ function resolveApprovalState(
 
   const approval = toolNames
     .map((candidate) =>
-      state._context._resolveToolInvocationApproval(
-        item.agent,
-        candidate,
-        rawItem,
-      ),
+      state
+        ._toolApprovalContext()
+        ._resolveToolInvocationApproval(item.agent, candidate, rawItem),
     )
     .find((decision) => typeof decision !== 'undefined');
   if (approval === true) {
@@ -882,19 +896,21 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
             args.agent,
             [action.action],
             args.runner,
-            args.state._context,
+            args.state._toolApprovalContext(),
             undefined,
             args.toolErrorFormatter,
             args.signal,
+            args.state,
           )
         : await executeApplyPatchOperations(
             args.agent,
             [action.action],
             args.runner,
-            args.state._context,
+            args.state._toolApprovalContext(),
             undefined,
             args.toolErrorFormatter,
             args.signal,
+            args.state,
           );
     results.push(...items);
   }
@@ -980,7 +996,7 @@ async function resolveInvalidFinalOutput<
       error: args.error,
       errorKind: 'invalidFinalOutput',
       errorHandlers: args.errorHandlers,
-      context: args.state._context,
+      context: args.state._context._applicationContext(),
       runData: buildTurnRunErrorData(
         args.state,
         args.agent,
@@ -1217,10 +1233,12 @@ export async function resolveInterruptedTurn<TContext>(
           agent,
           pendingComputerActions,
           runner,
-          state._context,
+          state._toolApprovalContext(),
           undefined,
           toolErrorFormatter,
           signal,
+          undefined,
+          state,
         )
       : [];
 
@@ -1311,11 +1329,13 @@ export async function resolveInterruptedTurn<TContext>(
       if (!getHostedMcpApprovalRequestIdentity(rawItem)?.requestId) {
         return undefined;
       }
-      return state._context._resolveToolInvocationApproval(
-        agent,
-        getHostedMcpApprovalToolName(rawItem.name, rawItem),
-        rawItem,
-      );
+      return state
+        ._toolApprovalContext()
+        ._resolveToolInvocationApproval(
+          agent,
+          getHostedMcpApprovalToolName(rawItem.name, rawItem),
+          rawItem,
+        );
     },
     resolveRejectionMessage: (rawItem) =>
       state._context._getToolInvocationRejectionMessage(
@@ -1540,19 +1560,24 @@ export async function resolveTurnAfterModelResponse<
         (run) => !suppressedToolCalls.has(run.toolCall),
       ),
       runner,
-      state._context,
+      state._toolApprovalContext(),
       undefined,
       toolErrorFormatter,
       executionSignal,
       cancelSiblingCategories,
+      state,
     );
-  const [functionResults, computerResults] =
-    processedResponse.functions.some(
-      (run) => !suppressedToolCalls.has(run.toolCall),
-    ) &&
-    processedResponse.computerActions.some(
-      (run) => !suppressedToolCalls.has(run.toolCall),
-    )
+  // Resolve incompatible agent-tool policies before starting any computer actions.
+  const [functionResults, computerResults] = functionRuns.some((run) =>
+    foreignAgentToolError(state, run),
+  )
+    ? ([await runFunctionTools(), await runComputerActions()] as const)
+    : processedResponse.functions.some(
+          (run) => !suppressedToolCalls.has(run.toolCall),
+        ) &&
+        processedResponse.computerActions.some(
+          (run) => !suppressedToolCalls.has(run.toolCall),
+        )
       ? await runWithSiblingCancellation(
           [runFunctionTools, runComputerActions],
           signal,
@@ -1627,11 +1652,13 @@ export async function resolveTurnAfterModelResponse<
         if (!getHostedMcpApprovalRequestIdentity(rawItem)?.requestId) {
           return undefined;
         }
-        return state._context._resolveToolInvocationApproval(
-          agent,
-          getHostedMcpApprovalToolName(rawItem.name, rawItem),
-          rawItem,
-        );
+        return state
+          ._toolApprovalContext()
+          ._resolveToolInvocationApproval(
+            agent,
+            getHostedMcpApprovalToolName(rawItem.name, rawItem),
+            rawItem,
+          );
       },
       resolveRejectionMessage: (rawItem) =>
         state._context._getToolInvocationRejectionMessage(
@@ -1728,7 +1755,7 @@ export async function resolveTurnAfterModelResponse<
       const handlerResult = await resolveRunErrorHandler({
         error: refusalError,
         errorHandlers,
-        context: state._context,
+        context: state._context._applicationContext(),
         runData: buildTurnRunErrorData(
           state,
           agent,
@@ -1825,7 +1852,10 @@ export async function resolveTurnAfterModelResponse<
         ),
       );
       if (error) {
-        if (isAsyncStandardSchemaValidationError(error)) {
+        if (
+          isAmbiguousApprovalError(error) ||
+          isAsyncStandardSchemaValidationError(error)
+        ) {
           throw error;
         }
         const redacted = isDataRedactedError(error);
@@ -1974,11 +2004,12 @@ async function resolveHandoffAfterTools<TContext>(
     newResponse,
     handoffRuns,
     runner,
-    state._context,
+    state._context._applicationContext(),
     getRunStateTurnSpanParent(state) ?? state._currentAgentSpan,
     validateHandoffAgent,
     beforeHandoffInputFilter,
     signal,
+    state,
   );
 }
 

@@ -1,6 +1,7 @@
+import { isBrowserEnvironment } from '@openai/agents-core/_shims';
 import type { ModelItem } from './types/protocol';
 import { Agent, AgentOutputType } from './agent';
-import { RunContext } from './runContext';
+import { type RunContext, withIndependentInspection } from './runContext';
 import {
   AgentOutputItem,
   ResolvedAgentOutput,
@@ -141,11 +142,15 @@ export function defineInputGuardrail({
     type: 'input',
     name,
     runInParallel,
-    guardrailFunction: execute,
+    guardrailFunction: !isBrowserEnvironment()
+      ? execute
+      : (args) => withIndependentInspection(args.context, () => execute(args)),
     async run(args: InputGuardrailFunctionArgs): Promise<InputGuardrailResult> {
       return {
         guardrail: { type: 'input', name },
-        output: await execute(args),
+        output: await withIndependentInspection(args.context, () =>
+          execute(args),
+        ),
       };
     },
   };
@@ -282,7 +287,9 @@ export function defineOutputGuardrail<
   return {
     type: 'output',
     name,
-    guardrailFunction: execute,
+    guardrailFunction: !isBrowserEnvironment()
+      ? execute
+      : (args) => withIndependentInspection(args.context, () => execute(args)),
     async run(
       args: OutputGuardrailFunctionArgs<TContext, TOutput>,
     ): Promise<OutputGuardrailResult<OutputGuardrailMetadata, TOutput>> {
@@ -290,7 +297,9 @@ export function defineOutputGuardrail<
         guardrail: { type: 'output', name },
         agent: args.agent,
         agentOutput: args.agentOutput,
-        output: await execute(args),
+        output: await withIndependentInspection(args.context, () =>
+          execute(args),
+        ),
       };
     },
   };

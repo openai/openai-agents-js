@@ -19,7 +19,7 @@ import type {
   OutputGuardrailMetadata,
 } from './guardrail';
 import { Handoff, HandoffInputFilter } from './handoff';
-import { RunHooks } from './lifecycle';
+import { hasToolStartHooks, RunHooks } from './lifecycle';
 import logger, { logModelAndToolActionDebug } from './logger';
 import {
   Model,
@@ -29,13 +29,37 @@ import {
   type ModelRequest,
 } from './model';
 import { getDefaultModelProvider } from './providers';
-import { RunContext } from './runContext';
+import { isAmbiguousApprovalError, RunContext } from './runContext';
+import {
+  agentToolCheckpoints,
+  getAgentToolHandoffConfig,
+  preparedAgentToolResumes,
+  preparedWorkspaceChecks,
+  awaitingParentInput,
+  deferredChildWorkspaces,
+  prepareAgentToolSessions,
+  discardLiveAgentToolSessions,
+  collectChildDevices,
+  claimAgentToolSession,
+  failedAgentToolStates,
+  advancedApprovalSteps,
+  startAgentToolBatch,
+  discardAgentToolBatch,
+  releasedAgentToolSessions,
+  pendingAgentToolSessions,
+} from './agentToolSourceRegistry';
 import { RunResult, StreamedRunResult } from './result';
 import {
   assertPendingSessionCompactionTerminalAuthority,
   assertResumableCallbackOutputs,
   RunState,
 } from './runState';
+import {
+  MemoryCheckpointError,
+  checkpointIdentities,
+  memoryCheckpointKeys,
+} from './runStateIdentity';
+import { getFunctionToolStateKey } from './toolIdentity';
 import { RunItem } from './items';
 import {
   getCurrentTrace,
@@ -56,6 +80,13 @@ import { StreamEvent, StreamEventResponseCompleted } from './types/protocol';
 import type { Session, SessionInputCallback } from './memory/session';
 import type { SandboxRunConfig } from './sandbox/client';
 import { SandboxRuntimeManager } from './sandbox/runtime';
+import { stableJsonStringify } from './sandbox/shared/stableJson';
+import { sandboxRunAsName } from './sandbox/runtime/runAsManifest';
+import {
+  endSandboxPreparation,
+  getObjectId,
+  isSandboxAgent,
+} from './sandbox/runtime/agentKeys';
 import type { SandboxRuntimeModel } from './sandbox/runtime/agentPreparation';
 import type { AgentInputItem } from './types';
 import {
@@ -556,6 +587,111 @@ class LazyDefaultModelProvider implements ModelProvider {
   }
 }
 
+// Every enclosing agent tool must be able to save an interrupted child.
+// Check while the child can still release its own sessions, and propagate
+// failures through tool error handlers. Standalone runs can resume in memory.
+async function canPreserveAgentToolSessions(
+  runner: Runner,
+  state: RunState<any, any>,
+  runError: unknown,
+  cancelled = false,
+): Promise<boolean> {
+  if (failedAgentToolStates.has(state)) return false;
+  const interrupted =
+    state._currentStep?.type === 'next_step_interruption' ||
+    (cancelled &&
+      state._currentStep?.type !== 'next_step_final_output' &&
+      runError === undefined);
+  const checkpoint = agentToolCheckpoints.get(runner);
+  if (
+    !checkpoint &&
+    runError !== undefined &&
+    ((!interrupted && pendingAgentToolSessions.get(state)?.size) ||
+      (isAmbiguousApprovalError(runError) &&
+        state._currentStep &&
+        advancedApprovalSteps.has(state._currentStep)))
+  ) {
+    // A later device policy or output handler can fail after the function
+    // batch has committed. Release pending children even on the first
+    // turn, before the parent has published any interruption.
+    const batch = startAgentToolBatch(state);
+    batch.advanced = true;
+    await discardAgentToolBatch(batch, state);
+    return false;
+  }
+  if (!interrupted) return false;
+  if (!checkpoint) return true;
+  const { batch, resumedTurn } = checkpoint;
+  if (resumedTurn !== undefined && state._currentTurn !== resumedTurn)
+    batch.advanced = true;
+  else if (
+    resumedTurn !== undefined &&
+    runError !== undefined &&
+    state._hasPreparedMemoryCalls()
+  ) {
+    // A policy or session lookup can throw after the child takes its
+    // workspace. While it is still paused on the original turn, preserve
+    // the failure and the checkpoint together for the enclosing batch.
+    batch.failure ??= { error: runError };
+  }
+  try {
+    for (
+      let link: typeof checkpoint | undefined = checkpoint;
+      link;
+      link = link.parent
+    ) {
+      memoryCheckpointKeys(checkpointIdentities(link.agent, link.memoryRoot));
+    }
+  } catch (error) {
+    batch.failure ??= { error };
+  }
+  // A failed identity check can leave the original, unanswered interruption
+  // intact. Its existing workspace must survive until the batch settles.
+  if (batch.failure && resumedTurn === undefined) return false;
+  // Decide only after all siblings settle. A retryable parent retains its
+  // unanswered callbacks. An unsafe state transfers no session ownership.
+  if (resumedTurn === undefined) {
+    collectChildDevices(state, (batch.unpublishedDevices ??= new Map()));
+  }
+  batch.discard.push((release, devices) => {
+    if (!batch.advanced && resumedTurn !== undefined) {
+      // The provider may have recreated a workspace on resume. Retain
+      // that handle for retry. Only fresh creations are disposable.
+      discardLiveAgentToolSessions(state, release, checkpoint);
+      return;
+    }
+    collectChildDevices(state, devices);
+    discardLiveAgentToolSessions(state, release);
+  });
+  return true;
+}
+
+// A capability delegate cannot be resolved until its sandbox is prepared.
+// Transfer that same runtime to the child. Its parent releases any runtime
+// left unclaimed by a failed preflight, rejection or cancellation.
+type PreparedSandbox = {
+  take: (
+    runner: Runner,
+    sandbox: RunConfig['sandbox'],
+  ) => SandboxRuntimeManager<any>;
+  release: () => Promise<void>;
+};
+const pendingSandboxes = new WeakMap<RunState<any, any>, PreparedSandbox>();
+
+async function releaseUnclaimedSandboxes(pending: PreparedSandbox[]) {
+  const results = await Promise.allSettled(
+    pending.map((item) => item.release()),
+  );
+  for (const result of results) {
+    if (result.status !== 'rejected') continue;
+    if (isAmbiguousApprovalError(result.reason)) return result.reason;
+    logger.warn(
+      'Failed to release an unused sandbox after approval preflight.',
+    );
+  }
+  return undefined;
+}
+
 function isNoopTrace(trace: Trace | null | undefined): boolean {
   return trace instanceof NoopTrace || trace?.traceId === NOOP_TRACE_OR_SPAN_ID;
 }
@@ -754,12 +890,34 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
   ): Promise<
     RunResult<TContext, TAgent> | StreamedRunResult<TContext, TAgent>
   > {
+    // The SDK-created receiver can escape through a callback and be
+    // shared with a concurrent resume, just like a supplied RunContext.
+    const context =
+      input instanceof RunState
+        ? input._context
+        : options?.context instanceof RunContext
+          ? options.context
+          : new RunContext<TContext>(options?.context);
+    const work = () => this.#run(agent, input, options, context);
+    return context._withRunInspection(
+      work,
+      () => (input instanceof RunState ? input._context : context),
+      (result) =>
+        result instanceof StreamedRunResult ? result.completed : undefined,
+    );
+  }
+
+  async #run<TAgent extends Agent<any, any>, TContext>(
+    agent: TAgent,
+    input: string | AgentInputItem[] | RunState<TContext, TAgent>,
+    options: IndividualRunOptions<TContext, TAgent>,
+    runContext: RunContext<TContext>,
+  ): Promise<
+    RunResult<TContext, TAgent> | StreamedRunResult<TContext, TAgent>
+  > {
     const runHandoffInputGuardrails =
       (options?.runHandoffInputGuardrails ??
         this.config.runHandoffInputGuardrails) === true;
-    if (input instanceof RunState) {
-      await input._assertHandoffGuardrails(runHandoffInputGuardrails);
-    }
     if (
       input instanceof RunState &&
       (input._currentTurn > 0 || input._pendingInput.length > 0) &&
@@ -829,12 +987,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       this.config.tracing,
       resolvedOptions.tracing,
     );
-    const runContext =
-      input instanceof RunState
-        ? input._context
-        : resolvedOptions.context instanceof RunContext
-          ? resolvedOptions.context
-          : new RunContext(resolvedOptions.context);
     const traceOverrides = {
       ...this.traceOverrides,
       ...(resolvedOptions.tracing?.apiKey !== undefined
@@ -910,6 +1062,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         : undefined;
     let releaseResumedSessionWriteOperationOnReturn = true;
     try {
+      // Guardrails may restore and publish child runs. Only the caller
+      // holding the interruption can replace those prepared bindings.
+      if (resumedState) {
+        await resumedState._assertHandoffGuardrails(
+          runHandoffInputGuardrails,
+          hasToolStartHooks(this),
+        );
+      }
       let provisionalSessionHistoryTransactionSessionId: string | undefined;
       let provisionalSessionHistoryTransactionInputItems:
         AgentInputItem[] | undefined;
@@ -948,7 +1108,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       }
       const sessionPersistence = createSessionPersistenceTracker({
         session,
-        runContext,
+        runContext: runContext._applicationContext(),
         compactionState: sessionCompaction,
         hasCallModelInputFilter,
         persistInput: saveStreamInputToSession,
@@ -973,7 +1133,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             preserveDroppedNewItems: serverManagesConversation,
             reasoningItemIdPolicy,
           },
-          runContext,
+          runContext._applicationContext(),
           sessionCompaction,
         );
         if (serverManagesConversation && session) {
@@ -1240,6 +1400,220 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     return resolved.model;
   }
 
+  async #prepareInterruptedSandbox<
+    TContext,
+    TAgent extends Agent<TContext, AgentOutputType>,
+  >(
+    startingAgent: TAgent,
+    state: RunState<TContext, TAgent>,
+    sandboxRuntime: SandboxRuntimeManager<TContext>,
+    toolNameCollisionPolicy: ToolNameCollisionPolicy | undefined,
+    parentConfig: Partial<RunConfig>,
+    pending: PreparedSandbox[],
+  ): Promise<void> {
+    const deferred = deferredChildWorkspaces.delete(state);
+    if (pendingSandboxes.has(state) && !deferred) return;
+    try {
+      await prepareSandboxInterruptedTurnResume({
+        startingAgent,
+        state,
+        sandboxRuntime,
+        deferArtifacts: deferred,
+        runConfigModel: await this.#resolveSandboxRuntimeModelForAgent(
+          state._currentAgent,
+        ),
+        toolNameCollisionPolicy,
+        tracingParent:
+          getRunStateTurnSpanParent(state) ?? state._currentAgentSpan,
+      });
+      await this.#prepareChildDelegates(state, parentConfig, pending);
+    } catch (error) {
+      // A deferred child still owns a pending checkpoint during preparation.
+      // Formatting a failed reconnect or missing delegate as a tool result
+      // would consume its approval and orphan the resumed session.
+      const checkpoint = deferred && agentToolCheckpoints.get(this);
+      if (checkpoint) checkpoint.batch.failure ??= { error };
+      throw error;
+    }
+  }
+
+  async #prepareChildDelegates(
+    parent: RunState<any, any>,
+    parentConfig: Partial<RunConfig>,
+    pending: PreparedSandbox[],
+    root = parent,
+    parentPending: () => boolean = () => true,
+    ancestorSelectsWorkspace = false,
+  ): Promise<void> {
+    for (const run of parent._lastProcessedResponse?.functions ?? []) {
+      const child = preparedAgentToolResumes.get(run)?.state;
+      if (!child || pendingSandboxes.has(child)) continue;
+      const key = getFunctionToolStateKey(run.tool)!;
+      const callId = run.toolCall.callId;
+      const isPending = () =>
+        parentPending() && parent.hasPendingAgentToolRun(key, callId);
+      const config = getAgentToolHandoffConfig(run.tool)!;
+      const childConfig = config.childConfig(parentConfig);
+      const retry = prepareAgentToolSessions(
+        parent,
+        callId,
+        child,
+        childConfig.sandbox?.client,
+      );
+      // An ordinary delegate may choose the provider workspace for a
+      // sandbox several calls below it. Carry that dependency through
+      // preflight until the selecting invocation has started.
+      const selectsWorkspace =
+        ancestorSelectsWorkspace ||
+        config.buildsInput ||
+        (run.tool.inputGuardrails?.length ?? 0) > 0 ||
+        hasToolStartHooks(this) ||
+        hasToolStartHooks(parent._currentAgent);
+      const agent = child._currentAgent;
+      if (isSandboxAgent(agent) && child._hasProtectedActions()) {
+        // Let a new workspace use the input builder's manifest.
+        if (
+          !child._sandbox &&
+          !childConfig.sandbox?.session &&
+          !childConfig.sandbox?.sessionState
+        ) {
+          deferredChildWorkspaces.add(child);
+          continue;
+        }
+        // Capture the declarative selection by value, including provider
+        // state. Session and client handles are opaque and compared by identity.
+        const selection = (sandbox: RunConfig['sandbox']) => {
+          const { client, session, ...settings } = sandbox ?? {};
+          try {
+            return stableJsonStringify(
+              {
+                client: client && getObjectId(client),
+                session: session && getObjectId(session),
+                // Permission to expose mount credentials lives in a
+                // WeakMap, outside the serializable manifest entries.
+                manifestOwners: [
+                  settings.manifest,
+                  agent.defaultManifest,
+                  settings.sessionState?.manifest,
+                ].map((owner) => owner && getObjectId(owner)),
+                settings,
+                runAs: sandboxRunAsName(agent.runAs),
+                manifest: agent.defaultManifest,
+                capabilities: agent.capabilities.map(getObjectId),
+              },
+              { encodeFunction: getObjectId },
+            );
+          } catch {
+            throw new MemoryCheckpointError(
+              'Cannot verify the prepared sandbox. Use a session and stable sandbox settings.',
+            );
+          }
+        };
+        const original = selection(childConfig.sandbox);
+        const checkWorkspace = (sandbox: RunConfig['sandbox']) => {
+          if (original !== selection(sandbox)) {
+            throw new MemoryCheckpointError(
+              'The agent tool sandbox changed after preparation. Retry with its original workspace, user and capabilities.',
+            );
+          }
+        };
+        preparedWorkspaceChecks.set(child, () =>
+          checkWorkspace(config.childConfig(parentConfig).sandbox),
+        );
+        type Claim = NonNullable<ReturnType<typeof claimAgentToolSession>>;
+        let claim: Claim | undefined;
+        const claims: Parameters<Claim>[] = [];
+        const runtime = new SandboxRuntimeManager({
+          startingAgent: child._memoryStartingAgent ?? config.sourceAgent,
+          sandboxConfig: childConfig.sandbox,
+          hasRunnerModelSettings: childConfig.modelSettings !== undefined,
+          inheritedMemoryRoutes: child._inheritedMemoryRoutes,
+          runState: child,
+          retryPreparation: retry?.resuming,
+          onOwnedSession: (...args) => {
+            if (claim) claim(...args);
+            else claims.push(args);
+          },
+        });
+        if (
+          awaitingParentInput.has(child) ||
+          runtime.requiresInvocationEnvironment(agent) ||
+          (childConfig.sandbox?.client &&
+            !childConfig.sandbox.session &&
+            selectsWorkspace)
+        ) {
+          deferredChildWorkspaces.add(child);
+          continue;
+        }
+        const runner = new Runner(childConfig);
+        const prepared: PreparedSandbox = {
+          take(owner, sandbox) {
+            checkWorkspace(sandbox);
+            beginExecution(owner.config.modelSettings !== undefined);
+            claim = claimAgentToolSession(owner);
+            for (const args of claims) claim?.(...args);
+            return runtime;
+          },
+          async release() {
+            if (pendingSandboxes.get(child) !== prepared) return;
+            pendingSandboxes.delete(child);
+            preparedWorkspaceChecks.delete(child);
+            if (claim) return;
+            // Rejection and terminal failures can both have released
+            // retained handles. Surviving sibling calls remain resumable.
+            const released = releasedAgentToolSessions.get(root);
+            await runtime.cleanup(child, {
+              unusedPreparation: {
+                retain: retry?.retain,
+                released,
+                created: new Set(
+                  claims.flatMap(([, session]) => (session ? [session] : [])),
+                ),
+              },
+              preserveOwnedSessions:
+                !failedAgentToolStates.has(root) && isPending(),
+            });
+          },
+        };
+        pendingSandboxes.set(child, prepared);
+        pending.push(prepared);
+        // This preflight runs before the child runner starts its own
+        // inspection. Session setup and tool predicates can use the
+        // configured child caller even when the parent has another one.
+        await child._context
+          ._applicationContext()
+          ._withRunInspection(async () => {
+            await prepareSandboxInterruptedTurnResume({
+              deferSessionStart: () => deferredChildWorkspaces.add(child),
+              startingAgent: config.sourceAgent,
+              state: child,
+              sandboxRuntime: runtime,
+              runConfigModel: await runner.#resolveSandboxRuntimeModelForAgent(
+                child._currentAgent,
+              ),
+              toolNameCollisionPolicy: childConfig.toolNameCollisionPolicy,
+              deferArtifacts: true,
+            });
+          });
+        // Replacement may have closed a rejected handle. Remove it before
+        // the parent batch collects unclaimed sessions for terminal cleanup.
+        retry?.sync();
+        // Preparation and dispatch are separate exclusive uses of an agent.
+        // Consecutive calls keep distinct runtimes without running concurrently.
+        const beginExecution = runtime[endSandboxPreparation]();
+        if (deferredChildWorkspaces.has(child)) continue;
+      }
+      await this.#prepareChildDelegates(
+        child,
+        childConfig,
+        pending,
+        root,
+        isPending,
+        selectsWorkspace,
+      );
+    }
+  }
+
   #getAgentToolParentRunConfig<
     TContext,
     TAgent extends Agent<TContext, AgentOutputType>,
@@ -1327,6 +1701,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ? DEFAULT_MAX_TURNS
               : options.maxTurns,
           );
+      if (!isResumedState)
+        state._inheritMemoryRoutes(agentToolCheckpoints.get(this)?.memoryRoot);
       if (options.runHandoffInputGuardrails)
         state._requiresHandoffInputGuardrails = true;
       bindSessionCompactionState(state, sessionCompaction);
@@ -1338,14 +1714,22 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           state._maxTurns = options.maxTurns;
         }
       }
-      const sandboxRuntime = new SandboxRuntimeManager<TContext>({
-        startingAgent,
-        sandboxConfig: options.sandbox ?? this.config.sandbox,
-        hasRunnerModelSettings: this.config.modelSettings !== undefined,
-        runState: isResumedState
-          ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
-          : undefined,
-      });
+      const sandboxRuntime =
+        pendingSandboxes
+          .get(state)
+          ?.take(this, options.sandbox ?? this.config.sandbox) ??
+        new SandboxRuntimeManager<TContext>({
+          startingAgent: state._memoryStartingAgent ?? startingAgent,
+          sandboxConfig: options.sandbox ?? this.config.sandbox,
+          hasRunnerModelSettings: this.config.modelSettings !== undefined,
+          onOwnedSession: claimAgentToolSession(this),
+          retryPreparation: agentToolCheckpoints.get(this)?.retryPreparation,
+          inheritedMemoryRoutes: state._inheritedMemoryRoutes,
+          runState: isResumedState
+            ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
+            : undefined,
+        });
+      const childSandboxes: PreparedSandbox[] = [];
       const agentToolParentRunConfig =
         this.#getAgentToolParentRunConfig(options);
       const resolvedReasoningItemIdPolicy =
@@ -1687,13 +2071,13 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         state._currentTurnInProgress = false;
         this.emit(
           'agent_end',
-          state._context,
+          state._context._applicationContext(),
           state._currentAgent,
           currentStep.output,
         );
         state._currentAgent.emit(
           'agent_end',
-          state._context,
+          state._context._applicationContext(),
           currentStep.output,
         );
         return completeResult(result);
@@ -1721,17 +2105,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           }
 
           if (state._currentStep.type === 'next_step_interruption') {
-            await prepareSandboxInterruptedTurnResume({
+            await this.#prepareInterruptedSandbox(
               startingAgent,
               state,
               sandboxRuntime,
-              runConfigModel: await this.#resolveSandboxRuntimeModelForAgent(
-                state._currentAgent,
-              ),
-              toolNameCollisionPolicy: options.toolNameCollisionPolicy,
-              tracingParent:
-                getRunStateTurnSpanParent(state) ?? state._currentAgentSpan,
-            });
+              options.toolNameCollisionPolicy,
+              agentToolParentRunConfig,
+              childSandboxes,
+            );
 
             if (useTaskAndTurnSpans) {
               currentTurnSpan = ensureTurnSpan(
@@ -1757,6 +2138,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   validateHandoffAgent: (handoffAgent) => {
                     this.#validateModelTimeoutForAgent(handoffAgent);
                   },
+                  preparesSessionWrite: Boolean(
+                    persistResult &&
+                    options.session &&
+                    !serverManagesConversation,
+                  ),
                   beforeResumedSideEffects: async () => {
                     if (
                       persistResult &&
@@ -2327,17 +2713,23 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       } finally {
         finishRunnerSpan(currentTurnSpan);
         setRunStateTurnSpanParent(state, undefined);
-        const preserveSandboxSessions =
-          state._currentStep?.type === 'next_step_interruption';
+        const preserveSandboxSessions = await canPreserveAgentToolSessions(
+          this,
+          state,
+          runError,
+        );
         try {
           try {
             await finalizeSandboxRuntime({
+              childCleanupConflict:
+                await releaseUnclaimedSandboxes(childSandboxes),
               state: state as RunState<
                 TContext,
                 Agent<TContext, AgentOutputType>
               >,
               sandboxRuntime,
               preserveSessionsForInterruption: preserveSandboxSessions,
+              nested: agentToolCheckpoints.has(this),
               finishAgentSpanForInterruption:
                 Boolean(taskSpan) || runError !== undefined,
               runError,
@@ -2479,6 +2871,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       options.outputGuardrailBlockedMessage === undefined
         ? this.config.outputGuardrailBlockedMessage
         : options.outputGuardrailBlockedMessage;
+    const childSandboxes: PreparedSandbox[] = [];
     const agentToolParentRunConfig = this.#getAgentToolParentRunConfig(options);
     const useTaskAndTurnSpans =
       !this.config.tracingDisabled && includeTaskAndTurnSpans(options.tracing);
@@ -2746,13 +3139,13 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       result._revealFinalOutput();
       this.emit(
         'agent_end',
-        result.state._context,
+        result.state._context._applicationContext(),
         result.state._currentAgent,
         currentStep.output,
       );
       result.state._currentAgent.emit(
         'agent_end',
-        result.state._context,
+        result.state._context._applicationContext(),
         currentStep.output,
       );
     };
@@ -2801,18 +3194,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         }
 
         if (result.state._currentStep.type === 'next_step_interruption') {
-          await prepareSandboxInterruptedTurnResume({
+          await this.#prepareInterruptedSandbox(
             startingAgent,
-            state: result.state,
+            result.state,
             sandboxRuntime,
-            runConfigModel: await this.#resolveSandboxRuntimeModelForAgent(
-              result.state._currentAgent,
-            ),
-            toolNameCollisionPolicy: options.toolNameCollisionPolicy,
-            tracingParent:
-              getRunStateTurnSpanParent(result.state) ??
-              result.state._currentAgentSpan,
-          });
+            options.toolNameCollisionPolicy,
+            agentToolParentRunConfig,
+            childSandboxes,
+          );
 
           if (useTaskAndTurnSpans) {
             currentTurnSpan = ensureTurnSpan(
@@ -2843,6 +3232,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               onHandoff: (agent) => {
                 result._addItem(new RunAgentUpdatedStreamEvent(agent));
               },
+              preparesSessionWrite: Boolean(
+                options.session && !serverManagesConversation,
+              ),
               beforeResumedSideEffects: async () => {
                 if (options.session && !serverManagesConversation) {
                   resumedSessionWritePreparation =
@@ -3563,20 +3955,24 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       ) {
         await persistStreamInputIfNeeded();
       }
-      const preserveSandboxSessions =
-        result.state._currentStep?.type === 'next_step_interruption' ||
-        (result.cancelled &&
-          result.state._currentStep?.type !== 'next_step_final_output' &&
-          runError === undefined);
+      const preserveSandboxSessions = await canPreserveAgentToolSessions(
+        this,
+        result.state,
+        runError,
+        result.cancelled,
+      );
       try {
         try {
           await finalizeSandboxRuntime({
+            childCleanupConflict:
+              await releaseUnclaimedSandboxes(childSandboxes),
             state: result.state as RunState<
               TContext,
               Agent<TContext, AgentOutputType>
             >,
             sandboxRuntime,
             preserveSessionsForInterruption: preserveSandboxSessions,
+            nested: agentToolCheckpoints.has(this),
             finishAgentSpanForInterruption:
               Boolean(taskSpan) || runError !== undefined,
             runError,
@@ -3648,6 +4044,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ? DEFAULT_MAX_TURNS
               : options.maxTurns,
           );
+      if (!isResumedState)
+        state._inheritMemoryRoutes(agentToolCheckpoints.get(this)?.memoryRoot);
       if (options.runHandoffInputGuardrails)
         state._requiresHandoffInputGuardrails = true;
       bindSessionCompactionState(state, sessionCompaction);
@@ -3709,14 +4107,21 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       } else if (optOutResumeAgentSpan) {
         state.setCurrentAgentSpan(optOutResumeAgentSpan);
       }
-      const sandboxRuntime = new SandboxRuntimeManager<TContext>({
-        startingAgent: agent,
-        sandboxConfig: options.sandbox ?? this.config.sandbox,
-        hasRunnerModelSettings: this.config.modelSettings !== undefined,
-        runState: isResumedState
-          ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
-          : undefined,
-      });
+      const sandboxRuntime =
+        pendingSandboxes
+          .get(state)
+          ?.take(this, options.sandbox ?? this.config.sandbox) ??
+        new SandboxRuntimeManager<TContext>({
+          startingAgent: state._memoryStartingAgent ?? agent,
+          sandboxConfig: options.sandbox ?? this.config.sandbox,
+          hasRunnerModelSettings: this.config.modelSettings !== undefined,
+          onOwnedSession: claimAgentToolSession(this),
+          retryPreparation: agentToolCheckpoints.get(this)?.retryPreparation,
+          inheritedMemoryRoutes: state._inheritedMemoryRoutes,
+          runState: isResumedState
+            ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
+            : undefined,
+        });
       if (!isResumedState) {
         state.setConversationContext(
           resolvedConversationId,
@@ -3870,9 +4275,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     state._lastModelSettings = modelSettings;
 
     const systemInstructions = await executionAgent.getSystemPrompt(
-      state._context,
+      state._context._applicationContext(),
     );
-    const prompt = await executionAgent.getPrompt(state._context);
+    const prompt = await executionAgent.getPrompt(
+      state._context._applicationContext(),
+    );
     const allowPromptSuppliedTools =
       Boolean(prompt) &&
       !(
@@ -3891,7 +4298,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     } = await applyCallModelInputFilter(
       state._currentAgent,
       options.callModelInputFilter,
-      state._context,
+      state._context._applicationContext(),
       turnInput,
       systemInstructions,
     );

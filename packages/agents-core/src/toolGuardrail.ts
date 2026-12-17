@@ -1,5 +1,6 @@
+import { isBrowserEnvironment } from '@openai/agents-core/_shims';
 import type { Agent } from './agent';
-import type { RunContext } from './runContext';
+import { type RunContext, withIndependentInspection } from './runContext';
 import type * as protocol from './types/protocol';
 import type { UnknownContext } from './types';
 
@@ -90,6 +91,36 @@ export interface ToolOutputGuardrailResult {
   output: ToolGuardrailFunctionOutput;
 }
 
+// A tool guardrail called directly has no private runner invocation.
+// Keep the original callback available to the runner for the duration of
+// its own call, including guardrails copied with an object spread.
+type GuardrailRun = ToolOutputGuardrailFunction<any>;
+// A runner and a callback may come from different builds (ESM/CJS).
+// Keep only the original function on the wrapper, never a caller or decision.
+const ORIGINAL_GUARDRAIL_RUN = Symbol.for(
+  'openai.agents.core.toolGuardrailRun',
+);
+function originalGuardrailRun(fn: GuardrailRun): GuardrailRun | undefined {
+  return Object.getOwnPropertyDescriptor(fn, ORIGINAL_GUARDRAIL_RUN)?.value;
+}
+
+function independentGuardrail<T extends GuardrailRun>(run: T): T {
+  if (!isBrowserEnvironment() || originalGuardrailRun(run)) return run;
+  const standalone = function (
+    this: unknown,
+    data: ToolOutputGuardrailData<any>,
+  ) {
+    return withIndependentInspection(data.context, () => run.call(this, data));
+  };
+  Object.defineProperty(standalone, ORIGINAL_GUARDRAIL_RUN, { value: run });
+  return standalone as T;
+}
+
+/** @internal */
+export function runnerGuardrail<T extends GuardrailRun>(run: T): T {
+  return (originalGuardrailRun(run) ?? run) as T;
+}
+
 export function defineToolInputGuardrail<TContext = UnknownContext>(args: {
   name: string;
   run: ToolInputGuardrailFunction<TContext>;
@@ -97,7 +128,7 @@ export function defineToolInputGuardrail<TContext = UnknownContext>(args: {
   return {
     type: 'tool_input',
     name: args.name,
-    run: args.run,
+    run: independentGuardrail(args.run),
   };
 }
 
@@ -108,7 +139,7 @@ export function defineToolOutputGuardrail<TContext = UnknownContext>(args: {
   return {
     type: 'tool_output',
     name: args.name,
-    run: args.run,
+    run: independentGuardrail(args.run),
   };
 }
 

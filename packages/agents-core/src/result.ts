@@ -174,7 +174,7 @@ class RunResultBase<
    * The public run context for this run.
    */
   get runContext(): RunContext<TContext> {
-    return this.state._context;
+    return this.state._context._applicationContext();
   }
 
   /**
@@ -267,17 +267,22 @@ class RunResultBase<
   get finalOutput(): ResolvedAgentOutput<TAgent['outputType']> | undefined {
     if (this.state._currentStep?.type === 'next_step_final_output') {
       const output = this.state._currentStep.output;
-      if (this.state._currentAgent.outputType === 'text') {
-        return this.state._currentAgent.processFinalOutput(
-          output,
-        ) as ResolvedAgentOutput<TAgent['outputType']>;
-      }
-      return processFinalOutputWithRedaction(
-        () =>
-          this.state._currentAgent.processFinalOutput(
+      const read = () => {
+        if (this.state._currentAgent.outputType === 'text') {
+          return this.state._currentAgent.processFinalOutput(
             output,
-          ) as ResolvedAgentOutput<TAgent['outputType']>,
-      );
+          ) as ResolvedAgentOutput<TAgent['outputType']>;
+        }
+        return processFinalOutputWithRedaction(
+          () =>
+            this.state._currentAgent.processFinalOutput(
+              output,
+            ) as ResolvedAgentOutput<TAgent['outputType']>,
+        );
+      };
+      return this.state._context instanceof RunContext
+        ? this.runContext._withResultInspection(read)
+        : read();
     }
 
     logger.warn('Accessed finalOutput before agent run is completed.');

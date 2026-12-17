@@ -1,7 +1,15 @@
-import { randomUUID } from '@openai/agents-core/_shims';
+import {
+  AsyncLocalStorage,
+  isBrowserEnvironment,
+  randomUUID,
+} from '@openai/agents-core/_shims';
 import type { Agent } from './agent';
 import { ModelBehaviorError, UserError } from './errors';
 import { RunToolApprovalItem } from './items';
+import { MemoryCheckpointError } from './runStateIdentity';
+import { ambiguousApprovals } from './utils/approvalError';
+/** @internal */
+export { isAmbiguousApprovalError } from './utils/approvalError';
 import logger from './logger';
 import {
   getFunctionToolLookupKey,
@@ -25,10 +33,80 @@ type ApprovalRecord = {
   messages?: Record<string, string>;
   stickyRejectMessage?: string;
   defaultDecision?: boolean;
+  defaultApprovalCallId?: string;
+  // A grant for future work does not decide a pending parent or child.
+  defaultExclusions?: string[];
+  // Only decisions issued for an unadmitted child belong to that branch.
+  heldApprovals?: {
+    callId: string;
+    owners?: {
+      path: string;
+      standing?: boolean;
+      vetoRevision?: string;
+      rejected?: boolean;
+      message?: string;
+    }[];
+  }[];
+  // An admitted child cannot answer a peer that was already waiting.
+  deferredDefault?: {
+    callId: string;
+    receivers?: string[];
+    vetoRevision?: string;
+  };
+  // Until its recipient is admitted, a child's standing grant shadows
+  // an existing default only in that branch.
+  beforeAdmission?: {
+    pending: string[];
+    vetoRevision?: string;
+    decision?: boolean;
+    origin?: string;
+    message?: string;
+  };
 };
 
+// A repeated veto is still a new decision. Keep revision markers out of
+// snapshots and track each call independently from the sticky default.
+const stickyDecision = Symbol();
+const decisionRevisions = new WeakMap<
+  ApprovalRecord,
+  Map<string | symbol, symbol>
+>();
+
+function markDecision(
+  previous: ApprovalRecord | undefined,
+  record: ApprovalRecord,
+  key: string | symbol,
+) {
+  const revisions = new Map(previous && decisionRevisions.get(previous));
+  revisions.set(
+    key,
+    key === stickyDecision && record.defaultDecision === false
+      ? Symbol(randomUUID())
+      : Symbol(),
+  );
+  decisionRevisions.set(record, revisions);
+}
+
+function inheritDecisionRevisions<T extends ApprovalRecord>(
+  record: ApprovalRecord,
+  copy: T,
+): T {
+  const revisions = decisionRevisions.get(record);
+  if (revisions) decisionRevisions.set(copy, revisions);
+  return copy;
+}
+
 function cloneApprovalRecord(record: ApprovalRecord): ApprovalRecord {
-  return {
+  const copy = {
+    ...(record.defaultExclusions && {
+      defaultExclusions: [...record.defaultExclusions],
+    }),
+    ...(record.heldApprovals && { heldApprovals: [...record.heldApprovals] }),
+    ...(record.deferredDefault && { deferredDefault: record.deferredDefault }),
+    ...(record.beforeAdmission && { beforeAdmission: record.beforeAdmission }),
+    ...(record.defaultApprovalCallId !== undefined && {
+      defaultApprovalCallId: record.defaultApprovalCallId,
+    }),
     ...(record.defaultDecision !== undefined
       ? { defaultDecision: record.defaultDecision }
       : {}),
@@ -43,6 +121,7 @@ function cloneApprovalRecord(record: ApprovalRecord): ApprovalRecord {
       ? { stickyRejectMessage: record.stickyRejectMessage }
       : {}),
   };
+  return inheritDecisionRevisions(record, copy);
 }
 
 function cloneApprovalMap(
@@ -90,6 +169,28 @@ type McpApprovalCall = Readonly<{
 }>;
 
 type FunctionApprovalState = {
+  // A pending default can return only to the original application receiver.
+  // The identity is shared by input forks and never restored from JSON.
+  receiverId?: string;
+  // Tool-input forks share decisions. Private restoration clones do not.
+  revision?: symbol;
+  // A structured input fork shares the parent's callback scope.
+  executingCalls?: Map<
+    symbol,
+    {
+      entries: CallInspection[];
+      view: RunContext<any>;
+      boundary?: () => RunContext<any> | undefined;
+      suspended?: boolean;
+    }
+  >;
+  sources?: {
+    caller: RunContext<any>;
+    baseline: RunContext<any>;
+    withheld?: RunToolApprovalItem[];
+    receiving?: string;
+    revision?: symbol;
+  }[];
   mcpCalls: Map<Agent<any, any>, Map<string, McpApprovalCall>>;
   approvalsByAgent: Map<Agent<any, any>, Map<string, ApprovalRecord>>;
   legacyApprovals: Map<string, ApprovalRecord>;
@@ -135,12 +236,12 @@ function normalizeApprovalRecord(
   record: ApprovalRecord,
 ): ApprovalRecord & { approved: string[]; rejected: string[] } {
   const defaultDecision = getApprovalDefault(record);
-  return {
+  return inheritDecisionRevisions(record, {
     ...record,
     ...(defaultDecision !== undefined ? { defaultDecision } : {}),
     approved: Array.isArray(record.approved) ? record.approved : [],
     rejected: Array.isArray(record.rejected) ? record.rejected : [],
-  };
+  });
 }
 
 function mergeApprovalMessages(
@@ -193,6 +294,28 @@ function omitCallDecisions(
   }
 }
 
+// A later blanket veto leaves individual approvals intact, but a child
+// must not promote an older grant again when its peers finish. The owner
+// arrays may still be shared with another saved or live view.
+function revokePendingDefaults(record: ApprovalRecord, vetoRevision?: string) {
+  if (!vetoRevision || record.deferredDefault?.vetoRevision !== vetoRevision)
+    delete record.deferredDefault;
+  if (!record.heldApprovals) return;
+  record.heldApprovals = record.heldApprovals.map((grant) =>
+    grant.owners?.some((owner) => owner.standing)
+      ? {
+          ...grant,
+          owners: grant.owners.map((owner) =>
+            owner.standing &&
+            (!vetoRevision || owner.vetoRevision !== vetoRevision)
+              ? { ...owner, standing: false }
+              : owner,
+          ),
+        }
+      : grant,
+  );
+}
+
 function mergeApprovalRecords(
   current: ApprovalRecord,
   incoming: ApprovalRecord,
@@ -209,6 +332,25 @@ function mergeApprovalRecords(
     ]);
     omitCallDecisions(incomingRecord, currentIds);
   }
+  // A saved grant already accounts for the displaced caller veto. A
+  // later veto, even if its text is identical, has a different revision.
+  const displaced = incomingRecord.beforeAdmission?.vetoRevision;
+  if (
+    !aggregate &&
+    displaced &&
+    currentRecord.defaultDecision === false &&
+    decisionRevisions.get(current)?.get(stickyDecision)?.description ===
+      displaced
+  ) {
+    delete currentRecord.defaultDecision;
+    delete currentRecord.stickyRejectMessage;
+  }
+  const vetoRevision =
+    currentRecord.defaultDecision === false
+      ? decisionRevisions.get(current)?.get(stickyDecision)?.description
+      : undefined;
+  if (!aggregate && currentRecord.defaultDecision === false)
+    revokePendingDefaults(incomingRecord, vetoRevision);
   if (preserveCurrentDefault && currentRecord.defaultDecision !== undefined) {
     incomingRecord.defaultDecision = currentRecord.defaultDecision;
     delete incomingRecord.stickyRejectMessage;
@@ -218,7 +360,10 @@ function mergeApprovalRecords(
     currentRecord,
     incomingRecord,
   );
-  return {
+  const approved = [
+    ...new Set([...currentRecord.approved, ...incomingRecord.approved]),
+  ];
+  const merged: ApprovalRecord = {
     ...(currentRecord.defaultDecision !== undefined ||
     incomingRecord.defaultDecision !== undefined
       ? {
@@ -227,16 +372,186 @@ function mergeApprovalRecords(
             incomingRecord.defaultDecision === true,
         }
       : {}),
-    approved: Array.from(
-      new Set([...currentRecord.approved, ...incomingRecord.approved]),
-    ),
+    approved,
     rejected: Array.from(
       new Set([...currentRecord.rejected, ...incomingRecord.rejected]),
     ),
     ...(mergedMessages ? { messages: mergedMessages } : {}),
     ...(stickyRejectMessage !== undefined ? { stickyRejectMessage } : {}),
   };
+  const held = [
+    ...new Set([...approved, ...(merged.rejected as string[])]),
+  ].flatMap(
+    (id) =>
+      (currentRecord.approved.includes(id) ||
+      currentRecord.rejected.includes(id)
+        ? currentRecord
+        : incomingRecord
+      ).heldApprovals?.filter((entry) => entry.callId === id) ?? [],
+  );
+  if (held.length) merged.heldApprovals = held;
+  if (currentRecord.defaultExclusions || incomingRecord.defaultExclusions) {
+    merged.defaultExclusions = [
+      ...new Set([
+        ...(currentRecord.defaultExclusions ?? []),
+        ...(incomingRecord.defaultExclusions ?? []),
+      ]),
+    ];
+  }
+  const deferred =
+    currentRecord.deferredDefault ?? incomingRecord.deferredDefault;
+  if (
+    deferred &&
+    (merged.defaultDecision === undefined ||
+      (vetoRevision && deferred.vetoRevision === vetoRevision))
+  )
+    merged.deferredDefault = deferred;
+  // A different resume can publish this record while another state still
+  // watches the caller. Keep the revision of each winning decision, even
+  // when its value repeats an earlier approval or rejection.
+  if (merged.defaultDecision === true) {
+    const source =
+      currentRecord.defaultDecision === true ? currentRecord : incomingRecord;
+    if (source.beforeAdmission) merged.beforeAdmission = source.beforeAdmission;
+    if (source.defaultApprovalCallId !== undefined)
+      merged.defaultApprovalCallId = source.defaultApprovalCallId;
+  }
+  // Per-agent local records identify the source of a tool-wide default
+  // without granting a second standing decision themselves.
+  if (merged.defaultDecision === undefined) {
+    const origin =
+      currentRecord.defaultApprovalCallId ??
+      incomingRecord.defaultApprovalCallId;
+    if (origin !== undefined) merged.defaultApprovalCallId = origin;
+    // Local owner records carry the pending occurrences even though only
+    // the tool-wide record has a default. An unrelated edit must not erase them.
+    const prior =
+      currentRecord.beforeAdmission ?? incomingRecord.beforeAdmission;
+    if (prior) merged.beforeAdmission = prior;
+  }
+  const left = decisionRevisions.get(current);
+  const right = decisionRevisions.get(incoming);
+  if (!aggregate && (left || right)) {
+    const revisions = new Map<string | symbol, symbol>();
+    for (const [record, source] of [
+      [incomingRecord, right],
+      [currentRecord, left],
+    ] as const) {
+      if (!source) continue;
+      for (const id of [...record.approved, ...record.rejected]) {
+        const revision = source.get(id);
+        if (revision) revisions.set(id, revision);
+      }
+    }
+    const sticky = (
+      currentRecord.defaultDecision === merged.defaultDecision ? left : right
+    )?.get(stickyDecision);
+    if (merged.defaultDecision !== undefined && sticky)
+      revisions.set(stickyDecision, sticky);
+    if (revisions.size) decisionRevisions.set(merged, revisions);
+  }
+  return merged;
 }
+
+// A pending resume has two live decision sources. Only import edits made
+// on the caller since the last sync. Replaying the entire original context
+// would put its earlier decisions ahead of a newer RunState.reject().
+function applyApprovalEdits(
+  target: Map<string, ApprovalRecord>,
+  current: ReadonlyMap<string, ApprovalRecord>,
+  baseline: ReadonlyMap<string, ApprovalRecord> | undefined,
+) {
+  for (const [key, record] of current) {
+    const edits = normalizeApprovalRecord(cloneApprovalRecord(record));
+    const prior = baseline?.get(key);
+    if (prior) {
+      const old = normalizeApprovalRecord(prior);
+      // A different paused run may have withdrawn a caller rejection.
+      // Drop only the copy we originally imported. A repeated rejection
+      // (even one with identical text) has its own revision and must win.
+      const pending = target.get(key);
+      if (pending) {
+        const seen = decisionRevisions.get(prior);
+        const same = (id: string | symbol) =>
+          seen?.has(id) &&
+          seen.get(id) === decisionRevisions.get(pending)?.get(id);
+        const retired = old.rejected.filter(
+          (id) =>
+            same(id) &&
+            !edits.rejected.includes(id) &&
+            !edits.approved.includes(id),
+        );
+        const retireDefault =
+          old.defaultDecision === false &&
+          edits.defaultDecision === undefined &&
+          same(stickyDecision);
+        if (retired.length || retireDefault) {
+          const retained = normalizeApprovalRecord(
+            cloneApprovalRecord(pending),
+          );
+          if (retired.length) omitCallDecisions(retained, new Set(retired));
+          if (retireDefault) {
+            delete retained.defaultDecision;
+            delete retained.stickyRejectMessage;
+          }
+          target.set(key, retained);
+        }
+      }
+      const changed = (id: string | symbol) => {
+        const revision = decisionRevisions.get(record)?.get(id);
+        return (
+          revision !== undefined &&
+          revision !== decisionRevisions.get(prior)?.get(id)
+        );
+      };
+      edits.approved = edits.approved.filter(
+        (id) => changed(id) || !old.approved.includes(id),
+      );
+      const unchanged = new Set(
+        old.rejected.filter(
+          (id) =>
+            !changed(id) &&
+            old.messages?.[id] === edits.messages?.[id] &&
+            edits.rejected.includes(id),
+        ),
+      );
+      omitCallDecisions(edits, unchanged);
+      if (
+        !changed(stickyDecision) &&
+        edits.defaultDecision === old.defaultDecision &&
+        edits.stickyRejectMessage === old.stickyRejectMessage
+      ) {
+        delete edits.defaultDecision;
+        delete edits.stickyRejectMessage;
+      }
+    }
+    if (
+      !edits.approved.length &&
+      !edits.rejected.length &&
+      edits.defaultDecision === undefined
+    )
+      continue;
+    const pending = target.get(key);
+    target.set(
+      key,
+      pending
+        ? mergeApprovalRecords(edits, pending, { preserveCurrentDefault: true })
+        : edits,
+    );
+  }
+}
+
+type CallInspection = {
+  functionTool: boolean;
+  callId: string;
+  toolName: string;
+  decision: () => boolean | undefined;
+  rejection: () => string | undefined;
+};
+
+// Only an opaque key travels with async work. The caller drops the callbacks
+// as soon as the policy, handler or finalizer returns, even on failure.
+const inspectionScope = new AsyncLocalStorage<symbol>();
 
 type RunContextJson = {
   context: any;
@@ -256,6 +571,11 @@ type SerializedRunContextJson = RunContextJson & {
  * A context object that is passed to the `Runner.run()` method.
  */
 export class RunContext<TContext = UnknownContext> {
+  /** @internal Path of this private view in the pending invocation tree. */
+  _approvalPath?: string;
+
+  /** @internal Decisions waiting outside this relay, for this invocation only. */
+  _approvalPeers?: RunToolApprovalItem[];
   /**
    * The context object you passed to the `Runner.run()` method.
    */
@@ -332,6 +652,10 @@ export class RunContext<TContext = UnknownContext> {
     target.#hostedMcpApprovals = this.#hostedMcpApprovals;
     target.#functionApprovalState = this.#functionApprovalState;
     target.#approvalInvocations = this.#approvalInvocations;
+    // A tool-input fork shares decisions with the source. Keep the
+    // invocation that owns them even when restore skips parent merging.
+    target._approvalPath = this._approvalPath;
+    target._approvalPeers = this._approvalPeers;
     target.#toolApprovalsByAgent = this.#toolApprovalsByAgent;
     return target;
   }
@@ -340,8 +664,15 @@ export class RunContext<TContext = UnknownContext> {
    * Creates an isolated context copy for transactional RunState restoration.
    * @internal
    */
-  _cloneForRunStateDeserialization(): RunContext<TContext> {
+  _cloneForRunStateDeserialization(options?: {
+    forAgentTool?: boolean;
+  }): RunContext<TContext> {
     const clone = this._createFork();
+    // Child preflight must see the same receiver as the eventual tool.
+    // Keep its decisions private across the nested deserialization copy.
+    clone.#applicationCaller = options?.forAgentTool
+      ? this._applicationContext()
+      : this.#applicationCaller;
     clone.context = this.context;
     clone.usage = this.usage;
     clone.toolInput = this.toolInput;
@@ -374,6 +705,7 @@ export class RunContext<TContext = UnknownContext> {
    * @internal
    */
   _replaceApprovalState(source: RunContext<TContext>): void {
+    this.#functionApprovalState.revision = Symbol();
     this.#approvals.clear();
     for (const [toolName, approval] of source.#approvals) {
       this.#approvals.set(toolName, cloneApprovalRecord(approval));
@@ -583,7 +915,9 @@ export class RunContext<TContext = UnknownContext> {
     if (!perCall) return;
     if (!calls.has(agent)) calls.set(agent, new Map());
     const token = binding ?? randomUUID();
+    // A sibling can publish staged decisions while this request is still pending.
     calls.get(agent)!.set(callId, { binding: token, liveDecision: undefined });
+    this.#functionApprovalState.revision = Symbol();
     return token;
   }
 
@@ -722,6 +1056,7 @@ export class RunContext<TContext = UnknownContext> {
     toolName: string,
     rawItem: ApprovalCapableToolCall,
   ) {
+    this._syncCallerApprovals();
     const { callId, fingerprint } = this._validateToolInvocation(
       agent,
       toolName,
@@ -745,7 +1080,11 @@ export class RunContext<TContext = UnknownContext> {
     const stickyEntries = getHostedMcpApprovalRequestIdentity(rawItem)
       ? this.#getHostedMcpApprovalEntries(toolName)
       : this.#getApprovalEntries(toolName, false);
-    const decision = this.#resolveStickyApprovalEntries(stickyEntries);
+    const decision = this.#resolveStickyApprovalEntries(
+      stickyEntries,
+      callId,
+      entries,
+    );
     return decision !== undefined
       ? { decision, entries: stickyEntries, exact: false }
       : undefined;
@@ -921,6 +1260,732 @@ export class RunContext<TContext = UnknownContext> {
       }
       seenAgentIdentities.add(agentIdentity);
     }
+  }
+
+  #tracksDecisionsOf(source: RunContext<TContext>): boolean {
+    return (
+      this.#functionApprovalState === source.#functionApprovalState ||
+      !!this.#functionApprovalState.sources?.some(({ caller }) =>
+        caller.#tracksDecisionsOf(source),
+      )
+    );
+  }
+
+  /** @internal Tool-input forks share decisions even though the wrappers differ. */
+  _sharesApprovalState(other: RunContext<TContext>): boolean {
+    return this.#functionApprovalState === other.#functionApprovalState;
+  }
+
+  // Nested preparation and structured input can introduce additional
+  // views between a callback and the filtered parent.
+  #collectWithheld(items: Set<RunToolApprovalItem>) {
+    for (const source of this.#functionApprovalState.sources ?? []) {
+      for (const item of source.withheld ?? []) items.add(item);
+      source.caller.#collectWithheld(items);
+    }
+  }
+
+  /** @internal A per-call filter is a read view. Record the actual local
+   * decision on the owning run, without publishing a private checkpoint. */
+  _localDecisionOwner(): RunContext<TContext> {
+    const source = this.#functionApprovalState.sources?.find(
+      ({ withheld }) => withheld,
+    );
+    return source ? source.caller._localDecisionOwner() : this;
+  }
+
+  /** @internal */
+  _withFunctionCalls<T>(
+    agent: Agent<any, any>,
+    calls: { toolName: string; callId: string }[],
+    work: (suspend: () => () => void) => Promise<T>,
+  ): Promise<T> {
+    return this.#inspectCalls(
+      calls.map(({ toolName, callId }) => ({
+        functionTool: true,
+        toolName,
+        callId,
+        decision: () =>
+          this.isToolApproved({ agent, toolName, callId, functionTool: false }),
+        rejection: () =>
+          this._getFunctionRejectionMessage(toolName, callId, agent),
+      })),
+      work,
+    );
+  }
+
+  /** @internal */
+  _withLocalCall<T>(
+    approval: RunToolApprovalItem,
+    toolName: string,
+    callId: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    return this.#inspectCalls(
+      [
+        {
+          functionTool: false,
+          toolName,
+          callId,
+          decision: () =>
+            this._resolveToolInvocationApproval(
+              approval.agent,
+              toolName,
+              approval.rawItem,
+            ),
+          rejection: () =>
+            this._getToolInvocationRejectionMessage(
+              approval.agent,
+              toolName,
+              approval.rawItem,
+            ),
+        },
+      ],
+      work,
+    );
+  }
+
+  /** @internal A Realtime session owns its context for its full lifetime.
+   * Its transport events, tool policies and guardrails are independent
+   * readers even if the application lends that context to a text run.
+   * The boundary is local to this receiver, with no global registration. */
+  static _forRealtime<T>(data: T): RunContext<T> {
+    const context = new RunContext(data);
+    if (isBrowserEnvironment()) context.#beginInspection(() => undefined);
+    return context;
+  }
+
+  #beginInspection(current: () => RunContext<any> | undefined) {
+    const key = Symbol();
+    const caller = this._applicationContext();
+    const calls = (caller.#functionApprovalState.executingCalls ??= new Map());
+    calls.set(key, { view: this, entries: [], boundary: current });
+    return () => {
+      calls.delete(key);
+    };
+  }
+
+  /** @internal Reading a completed result can rerun a synchronous schema transform. */
+  _withResultInspection<T>(work: () => T): T {
+    if (!isBrowserEnvironment()) return work();
+    const release = this.#beginInspection(() => undefined);
+    try {
+      return work();
+    } finally {
+      release();
+    }
+  }
+
+  /** @internal Discovery and stream startup also run application code.
+   * A new runner must never borrow the invoking tool's inspection. */
+  async _withRunInspection<T>(
+    work: () => Promise<T>,
+    // A restore is always an independent reader, even if the supplied
+    // context happens to be the currently executing tool's receiver.
+    current: () => RunContext<any> | undefined = () => undefined,
+    completion?: (value: T) => Promise<unknown> | undefined,
+  ): Promise<T> {
+    const key = Symbol();
+    if (!isBrowserEnvironment()) {
+      return inspectionScope.getStore()
+        ? inspectionScope.run(key, work)
+        : work();
+    }
+    const release = this.#beginInspection(current);
+    let done: Promise<unknown> | undefined;
+    try {
+      const result = await work();
+      done = completion?.(result);
+      return result;
+    } finally {
+      if (done) void done.then(release, release);
+      else release();
+    }
+  }
+
+  #inspectCalls<T>(
+    entries: CallInspection[],
+    work: (suspend: () => () => void) => Promise<T>,
+  ): Promise<T> {
+    const caller = this._applicationContext();
+    // Even an unstaged browser callback can overlap another agent with a
+    // different decision under the same public tool name and call ID.
+    if (caller === this && !isBrowserEnvironment()) return work(() => () => {});
+    const key = Symbol();
+    const calls = (caller.#functionApprovalState.executingCalls ??= new Map());
+    const scope = { entries, view: this, suspended: false };
+    return inspectionScope.run(key, async () => {
+      calls.set(key, scope);
+      try {
+        return await work(() => {
+          scope.suspended = true;
+          return () => {
+            scope.suspended = false;
+          };
+        });
+      } finally {
+        calls.delete(key);
+      }
+    });
+  }
+
+  #executingCall(toolName: string, callId: string, includeFunctions = true) {
+    const calls = this.#functionApprovalState.executingCalls;
+    if (!calls?.size) return;
+    const key = inspectionScope.getStore();
+    // Browser shims use a stack rather than independent async contexts.
+    // Never guess at a decision when overlapping callbacks disagree.
+    const browser = isBrowserEnvironment();
+    const all = browser
+      ? [...calls.values()]
+      : key && calls.has(key)
+        ? [calls.get(key)!]
+        : [];
+    // A callback replaces one boundary, never every concurrent run on
+    // the same receiver. Identical public views are interchangeable, but
+    // another reader may still be waiting in a hook or guardrail.
+    const represented = new Set(
+      all
+        .filter((scope) => !scope.boundary)
+        .map((scope) => scope.view._localDecisionOwner()),
+    );
+    const scopes = all.filter((scope) => {
+      if (scope.suspended) return false;
+      const owner = scope.boundary?.();
+      return !owner || !represented.delete(owner);
+    });
+    if (!scopes.some((scope) => !scope.boundary)) return;
+    // Keep the public aggregate lookup when there is no other reader.
+    if (scopes.length === 1 && scopes[0].view === this) return;
+    const candidates = getApprovalToolNameCandidates(
+      toolName,
+      includeFunctions,
+    );
+    // A function can use a built-in computer alias as its bare name.
+    // Its encoded key is independent of the two local computer names.
+    if (includeFunctions && COMPUTER_APPROVAL_TOOL_NAMES.has(toolName)) {
+      const bare = getFunctionToolLookupKey(toolName);
+      if (bare) candidates.push(bare);
+    }
+    const active: CallInspection[] = [];
+    const offCall: CallInspection[] = [];
+    for (const { entries, view } of scopes) {
+      const matching = entries.filter(
+        (entry) =>
+          (includeFunctions || !entry.functionTool) &&
+          entry.callId === callId &&
+          candidates.includes(entry.toolName),
+      );
+      if (matching.length) {
+        active.push(...matching);
+        continue;
+      }
+      // An off-call lookup may see only the public caller's decisions,
+      // filtered for this view. Do this even if another callback is
+      // currently inspecting a matching private grant in a browser.
+      const held = new Set<RunToolApprovalItem>();
+      view.#collectWithheld(held);
+      if (!held.size && scopes.length === 1) continue;
+      const visible = this._cloneForRunStateDeserialization();
+      for (const item of held) visible._discardUnclaimedGrant(item, this);
+      offCall.push({
+        toolName,
+        callId,
+        functionTool: includeFunctions,
+        decision: () =>
+          visible.isToolApproved({
+            toolName,
+            callId,
+            functionTool: includeFunctions,
+          }),
+        rejection: () =>
+          visible.getRejectionMessage(toolName, callId, {
+            functionTool: includeFunctions,
+          }),
+      });
+    }
+    // Resolve direct conflicts before consulting aggregate decisions.
+    active.push(...offCall);
+    if (active.length < 2) return active[0];
+    const first = active[0];
+    if (
+      active.some(
+        (entry) =>
+          entry !== first &&
+          (entry.decision() !== first.decision() ||
+            entry.rejection() !== first.rejection()),
+      )
+    ) {
+      if (browser && scopes.length > 1) {
+        const error = new MemoryCheckpointError(
+          'Ambiguous tool approval on a shared browser context. Use a separate RunContext for each concurrent run. For parallel tools in one run, set toolExecution.maxFunctionToolConcurrency to 1.',
+        );
+        ambiguousApprovals.add(error);
+        throw error;
+      }
+      throw new UserError(
+        'Cannot inspect conflicting tool decisions on a shared context.',
+      );
+    }
+    return first;
+  }
+
+  #applicationCaller?: RunContext<TContext>;
+
+  /** @internal Approval staging must not change the public callback
+   * receiver or the owner of resources cached by RunContext identity. */
+  _applicationContext(): RunContext<TContext> {
+    return this.#applicationCaller ?? this;
+  }
+
+  /** @internal A configured child may be another view of our live caller.
+   * Keep its data, but take decisions from the newer private overlay. */
+  _forAgentTool(caller: RunContext<TContext>): RunContext<TContext> {
+    if (this.#applicationCaller === caller) return this;
+    if (
+      !this.#functionApprovalState.sources ||
+      !this.#tracksDecisionsOf(caller)
+    )
+      return caller;
+    const view = this._cloneSharedState(caller._createFork());
+    view.#applicationCaller = caller._applicationContext();
+    view._shareApplicationContext(caller);
+    view.usage = caller.usage;
+    view.toolInput = caller.toolInput;
+    return view;
+  }
+
+  /** @internal Keep application assignments live in both directions while
+   * staging approvals. Structured tool input still belongs to its own fork. */
+  _shareApplicationContext(
+    caller: RunContext<TContext>,
+    sameReceiver = false,
+  ): () => void {
+    // A filtered view of the current receiver only hides approvals. Keep
+    // its own input and usage assignments live. A separate caller or structured
+    // child still owns an independent input slot.
+    const keys: ('context' | 'toolInput' | 'usage')[] = ['context'];
+    if (sameReceiver) keys.push('toolInput', 'usage');
+    for (const key of keys) {
+      Object.defineProperty(this, key, {
+        configurable: true,
+        enumerable: true,
+        get: () => caller[key],
+        set: (value: unknown) => {
+          Reflect.set(caller, key, value);
+        },
+      });
+    }
+    // Restore independent slots for any retry's preflight checks.
+    return () => {
+      for (const key of keys) {
+        Object.defineProperty(this, key, {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: caller[key],
+        });
+      }
+    };
+  }
+
+  /** @internal A saved child decision belongs to its pending invocation.
+   * Keep caller decisions made independently while the checkpoint waited. */
+  _discardUnclaimedGrant(
+    item: RunToolApprovalItem,
+    source: RunContext<TContext>,
+    {
+      admitted,
+      supplied,
+      receiving,
+      routedOnly,
+      settling,
+    }: {
+      admitted?: RunContext<TContext>;
+      supplied?: RunContext<TContext>;
+      receiving?: string;
+      routedOnly?: boolean;
+      settling?: {
+        key: string;
+        hasPeer: boolean;
+        configuredCallers: () => Set<RunContext<TContext>>;
+      };
+    } = {},
+  ): void {
+    const fn = item.rawItem.type === 'function_call';
+    const hosted = getHostedMcpApprovalRequestIdentity(item);
+    const name =
+      (hosted && getHostedMcpApprovalStateKey(hosted)) ??
+      this.#getApprovalItemToolName(item);
+    const callId = this.#getCallId(item);
+    const accepted =
+      admitted?._resolveToolInvocationApproval(
+        item.agent,
+        name,
+        item.rawItem,
+      ) === true;
+    const caller = supplied ?? source._applicationContext();
+    const original = caller !== source ? caller : undefined;
+    const discard = (
+      approvals?: Map<string, ApprovalRecord>,
+      live?: Map<string, ApprovalRecord>,
+    ) => {
+      if (!approvals) return;
+      const key = this.#getApprovalStorageKey(name, fn, approvals);
+      const current = approvals.get(key);
+      if (!current) return;
+      const entry = normalizeApprovalRecord(cloneApprovalRecord(current));
+      // A and B can both request a standing decision for the same
+      // tool. Admitting A commits its grant even if B was decided last.
+      // A filtered view drops only the requests it cannot use.
+      const prior = entry.beforeAdmission;
+      const held = entry.heldApprovals?.find(
+        (grant) => grant.callId === callId,
+      );
+      // Independent invocations of the same child can reuse an inner
+      // ID. Filtering a sibling must not erase the recipient's own grant.
+      if (!settling && entry.deferredDefault) {
+        // Held decisions stay on the parent until every peer has settled.
+        delete entry.deferredDefault;
+        approvals.set(key, entry);
+      }
+      if (routedOnly && !held?.owners) return;
+      if (receiving && held?.owners) {
+        const decisions = held.owners.filter((owner) =>
+          owner.path.startsWith(receiving),
+        );
+        if (decisions.length) {
+          const denial = decisions.find((owner) => owner.rejected);
+          if (denial && decisions.every((owner) => owner.rejected)) {
+            omitCallDecisions(entry, new Set([callId]));
+            entry.rejected.push(callId);
+            if (denial.message !== undefined)
+              entry.messages = { ...entry.messages, [callId]: denial.message };
+          }
+          if (
+            decisions.some(
+              (owner) => owner.standing && owner.path === receiving,
+            )
+          ) {
+            entry.beforeAdmission ??= {
+              pending: [callId],
+              decision: entry.defaultDecision,
+              origin: entry.defaultApprovalCallId,
+              message: entry.stickyRejectMessage,
+            };
+            entry.defaultDecision = true;
+            entry.defaultApprovalCallId = callId;
+            delete entry.stickyRejectMessage;
+          }
+          approvals.set(key, entry);
+          return;
+        }
+      }
+      // A relay can return both a parent and child with the same
+      // local call ID. Their tool-wide record is shared. Only settle
+      // paths that also belong to this agent's exact decision.
+      const scoped = this.#toolApprovalsByAgent.get(item.agent)?.get(key);
+      const issued = scoped?.heldApprovals?.find(
+        (grant) => grant.callId === callId,
+      )?.owners;
+      const owns = (path: string) =>
+        settling &&
+        path.startsWith(settling.key) &&
+        (fn ||
+          approvals === this.#toolApprovalsByAgent.get(item.agent) ||
+          issued?.some((owner) => owner.path === path));
+      if (
+        settling &&
+        (fn ||
+          approvals === this.#approvals ||
+          approvals === this.#hostedMcpApprovals) &&
+        (held?.owners || entry.deferredDefault)
+      ) {
+        const owners = held?.owners ?? [];
+        const matching = owners.filter((owner) => owns(owner.path));
+        // A relay can finish A while it still awaits B. Its private
+        // deferred decision proves admission of A, but cannot authorize
+        // B. Carry the intent up the chain until the last peer settles.
+        const childApprovals =
+          admitted &&
+          (fn
+            ? admitted.#functionApprovalState.approvalsByAgent.get(item.agent)
+            : hosted
+              ? admitted.#hostedMcpApprovals
+              : admitted.#approvals);
+        const deferredByChild = childApprovals?.get(key)?.deferredDefault;
+        if (
+          (accepted || deferredByChild?.callId === callId) &&
+          matching.some((owner) => owner.standing)
+        ) {
+          const original = admitted?._applicationContext();
+          const receivers = new Set(entry.deferredDefault?.receivers);
+          if (deferredByChild?.callId === callId) {
+            for (const id of deferredByChild.receivers ?? []) receivers.add(id);
+          }
+          if (original && original !== caller)
+            receivers.add(
+              (original.#functionApprovalState.receiverId ??= randomUUID()),
+            );
+          entry.deferredDefault = {
+            callId,
+            receivers: [...receivers],
+            vetoRevision: matching.find((owner) => owner.standing)
+              ?.vetoRevision,
+          };
+        }
+        const deferred = entry.deferredDefault;
+        if (!settling.hasPeer && deferred) {
+          delete entry.deferredDefault;
+          entry.defaultDecision = true;
+          entry.defaultApprovalCallId = deferred.callId;
+          delete entry.stickyRejectMessage;
+          // The last peer may have been rejected by its parent and have no
+          // child state. A replacement caller must never inherit this grant.
+          for (const receiver of deferred.receivers?.length
+            ? settling.configuredCallers()
+            : []) {
+            const id = receiver.#functionApprovalState.receiverId;
+            if (!id || !deferred.receivers?.includes(id)) continue;
+            const target = fn
+              ? receiver.#getFunctionApprovalMap(item.agent)
+              : hosted
+                ? receiver.#hostedMcpApprovals
+                : receiver.#approvals;
+            const current = target.get(key);
+            if (!current || getApprovalDefault(current) !== false) {
+              const record = normalizeApprovalRecord(
+                current ?? { approved: [], rejected: [] },
+              );
+              record.defaultDecision = true;
+              record.defaultApprovalCallId = deferred.callId;
+              markDecision(current, record, stickyDecision);
+              target.set(key, record);
+              receiver.#functionApprovalState.revision = Symbol();
+            }
+          }
+        }
+        approvals.set(key, entry);
+      }
+      if (settling && held?.owners) {
+        const owners = held.owners.filter((owner) => !owns(owner.path));
+        if (owners.length) {
+          entry.heldApprovals = entry.heldApprovals?.map((grant) =>
+            grant === held ? { callId, owners } : grant,
+          );
+          approvals.set(key, entry);
+          return;
+        }
+      }
+      if (!held && !prior?.pending.includes(callId)) return;
+      if (held) {
+        entry.heldApprovals = entry.heldApprovals?.filter(
+          (grant) => grant.callId !== callId,
+        );
+        if (!entry.heldApprovals?.length) delete entry.heldApprovals;
+      }
+      // The local tool-wide record can contain equal IDs from different
+      // owners. Its per-agent records decide which occurrence to settle.
+      if (
+        !fn &&
+        !held?.owners &&
+        prior &&
+        approvals === this.#approvals &&
+        prior.pending.includes(callId) &&
+        !scoped?.beforeAdmission?.pending.includes(callId)
+      )
+        return;
+      const pending = prior && [...prior.pending];
+      const index = pending?.indexOf(callId) ?? -1;
+      if (index >= 0) pending?.splice(index, 1);
+      if (held?.owners) {
+        // A settled exact decision must never become a decision for
+        // a still-pending peer with the same child call ID.
+        omitCallDecisions(entry, new Set([callId]));
+      }
+      if (accepted) {
+        if (prior && pending && prior.pending.includes(callId)) {
+          if (pending.length)
+            entry.beforeAdmission = { pending, decision: true, origin: callId };
+          else delete entry.beforeAdmission;
+          entry.defaultApprovalCallId =
+            entry.defaultDecision === true
+              ? (pending[pending.length - 1] ?? callId)
+              : callId;
+        }
+        approvals.set(key, entry);
+        return;
+      }
+      // An intervening veto can replace the exact grant but leave its
+      // default intact. Preserve that veto while retiring the default.
+      if (
+        !held &&
+        !prior?.pending.includes(callId) &&
+        !entry.approved.includes(callId) &&
+        !entry.rejected.includes(callId)
+      )
+        return;
+      const active = live?.get(key);
+      if (
+        held &&
+        (!active || !normalizeApprovalRecord(active).approved.includes(callId))
+      ) {
+        entry.approved = entry.approved.filter((id) => id !== callId);
+      }
+      if (prior && pending) {
+        if (pending.length) {
+          entry.beforeAdmission = { ...prior, pending };
+          if (entry.defaultDecision === true)
+            entry.defaultApprovalCallId = pending[pending.length - 1];
+        } else delete entry.beforeAdmission;
+      }
+      if (
+        prior?.pending.includes(callId) &&
+        !pending?.length &&
+        entry.defaultDecision === true &&
+        (entry.defaultApprovalCallId === undefined ||
+          entry.defaultApprovalCallId === callId)
+      ) {
+        delete entry.beforeAdmission;
+        delete entry.defaultDecision;
+        delete entry.defaultApprovalCallId;
+        if (active && getApprovalDefault(active) === true) {
+          entry.defaultDecision = true;
+          entry.defaultApprovalCallId = active.defaultApprovalCallId;
+        } else if (prior?.decision !== undefined) {
+          entry.defaultDecision = prior.decision;
+          entry.defaultApprovalCallId = prior.origin;
+          entry.stickyRejectMessage = prior.message;
+        }
+      }
+      if (
+        entry.deferredDefault ||
+        entry.approved.length ||
+        entry.rejected.length ||
+        entry.defaultDecision !== undefined
+      ) {
+        approvals.set(key, entry);
+      } else approvals.delete(key);
+      this.#functionApprovalState.revision = Symbol();
+    };
+    if (fn) {
+      discard(
+        this.#functionApprovalState.approvalsByAgent.get(item.agent),
+        original &&
+          original.#functionApprovalState.approvalsByAgent.get(item.agent),
+      );
+    } else {
+      if (hosted)
+        discard(
+          this.#hostedMcpApprovals,
+          original && original.#hostedMcpApprovals,
+        );
+      else discard(this.#approvals, original && original.#approvals);
+      discard(
+        this.#toolApprovalsByAgent.get(item.agent),
+        original && original.#toolApprovalsByAgent.get(item.agent),
+      );
+    }
+  }
+
+  /** @internal Track later caller decisions without publishing saved ones. */
+  _followApprovalDecisions(
+    caller: RunContext<TContext>,
+    parent?: RunContext<TContext>,
+    withheld?: RunToolApprovalItem[],
+    receiving?: string,
+  ): void {
+    for (const item of withheld ?? [])
+      this._discardUnclaimedGrant(item, caller, { receiving });
+    this.#applicationCaller = caller._applicationContext();
+    const sources =
+      parent && parent.#functionApprovalState !== caller.#functionApprovalState
+        ? [parent, caller]
+        : [caller];
+    this.#functionApprovalState.sources = sources.map((source) => ({
+      caller: source,
+      withheld,
+      receiving,
+      baseline: source._cloneForRunStateDeserialization(),
+      revision: source.#functionApprovalState.revision,
+    }));
+  }
+
+  /** @internal Approval policies and siblings can yield between preflight and use. */
+  _syncCallerApprovals(finish = false): void {
+    const shared = this.#functionApprovalState;
+    if (!shared.sources) return;
+    for (const source of shared.sources) {
+      source.caller._syncCallerApprovals();
+      const revision = source.caller.#functionApprovalState.revision;
+      if (revision === source.revision) continue;
+      const current = source.caller._cloneForRunStateDeserialization();
+      this._replaceApprovalState(
+        this._withLiveDecisions(current, source.baseline),
+      );
+      // Policies can yield. Reapply the same owner filter to edits that
+      // arrived after the initial view was taken.
+      for (const item of source.withheld ?? [])
+        this._discardUnclaimedGrant(item, source.caller, {
+          receiving: source.receiving,
+        });
+      source.baseline = current;
+      source.revision = revision;
+    }
+    if (finish) delete shared.sources;
+  }
+
+  /** @internal Overlay the authoritative live decisions on a private checkpoint. */
+  _withLiveDecisions(
+    caller: RunContext<TContext>,
+    baseline?: RunContext<TContext>,
+  ): RunContext<TContext> {
+    const candidate = this._cloneForRunStateDeserialization();
+    candidate.#mergeMcpCalls(caller);
+    candidate.#mergeLiveApprovalInvocations(caller.#approvalInvocations);
+    applyApprovalEdits(
+      candidate.#approvals,
+      caller.#approvals,
+      baseline && baseline.#approvals,
+    );
+    applyApprovalEdits(
+      candidate.#hostedMcpApprovals,
+      caller.#hostedMcpApprovals,
+      baseline && baseline.#hostedMcpApprovals,
+    );
+    const local = candidate.#functionApprovalState;
+    const live = caller.#functionApprovalState;
+    const prior = baseline && baseline.#functionApprovalState;
+    applyApprovalEdits(
+      local.legacyApprovals,
+      live.legacyApprovals,
+      prior?.legacyApprovals,
+    );
+    for (const [owner, records] of live.approvalsByAgent) {
+      applyApprovalEdits(
+        candidate.#getFunctionApprovalMap(owner),
+        records,
+        prior?.approvalsByAgent.get(owner),
+      );
+    }
+    for (const [owner, records] of caller.#toolApprovalsByAgent) {
+      applyApprovalEdits(
+        candidate.#getToolApprovalMap(owner),
+        records,
+        baseline && baseline.#toolApprovalsByAgent.get(owner),
+      );
+    }
+    for (const [owner, calls] of live.mcpCalls) {
+      for (const [id, call] of calls) {
+        if (
+          call.liveDecision !== undefined &&
+          call !== prior?.mcpCalls.get(owner)?.get(id)
+        ) {
+          local.mcpCalls.get(owner)!.set(id, call);
+        }
+      }
+    }
+    return candidate;
   }
 
   /**
@@ -1128,10 +2193,16 @@ export class RunContext<TContext = UnknownContext> {
     callId: string,
     options: { functionTool?: boolean } = {},
   ): string | undefined {
+    this._syncCallerApprovals();
     const functionTool = options.functionTool ?? true;
     const includeFunctionState =
       functionTool ||
       getFunctionToolLegacyStateKeyFromStateKey(toolName) !== undefined;
+    // Explicit defaults must inspect the same decision as omitted options.
+    // A local-only lookup must never pick up a same-named function grant.
+    const active = this.#executingCall(toolName, callId, includeFunctionState);
+    if (active)
+      return active.decision() === false ? active.rejection() : undefined;
     return this.#getRejectionMessageFromEntries(
       [
         ...this.#getApprovalEntries(toolName, functionTool),
@@ -1179,13 +2250,35 @@ export class RunContext<TContext = UnknownContext> {
    */
   _toJSONForRunState(
     agentIdentityKeys: ReadonlyMap<Agent<any, any>, string>,
+    protectedMemory = false,
   ): SerializedRunContextJson {
-    return this.#serialize(agentIdentityKeys);
+    return this.#serialize(agentIdentityKeys, protectedMemory);
   }
 
   #serialize(
     agentIdentityKeys?: ReadonlyMap<Agent<any, any>, string>,
+    protectedMemory = false,
   ): SerializedRunContextJson {
+    // Only protected checkpoints need the source of a standing grant.
+    const records = (map: ReadonlyMap<string, ApprovalRecord>) =>
+      Object.fromEntries(
+        [...map].map(([name, record]) => {
+          if (
+            protectedMemory ||
+            (!record.heldApprovals &&
+              !record.deferredDefault &&
+              !record.beforeAdmission &&
+              record.defaultApprovalCallId === undefined)
+          )
+            return [name, record] as const;
+          const copy = { ...record };
+          delete copy.defaultApprovalCallId;
+          delete copy.beforeAdmission;
+          delete copy.heldApprovals;
+          delete copy.deferredDefault;
+          return [name, copy] as const;
+        }),
+      );
     const approvals = new Map(this.#approvals);
     if (!agentIdentityKeys) {
       for (const [stateKey, incoming] of this.#hostedMcpApprovals) {
@@ -1230,10 +2323,10 @@ export class RunContext<TContext = UnknownContext> {
     const json: SerializedRunContextJson = {
       context: this.context,
       usage: this.usage,
-      approvals: Object.fromEntries(approvals.entries()),
+      approvals: records(approvals),
     };
     if (agentIdentityKeys && this.#hostedMcpApprovals.size > 0) {
-      json.hostedMcpApprovals = Object.fromEntries(this.#hostedMcpApprovals);
+      json.hostedMcpApprovals = records(this.#hostedMcpApprovals);
     }
     if (agentIdentityKeys) {
       const functionApprovals: SerializedFunctionApprovals = [];
@@ -1247,7 +2340,7 @@ export class RunContext<TContext = UnknownContext> {
         }
         functionApprovals.push({
           agentIdentity,
-          approvals: Object.fromEntries(approvalsByTool),
+          approvals: records(approvalsByTool),
         });
       }
       if (functionApprovals.length > 0) {
@@ -1275,7 +2368,7 @@ export class RunContext<TContext = UnknownContext> {
           approvalInvocations.push({
             agentIdentity,
             invocations: Object.fromEntries(invocations),
-            approvals: Object.fromEntries(approvalsByTool),
+            approvals: records(approvalsByTool),
           });
         }
       }
@@ -1317,6 +2410,7 @@ export class RunContext<TContext = UnknownContext> {
     /** @internal Public agent that owns a function-tool approval. */
     agent?: Agent<any, any>;
   }) {
+    this._syncCallerApprovals();
     const { toolName, callId, functionTool = true, agent } = approval;
     if (agent) {
       return this.#resolveFunctionApprovalEntryGroups(
@@ -1326,6 +2420,11 @@ export class RunContext<TContext = UnknownContext> {
         true,
         functionTool,
       )?.decision;
+    }
+
+    if (functionTool) {
+      const active = this.#executingCall(toolName, callId);
+      if (active) return active.decision();
     }
 
     const includeFunctionState =
@@ -1349,6 +2448,7 @@ export class RunContext<TContext = UnknownContext> {
   _getHostedMcpApprovalStatus(
     approvalItem: RunToolApprovalItem['rawItem'] | RunToolApprovalItem,
   ): boolean | undefined {
+    this._syncCallerApprovals();
     const identity = getHostedMcpApprovalRequestIdentity(approvalItem);
     const stateKey = identity
       ? getHostedMcpApprovalStateKey(identity)
@@ -1366,6 +2466,7 @@ export class RunContext<TContext = UnknownContext> {
   _getHostedMcpRejectionMessage(
     approvalItem: RunToolApprovalItem['rawItem'] | RunToolApprovalItem,
   ): string | undefined {
+    this._syncCallerApprovals();
     const identity = getHostedMcpApprovalRequestIdentity(approvalItem);
     const stateKey = identity
       ? getHostedMcpApprovalStateKey(identity)
@@ -1385,7 +2486,7 @@ export class RunContext<TContext = UnknownContext> {
   ): boolean | undefined {
     return (
       this.#resolveExactApprovalEntries(approvalEntries, callId) ??
-      this.#resolveStickyApprovalEntries(approvalEntries)
+      this.#resolveStickyApprovalEntries(approvalEntries, callId)
     );
   }
 
@@ -1449,7 +2550,7 @@ export class RunContext<TContext = UnknownContext> {
         }
         continue;
       }
-      const decision = this.#resolveStickyApprovalEntries(entries);
+      const decision = this.#resolveStickyApprovalEntries(entries, callId);
       if (decision !== undefined) {
         return { decision, entries, exact: false };
       }
@@ -1484,10 +2585,16 @@ export class RunContext<TContext = UnknownContext> {
 
   #resolveStickyApprovalEntries(
     approvalEntries: readonly ApprovalRecord[],
+    callId: string,
+    scopedEntries: readonly ApprovalRecord[] = [],
   ): boolean | undefined {
-    const hasPermanentApproval = approvalEntries.some(
-      (approvalEntry) => getApprovalDefault(approvalEntry) === true,
-    );
+    const hasPermanentApproval =
+      ![...approvalEntries, ...scopedEntries].some((entry) =>
+        entry.defaultExclusions?.includes(callId),
+      ) &&
+      approvalEntries.some(
+        (approvalEntry) => getApprovalDefault(approvalEntry) === true,
+      );
     const hasPermanentRejection = approvalEntries.some(
       (approvalEntry) => getApprovalDefault(approvalEntry) === false,
     );
@@ -1550,6 +2657,41 @@ export class RunContext<TContext = UnknownContext> {
     return undefined;
   }
 
+  // Both public approval APIs can decide the same request. Bind the
+  // issued snapshot only on its own receiver. A different caller can
+  // independently decide a call with the same ID, tool and arguments.
+  /** @internal Match the aliases used by the local approval store. */
+  static _sameLocalApprovalName(left?: string, right?: string) {
+    return (
+      left === right ||
+      Boolean(
+        left &&
+        right &&
+        COMPUTER_APPROVAL_TOOL_NAMES.has(left) &&
+        COMPUTER_APPROVAL_TOOL_NAMES.has(right),
+      )
+    );
+  }
+
+  #pendingRequests = new WeakMap<
+    RunToolApprovalItem,
+    (
+      sticky: boolean,
+      rejection?: { message?: string; alwaysReject?: boolean },
+    ) => boolean
+  >();
+
+  /** @internal */
+  _bindPendingRequest(
+    item: RunToolApprovalItem,
+    decide: (
+      sticky: boolean,
+      rejection?: { message?: string; alwaysReject?: boolean },
+    ) => boolean,
+  ) {
+    this.#pendingRequests.set(item, decide);
+  }
+
   /**
    * Approve a tool call.
    *
@@ -1560,6 +2702,19 @@ export class RunContext<TContext = UnknownContext> {
     approvalItem: RunToolApprovalItem,
     { alwaysApprove = false }: { alwaysApprove?: boolean } = {},
   ) {
+    const decide = this.#pendingRequests.get(approvalItem);
+    if (decide?.(alwaysApprove)) return;
+    this._approveRequest(approvalItem, alwaysApprove);
+  }
+
+  /** @internal */
+  _approveRequest(
+    approvalItem: RunToolApprovalItem,
+    alwaysApprove: boolean,
+    pending?: { owner?: string },
+    exclusions: RunToolApprovalItem[] = [],
+  ) {
+    this._syncCallerApprovals();
     const toolName = this.#getApprovalItemStorageKey(
       approvalItem,
       alwaysApprove,
@@ -1577,16 +2732,73 @@ export class RunContext<TContext = UnknownContext> {
     );
     const callId = this.#getCallId(approvalItem);
     this.#bindApprovalInvocation(toolName, approvalItem);
-    if (alwaysApprove) {
+    const routed = pending?.owner;
+    const current = approvals.get(approvalKey);
+    // A new child decision cannot withdraw an existing parent default.
+    const existing = current?.beforeAdmission
+      ? current.beforeAdmission.decision
+      : current && getApprovalDefault(current);
+    if (alwaysApprove && !routed) {
       const entry = normalizeApprovalRecord(
         approvals.get(approvalKey) ?? { approved: [], rejected: [] },
       );
+      if (pending) {
+        const base = entry.beforeAdmission ?? {
+          pending: [],
+          vetoRevision: decisionRevisions.get(entry)?.get(stickyDecision)
+            ?.description,
+          decision: entry.defaultDecision,
+          origin: entry.defaultApprovalCallId,
+          message: entry.stickyRejectMessage,
+        };
+        const scoped =
+          !isFunctionCall && approvals === this.#approvals
+            ? this.#toolApprovalsByAgent
+                .get(approvalItem.agent)
+                ?.get(approvalKey)
+            : entry;
+        if (!scoped?.beforeAdmission?.pending.includes(callId))
+          entry.beforeAdmission = {
+            ...base,
+            pending: [...base.pending, callId],
+          };
+      } else delete entry.beforeAdmission;
       entry.defaultDecision = true;
+      entry.defaultApprovalCallId = callId;
       delete entry.stickyRejectMessage;
+      markDecision(approvals.get(approvalKey), entry, stickyDecision);
       approvals.set(approvalKey, entry);
     }
 
-    this.#recordPerCallApproval(approvals, approvalKey, callId, true);
+    this.#recordPerCallApproval(
+      approvals,
+      approvalKey,
+      callId,
+      true,
+      undefined,
+      routed && alwaysApprove ? { ...pending, standing: true } : pending,
+    );
+    if (alwaysApprove && exclusions.length && existing !== true) {
+      // Local tools share a default, but call IDs belong to their issuing
+      // agent. An unrelated agent can reuse a historical ID.
+      for (const peer of exclusions) {
+        const records =
+          approvals === this.#approvals
+            ? this.#getToolApprovalMap(peer.agent)
+            : approvals;
+        const key = this.#getApprovalStorageKey(
+          toolName,
+          isFunctionCall,
+          records,
+        );
+        const record = records.get(key) ?? { approved: [], rejected: [] };
+        const id = this.#getCallId(peer);
+        record.defaultExclusions = [
+          ...new Set([...(record.defaultExclusions ?? []), id]),
+        ];
+        records.set(key, record);
+      }
+    }
     if (isFunctionCall) {
       this.#recordMcpDecision(approvalItem.agent, callId, true);
     } else {
@@ -1596,7 +2808,35 @@ export class RunContext<TContext = UnknownContext> {
         false,
         scopedApprovals,
       );
-      this.#recordPerCallApproval(scopedApprovals, scopedKey, callId, true);
+      this.#recordPerCallApproval(
+        scopedApprovals,
+        scopedKey,
+        callId,
+        true,
+        undefined,
+        pending,
+      );
+      if (
+        alwaysApprove &&
+        pending &&
+        !routed &&
+        approvals === this.#approvals
+      ) {
+        const scoped = scopedApprovals.get(scopedKey)!;
+        const ids = scoped.beforeAdmission?.pending ?? [];
+        if (!ids.includes(callId))
+          scoped.beforeAdmission = { pending: [...ids, callId] };
+      }
+      if (alwaysApprove && !pending) {
+        for (const records of this.#toolApprovalsByAgent.values()) {
+          const record = records.get(scopedKey);
+          if (record) {
+            delete record.defaultApprovalCallId;
+            delete record.beforeAdmission;
+          }
+        }
+        scopedApprovals.get(scopedKey)!.defaultApprovalCallId = callId;
+      }
     }
   }
 
@@ -1612,6 +2852,26 @@ export class RunContext<TContext = UnknownContext> {
       message,
     }: { alwaysReject?: boolean; message?: string } = {},
   ) {
+    if (
+      this.#pendingRequests.get(approvalItem)?.(false, {
+        message,
+        alwaysReject,
+      })
+    )
+      return;
+    this._rejectRequest(approvalItem, { alwaysReject, message });
+  }
+
+  /** @internal */
+  _rejectRequest(
+    approvalItem: RunToolApprovalItem,
+    {
+      alwaysReject = false,
+      message,
+    }: { alwaysReject?: boolean; message?: string },
+    pending?: { owner: string; defaultOnly?: boolean },
+  ) {
+    this._syncCallerApprovals();
     const toolName = this.#getApprovalItemStorageKey(
       approvalItem,
       alwaysReject,
@@ -1632,7 +2892,12 @@ export class RunContext<TContext = UnknownContext> {
       .get(approvalItem.agent)
       ?.has(callId);
     this.#bindApprovalInvocation(toolName, approvalItem);
-    if (!alwaysReject && message === undefined && hadBoundInvocation) {
+    if (
+      !pending &&
+      !alwaysReject &&
+      message === undefined &&
+      hadBoundInvocation
+    ) {
       const exactEntries = isFunctionCall
         ? this.#getFunctionApprovalEntries(toolName, false, approvalItem.agent)
         : this.#getToolApprovalEntries(toolName, approvalItem.agent);
@@ -1648,15 +2913,32 @@ export class RunContext<TContext = UnknownContext> {
         approvals.get(approvalKey) ?? { approved: [], rejected: [] },
       );
       entry.defaultDecision = false;
+      revokePendingDefaults(entry);
+      delete entry.beforeAdmission;
+      delete entry.defaultApprovalCallId;
       if (message !== undefined) {
         entry.stickyRejectMessage = message;
       } else {
         delete entry.stickyRejectMessage;
       }
+      markDecision(approvals.get(approvalKey), entry, stickyDecision);
       approvals.set(approvalKey, entry);
+      // The caller owns the default, but only the pending state can
+      // address this exact occurrence of a repeated child call.
+      if (pending?.defaultOnly) {
+        this.#functionApprovalState.revision = Symbol();
+        return;
+      }
     }
 
-    this.#recordPerCallApproval(approvals, approvalKey, callId, false, message);
+    this.#recordPerCallApproval(
+      approvals,
+      approvalKey,
+      callId,
+      false,
+      message,
+      pending,
+    );
     if (isFunctionCall) {
       this.#recordMcpDecision(approvalItem.agent, callId, false);
     } else {
@@ -1672,7 +2954,65 @@ export class RunContext<TContext = UnknownContext> {
         callId,
         false,
         message,
+        pending,
       );
+    }
+  }
+
+  /** @internal A later explicit approval can retire a veto the pending
+   * state already observed, but cannot publish a saved grant to the caller. */
+  _syncMirroredVeto(
+    item: RunToolApprovalItem,
+    revisions: Set<symbol>,
+    mode: 'record' | 'retire',
+    sticky: boolean,
+  ): void {
+    const name = this.#getApprovalItemStorageKey(item, sticky);
+    const id = this.#getCallId(item);
+    const fn = item.rawItem.type === 'function_call';
+    const update = (map: Map<string, ApprovalRecord>) => {
+      const key = this.#getApprovalStorageKey(name, fn, map);
+      const entry = map.get(key);
+      if (!entry) return;
+      const marks = decisionRevisions.get(entry);
+      const call = marks?.get(id);
+      const persistent = sticky && marks?.get(stickyDecision);
+      if (mode === 'record') {
+        if (call && normalizeApprovalRecord(entry).rejected.includes(id))
+          revisions.add(call);
+        if (persistent && entry.defaultDecision === false)
+          revisions.add(persistent);
+        return;
+      }
+      const current = normalizeApprovalRecord(cloneApprovalRecord(entry));
+      if (call && revisions.delete(call)) {
+        this.#functionApprovalState.revision = Symbol();
+        omitCallDecisions(current, new Set([id]));
+        if (fn) {
+          const calls = this.#functionApprovalState.mcpCalls.get(item.agent);
+          const request = calls?.get(id);
+          if (calls && request?.liveDecision === false)
+            calls.set(id, {
+              binding: request.binding,
+              liveDecision: undefined,
+            });
+        }
+      }
+      if (persistent && revisions.delete(persistent)) {
+        this.#functionApprovalState.revision = Symbol();
+        delete current.defaultDecision;
+        delete current.stickyRejectMessage;
+      }
+      map.set(key, current);
+    };
+    if (fn) update(this.#getFunctionApprovalMap(item.agent));
+    else {
+      update(
+        getHostedMcpApprovalRequestIdentity(item)
+          ? this.#hostedMcpApprovals
+          : this.#approvals,
+      );
+      update(this.#getToolApprovalMap(item.agent));
     }
   }
 
@@ -1693,13 +3033,57 @@ export class RunContext<TContext = UnknownContext> {
     callId: string,
     approved: boolean,
     message?: string,
+    pending?: { owner?: string; standing?: boolean },
   ): void {
+    this.#functionApprovalState.revision = Symbol();
     const approvalEntry = normalizeApprovalRecord(
       approvals.get(approvalKey) ?? {
         approved: [],
         rejected: [],
       },
     );
+    const previous = approvalEntry.heldApprovals?.find(
+      (entry) => entry.callId === callId,
+    );
+    const held = (approvalEntry.heldApprovals ?? []).filter(
+      (entry) => entry.callId !== callId,
+    );
+    if (
+      pending &&
+      (pending.owner || !approvalEntry.approved.includes(callId) || previous)
+    ) {
+      // Repeating an exact approval does not revoke a standing grant.
+      // A rejection still replaces this owner's decision.
+      const standing =
+        pending.standing ||
+        (approved &&
+          previous?.owners?.some(
+            (owner) => owner.path === pending.owner && owner.standing,
+          ));
+      const owners = pending.owner
+        ? [
+            ...(previous?.owners ?? []).filter(
+              (owner) => owner.path !== pending.owner,
+            ),
+            {
+              path: pending.owner,
+              ...(standing && {
+                standing: true,
+                vetoRevision: decisionRevisions
+                  .get(approvalEntry)
+                  ?.get(stickyDecision)?.description,
+              }),
+              ...(!approved && { rejected: true, message }),
+            },
+          ]
+        : undefined;
+      held.push({ callId, owners });
+      // An exact rejection must not erase an approval on a sibling.
+      // The receiving view selects the applicable decision and reason.
+      if (owners?.some((owner) => !owner.rejected)) approved = true;
+    }
+    if (held.length) approvalEntry.heldApprovals = held;
+    else delete approvalEntry.heldApprovals;
     const opposite = approved ? approvalEntry.rejected : approvalEntry.approved;
     const oppositeIndex = opposite.indexOf(callId);
     if (oppositeIndex !== -1) {
@@ -1722,6 +3106,7 @@ export class RunContext<TContext = UnknownContext> {
       approvalEntry.messages = approvalEntry.messages ?? {};
       approvalEntry.messages[callId] = message;
     }
+    markDecision(approvals.get(approvalKey), approvalEntry, callId);
     approvals.set(approvalKey, approvalEntry);
   }
 
@@ -1873,13 +3258,13 @@ export class RunContext<TContext = UnknownContext> {
   ): ApprovalRecord {
     const calls = this._mcpApprovalCalls(owner);
     if (!calls || !Array.isArray(record.approved)) return record;
-    return {
+    return inheritDecisionRevisions(record, {
       ...record,
       approved: record.approved.filter((id) => {
         const call = calls.get(id);
         return !call || call.liveDecision === true;
       }),
-    };
+    });
   }
 
   #getFunctionApprovalEntries(
@@ -2060,4 +3445,16 @@ export class RunContext<TContext = UnknownContext> {
       }
     }
   }
+}
+
+/** @internal Public discovery and deferred cleanup may overlap an independent tool
+ * on the same receiver. Browser async stacks cannot identify its caller. */
+export function withIndependentInspection<T>(
+  context: RunContext<any> | undefined,
+  work: () => Promise<T>,
+): Promise<T> {
+  return isBrowserEnvironment() &&
+    typeof context?._withRunInspection === 'function'
+    ? context._withRunInspection(work)
+    : work();
 }

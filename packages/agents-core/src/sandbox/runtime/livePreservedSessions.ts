@@ -15,6 +15,14 @@ export type LivePreservedOwnedSessionEntry = {
   reuseRejected?: boolean;
 };
 
+// A child can replace a retained handle after its parent has collected
+// unclaimed sessions. Retire that handle from the batch as soon as the
+// manager releases it, even if the replacement fails to start.
+export const unclaimedChildSessions = new WeakMap<
+  object,
+  Pick<Set<LivePreservedOwnedSessionEntry['session']>, 'delete'>
+>();
+
 const livePreservedOwnedSessionsByRunState = new WeakMap<
   object,
   Set<LivePreservedOwnedSessionEntry>
@@ -114,6 +122,7 @@ export function forgetLivePreservedOwnedSessionHandle<TContext>(args: {
   }
   for (const entry of liveSessions) {
     if (entry.session === args.session) {
+      unclaimedChildSessions.get(args.state)?.delete(args.session);
       liveSessions.delete(entry);
     }
   }

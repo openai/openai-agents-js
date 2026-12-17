@@ -1,3 +1,17 @@
+import * as shims from '@openai/agents-core/_shims';
+import {
+  Agent,
+  Runner,
+  RunState,
+  defineToolOutputGuardrail,
+  ToolGuardrailFunctionOutputFactory,
+} from '@openai/agents-core';
+import { SandboxAgent, memory } from '@openai/agents-core/sandbox';
+import {
+  ScriptedModel,
+  functionCall,
+  modelResponse,
+} from '@openai/agents-core/testing';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
@@ -1005,6 +1019,239 @@ describe('RealtimeSession', () => {
     expect(agentAgentEnd).toHaveBeenCalledTimes(1);
     expect(agentAgentEnd.mock.calls[0][1]).toBe(transcript);
   });
+
+  it.each([
+    'policy',
+    'execute',
+    'output',
+    'handoff',
+    'reject',
+    'session end',
+    'agent end',
+    'reject end',
+    'transport replay',
+    'pending notification',
+    'handoff replay',
+  ] as const)(
+    'blocks replay after a Realtime browser approval conflict in %s',
+    async (phase) => {
+      const browser = vi
+        .spyOn(shims, 'isBrowserEnvironment')
+        .mockReturnValue(true);
+      const transport = new FakeTransport();
+      const reject = phase === 'reject' || phase === 'reject end';
+      const pendingNotification = phase === 'pending notification';
+      const handoffReplay = phase === 'handoff replay';
+      const effect = vi.fn();
+      const query = { toolName: 'act', callId: 'act' };
+      const destination = new RealtimeAgent({
+        name: 'destination',
+        instructions: async (context) => {
+          if (!handoffReplay) context.isToolApproved(query);
+          return 'welcome';
+        },
+      });
+      const voice = new RealtimeAgent({
+        name: 'voice',
+        handoffs:
+          phase === 'handoff'
+            ? [
+                handoff(destination, {
+                  toolNameOverride: 'act',
+                  onHandoff: async () => {
+                    effect();
+                  },
+                }),
+              ]
+            : handoffReplay
+              ? [handoff(destination, { toolNameOverride: 'transfer' })]
+              : [],
+        tools:
+          phase === 'handoff'
+            ? []
+            : [
+                tool({
+                  name: 'act',
+                  description: 'act',
+                  parameters: z.object({}),
+                  execute(_args, context) {
+                    effect();
+                    if (phase === 'execute' || handoffReplay)
+                      context?.isToolApproved(query);
+                    return 'voice';
+                  },
+                  outputGuardrails:
+                    phase === 'output'
+                      ? [
+                          defineToolOutputGuardrail({
+                            name: 'check',
+                            run: async ({ context }) => {
+                              context.isToolApproved(query);
+                              return ToolGuardrailFunctionOutputFactory.allow();
+                            },
+                          }),
+                        ]
+                      : [],
+                  needsApproval:
+                    phase === 'policy'
+                      ? async (context) =>
+                          context.isToolApproved(query) !== true
+                      : reject || pendingNotification,
+                }),
+              ],
+      });
+      if (handoffReplay) destination.tools = [...voice.tools];
+      const session = new RealtimeSession(voice, {
+        transport,
+        toolErrorFormatter({ runContext }) {
+          if (phase === 'reject') runContext.isToolApproved(query);
+          return 'denied';
+        },
+      });
+      const errorLog = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      if (pendingNotification)
+        session.on('tool_approval_requested', (context) => {
+          context.isToolApproved(query);
+        });
+      const replay = phase === 'transport replay';
+      if (replay) {
+        const send = transport.sendFunctionCallOutput.bind(transport);
+        vi.spyOn(transport, 'sendFunctionCallOutput').mockImplementation(
+          (...args) => {
+            send(...args);
+            if (transport.sendFunctionCallOutputCalls.length === 2)
+              session.context.isToolApproved(query);
+          },
+        );
+      }
+      const errors = vi.fn();
+      session.on('error', errors);
+      if (phase === 'session end' || phase === 'reject end')
+        session.on('agent_tool_end', (context) => {
+          context.isToolApproved(query);
+        });
+      if (phase === 'agent end')
+        voice.on('agent_tool_end', (context) => {
+          context.isToolApproved(query);
+        });
+      let release!: () => void, started!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let active: Promise<unknown> | undefined;
+      try {
+        await session.connect({ apiKey: 'test-key' });
+        const runner = new Runner({ tracingDisabled: true });
+        const text = new Agent({
+          name: 'text',
+          handoffs: ['left', 'right'].map((toolNameOverride) =>
+            handoff(
+              new SandboxAgent({
+                name: 'worker',
+                capabilities: [memory({ read: false })],
+              }),
+              { toolNameOverride },
+            ),
+          ),
+          model: new ScriptedModel([
+            modelResponse([functionCall('act', {}, { callId: 'act' })]),
+          ]),
+          toolUseBehavior: 'stop_on_first_tool',
+          tools: [
+            tool({
+              name: 'act',
+              description: 'act',
+              parameters: z.object({}),
+              needsApproval: true,
+              async execute() {
+                started();
+                await hold;
+                return 'text';
+              },
+            }),
+          ],
+        });
+        const first = await runner.run(text, 'go');
+        const state = await RunState.fromStringWithContext(
+          text,
+          first.state.toString(),
+          session.context,
+        );
+        state.approve(state.getInterruptions()[0]);
+        active = runner.run(text, state);
+        await Promise.race([active, waiting]);
+        const deliver = () =>
+          transport.emit('function_call', {
+            type: 'function_call',
+            name: 'act',
+            callId: 'act',
+            arguments: '{}',
+            responseId: 'voice',
+          } as TransportToolCallEvent);
+        if (reject) {
+          const pending = waitForEvent<any[]>(
+            session,
+            'tool_approval_requested',
+          );
+          deliver();
+          const [, , request] = await pending;
+          await expect(session.reject(request.approvalItem)).rejects.toThrow(
+            'Ambiguous tool approval',
+          );
+        } else {
+          deliver();
+          if (handoffReplay || pendingNotification) {
+            await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1));
+            if (handoffReplay) {
+              transport.emit('function_call', {
+                type: 'function_call',
+                name: 'transfer',
+                callId: 'transfer',
+                arguments: '{}',
+                responseId: 'voice',
+              } as TransportToolCallEvent);
+              await vi.waitFor(() =>
+                expect(session.currentAgent).toBe(destination),
+              );
+              transport.emit('turn_done', {
+                response: { id: 'voice', output: [], usage: new Usage() },
+              } as any);
+            }
+          }
+          deliver();
+          // A third copy may already be waiting for the same result
+          // when the transport encounters a conflict on the second.
+          if (replay) deliver();
+          await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(2));
+        }
+        release();
+        await active;
+        deliver();
+        await vi.waitFor(() =>
+          expect(errors).toHaveBeenCalledTimes(reject ? 1 : 3),
+        );
+        for (const [event] of errors.mock.calls)
+          expect(event.error.message).toContain('Ambiguous tool approval');
+        expect(effect).toHaveBeenCalledTimes(
+          phase === 'policy' || reject || pendingNotification ? 0 : 1,
+        );
+        // End listeners run after the first output has been sent. A
+        // conflict there must prevent another output on redelivery.
+        expect(transport.sendFunctionCallOutputCalls).toHaveLength(
+          replay ? 2 : phase.endsWith(' end') || handoffReplay ? 1 : 0,
+        );
+      } finally {
+        release();
+        await active;
+        session.close();
+        errorLog.mockRestore();
+        browser.mockRestore();
+      }
+    },
+  );
 
   it('attributes agent_end to the response agent after a handoff', async () => {
     const transport = new FakeTransport();

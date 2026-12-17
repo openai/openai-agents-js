@@ -118,7 +118,7 @@ export function requireBoundSession(
   return session;
 }
 
-function cloneCapabilityValue(value: unknown): unknown {
+export function cloneCapabilityValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => cloneCapabilityValue(item));
   }

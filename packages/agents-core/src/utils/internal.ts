@@ -1,3 +1,5 @@
+import { isAmbiguousApprovalError as isAmbiguous } from './approvalError';
+import { RunContext } from '../runContext';
 export { getFunctionToolApprovalInput } from './functionToolApproval';
 export {
   getModelVisibleSessionItems,
@@ -50,3 +52,8 @@ export {
 export { getAgentToolParentRunConfigFromDetails } from '../agentToolRunConfig';
 export { isTracingDisabledByEnvironment } from '../config';
 export { trySnapshotAgentItems } from '../memory/memorySession';
+export function createRealtimeContext<T>(data: T): RunContext<T> {
+  return RunContext._forRealtime(data);
+}
+export const isAmbiguousApprovalError: (error: unknown) => boolean =
+  isAmbiguous;

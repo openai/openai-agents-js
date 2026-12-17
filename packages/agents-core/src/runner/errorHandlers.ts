@@ -14,7 +14,7 @@ import { RunItem, RunMessageOutputItem } from '../items';
 import logger from '../logger';
 import { ModelResponse } from '../model';
 import { StreamedRunResult } from '../result';
-import { RunContext } from '../runContext';
+import { isAmbiguousApprovalError, RunContext } from '../runContext';
 import { RunState } from '../runState';
 import type {
   AgentInputItem,
@@ -108,6 +108,7 @@ export async function preserveInvalidFinalOutputRedaction<T>(
   try {
     return await callback(redactFromStart);
   } catch (error) {
+    if (isAmbiguousApprovalError(error)) throw error;
     if (redactFromStart || logger.dontLogModelData) {
       throw createRedactedErrorDetailsError();
     }
@@ -180,6 +181,7 @@ function validateRunErrorFinalOutput<TAgent extends Agent<any, any>>(
   try {
     agent.processFinalOutput(outputText);
   } catch (error) {
+    if (isAmbiguousApprovalError(error)) throw error;
     if (
       redactInvalidOutputDetails &&
       (redactFromStart || logger.dontLogModelData)
@@ -279,7 +281,7 @@ export const prepareRunErrorFinalOutput = async <
   const handlerResult = await resolveRunErrorHandler({
     error,
     errorHandlers,
-    context: state._context,
+    context: state._context._applicationContext(),
     runData: buildRunData(state),
     attemptedErrors,
   });

@@ -16,6 +16,7 @@ import {
   OutputGuardrailMetadata,
   OutputGuardrailResult,
 } from '../guardrail';
+import { isAmbiguousApprovalError } from '../runContext';
 import { RunState } from '../runState';
 import type { AgentInputItem } from '../types';
 import { getRunOutput } from './items';
@@ -246,7 +247,12 @@ async function runGuardrailsWithTripwire<
     }
     return results;
   } catch (error) {
-    const finalError = isTripwireError(error) ? error : onError(error);
+    // Preserve approval failures across agent tools, while still draining
+    // sibling guardrails and recording their results.
+    const finalError =
+      isTripwireError(error) || isAmbiguousApprovalError(error)
+        ? error
+        : onError(error);
     onErrorObserved?.(finalError);
     // Promise.all rejects immediately, so drain the full batch before the
     // failure is surfaced to prevent sibling guardrails from outliving the run.
@@ -310,7 +316,7 @@ export async function runInputGuardrails<
   const guardrailArgs = {
     agent: state._currentAgent,
     input: options.input ?? state._originalInput,
-    context: state._context,
+    context: state._context._applicationContext(),
   };
   return await runGuardrailsWithTripwire({
     state,
@@ -379,7 +385,7 @@ export async function runOutputGuardrails<
   const guardrailArgs: OutputGuardrailFunctionArgs<TContext, TOutput> = {
     agent: state._currentAgent,
     agentOutput,
-    context: state._context,
+    context: state._context._applicationContext(),
     details: {
       modelResponse: state._lastTurnResponse,
       output: runOutput,

@@ -66,6 +66,6 @@ export function createOutputGuardrailBlockedMessageResolver<TContext>(
       defaultMessage: OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
       guardrailName,
       agent: state._currentAgent,
-      runContext: state._context,
+      runContext: state._context._applicationContext(),
     });
 }

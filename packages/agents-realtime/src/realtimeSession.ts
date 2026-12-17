@@ -5,7 +5,7 @@ import {
   ModelBehaviorError,
   OutputGuardrailFunctionArgs,
   OutputGuardrailTripwireTriggered,
-  RunContext,
+  type RunContext,
   Usage,
   RunToolApprovalItem,
   UserError,
@@ -21,6 +21,8 @@ import {
   prepareFunctionToolInput,
   setFunctionToolPreparedInput,
   type FunctionToolPreparedInput,
+  createRealtimeContext,
+  isAmbiguousApprovalError,
   getSafeErrorType,
   bindMcpApprovalRequests,
   clearMcpApprovalCalls,
@@ -279,6 +281,7 @@ type PreparedRealtimeAgentState<TBaseContext> = {
 };
 
 type PendingRealtimeFunctionCall<TBaseContext> = {
+  notificationError?: unknown;
   preparedInput?: FunctionToolPreparedInput;
   toolCall: TransportToolCallEvent;
   tool: RealtimeFunctionTool<TBaseContext>;
@@ -292,9 +295,7 @@ type PendingRealtimeFunctionCall<TBaseContext> = {
 
 type CompletedRealtimeToolCall = {
   fingerprint: string;
-  output: string;
-  startResponse: boolean;
-};
+} & ({ output: string; startResponse: boolean } | { error: unknown });
 
 type ActiveRealtimeToolCall = {
   fingerprint: string;
@@ -394,6 +395,13 @@ export class RealtimeSession<
     string,
     RealtimeDispatchSnapshot<TBaseContext>
   >();
+  // A call can be redelivered after turn_done has retired its response
+  // and a sibling handoff has changed the current agent. Keep the same
+  // dispatch owner as the connection's active, pending and completed calls.
+  #toolCallSnapshots = new Map<
+    string,
+    RealtimeDispatchSnapshot<TBaseContext>
+  >();
   #pendingResponseDispatchSnapshot:
     RealtimeDispatchSnapshot<TBaseContext> | undefined;
   #pendingFunctionCalls = new Map<
@@ -482,7 +490,7 @@ export class RealtimeSession<
     );
 
     this.#currentAgent = initialAgent;
-    this.#context = new RunContext<RealtimeContextData<TBaseContext>>({
+    this.#context = createRealtimeContext<RealtimeContextData<TBaseContext>>({
       ...(options.context ?? {}),
       history: this.#history,
     } as RealtimeContextData<TBaseContext>);
@@ -905,6 +913,15 @@ export class RealtimeSession<
     }
   }
 
+  #getCompletedToolCalls(agent: SessionRealtimeAgent<TBaseContext>) {
+    let calls = this.#completedToolCalls.get(agent);
+    if (!calls) {
+      calls = new Map();
+      this.#completedToolCalls.set(agent, calls);
+    }
+    return calls;
+  }
+
   #sendCommittedFunctionCallOutput(
     agent: SessionRealtimeAgent<TBaseContext>,
     invocation: CanonicalRealtimeToolInvocation,
@@ -923,11 +940,11 @@ export class RealtimeSession<
     if (sending.has(invocation.callId)) {
       return;
     }
-    let calls = this.#completedToolCalls.get(agent);
-    if (!calls) {
-      calls = new Map();
-      this.#completedToolCalls.set(agent, calls);
-    }
+    const calls = this.#getCompletedToolCalls(agent);
+    // A queued duplicate can have observed success before a later
+    // listener or delivery encountered an approval conflict.
+    const previous = calls.get(invocation.callId);
+    if (previous && 'error' in previous) throw previous.error;
     calls.set(invocation.callId, {
       fingerprint: invocation.fingerprint,
       output,
@@ -936,6 +953,18 @@ export class RealtimeSession<
     sending.add(invocation.callId);
     try {
       this.#transport.sendFunctionCallOutput(toolCall, output, startResponse);
+    } catch (error) {
+      // Delivery itself can inspect approvals, including on replay.
+      if (
+        isAmbiguousApprovalError(error) &&
+        this.#isCurrentRealtimeInvocation(invocation)
+      ) {
+        calls.set(invocation.callId, {
+          fingerprint: invocation.fingerprint,
+          error,
+        });
+      }
+      throw error;
     } finally {
       sending.delete(invocation.callId);
       if (sending.size === 0) {
@@ -971,6 +1000,7 @@ export class RealtimeSession<
           `Tool call ID ${invocation.callId} was reused for a different realtime invocation after completion.`,
         );
       }
+      if ('error' in completed) throw completed.error;
       this.#sendCommittedFunctionCallOutput(
         agent,
         invocation,
@@ -994,6 +1024,7 @@ export class RealtimeSession<
         activeOutcome &&
         invocation.connectionGeneration === this.#connectionGeneration
       ) {
+        if ('error' in activeOutcome) throw activeOutcome.error;
         this.#sendCommittedFunctionCallOutput(
           agent,
           invocation,
@@ -1023,6 +1054,23 @@ export class RealtimeSession<
       if (this.#isCurrentRealtimeInvocation(invocation)) {
         await execute();
       }
+    } catch (error) {
+      // A callback, handoff or output guardrail can inspect approvals
+      // after performing an action. Redelivery must surface the same
+      // conflict without executing it again or starting a model turn.
+      if (
+        isAmbiguousApprovalError(error) &&
+        this.#isCurrentRealtimeInvocation(invocation) &&
+        activeCalls.get(invocation.callId) === activeCall
+      ) {
+        // End listeners run after the transport commits its output.
+        // Remember the conflict instead of replaying that output.
+        this.#getCompletedToolCalls(agent).set(invocation.callId, {
+          fingerprint: invocation.fingerprint,
+          error,
+        });
+      }
+      throw error;
     } finally {
       resolveCompletion(
         this.#completedToolCalls.get(agent)?.get(invocation.callId),
@@ -1099,6 +1147,7 @@ export class RealtimeSession<
     this.#pendingFunctionCalls.clear();
     this.#mcpApprovalInvocations.clear();
     this.#completedToolCalls.clear();
+    this.#toolCallSnapshots.clear();
     this.#sendingToolCallOutputs.clear();
     this.#activeToolCalls.clear();
   }
@@ -1144,6 +1193,7 @@ export class RealtimeSession<
         );
       }
     } catch (error) {
+      if (isAmbiguousApprovalError(error)) throw error;
       const errorDetails = logger.dontLogToolData
         ? getSafeErrorType(error)
         : toErrorMessage(error);
@@ -1176,6 +1226,7 @@ export class RealtimeSession<
           `Tool call ID ${invocation.callId} was reused for a different realtime invocation while approval was pending.`,
         );
       }
+      if (pending.notificationError) throw pending.notificationError;
       return;
     }
     await this.#runRealtimeToolInvocation(agent, invocation, toolCall, () =>
@@ -1214,7 +1265,7 @@ export class RealtimeSession<
         }
       }
     } catch (error) {
-      if (!dynamicApprovalPolicy) {
+      if (!dynamicApprovalPolicy || isAmbiguousApprovalError(error)) {
         throw error;
       }
       argumentParseError = error;
@@ -1322,7 +1373,7 @@ export class RealtimeSession<
           trustedApprovalItem,
           approvalItem,
         );
-        this.#getPendingFunctionCalls(agent).set(toolCall.callId, {
+        const pending: PendingRealtimeFunctionCall<TBaseContext> = {
           toolCall: trustedToolCall,
           tool,
           agent,
@@ -1332,7 +1383,8 @@ export class RealtimeSession<
           fingerprint: invocation.fingerprint,
           connectionGeneration: invocation.connectionGeneration,
           preparedInput,
-        });
+        };
+        this.#getPendingFunctionCalls(agent).set(toolCall.callId, pending);
         this.#issuedApprovals.set(approvalItem, {
           kind: 'function',
           connectionGeneration: invocation.connectionGeneration,
@@ -1346,11 +1398,19 @@ export class RealtimeSession<
           decisionState: 'pending',
         });
         this.#transferActiveToolCallToPendingApproval(agent, invocation);
-        this.emit('tool_approval_requested', this.#context, agent, {
-          type: 'function_approval' as const,
-          tool,
-          approvalItem,
-        });
+        try {
+          this.emit('tool_approval_requested', this.#context, agent, {
+            type: 'function_approval' as const,
+            tool,
+            approvalItem,
+          });
+        } catch (error) {
+          // An earlier listener may already have decided. Only this
+          // pending record can be affected by the notification error.
+          if (isAmbiguousApprovalError(error))
+            pending.notificationError = error;
+          throw error;
+        }
         return;
       }
     }
@@ -1495,6 +1555,7 @@ export class RealtimeSession<
           `Tool call ID ${invocation.callId} was reused for a different realtime invocation while approval was pending.`,
         );
       }
+      if (pending.notificationError) throw pending.notificationError;
       return;
     }
 
@@ -1933,14 +1994,19 @@ export class RealtimeSession<
             'Realtime function call is missing a responseId and cannot be dispatched safely.',
           );
         }
-        const dispatchSnapshot = this.#captureResponseDispatchSnapshot(
+        const callKey = JSON.stringify([
           event.responseId,
-        );
+          normalizeRealtimeFunctionCallId(event).callId,
+        ]);
+        const dispatchSnapshot =
+          this.#toolCallSnapshots.get(callKey) ??
+          this.#captureResponseDispatchSnapshot(event.responseId);
         if (!dispatchSnapshot) {
           throw new ModelBehaviorError(
             'Realtime tool dispatch is unavailable before the session tool configuration is resolved.',
           );
         }
+        this.#toolCallSnapshots.set(callKey, dispatchSnapshot);
         await this.#handleFunctionCall(event, dispatchSnapshot);
       } catch (error) {
         logToolActionError(logger, 'Error handling function call', error);

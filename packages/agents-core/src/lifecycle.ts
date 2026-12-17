@@ -40,6 +40,16 @@ export abstract class EventEmitterDelegate<
   }
 }
 
+// A tool-start hook can select a provider workspace. If a runtime does
+// not expose listener counts, leave connection to the child invocation.
+export function hasToolStartHooks(owner: object): boolean {
+  if (!('eventEmitter' in owner)) return true;
+  const emitter = owner.eventEmitter as {
+    listenerCount?: (event: string) => number;
+  };
+  return emitter.listenerCount?.('agent_tool_start') !== 0;
+}
+
 export type AgentHookEvents<
   TContext = UnknownContext,
   TOutput extends AgentOutputType = TextOutput,

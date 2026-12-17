@@ -1,3 +1,4 @@
+import { runnerGuardrail } from '../toolGuardrail';
 import type {
   ToolGuardrailFunctionOutput,
   ToolInputGuardrailDefinition,
@@ -6,7 +7,7 @@ import type {
   ToolOutputGuardrailResult,
 } from '../toolGuardrail';
 import type { Agent } from '../agent';
-import type { RunContext } from '../runContext';
+import { type RunContext, withIndependentInspection } from '../runContext';
 import type * as protocol from '../types/protocol';
 import {
   ToolInputGuardrailTripwireTriggered,
@@ -19,7 +20,29 @@ function normalizeBehavior(
   return output.behavior ?? { type: 'allow' };
 }
 
-export async function runToolInputGuardrails<
+type InputOptions<TContext, TAgent extends Agent<any, any>> = {
+  guardrails?: ToolInputGuardrailDefinition<TContext>[];
+  context: RunContext<TContext>;
+  agent: TAgent;
+  toolCall: protocol.FunctionCallItem;
+  onResult?: (result: ToolInputGuardrailResult) => void;
+};
+
+// Standalone guardrails are independent readers. Runner guardrails
+// already execute in their function call's inspection.
+export function runToolInputGuardrails<
+  TContext,
+  TAgent extends Agent<any, any>,
+>(
+  options: InputOptions<TContext, TAgent>,
+): Promise<{ type: 'allow' } | { type: 'reject'; message: string }> {
+  return withIndependentInspection(options.context, () =>
+    runToolInputGuardrailsForRunner(options),
+  );
+}
+
+/** @internal */
+export async function runToolInputGuardrailsForRunner<
   TContext,
   TAgent extends Agent<any, any>,
 >({
@@ -28,16 +51,12 @@ export async function runToolInputGuardrails<
   agent,
   toolCall,
   onResult,
-}: {
-  guardrails?: ToolInputGuardrailDefinition<TContext>[];
-  context: RunContext<TContext>;
-  agent: TAgent;
-  toolCall: protocol.FunctionCallItem;
-  onResult?: (result: ToolInputGuardrailResult) => void;
-}): Promise<{ type: 'allow' } | { type: 'reject'; message: string }> {
+}: InputOptions<TContext, TAgent>): Promise<
+  { type: 'allow' } | { type: 'reject'; message: string }
+> {
   const list = guardrails ?? [];
   for (const guardrail of list) {
-    const output = await guardrail.run({
+    const output = await runnerGuardrail(guardrail.run).call(guardrail, {
       context,
       agent,
       toolCall,
@@ -61,7 +80,28 @@ export async function runToolInputGuardrails<
   return { type: 'allow' };
 }
 
-export async function runToolOutputGuardrails<
+type OutputOptions<TContext, TAgent extends Agent<any, any>> = {
+  guardrails?: ToolOutputGuardrailDefinition<TContext>[];
+  context: RunContext<TContext>;
+  agent: TAgent;
+  toolCall: protocol.FunctionCallItem;
+  toolOutput: unknown;
+  onResult?: (result: ToolOutputGuardrailResult) => void;
+};
+
+// Standalone guardrails are independent readers. Runner guardrails
+// already execute in their function call's inspection.
+export function runToolOutputGuardrails<
+  TContext,
+  TAgent extends Agent<any, any>,
+>(options: OutputOptions<TContext, TAgent>): Promise<unknown> {
+  return withIndependentInspection(options.context, () =>
+    runToolOutputGuardrailsForRunner(options),
+  );
+}
+
+/** @internal */
+export async function runToolOutputGuardrailsForRunner<
   TContext,
   TAgent extends Agent<any, any>,
 >({
@@ -71,18 +111,11 @@ export async function runToolOutputGuardrails<
   toolCall,
   toolOutput,
   onResult,
-}: {
-  guardrails?: ToolOutputGuardrailDefinition<TContext>[];
-  context: RunContext<TContext>;
-  agent: TAgent;
-  toolCall: protocol.FunctionCallItem;
-  toolOutput: unknown;
-  onResult?: (result: ToolOutputGuardrailResult) => void;
-}): Promise<unknown> {
+}: OutputOptions<TContext, TAgent>): Promise<unknown> {
   const list = guardrails ?? [];
   let finalOutput = toolOutput;
   for (const guardrail of list) {
-    const output = await guardrail.run({
+    const output = await runnerGuardrail(guardrail.run).call(guardrail, {
       context,
       agent,
       toolCall,

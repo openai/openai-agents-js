@@ -1,4 +1,5 @@
 import type { InputGuardrail, OutputGuardrail } from './guardrail';
+import { getFunctionToolLookupKeyForTool } from './toolIdentity';
 import { AgentHooks } from './lifecycle';
 import {
   getAllMcpTools,
@@ -13,7 +14,11 @@ import {
   isGpt5OrNewerReasoningModel,
   isGpt5OrNewerDefault,
 } from './defaultModel';
-import { RunContext } from './runContext';
+import {
+  isAmbiguousApprovalError,
+  RunContext,
+  withIndependentInspection,
+} from './runContext';
 import {
   type FunctionTool,
   type FunctionToolResult,
@@ -36,7 +41,7 @@ import type {
 import type { RunResult, StreamedRunResult } from './result';
 import { getHandoff, type Handoff } from './handoff';
 import { StreamRunOptions, RunConfig, Runner } from './run';
-import { RunState } from './runState';
+import { RunState, buildRunStateFromString } from './runState';
 import { getPublicAgent } from './agentToolConfiguration';
 import { selectModel } from './runner/modelSettings';
 import { toFunctionToolName } from './utils/tools';
@@ -44,6 +49,7 @@ import { getOutputText } from './utils/messages';
 import { isZodObject } from './utils/typeGuards';
 import { combineAbortSignals } from './utils/abortSignals';
 import { ModelBehaviorError, UserError } from './errors';
+import { MemoryCheckpointError } from './runStateIdentity';
 import { RunToolApprovalItem } from './items';
 import logger from './logger';
 import { UnknownContext, TextOutput } from './types';
@@ -75,6 +81,9 @@ import { saveAgentToolRunResult } from './agentToolRunResults';
 import {
   getPreparedAgentToolState,
   registerAgentToolSourceAgent,
+  agentToolCheckpoints,
+  getAgentToolCheckpoint,
+  restoreAgentToolSessions,
 } from './agentToolSourceRegistry';
 import type { AgentToolInvocation } from './agentToolInvocation';
 import {
@@ -111,6 +120,16 @@ type AgentToolInputParameters = Exclude<ToolInputParametersStrict, undefined>;
 
 // Controls how nested tool resume reconciles context with serialized RunState.
 type AgentToolResumeContextStrategy = 'merge' | 'replace' | 'preferSerialized';
+
+// A capability can re-create the tool during discovery. Keep the original
+// caller and policy on the prepared state across those replacements.
+const preparedCallers = new WeakMap<
+  RunState<any, any>,
+  {
+    strategy: AgentToolResumeContextStrategy;
+    configured: RunContext<any> | 'inherit' | 'data';
+  }
+>();
 
 type AgentToolResumeStateOptions = {
   contextStrategy?: AgentToolResumeContextStrategy;
@@ -853,11 +872,19 @@ export class Agent<
         ...(wildcard ? Array.from(wildcard) : []),
       ];
       // Run all handlers in parallel so a slow onStream callback does not block on(...) handlers (and vice versa).
-      await Promise.allSettled(
+      const outcomes = await Promise.allSettled(
         candidates.map((handler) =>
           Promise.resolve().then(() => handler(event)),
         ),
       );
+      for (const outcome of outcomes) {
+        if (
+          outcome.status === 'rejected' &&
+          isAmbiguousApprovalError(outcome.reason)
+        ) {
+          throw outcome.reason;
+        }
+      }
     };
     const resolvedToolName = toolName ?? toFunctionToolName(this.name);
     const toolParameters = (parameters ??
@@ -875,63 +902,165 @@ export class Agent<
           includeSchema,
         )
       : undefined;
-    const resolveContext = (
+    const resolveCaller = (
       context: RunContext<TContext> | undefined,
       input: unknown,
     ) => {
+      // A caller can change its permissions or tool input after loading.
+      // Fork the application object first, then attach staged decisions.
       const runContextBase: RunContext<TContext> =
         runOptions?.context instanceof RunContext
           ? runOptions.context
           : typeof runOptions?.context !== 'undefined'
             ? new RunContext(runOptions.context)
             : context instanceof RunContext
-              ? context
-              : typeof context !== 'undefined'
-                ? new RunContext(context as TContext)
-                : new RunContext<TContext>();
+              ? context._applicationContext()
+              : new RunContext(context as TContext);
       const shouldClearToolInput =
         !shouldCaptureToolInput &&
         typeof runContextBase.toolInput !== 'undefined';
-      const runContext: RunContext<TContext> =
-        shouldCaptureToolInput &&
+      return shouldCaptureToolInput &&
         typeof runContextBase._forkWithToolInput === 'function'
-          ? runContextBase._forkWithToolInput(input)
-          : shouldClearToolInput &&
-              typeof runContextBase._forkWithoutToolInput === 'function'
-            ? runContextBase._forkWithoutToolInput()
-            : runContextBase;
-      return runContext;
+        ? runContextBase._forkWithToolInput(input)
+        : shouldClearToolInput &&
+            typeof runContextBase._forkWithoutToolInput === 'function'
+          ? runContextBase._forkWithoutToolInput()
+          : runContextBase;
+    };
+    const resolveContext = (
+      context: RunContext<TContext> | undefined,
+      input: unknown,
+    ) => {
+      const caller = resolveCaller(context, input);
+      return context instanceof RunContext
+        ? context._forAgentTool(caller)
+        : caller;
+    };
+    const nestedConfig = (parent: Partial<RunConfig> | undefined) =>
+      mergeAgentToolRunConfig(
+        getInheritedAgentToolRunConfig(
+          parent,
+          runConfig,
+          selectModel(this.model, runConfig?.model),
+        ),
+        runConfig,
+      );
+    const callerPolicy = () => {
+      const configured = runOptions?.context;
+      return {
+        strategy: resumeState?.contextStrategy ?? 'merge',
+        configured:
+          configured instanceof RunContext
+            ? configured
+            : typeof configured === 'undefined'
+              ? ('inherit' as const)
+              : ('data' as const),
+      };
+    };
+    const contextMatches = (
+      parent: RunContext<TContext> | undefined,
+      child: RunState<TContext, TAgent>,
+    ) => {
+      const original = preparedCallers.get(child);
+      const { strategy, configured } = callerPolicy();
+      if (!original || original.strategy !== strategy) return false;
+      if (strategy === 'preferSerialized') return true;
+      // Application data may be shared by callers with independent grants.
+      if (configured instanceof RunContext) {
+        return (
+          original.configured instanceof RunContext &&
+          configured._sharesApprovalState(original.configured) &&
+          Object.is(child._context.context, configured.context)
+        );
+      }
+      return (
+        original.configured === configured &&
+        Object.is(
+          child._context.context,
+          configured === 'inherit' ? parent?.context : runOptions?.context,
+        )
+      );
     };
     const restore = async (
       serialized: string,
       context: RunContext<TContext> | undefined,
       runContext: RunContext<TContext>,
       prepared?: RunState<TContext, TAgent>,
+      memoryRoot?: Agent<any, any>,
+      prepareLocalInput = false,
     ) => {
       const contextStrategy = resumeState?.contextStrategy ?? 'merge';
+      if (prepared && !contextMatches(context, prepared)) {
+        throw new MemoryCheckpointError(
+          'The agent tool context changed after preparation. Retry with the original context.',
+        );
+      }
       if (contextStrategy === 'preferSerialized') {
         return (
-          prepared ?? RunState.fromString<TContext, TAgent>(this, serialized)
+          prepared ??
+          buildRunStateFromString<TContext, TAgent>(this, serialized, {
+            memoryRoot,
+            prepareLocalInput,
+          })
         );
+      }
+      if (prepared) {
+        // The input builder can replace the live caller's data after
+        // resolveContext has already forked the tool input.
+        if (!Object.is(prepared._context.context, runContext.context)) {
+          throw new MemoryCheckpointError(
+            'The agent tool context changed after preparation. Retry with the original context.',
+          );
+        }
+        // Preflight captured an earlier view of the caller. A newer
+        // rejection must supersede even a saved sticky approval.
+        // The input builder could edit the parent after the invocation
+        // view was created. Merge the current decisions before taking
+        // the baseline for any subsequent caller edits.
+        context?._syncCallerApprovals();
+        const live =
+          contextStrategy === 'merge' && context && runContext !== context
+            ? context._withLiveDecisions(runContext)
+            : runContext;
+        prepared._context._replaceApprovalState(
+          prepared._context._withLiveDecisions(live),
+        );
+        prepared._deferCallerApprovals(
+          runContext,
+          contextStrategy === 'merge' ? prepared._context.toolInput : undefined,
+          contextStrategy === 'merge' ? context : undefined,
+        );
+        return prepared;
       }
       if (contextStrategy === 'merge' && context && runContext !== context) {
         runContext._mergeApprovalState(context);
       }
-      if (prepared) {
-        // Publish approval changes only when this invocation actually starts.
-        runContext._mergeApprovalState(prepared._context);
-        if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
-          runContext.toolInput = prepared._context.toolInput;
-        }
-        prepared._context = runContext;
-        return prepared;
-      }
-      return RunState.fromStringWithContext<TContext, TAgent>(
-        this,
+      return buildRunStateFromString<TContext, TAgent>(this, serialized, {
+        contextOverride: runContext,
+        contextStrategy,
+        memoryRoot,
+        prepareLocalInput,
+      });
+    };
+    const prepare = async (
+      serialized: string,
+      context: RunContext<TContext> | undefined,
+      caller: RunContext<TContext>,
+      memoryRoot?: Agent<any, any>,
+      prepareLocalInput?: boolean,
+    ) => {
+      const original = callerPolicy();
+      const child = await restore(
         serialized,
-        runContext,
-        { contextStrategy },
+        context,
+        caller._cloneForRunStateDeserialization({ forAgentTool: true }),
+        undefined,
+        memoryRoot,
+        prepareLocalInput,
       );
+      child._isolatesChildApprovals = true;
+      preparedCallers.set(child, original);
+      return child;
     };
     const baseTool = tool<ToolInputParametersStrict, TContext, string>({
       name: resolvedToolName,
@@ -947,47 +1076,116 @@ export class Agent<
         details?: ToolCallDetails,
       ) => {
         const typedParams = params as ToolExecuteArgument<TParameters>;
-        const runContext = resolveContext(context, typedParams);
+        const checkpoint = details && getAgentToolCheckpoint(details);
+        let prepared = details?.resumeState
+          ? getPreparedAgentToolState(details)
+          : undefined;
+        const initialContext =
+          prepared || checkpoint?.deferredRestore
+            ? undefined
+            : resolveContext(context, typedParams);
         const agentToolInvocation: AgentToolInvocation = {
           toolName: details?.toolCall?.name ?? baseTool.name,
           toolCallId: details?.toolCall?.callId,
           toolArguments: details?.toolCall?.arguments,
         };
-        const resolvedInput = await resolveAgentToolInput({
-          params: typedParams,
-          schemaInfo,
-          inputBuilder,
-        });
+        const buildInput = () =>
+          resolveAgentToolInput({
+            params: typedParams,
+            schemaInfo,
+            inputBuilder,
+          });
+        const receiver = runOptions?.context;
+        const resolvedInput =
+          receiver instanceof RunContext &&
+          receiver !== context?._applicationContext()
+            ? await receiver._withRunInspection(buildInput)
+            : await buildInput();
         if (
           typeof resolvedInput !== 'string' &&
           !Array.isArray(resolvedInput)
         ) {
           throw new ModelBehaviorError('Agent tool called with invalid input');
         }
-        const inheritedRunConfig = getInheritedAgentToolRunConfig(
+        // A start hook or input builder can change the parent permission
+        // or tool input after preflight. Admit the child on a fresh fork.
+        const runContext =
+          initialContext ?? resolveContext(context, typedParams);
+        const nestedRunConfig = nestedConfig(
           getAgentToolParentRunConfigFromDetails(details),
-          runConfig,
-          selectModel(this.model, runConfig?.model),
-        );
-        const nestedRunConfig = mergeAgentToolRunConfig(
-          inheritedRunConfig,
-          runConfig,
         );
         const runner = new Runner(nestedRunConfig);
+        if (checkpoint) agentToolCheckpoints.set(runner, checkpoint);
         setRunnerParentUsageRecorder(runner, getToolUsageRecorder(details));
         setRunnerInvocationSpanParent(
           runner,
           getToolCallParentSpanFromDetails(details),
         );
+        // The nested runner can cover its parent's receiver only if
+        // they share the approval state. Otherwise callbacks can still
+        // read the parent independently, e.g. in a stream listener.
+        const suspendForChild = (child: RunContext<TContext> | undefined) =>
+          checkpoint &&
+          child &&
+          context instanceof RunContext &&
+          context
+            ._applicationContext()
+            ._sharesApprovalState(child._applicationContext())
+            ? checkpoint.suspendInspection?.()
+            : undefined;
         let runInput: string | AgentInputItem[] | RunState<TContext, TAgent> =
           resolvedInput;
         if (details?.resumeState) {
-          runInput = await restore(
-            details.resumeState,
-            context,
-            runContext,
-            getPreparedAgentToolState(details),
+          const resume = suspendForChild(
+            resumeState?.contextStrategy === 'preferSerialized'
+              ? undefined
+              : runContext,
           );
+          try {
+            // Input construction can yield. Keep the caller's latest
+            // decisions private until the child has admitted its calls.
+            if (prepared || checkpoint?.deferredRestore) {
+              checkpoint?.batch.root._context._syncCallerApprovals();
+              checkpoint?.batch.root._assertPreparedMemoryOwners();
+              // Now that input is available, take the same private path as
+              // an early restore. Never merge into the public child while
+              // discovery or recipient validation can still fail.
+              prepared ??= await prepare(
+                details.resumeState,
+                context,
+                runContext,
+                checkpoint?.memoryRoot,
+              );
+              prepared._assertPreparedMemoryOwners();
+            }
+            runInput = await restore(
+              details.resumeState,
+              context,
+              runContext,
+              prepared,
+              checkpoint?.memoryRoot,
+            );
+          } catch (error) {
+            if (
+              checkpoint &&
+              (checkpoint.deferredRestore ||
+                error instanceof MemoryCheckpointError)
+            )
+              checkpoint.batch.failure ??= { error };
+            throw error;
+          } finally {
+            resume?.();
+          }
+          if (checkpoint) {
+            checkpoint.resumedTurn = runInput._currentTurn;
+            if (details.toolCall)
+              restoreAgentToolSessions(
+                checkpoint,
+                details.toolCall.callId,
+                runInput,
+                (runOptions?.sandbox ?? nestedRunConfig.sandbox)?.client,
+              );
+          }
           if (context && runInput._context !== context) {
             for (const item of runInput.getInterruptions()) {
               const rejection = context._getMcpRejection(item);
@@ -1030,49 +1228,64 @@ export class Agent<
           ...(combinedSignal ? { signal: combinedSignal } : {}),
         };
         try {
-          const result = shouldStream
-            ? await runner.run(this, runInput, {
-                ...runOptionsWithContext,
-                stream: true,
-              })
-            : await runner.run(this, runInput, {
-                ...runOptionsWithContext,
-              });
-          const streamPayload = {
-            agent: this,
-            toolCall: details?.toolCall,
-          };
+          const resume = suspendForChild(
+            runInput instanceof RunState ? runInput._context : runContext,
+          );
+          let result;
+          try {
+            result = shouldStream
+              ? await runner.run(this, runInput, {
+                  ...runOptionsWithContext,
+                  stream: true,
+                })
+              : await runner.run(this, runInput, {
+                  ...runOptionsWithContext,
+                });
+            const streamPayload = {
+              agent: this,
+              toolCall: details?.toolCall,
+            };
 
-          if (shouldStream) {
-            // Cast through unknown: the async iterator shape matches and we want to drain the stream for side effects while keeping the public API stable.
-            const streamResult = result as unknown as StreamedRunResult<
-              TContext,
-              Agent<TContext, AgentOutputType>
-            >;
-            // Drain the stream to deliver every event to registered handlers; ensure completion awaited so the nested run finishes before returning.
-            await drainAgentToolStream(
-              streamResult,
-              (event) => emitEvent({ event, ...streamPayload }),
-              combinedSignal!,
-              streamController!,
-            );
-            if (streamResult.cancelled) {
-              const currentStep = streamResult.state._currentStep;
-              const hasCommittedOutcome =
-                (currentStep?.type === 'next_step_final_output' &&
-                  streamResult.state._currentTurnInProgress === false) ||
-                (streamResult.interruptions?.length ?? 0) > 0;
-              if (!hasCommittedOutcome) {
-                combinedSignal?.throwIfAborted();
-                throw new Error('Nested agent run was cancelled.');
+            if (shouldStream) {
+              // Cast through unknown: the async iterator shape matches and we want to drain the stream for side effects while keeping the public API stable.
+              const streamResult = result as unknown as StreamedRunResult<
+                TContext,
+                Agent<TContext, AgentOutputType>
+              >;
+              // Drain the stream to deliver every event to registered handlers; ensure completion awaited so the nested run finishes before returning.
+              await drainAgentToolStream(
+                streamResult,
+                (event) => {
+                  const emit = () => emitEvent({ event, ...streamPayload });
+                  return streamResult.runContext instanceof RunContext
+                    ? streamResult.runContext._withRunInspection(emit)
+                    : emit();
+                },
+                combinedSignal!,
+                streamController!,
+              );
+              if (streamResult.cancelled) {
+                const currentStep = streamResult.state._currentStep;
+                const hasCommittedOutcome =
+                  (currentStep?.type === 'next_step_final_output' &&
+                    streamResult.state._currentTurnInProgress === false) ||
+                  (streamResult.interruptions?.length ?? 0) > 0;
+                if (!hasCommittedOutcome) {
+                  combinedSignal?.throwIfAborted();
+                  throw new Error('Nested agent run was cancelled.');
+                }
               }
             }
+          } finally {
+            resume?.();
           }
-
           const completedResult = result as CompletedRunResult<
             TContext,
             TAgent
           >;
+          // A sibling can fail while the output extractor is suspended.
+          if (checkpoint && !completedResult.interruptions?.length)
+            checkpoint.batch.advanced = true;
           if (completedResult.state instanceof RunState) {
             completedResult.state._agentToolInvocation = agentToolInvocation;
           }
@@ -1099,9 +1312,21 @@ export class Agent<
           if ((completedResult.interruptions?.length ?? 0) > 0) {
             outputText = '';
           } else if (typeof customOutputExtractor === 'function') {
-            outputText = await customOutputExtractor(
-              completedResultWithAgentToolInvocation,
-            );
+            const extract = async () =>
+              customOutputExtractor(completedResultWithAgentToolInvocation);
+            const receiver = completedResult.runContext;
+            // The child has finished. An inherited extractor belongs to
+            // the invoking tool, whose inspection is active again.
+            outputText =
+              receiver instanceof RunContext &&
+              !(
+                context instanceof RunContext &&
+                context
+                  ._applicationContext()
+                  ._sharesApprovalState(receiver._applicationContext())
+              )
+                ? await receiver._withRunInspection(extract)
+                : await extract();
           } else {
             const outputGuardrailResult =
               completedResult.outputGuardrailResults?.at(-1);
@@ -1146,6 +1371,12 @@ export class Agent<
             );
           }
           return outputText;
+        } catch (error) {
+          // The outer runner must retain the previous approval on a failed
+          // resume. Formatting this as output would orphan its workspace.
+          if (checkpoint && error instanceof MemoryCheckpointError)
+            checkpoint.batch.failure ??= { error };
+          throw error;
         } finally {
           cleanupSignalListeners();
         }
@@ -1163,14 +1394,42 @@ export class Agent<
       },
     };
     registerAgentToolSourceAgent(agentTool, this, {
+      buildsInput: typeof inputBuilder === 'function',
+      childConfig: (parent) => ({
+        ...nestedConfig(parent),
+        ...(runOptions?.sandbox && { sandbox: runOptions.sandbox }),
+        ...(runOptions?.toolNameCollisionPolicy && {
+          toolNameCollisionPolicy: runOptions.toolNameCollisionPolicy,
+        }),
+      }),
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,
-      restore: (serialized, context, input) =>
-        restore(
+      contextMatches,
+      configuredCaller: () => {
+        const { strategy, configured } = callerPolicy();
+        return strategy !== 'preferSerialized' &&
+          configured instanceof RunContext
+          ? configured
+          : undefined;
+      },
+      resolveCaller: (parent, input) =>
+        resumeState?.contextStrategy === 'preferSerialized'
+          ? undefined
+          : resolveCaller(parent, input),
+      restore: async (
+        serialized,
+        context,
+        input,
+        memoryRoot,
+        prepareLocalInput,
+      ) =>
+        prepare(
           serialized,
           context,
-          resolveContext(context, input)._cloneForRunStateDeserialization(),
+          resolveContext(context, input),
+          memoryRoot,
+          prepareLocalInput,
         ),
     });
 
@@ -1186,11 +1445,13 @@ export class Agent<
   async getSystemPrompt(
     runContext: RunContext<TContext>,
   ): Promise<string | undefined> {
-    if (typeof this.instructions === 'function') {
-      return await this.instructions(runContext, this);
-    }
+    return withIndependentInspection(runContext, async () => {
+      if (typeof this.instructions === 'function') {
+        return await this.instructions(runContext, this);
+      }
 
-    return this.instructions;
+      return this.instructions;
+    });
   }
 
   /**
@@ -1202,10 +1463,12 @@ export class Agent<
   async getPrompt(
     runContext: RunContext<TContext>,
   ): Promise<Prompt | undefined> {
-    if (typeof this.prompt === 'function') {
-      return await this.prompt(runContext, this);
-    }
-    return this.prompt;
+    return withIndependentInspection(runContext, async () => {
+      if (typeof this.prompt === 'function') {
+        return await this.prompt(runContext, this);
+      }
+      return this.prompt;
+    });
   }
 
   /**
@@ -1216,24 +1479,27 @@ export class Agent<
     runContext: RunContext<TContext>,
     tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
-    if (this.mcpServers.length > 0) {
-      const includeServerInToolNames =
-        this.mcpConfig.includeServerInToolNames === true;
-      return getAllMcpTools({
-        mcpServers: this.mcpServers,
-        runContext,
-        agent: getPublicAgent(this),
-        convertSchemasToStrict: this.mcpConfig.convertSchemasToStrict === true,
-        errorFunction: this.mcpConfig.errorFunction,
-        includeServerInToolNames,
-        reservedToolNames: includeServerInToolNames
-          ? await this.getMcpToolReservedNames(runContext)
-          : undefined,
-        tracingParent,
-      });
-    }
+    return withIndependentInspection(runContext, async () => {
+      if (this.mcpServers.length > 0) {
+        const includeServerInToolNames =
+          this.mcpConfig.includeServerInToolNames === true;
+        return getAllMcpTools({
+          mcpServers: this.mcpServers,
+          runContext,
+          agent: getPublicAgent(this),
+          convertSchemasToStrict:
+            this.mcpConfig.convertSchemasToStrict === true,
+          errorFunction: this.mcpConfig.errorFunction,
+          includeServerInToolNames,
+          reservedToolNames: includeServerInToolNames
+            ? await this.getMcpToolReservedNames(runContext)
+            : undefined,
+          tracingParent,
+        });
+      }
 
-    return [];
+      return [];
+    });
   }
 
   private async getMcpToolReservedNames(
@@ -1255,6 +1521,11 @@ export class Agent<
     return reservedToolNames;
   }
 
+  /** @internal Route discovery must use the declaring SDK's namespace symbols. */
+  _declaredToolKey(tool: Tool<TContext>) {
+    return getFunctionToolLookupKeyForTool(tool) ?? tool.name;
+  }
+
   /**
    * All agent tools, including the MCP and function tools.
    *
@@ -1264,33 +1535,35 @@ export class Agent<
     runContext: RunContext<TContext>,
     tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
-    const mcpTools = await this.getMcpTools(runContext, tracingParent);
-    const enabledTools: Tool<TContext>[] = [];
+    return withIndependentInspection(runContext, async () => {
+      const mcpTools = await this.getMcpTools(runContext, tracingParent);
+      const enabledTools: Tool<TContext>[] = [];
 
-    for (const candidate of [...this.tools]) {
-      if (candidate.type === 'function') {
-        const maybeIsEnabled = (
-          candidate as { isEnabled?: ToolEnabledFunction<TContext> | boolean }
-        ).isEnabled;
+      for (const candidate of [...this.tools]) {
+        if (candidate.type === 'function') {
+          const maybeIsEnabled = (
+            candidate as { isEnabled?: ToolEnabledFunction<TContext> | boolean }
+          ).isEnabled;
 
-        const enabled =
-          typeof maybeIsEnabled === 'function'
-            ? await maybeIsEnabled(runContext, getPublicAgent(this))
-            : typeof maybeIsEnabled === 'boolean'
-              ? maybeIsEnabled
-              : true;
-        if (!enabled) {
-          continue;
+          const enabled =
+            typeof maybeIsEnabled === 'function'
+              ? await maybeIsEnabled(runContext, getPublicAgent(this))
+              : typeof maybeIsEnabled === 'boolean'
+                ? maybeIsEnabled
+                : true;
+          if (!enabled) {
+            continue;
+          }
         }
+        enabledTools.push(
+          candidate.type === 'function'
+            ? await applyMcpToolApprovalPolicy(candidate, this)
+            : candidate,
+        );
       }
-      enabledTools.push(
-        candidate.type === 'function'
-          ? await applyMcpToolApprovalPolicy(candidate, this)
-          : candidate,
-      );
-    }
 
-    return [...mcpTools, ...enabledTools];
+      return [...mcpTools, ...enabledTools];
+    });
   }
 
   hasExplicitToolConfig(): boolean {
@@ -1305,14 +1578,16 @@ export class Agent<
   async getEnabledHandoffs(
     runContext: RunContext<TContext>,
   ): Promise<Handoff<any, any>[]> {
-    const handoffs = this.handoffs?.map((h) => getHandoff(h)) ?? [];
-    const enabled: Handoff<any, any>[] = [];
-    for (const handoff of handoffs) {
-      if (await handoff.isEnabled({ runContext, agent: this })) {
-        enabled.push(handoff);
+    return withIndependentInspection(runContext, async () => {
+      const handoffs = this.handoffs?.map((h) => getHandoff(h)) ?? [];
+      const enabled: Handoff<any, any>[] = [];
+      for (const handoff of handoffs) {
+        if (await handoff.isEnabled({ runContext, agent: this })) {
+          enabled.push(handoff);
+        }
       }
-    }
-    return enabled;
+      return enabled;
+    });
   }
 
   /**

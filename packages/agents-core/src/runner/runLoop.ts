@@ -11,7 +11,7 @@ import type { RunState } from '../runState';
 import type { RunConfig, Runner, ToolErrorFormatter } from '../run';
 import { getFunctionToolStateKeyForCall } from '../toolIdentity';
 import type { SingleStepResult } from './steps';
-import type { ProcessedResponse } from './types';
+import type { ProcessedResponse, ToolRunFunction } from './types';
 import type { ResumedSessionWritePreparation } from './sessionPersistence';
 import { getServerConversationOwner } from './conversation';
 import {
@@ -281,6 +281,7 @@ export async function resumeInterruptedTurn<
   signal?: AbortSignal;
   onStepItems?: (turnResult: SingleStepResult) => void;
   validateHandoffAgent?: (agent: Agent<any, any>) => void;
+  preparesSessionWrite?: boolean;
   beforeResumedSideEffects?: () => Promise<
     ResumedSessionWritePreparation | undefined
   >;
@@ -297,6 +298,18 @@ export async function resumeInterruptedTurn<
     beforeResumedSideEffects,
     onHandoff,
   } = options;
+  // A later child's discovery can change an earlier route even when no
+  // child needed a sandbox. Validate before any session callback.
+  // Ordinary nested runs reuse the selection made during restoration.
+  // Replaying stateful enablement callbacks can change that selection.
+  const checkCalls = state._hasPreparedMemoryCalls();
+  const enabledBeforeSession = options.preparesSessionWrite
+    ? new Set<ToolRunFunction<any>>()
+    : undefined;
+  if (checkCalls)
+    await state._checkPreparedCalls(undefined, enabledBeforeSession);
+  state._context._syncCallerApprovals();
+  state._assertPreparedMemoryOwners();
   // Validate recipient continuity before resumed-session callbacks can run.
   preflightToolInvocations(
     state._currentAgent,
@@ -304,7 +317,7 @@ export async function resumeInterruptedTurn<
     state._lastProcessedResponse!,
   );
   // A rejection also produces a tool result that must survive the next pause or failure.
-  const hasLocalToolDecision = state.getInterruptions().some((item) => {
+  const hasLocalToolDecision = state._pendingToolDecisions().some((item) => {
     const rawItem = item.rawItem;
     if (rawItem.type === 'hosted_tool_call') {
       return false;
@@ -323,6 +336,8 @@ export async function resumeInterruptedTurn<
     return (
       toolName !== undefined &&
       callId !== undefined &&
+      // Prepare the Session write for the actual interrupted owner.
+      // The dispatch path separately filters grants held by its siblings.
       state._context._resolveToolInvocationApproval(
         item.agent,
         toolName,
@@ -335,28 +350,59 @@ export async function resumeInterruptedTurn<
     hasLocalToolDecision || pendingHandoffs.length > 0
       ? await beforeResumedSideEffects?.()
       : undefined;
+  // The session callback can itself yield and invalidate a prepared route.
+  if (
+    beforeResumedSideEffects &&
+    (hasLocalToolDecision || pendingHandoffs.length > 0)
+  ) {
+    if (checkCalls)
+      await state._checkPreparedCalls(undefined, enabledBeforeSession);
+    if (state._pendingCallerContext) {
+      state._context._syncCallerApprovals();
+      preflightToolInvocations(
+        state._currentAgent,
+        state,
+        state._lastProcessedResponse!,
+      );
+    }
+    state._assertPreparedMemoryOwners();
+  }
+  if (checkCalls) await state._finishPreparedActions();
   let unfilteredHandoffInput: ResumedSessionWritePreparation['handoffInput'];
-  const turnResult = await resolveInterruptedTurn<TContext>(
-    state._currentAgent,
-    state._originalInput,
-    state._generatedItems,
-    state._lastTurnResponse!,
-    state._lastProcessedResponse as ProcessedResponse<unknown>,
-    runner,
-    state,
-    toolErrorFormatter,
-    agentToolParentRunConfig,
-    signal,
-    validateHandoffAgent,
-    preparation
-      ? (input) => {
-          unfilteredHandoffInput = state._captureHandoffInput(
-            input.inputHistory,
-            [...input.preHandoffItems, ...input.newItems],
-          );
-        }
-      : undefined,
-  );
+  // Only share application data once the preflight snapshot has passed.
+  const detach =
+    state._pendingCallerContext &&
+    state._context._shareApplicationContext(
+      state._pendingCallerContext.caller,
+      state._pendingCallerContext.filtered,
+    );
+  let turnResult: SingleStepResult;
+  try {
+    turnResult = await resolveInterruptedTurn<TContext>(
+      state._currentAgent,
+      state._originalInput,
+      state._generatedItems,
+      state._lastTurnResponse!,
+      state._lastProcessedResponse as ProcessedResponse<unknown>,
+      runner,
+      state,
+      toolErrorFormatter,
+      agentToolParentRunConfig,
+      signal,
+      validateHandoffAgent,
+      preparation
+        ? (input) => {
+            unfilteredHandoffInput = state._captureHandoffInput(
+              input.inputHistory,
+              [...input.preHandoffItems, ...input.newItems],
+            );
+          }
+        : undefined,
+    );
+  } finally {
+    detach?.();
+  }
+  state._publishCallerApprovals();
   const resumedSideEffects =
     turnResult.nextStep.type === 'next_step_handoff' ||
     // A handled invocation can have external effects even when every sibling approval was rejected.
@@ -376,7 +422,11 @@ export async function resumeInterruptedTurn<
       );
     }) ||
     (hasLocalToolDecision &&
-      turnResult.generatedItems.length > state._currentTurnPersistedItemCount);
+      turnResult.generatedItems.some(
+        (item, index) =>
+          index >= state._currentTurnPersistedItemCount &&
+          item.type !== 'tool_approval_item',
+      ));
 
   if (preparation && unfilteredHandoffInput) {
     preparation.handoffInput = state._captureHandoffInput(

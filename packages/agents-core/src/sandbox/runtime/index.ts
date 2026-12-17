@@ -1,5 +1,11 @@
 export * from './agentPreparation';
-export * from './manager';
+export { SandboxRuntimeManager } from './manager';
 export * from './runAsManifest';
 export * from './spans';
-export * from './toolRehydration';
+export {
+  getSerializedApplyPatchToolPlaceholder,
+  getSerializedComputerToolPlaceholder,
+  getSerializedFunctionToolPlaceholder,
+  getSerializedShellToolPlaceholder,
+  processedResponseRequiresExecutionToolRehydration,
+} from './toolRehydration';
