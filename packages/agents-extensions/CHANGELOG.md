@@ -1,5 +1,48 @@
 # @openai/agents-extensions
 
+## 0.24.0
+
+### Minor Changes
+
+- 3c00b28: fix(extensions): require `local_image.path` to reference an image registered in `codexTool({ imageAttachments })` (openai/openai-agents-python#6171)
+
+### Patch Changes
+
+- a08a51a: fix(extensions): reject malformed A2A agent card entries during discovery
+
+  Discovery rejects cards with more than 28,339 skills. Omitted skill fields still use their defaults.
+
+- c01d6fa: feat(extensions): add an optional A2A 1.0 JSON-RPC client with explicit task control
+- c7b1203: fix(extensions): validate nested workspace tar paths by component (openai/openai-agents-python#6175)
+- 66e252d: fix(extensions): Pass `{ reasoningOrder: 'before-tool' }` to `createAiSdkUiMessageStream` to show completed summaries before function previews without delaying tool input. The default order stays the same (#2841).
+- e559be5: docs: use GPT-6.2 Sol in the AI SDK adapter and Responses compaction examples.
+- 11d37e7: fix(deps): bump ws from 8.23.1 to 8.23.2.
+- 87ea870: fix(sandbox): isolate verified GCSFuse installation for Blaxel mounts
+- 6bbeed0: fix(realtime): use `gpt-live-transcribe` for Realtime input captions by default. Set `audio.input.transcription` to select another model or pass `null` to disable transcription.
+- 7fa3bca: fix(extensions): stop A2A transfers when fetch exposes no response body
+- Updated dependencies [e3ac5dc]
+- Updated dependencies [08907ec]
+- Updated dependencies [3b9207f]
+- Updated dependencies [1f4590c]
+- Updated dependencies [149e519]
+- Updated dependencies [6023ef2]
+- Updated dependencies [2492a13]
+- Updated dependencies [28cdd2a]
+- Updated dependencies [20ddcb8]
+- Updated dependencies [082b4f5]
+- Updated dependencies [57aa3a0]
+- Updated dependencies [828aa96]
+- Updated dependencies [0e60824]
+- Updated dependencies [5d5057c]
+- Updated dependencies [d93b7b5]
+- Updated dependencies [466eb1d]
+- Updated dependencies [57df016]
+- Updated dependencies [23366d1]
+- Updated dependencies [d860dd6]
+- Updated dependencies [429ee0b]
+- Updated dependencies [461d01b]
+  - @openai/agents-core@0.24.0
+
 ## 0.23.2
 
 ### Patch Changes

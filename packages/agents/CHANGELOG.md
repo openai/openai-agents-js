@@ -1,5 +1,42 @@
 # @openai/agents
 
+## 0.24.0
+
+### Patch Changes
+
+- 19d8047: docs: use GPT-6.2 Sol in the sandbox workspace example and GPT-6 Luna for Live order delegation.
+- Updated dependencies [92f775a]
+- Updated dependencies [f5a0e37]
+- Updated dependencies [e3ac5dc]
+- Updated dependencies [e559be5]
+- Updated dependencies [08907ec]
+- Updated dependencies [11d37e7]
+- Updated dependencies [3b9207f]
+- Updated dependencies [1f4590c]
+- Updated dependencies [149e519]
+- Updated dependencies [6023ef2]
+- Updated dependencies [6bbeed0]
+- Updated dependencies [2492a13]
+- Updated dependencies [28cdd2a]
+- Updated dependencies [20ddcb8]
+- Updated dependencies [082b4f5]
+- Updated dependencies [28c2436]
+- Updated dependencies [57aa3a0]
+- Updated dependencies [828aa96]
+- Updated dependencies [0e60824]
+- Updated dependencies [5d5057c]
+- Updated dependencies [d93b7b5]
+- Updated dependencies [466eb1d]
+- Updated dependencies [8bffb21]
+- Updated dependencies [57df016]
+- Updated dependencies [23366d1]
+- Updated dependencies [d860dd6]
+- Updated dependencies [429ee0b]
+- Updated dependencies [461d01b]
+  - @openai/agents-openai@0.24.0
+  - @openai/agents-core@0.24.0
+  - @openai/agents-realtime@0.24.0
+
 ## 0.23.2
 
 ### Patch Changes
