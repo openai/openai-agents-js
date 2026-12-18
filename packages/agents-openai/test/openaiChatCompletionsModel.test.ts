@@ -18,6 +18,8 @@ import {
 } from '@openai/agents-core';
 import { OpenAIChatCompletionsModel } from '../src/openaiChatCompletionsModel';
 import { HEADERS } from '../src/defaults';
+import * as defaults from '../src/defaults';
+import { OpenAIProvider } from '../src/openaiProvider';
 import logger from '../src/logger';
 
 vi.mock('../src/openaiChatCompletionsStreaming', () => {
@@ -120,6 +122,9 @@ describe('OpenAIChatCompletionsModel', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     setTracingDisabled(true);
     setTraceProcessors([]);
   });
@@ -2053,6 +2058,86 @@ describe('OpenAIChatCompletionsModel', () => {
       expect(args.reasoning_effort).toBeUndefined();
       expect(args.verbosity).toBe('low');
       expect(args.tools).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { baseURL: undefined, expected: 'none' },
+    { baseURL: 'https://us.api.openai.com/v1', expected: 'none' },
+    { baseURL: 'https://eu.api.openai.com/v1', expected: 'none' },
+    { baseURL: 'https://ae.api.openai.com/v1', expected: 'none' },
+    { baseURL: 'https://au.api.openai.com/v1', expected: 'none' },
+    { baseURL: 'https://in.api.openai.com/v1', expected: 'none' },
+    { baseURL: 'https://jp.api.openai.com/v1', expected: 'none' },
+    { baseURL: 'https://API.OpenAI.com/v1/', expected: 'none' },
+    { baseURL: 'https://EU.api.openai.com/path/../v1?x=1', expected: 'none' },
+    { baseURL: 'https://eu.api.openai.com.example.org/v1' },
+    { baseURL: 'https://us.api.openai.com:8443/v1' },
+    { baseURL: 'https://api.openai.com/custom/v1' },
+    { baseURL: 'https://us.api.openai.com/v1//.' },
+    { baseURL: 'https://eu.api.openai.com/v1#test' },
+    { baseURL: 'https://eu.api.openai.com/v1 ' },
+    { baseURL: 'http://eu.api.openai.com/v1' },
+    { providerData: { model: 'custom' } },
+    { providerData: { tools: [] } },
+    { providerData: { reasoning_effort: undefined } },
+    { providerData: { reasoning_effort: 'low' }, expected: 'low' },
+    { agentSettings: { maxTokens: 23 }, expected: 'none' },
+    { agentSettings: { maxTokens: 23, reasoning: {} } },
+    { agentSettings: { maxTokens: 23, reasoning: { effort: null } } },
+    { agentSettings: { maxTokens: 23, reasoning: { effort: undefined } } },
+    {
+      agentSettings: { maxTokens: 23, reasoning: { effort: 'low' as const } },
+      expected: 'low',
+    },
+    {
+      agentSettings: { maxTokens: 23 },
+      baseURL: 'https://compatible.example/v1',
+      legacyLimit: true,
+    },
+    { supplied: 'injected' },
+    { supplied: 'default' },
+  ])(
+    'sends the intended handoff effort with %o',
+    async ({ baseURL, supplied, agentSettings, providerData, expected }) => {
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+      vi.stubEnv('OPENAI_BASE_URL', undefined);
+      vi.stubEnv('OPENAI_API_KEY', 'test-key');
+      const requests: OpenAI.ChatCompletionCreateParams[] = [];
+      vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+        requests.push(JSON.parse(String(init.body)));
+        return Response.json({
+          id: 'r',
+          choices: [{ message: { content: 'done' }, finish_reason: 'stop' }],
+        });
+      });
+      const client = supplied ? new OpenAI({ dataResidency: 'eu' }) : undefined;
+      if (supplied === 'default') {
+        vi.spyOn(defaults, 'getDefaultOpenAIClient').mockReturnValue(client);
+      }
+      const runner = new Runner({
+        modelProvider: new OpenAIProvider({
+          baseURL,
+          openAIClient: supplied === 'injected' ? client : undefined,
+          useResponses: false,
+        }),
+        modelSettings: agentSettings
+          ? undefined
+          : { providerData, maxTokens: 23 },
+        tracingDisabled: true,
+      });
+
+      await runner.run(
+        new Agent({
+          name: 'Agent',
+          modelSettings: agentSettings,
+          handoffs: [new Agent({ name: 'Other' })],
+        }),
+        'delegate',
+      );
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0].reasoning_effort).toBe(expected);
     },
   );
 

@@ -1,6 +1,7 @@
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
+  getDefaultModelSettings,
   ModelBehaviorError,
   NoopSpan,
   Usage,
@@ -42,7 +43,7 @@ import {
 import { protocol } from '@openai/agents-core';
 import { getOpenAIRetryAdvice } from './retryAdvice';
 import { normalizePromptCacheRetention } from './utils/modelSettings';
-import type { OpenAIClient } from './openaiClient';
+import { isProviderOpenAIClient, type OpenAIClient } from './openaiClient';
 import {
   contentFilterRefusal,
   redactContentFilterReasons,
@@ -782,6 +783,7 @@ export class OpenAIChatCompletionsModel implements Model {
         'A guarded handoff cannot override the checked messages.',
       );
     }
+    const isOpenAIChat = isProviderOpenAIClient(this.#client);
     const omitImplicitReasoningEffort =
       requestInternal?.reasoningEffortImplicit === true &&
       (providerData.reasoning_effort !== undefined ||
@@ -845,6 +847,23 @@ export class OpenAIChatCompletionsModel implements Model {
       prompt_cache_options: request.modelSettings.promptCacheOptions,
       ...providerData,
     };
+
+    // Agent settings such as maxTokens replace the SDK defaults. Apply only
+    // the known tool default and preserve explicit omissions and overrides.
+    if (
+      isOpenAIChat &&
+      requestData.tools === tools &&
+      GPT_56_MODEL_PATTERN.test(this.#model) &&
+      !('model' in providerData) &&
+      !('reasoning_effort' in providerData) &&
+      (requestInternal?.reasoningEffortImplicit === true
+        ? request.modelSettings.reasoning?.effort === 'none'
+        : requestInternal?.reasoningEffortImplicit === undefined &&
+          !('reasoning' in request.modelSettings) &&
+          getDefaultModelSettings(this.#model).reasoning?.effort === 'none')
+    ) {
+      requestData.reasoning_effort = 'none';
+    }
 
     // These Chat Completions models require non-reasoning mode for function tools.
     if (
