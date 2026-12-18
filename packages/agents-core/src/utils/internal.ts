@@ -4,7 +4,11 @@ export {
   recordRetainedWindow,
   hasCompleteApprovalGroups,
 } from '../runner/sessionItems';
-export { formatInlineData, getInlineMediaType } from './inlineData';
+export {
+  formatBase64Image,
+  formatInlineData,
+  getInlineMediaType,
+} from './inlineData';
 export {
   attachModelFailureUsage,
   reportModelFailureUsage,
