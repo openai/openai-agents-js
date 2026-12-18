@@ -2071,17 +2071,23 @@ describe('OpenAIChatCompletionsModel', () => {
     { baseURL: 'https://jp.api.openai.com/v1', expected: 'none' },
     { baseURL: 'https://API.OpenAI.com/v1/', expected: 'none' },
     { baseURL: 'https://EU.api.openai.com/path/../v1?x=1', expected: 'none' },
-    { baseURL: 'https://eu.api.openai.com.example.org/v1' },
-    { baseURL: 'https://us.api.openai.com:8443/v1' },
+    { baseURL: 'https://eu.api.openai.com.example.org/v1', legacyLimit: true },
+    { baseURL: 'https://us.api.openai.com:8443/v1', legacyLimit: true },
     { baseURL: 'https://api.openai.com/custom/v1' },
-    { baseURL: 'https://us.api.openai.com/v1//.' },
-    { baseURL: 'https://eu.api.openai.com/v1#test' },
-    { baseURL: 'https://eu.api.openai.com/v1 ' },
-    { baseURL: 'http://eu.api.openai.com/v1' },
+    { baseURL: 'https://us.api.openai.com/v1//.', legacyLimit: true },
+    { baseURL: 'https://eu.api.openai.com/v1#test', legacyLimit: true },
+    { baseURL: 'https://eu.api.openai.com/v1 ', legacyLimit: true },
+    { baseURL: 'http://eu.api.openai.com/v1', legacyLimit: true },
     { providerData: { model: 'custom' } },
     { providerData: { tools: [] } },
     { providerData: { reasoning_effort: undefined } },
     { providerData: { reasoning_effort: 'low' }, expected: 'low' },
+    {
+      baseURL: 'https://eu.api.openai.com/v1',
+      providerData: { prediction: { type: 'content', content: 'x' } },
+      legacyLimit: true,
+      expected: 'none',
+    },
     { agentSettings: { maxTokens: 23 }, expected: 'none' },
     { agentSettings: { maxTokens: 23, reasoning: {} } },
     { agentSettings: { maxTokens: 23, reasoning: { effort: null } } },
@@ -2095,11 +2101,18 @@ describe('OpenAIChatCompletionsModel', () => {
       baseURL: 'https://compatible.example/v1',
       legacyLimit: true,
     },
-    { supplied: 'injected' },
-    { supplied: 'default' },
+    { supplied: 'injected', legacyLimit: true },
+    { supplied: 'default', legacyLimit: true },
   ])(
-    'sends the intended handoff effort with %o',
-    async ({ baseURL, supplied, agentSettings, providerData, expected }) => {
+    'sends the intended handoff effort and token limit with %o',
+    async ({
+      baseURL,
+      supplied,
+      agentSettings,
+      providerData,
+      expected,
+      legacyLimit,
+    }) => {
       vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
       vi.stubEnv('OPENAI_BASE_URL', undefined);
       vi.stubEnv('OPENAI_API_KEY', 'test-key');
@@ -2138,6 +2151,10 @@ describe('OpenAIChatCompletionsModel', () => {
 
       expect(requests).toHaveLength(1);
       expect(requests[0].reasoning_effort).toBe(expected);
+      expect(requests[0].max_completion_tokens).toBe(
+        legacyLimit ? undefined : 23,
+      );
+      expect(requests[0].max_tokens).toBe(legacyLimit ? 23 : undefined);
     },
   );
 

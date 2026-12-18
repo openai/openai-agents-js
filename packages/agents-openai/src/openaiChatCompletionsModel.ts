@@ -811,7 +811,8 @@ export class OpenAIChatCompletionsModel implements Model {
     const { maxTokens } = request.modelSettings;
     const tokenLimitField =
       maxTokens !== undefined &&
-      isOfficialOpenAIEndpoint(this.#client.baseURL, 'http') &&
+      (isOpenAIChat ||
+        isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')) &&
       ![
         'max_tokens',
         'max_completion_tokens',
