@@ -1,5 +1,3 @@
-import { isOpenAIBaseURL, providerOwnedClients } from './utils/openaiEndpoint';
-
 /**
  * An OpenAI client resolved through either the ESM or CommonJS declaration graph.
  *
@@ -11,6 +9,5 @@ import { isOpenAIBaseURL, providerOwnedClients } from './utils/openaiEndpoint';
 export type OpenAIClient =
   import('openai/index.mjs').OpenAI | import('openai').OpenAI;
 
-export function isProviderOpenAIClient(client: OpenAIClient): boolean {
-  return providerOwnedClients.has(client) && isOpenAIBaseURL(client.baseURL);
-}
+// Supplied clients can reroute requests after the adapter selects the token field.
+export const providerOwnedClients = new WeakSet<OpenAIClient>();

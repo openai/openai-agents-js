@@ -1,7 +1,6 @@
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
-  getDefaultModelSettings,
   ModelBehaviorError,
   NoopSpan,
   Usage,
@@ -25,7 +24,7 @@ import type {
 import OpenAI from 'openai';
 import type { Stream } from 'openai/streaming';
 import logger from './logger';
-import { HEADERS } from './defaults';
+import { DEFAULT_OPENAI_MODEL, HEADERS } from './defaults';
 import { CompletionUsage } from 'openai/resources/completions';
 import type {
   ResponseFormatText,
@@ -43,7 +42,7 @@ import {
 import { protocol } from '@openai/agents-core';
 import { getOpenAIRetryAdvice } from './retryAdvice';
 import { normalizePromptCacheRetention } from './utils/modelSettings';
-import { isProviderOpenAIClient, type OpenAIClient } from './openaiClient';
+import { providerOwnedClients, type OpenAIClient } from './openaiClient';
 import {
   contentFilterRefusal,
   redactContentFilterReasons,
@@ -783,7 +782,6 @@ export class OpenAIChatCompletionsModel implements Model {
         'A guarded handoff cannot override the checked messages.',
       );
     }
-    const isOpenAIChat = isProviderOpenAIClient(this.#client);
     const omitImplicitReasoningEffort =
       requestInternal?.reasoningEffortImplicit === true &&
       (providerData.reasoning_effort !== undefined ||
@@ -809,9 +807,16 @@ export class OpenAIChatCompletionsModel implements Model {
 
     // Keep the existing mapping for compatible providers, explicit overrides, and predicted outputs.
     const { maxTokens } = request.modelSettings;
+    const regionalDefault =
+      this.#model === DEFAULT_OPENAI_MODEL &&
+      !('model' in providerData) &&
+      providerOwnedClients.has(this.#client) &&
+      /^https:\/\/(?:us|eu|ae|au|in|jp)\.api\.openai\.com\/v1\/?$/.test(
+        this.#client.baseURL,
+      );
     const tokenLimitField =
       maxTokens !== undefined &&
-      (isOpenAIChat ||
+      (regionalDefault ||
         isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')) &&
       ![
         'max_tokens',
@@ -848,23 +853,6 @@ export class OpenAIChatCompletionsModel implements Model {
       prompt_cache_options: request.modelSettings.promptCacheOptions,
       ...providerData,
     };
-
-    // Agent settings such as maxTokens replace the SDK defaults. Apply only
-    // the known tool default and preserve explicit omissions and overrides.
-    if (
-      isOpenAIChat &&
-      requestData.tools === tools &&
-      GPT_56_MODEL_PATTERN.test(this.#model) &&
-      !('model' in providerData) &&
-      !('reasoning_effort' in providerData) &&
-      (requestInternal?.reasoningEffortImplicit === true
-        ? request.modelSettings.reasoning?.effort === 'none'
-        : requestInternal?.reasoningEffortImplicit === undefined &&
-          !('reasoning' in request.modelSettings) &&
-          getDefaultModelSettings(this.#model).reasoning?.effort === 'none')
-    ) {
-      requestData.reasoning_effort = 'none';
-    }
 
     // These Chat Completions models require non-reasoning mode for function tools.
     if (

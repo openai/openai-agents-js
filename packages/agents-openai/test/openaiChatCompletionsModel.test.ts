@@ -122,9 +122,6 @@ describe('OpenAIChatCompletionsModel', () => {
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
     setTracingDisabled(true);
     setTraceProcessors([]);
   });
@@ -2015,6 +2012,105 @@ describe('OpenAIChatCompletionsModel', () => {
     },
   );
 
+  describe('regional Chat Completions token limits', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      { baseURL: 'https://us.api.openai.com/v1', completion: true },
+      { baseURL: 'https://eu.api.openai.com/v1', completion: true },
+      { baseURL: 'https://ae.api.openai.com/v1', completion: true },
+      { baseURL: 'https://au.api.openai.com/v1', completion: true },
+      { baseURL: 'https://in.api.openai.com/v1', completion: true },
+      {
+        baseURL: 'https://jp.api.openai.com/v1/',
+        completion: true,
+        effort: 'high' as const,
+      },
+      { baseURL: 'https://api.openai.com/v1', completion: true },
+      { baseURL: 'https://eu.api.openai.com.example.org/v1' },
+      { baseURL: 'https://eu.api.openai.com/private/v1' },
+      { baseURL: 'https://eu.api.openai.com:8443/v1' },
+      { baseURL: 'http://eu.api.openai.com/v1' },
+      { model: 'custom' },
+      { providerData: { model: 'custom' } },
+      { providerData: { prediction: { type: 'content', content: 'x' } } },
+      { providerData: { max_tokens: 32 } },
+      { supplied: 'injected' },
+      { supplied: 'default' },
+    ])(
+      'serializes a handoff with %o',
+      async ({
+        baseURL = 'https://eu.api.openai.com/v1',
+        model,
+        effort,
+        providerData,
+        supplied,
+        completion,
+      }) => {
+        vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+        // Intercept fetch to check the URL and body after the OpenAI client serializes the request.
+        const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+          Response.json({
+            id: 'r',
+            choices: [{ message: { content: 'done' }, finish_reason: 'stop' }],
+          }),
+        );
+        vi.stubGlobal('fetch', fetch);
+        const options = { apiKey: 'test-key', baseURL };
+        const client = supplied ? new OpenAI(options) : undefined;
+        if (supplied === 'default') {
+          vi.spyOn(defaults, 'getDefaultOpenAIClient').mockReturnValue(client);
+        }
+        const runner = new Runner({
+          modelProvider: new OpenAIProvider({
+            useResponses: false,
+            ...(supplied ? {} : options),
+            openAIClient: supplied === 'injected' ? client : undefined,
+          }),
+          tracingDisabled: true,
+        });
+        await runner.run(
+          new Agent({
+            name: 'Agent',
+            model,
+            modelSettings: {
+              maxTokens: 23,
+              parallelToolCalls: false,
+              ...(effort && { reasoning: { effort } }),
+              providerData,
+            },
+            handoffs: [new Agent({ name: 'Other' })],
+          }),
+          'delegate',
+        );
+
+        expect(fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = fetch.mock.calls[0];
+        expect(String(url)).toBe(
+          baseURL.replace(/\/$/, '') + '/chat/completions',
+        );
+        const body = JSON.parse(String(init?.body));
+        expect(body).toMatchObject({
+          model: model ?? defaults.DEFAULT_OPENAI_MODEL,
+          parallel_tool_calls: false,
+          tools: [
+            { type: 'function', function: { name: 'transfer_to_Other' } },
+          ],
+          ...providerData,
+        });
+        expect(body.reasoning_effort).toBe(effort);
+        expect(body.max_completion_tokens).toBe(completion ? 23 : undefined);
+        expect(body.max_tokens).toBe(
+          completion ? undefined : (providerData?.max_tokens ?? 23),
+        );
+      },
+    );
+  });
+
   it.each(['gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'])(
     'omits implicit reasoning effort for %s function tools',
     async (modelName) => {
@@ -2058,103 +2154,6 @@ describe('OpenAIChatCompletionsModel', () => {
       expect(args.reasoning_effort).toBeUndefined();
       expect(args.verbosity).toBe('low');
       expect(args.tools).toHaveLength(1);
-    },
-  );
-
-  it.each([
-    { baseURL: undefined, expected: 'none' },
-    { baseURL: 'https://us.api.openai.com/v1', expected: 'none' },
-    { baseURL: 'https://eu.api.openai.com/v1', expected: 'none' },
-    { baseURL: 'https://ae.api.openai.com/v1', expected: 'none' },
-    { baseURL: 'https://au.api.openai.com/v1', expected: 'none' },
-    { baseURL: 'https://in.api.openai.com/v1', expected: 'none' },
-    { baseURL: 'https://jp.api.openai.com/v1', expected: 'none' },
-    { baseURL: 'https://API.OpenAI.com/v1/', expected: 'none' },
-    { baseURL: 'https://EU.api.openai.com/path/../v1?x=1', expected: 'none' },
-    { baseURL: 'https://eu.api.openai.com.example.org/v1', legacyLimit: true },
-    { baseURL: 'https://us.api.openai.com:8443/v1', legacyLimit: true },
-    { baseURL: 'https://api.openai.com/custom/v1' },
-    { baseURL: 'https://us.api.openai.com/v1//.', legacyLimit: true },
-    { baseURL: 'https://eu.api.openai.com/v1#test', legacyLimit: true },
-    { baseURL: 'https://eu.api.openai.com/v1 ', legacyLimit: true },
-    { baseURL: 'http://eu.api.openai.com/v1', legacyLimit: true },
-    { providerData: { model: 'custom' } },
-    { providerData: { tools: [] } },
-    { providerData: { reasoning_effort: undefined } },
-    { providerData: { reasoning_effort: 'low' }, expected: 'low' },
-    {
-      baseURL: 'https://eu.api.openai.com/v1',
-      providerData: { prediction: { type: 'content', content: 'x' } },
-      legacyLimit: true,
-      expected: 'none',
-    },
-    { agentSettings: { maxTokens: 23 }, expected: 'none' },
-    { agentSettings: { maxTokens: 23, reasoning: {} } },
-    { agentSettings: { maxTokens: 23, reasoning: { effort: null } } },
-    { agentSettings: { maxTokens: 23, reasoning: { effort: undefined } } },
-    {
-      agentSettings: { maxTokens: 23, reasoning: { effort: 'low' as const } },
-      expected: 'low',
-    },
-    {
-      agentSettings: { maxTokens: 23 },
-      baseURL: 'https://compatible.example/v1',
-      legacyLimit: true,
-    },
-    { supplied: 'injected', legacyLimit: true },
-    { supplied: 'default', legacyLimit: true },
-  ])(
-    'sends the intended handoff effort and token limit with %o',
-    async ({
-      baseURL,
-      supplied,
-      agentSettings,
-      providerData,
-      expected,
-      legacyLimit,
-    }) => {
-      vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
-      vi.stubEnv('OPENAI_BASE_URL', undefined);
-      vi.stubEnv('OPENAI_API_KEY', 'test-key');
-      const requests: OpenAI.ChatCompletionCreateParams[] = [];
-      vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-        requests.push(JSON.parse(String(init.body)));
-        return Response.json({
-          id: 'r',
-          choices: [{ message: { content: 'done' }, finish_reason: 'stop' }],
-        });
-      });
-      const client = supplied ? new OpenAI({ dataResidency: 'eu' }) : undefined;
-      if (supplied === 'default') {
-        vi.spyOn(defaults, 'getDefaultOpenAIClient').mockReturnValue(client);
-      }
-      const runner = new Runner({
-        modelProvider: new OpenAIProvider({
-          baseURL,
-          openAIClient: supplied === 'injected' ? client : undefined,
-          useResponses: false,
-        }),
-        modelSettings: agentSettings
-          ? undefined
-          : { providerData, maxTokens: 23 },
-        tracingDisabled: true,
-      });
-
-      await runner.run(
-        new Agent({
-          name: 'Agent',
-          modelSettings: agentSettings,
-          handoffs: [new Agent({ name: 'Other' })],
-        }),
-        'delegate',
-      );
-
-      expect(requests).toHaveLength(1);
-      expect(requests[0].reasoning_effort).toBe(expected);
-      expect(requests[0].max_completion_tokens).toBe(
-        legacyLimit ? undefined : 23,
-      );
-      expect(requests[0].max_tokens).toBe(legacyLimit ? 23 : undefined);
     },
   );
 

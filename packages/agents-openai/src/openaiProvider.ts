@@ -13,8 +13,7 @@ import {
   OpenAIResponsesWSModel,
 } from './openaiResponsesModel';
 import { OpenAIChatCompletionsModel } from './openaiChatCompletionsModel';
-import type { OpenAIClient } from './openaiClient';
-import { providerOwnedClients } from './utils/openaiEndpoint';
+import { providerOwnedClients, type OpenAIClient } from './openaiClient';
 
 /**
  * Options for OpenAIProvider.
