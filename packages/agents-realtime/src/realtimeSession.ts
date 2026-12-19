@@ -619,7 +619,7 @@ export class RealtimeSession<
   }
 
   async #getSessionConfig(
-    phase: 'initial' | 'update',
+    phase: 'initial' | 'update' | 'preview',
     additionalConfig: Partial<RealtimeSessionConfig> = {},
     preparedAgent?: PreparedRealtimeAgentState<TBaseContext>,
     connectionGeneration?: number,
@@ -724,11 +724,14 @@ export class RealtimeSession<
           : configAgent.prompt,
     };
 
-    // Update our cache so subsequent updates inherit the full set including any
-    // dynamic fields we just overwrote.
+    // Pre-connect overrides seed the next connection. A preview must never
+    // replace the configuration of a live or newer session.
     if (
-      connectionGeneration === undefined ||
-      connectionGeneration === this.#connectionGeneration
+      (phase !== 'preview' ||
+        (this.#connectedGeneration === undefined &&
+          this.#transport.status === 'disconnected')) &&
+      (connectionGeneration === undefined ||
+        connectionGeneration === this.#connectionGeneration)
     ) {
       this.#lastSessionConfig = fullConfig;
     }
@@ -759,11 +762,9 @@ export class RealtimeSession<
   async getInitialSessionConfig(
     overrides: Partial<RealtimeSessionConfig> = {},
   ): Promise<Partial<RealtimeSessionConfig>> {
-    await this.#setCurrentAgent(this.initialAgent);
-    return this.#getSessionConfig('initial', {
-      ...(this.options.config ?? {}),
-      ...(overrides ?? {}),
-    });
+    const generation = this.#connectionGeneration;
+    const prepared = await this.#prepareAgent(this.initialAgent);
+    return this.#getSessionConfig('preview', overrides, prepared, generation);
   }
 
   /**
