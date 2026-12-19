@@ -1,3 +1,4 @@
+import { cooperativeSignal } from '../runner/cooperativeCancellation';
 import { UserError } from '../errors';
 
 export type ToolOutputCustomData = Record<string, unknown>;
@@ -33,11 +34,13 @@ export function normalizeToolOutputCustomData(
   return JSON.parse(JSON.stringify(value)) as ToolOutputCustomData;
 }
 
-export async function maybeExtractToolOutputCustomData<TContext>(
+export async function maybeExtractToolOutputCustomData<
+  TContext extends { runContext: object },
+>(
   extractor: ToolOutputCustomDataExtractor<TContext> | undefined,
   context: TContext,
 ): Promise<ToolOutputCustomData | undefined> {
-  if (!extractor) {
+  if (!extractor || cooperativeSignal(context.runContext)?.aborted) {
     return undefined;
   }
 

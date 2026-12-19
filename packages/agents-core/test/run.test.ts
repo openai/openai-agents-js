@@ -11260,3 +11260,457 @@ describe('Runner.run', () => {
     });
   });
 });
+
+describe('cooperative Runner cancellation', () => {
+  it.each([false, true])(
+    'gates the session callback when opted in (%s)',
+    async (cooperativeCancellation) => {
+      const controller = new AbortController();
+      const session = new CoreMemorySession();
+      vi.spyOn(session, 'getItems').mockImplementation(async () => {
+        controller.abort();
+        return [];
+      });
+      const callback = vi.fn(async () => []);
+      const agent = new Agent({ name: 'agent', model: new ScriptedModel([]) });
+      await expect(
+        new Runner({ tracingDisabled: true }).run(agent, 'hello', {
+          signal: controller.signal,
+          cooperativeCancellation,
+          session,
+          sessionInputCallback: callback,
+        }),
+      ).rejects.toBeDefined();
+      expect(callback).toHaveBeenCalledTimes(cooperativeCancellation ? 0 : 1);
+    },
+  );
+
+  it('joins a timed invocation after cancellation', async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      let release!: () => void;
+      const cleanup = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const execute = vi.fn(async () => {
+        controller.abort();
+        await cleanup;
+        return 'late';
+      });
+      const timed = tool({
+        name: 'timed',
+        description: 'timed',
+        parameters: z.object({}),
+        timeoutMs: 10,
+        execute,
+      });
+      const model = new ScriptedModel([
+        modelResponse({
+          output: [
+            { ...TEST_MODEL_FUNCTION_CALL, name: 'timed', arguments: '{}' },
+          ],
+          usage: new Usage(),
+        }),
+      ]);
+      const agent = new Agent({ name: 'agent', model, tools: [timed] });
+      const settled = vi.fn();
+      const result = new Runner({ tracingDisabled: true }).run(agent, 'hello', {
+        signal: controller.signal,
+        cooperativeCancellation: true,
+      });
+      void result.then(settled, settled);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(settled).not.toHaveBeenCalled();
+      release();
+      await expect(result).rejects.toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+it.each([
+  [false, true],
+  [true, true],
+  [true, false],
+])(
+  'gates subsequent tool output guardrails and metadata extraction (cooperative=%s, second guardrail=%s)',
+  async (cooperativeCancellation, second) => {
+    const extract = vi.fn(async () => ({}));
+    const controller = new AbortController();
+    const next = vi.fn(async () => ({ behavior: { type: 'allow' as const } }));
+    const checked = tool({
+      name: 'checked',
+      description: 'checked',
+      parameters: z.object({}),
+      execute: async () => 'ok',
+      customDataExtractor: extract,
+      outputGuardrails: [
+        {
+          name: 'first',
+          run: async () => {
+            controller.abort();
+            return { behavior: { type: 'allow' as const } };
+          },
+        },
+        ...(second ? [{ name: 'next', run: next }] : []),
+      ],
+    });
+    const model = new ScriptedModel([
+      modelResponse({
+        output: [
+          { ...TEST_MODEL_FUNCTION_CALL, name: 'checked', arguments: '{}' },
+        ],
+        usage: new Usage(),
+      }),
+    ]);
+    const agent = new Agent({ name: 'agent', model, tools: [checked] });
+    await expect(
+      new Runner({ tracingDisabled: true }).run(agent, 'hello', {
+        signal: controller.signal,
+        cooperativeCancellation,
+      }),
+    ).rejects.toBeDefined();
+    expect(extract).toHaveBeenCalledTimes(cooperativeCancellation ? 0 : 1);
+    expect(next).toHaveBeenCalledTimes(cooperativeCancellation ? 0 : 1);
+  },
+);
+
+it.each(['tool', 'session ID lookup'])(
+  'reconciles an approved tool once after cancellation during %s',
+  async (phase) => {
+    const controller = new AbortController();
+    const session = new CoreMemorySession();
+    const execute = vi.fn(async () => {
+      if (phase === 'tool') {
+        read.mockClear();
+        controller.abort(new Error('stop'));
+      }
+      return 'done';
+    });
+    const checked = tool({
+      name: 'checked',
+      description: 'checked',
+      parameters: z.object({}),
+      execute,
+      needsApproval: true,
+      outputGuardrails: [
+        {
+          name: 'block',
+          run: async () => ({
+            behavior: { type: 'rejectContent' as const, message: 'blocked' },
+          }),
+        },
+      ],
+    });
+    const model = new ScriptedModel([
+      modelResponse({
+        output: [
+          { ...TEST_MODEL_FUNCTION_CALL, name: 'checked', arguments: '{}' },
+        ],
+        usage: new Usage(),
+      }),
+      modelResponse({ output: [fakeModelMessage('ok')], usage: new Usage() }),
+    ]);
+    const agent = new Agent({ name: 'agent', model, tools: [checked] });
+    const runner = new Runner({ tracingDisabled: true });
+    const options = { session, cooperativeCancellation: true };
+    const paused = await runner.run(agent, 'hello', options);
+    paused.state.approve(paused.interruptions[0]);
+    const id = await session.getSessionId();
+    const read = vi.spyOn(session, 'getItems');
+    vi.spyOn(session, 'getSessionId').mockImplementation(async () => {
+      if (execute.mock.calls.length && !controller.signal.aborted) {
+        read.mockClear();
+        controller.abort();
+      }
+      return id;
+    });
+    await expect(
+      runner.run(agent, paused.state, {
+        ...options,
+        signal: controller.signal,
+      }),
+    ).rejects.toBeDefined();
+    expect(controller.signal.aborted).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+    await expect(
+      runner.run(agent, paused.state, {
+        ...options,
+        session: new CoreMemorySession(),
+      }),
+    ).rejects.toThrow();
+    await runner.run(agent, paused.state, options);
+    expect(execute).toHaveBeenCalledOnce();
+    const items = await session.getItems();
+    expect(JSON.stringify(items)).not.toContain('done');
+    expect(items.filter((item) => item.type === 'function_call')).toHaveLength(
+      1,
+    );
+    expect(
+      items.filter((item) => item.type === 'function_call_result'),
+    ).toHaveLength(1);
+  },
+);
+
+it('preserves the first failure while a timed sibling finishes cleanup', async () => {
+  vi.useFakeTimers();
+  try {
+    let release!: () => void;
+    const cleanup = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const primary = new Error('primary failure');
+    const timed = tool({
+      name: 'timed',
+      description: 'timed',
+      parameters: z.object({}),
+      timeoutMs: 10,
+      execute: async () => {
+        start();
+        await cleanup;
+        return 'late';
+      },
+    });
+    const failing = tool({
+      name: 'failing',
+      description: 'failing',
+      parameters: z.object({}),
+      errorFunction: null,
+      execute: async () => {
+        await started;
+        throw primary;
+      },
+    });
+    const model = new ScriptedModel([
+      modelResponse({
+        usage: new Usage(),
+        output: ['timed', 'failing'].map((name) => ({
+          ...TEST_MODEL_FUNCTION_CALL,
+          callId: name,
+          name,
+          arguments: '{}',
+        })),
+      }),
+    ]);
+    const agent = new Agent({ name: 'agent', model, tools: [timed, failing] });
+    const result = new Runner({ tracingDisabled: true }).run(agent, 'hello', {
+      cooperativeCancellation: true,
+    });
+    const settled = vi.fn();
+    void result.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(settled).not.toHaveBeenCalled();
+    release();
+    await expect(result).rejects.toMatchObject({ error: primary });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('redacts tool failures after cooperative cancellation without replacing the original error', async () => {
+  const spans = recordEndedFunctionSpans();
+  const controller = new AbortController();
+  const failure = new Error('private tool diagnostic');
+  const failing = tool({
+    name: 'failing',
+    description: 'failing',
+    parameters: z.object({}),
+    errorFunction: null,
+    execute: async () => {
+      controller.abort();
+      throw failure;
+    },
+  });
+  const model = new ScriptedModel([
+    modelResponse({
+      output: [
+        { ...TEST_MODEL_FUNCTION_CALL, name: 'failing', arguments: '{}' },
+      ],
+      usage: new Usage(),
+    }),
+  ]);
+  const agent = new Agent({ name: 'agent', model, tools: [failing] });
+  const runner = new Runner({ traceIncludeSensitiveData: false });
+  const error = await runner
+    .run(agent, 'hello', {
+      signal: controller.signal,
+      cooperativeCancellation: true,
+    })
+    .catch((error) => error);
+  expect(error.error).toBe(failure);
+  expect(spans).toHaveLength(1);
+  expect(spans[0].error?.data?.error).toBe(
+    'Tool execution failed. Error details are redacted.',
+  );
+  expect(JSON.stringify(spans[0].toJSON())).not.toContain(failure.message);
+});
+
+it('commits approved siblings when a handled transport error follows abort', async () => {
+  const controller = new AbortController();
+  const write = vi.fn(async () => 'written');
+  const recover = vi.fn(() => 'recovered');
+  const fail = vi.fn(async () => {
+    controller.abort();
+    throw new Error('private transport diagnostic');
+  });
+  const tools = [write, fail].map((execute, i) =>
+    tool({
+      name: 'task' + i,
+      description: 'task',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute,
+      errorFunction: recover,
+    }),
+  );
+  const model = new ScriptedModel([
+    tools.map(({ name }) => ({
+      ...TEST_MODEL_FUNCTION_CALL,
+      name,
+      callId: name,
+      arguments: '{}',
+    })),
+    [fakeModelMessage('ok')],
+  ]);
+  const agent = new Agent({ name: 'agent', model, tools });
+  const runner = new Runner({
+    tracingDisabled: true,
+    toolExecution: { maxFunctionToolConcurrency: 1 },
+  });
+  const options = {
+    cooperativeCancellation: true,
+    session: new CoreMemorySession(),
+  };
+  const paused = await runner.run(agent, 'hello', options);
+  for (const item of paused.interruptions) paused.state.approve(item);
+  await expect(
+    runner.run(agent, paused.state, { ...options, signal: controller.signal }),
+  ).rejects.toBeDefined();
+  const resumed = await runner.run(agent, paused.state, options);
+  expect(resumed.finalOutput).toBe('ok');
+  expect(write).toHaveBeenCalledOnce();
+  expect(fail).toHaveBeenCalledOnce();
+  expect(recover).not.toHaveBeenCalled();
+  const saved = JSON.stringify(await options.session.getItems());
+  expect(saved).toContain('written');
+  expect(saved).not.toContain('private transport diagnostic');
+});
+
+it('stops queued tools at a fatal timeout before cleanup settles', async () => {
+  vi.useFakeTimers();
+  try {
+    let release!: () => void;
+    const cleanup = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queued = vi.fn(async () => 'write');
+    const timed = tool({
+      name: 'timed',
+      description: 'timed',
+      parameters: z.object({}),
+      timeoutMs: 10,
+      timeoutBehavior: 'raise_exception',
+      execute: async () => {
+        await cleanup;
+        return 'late';
+      },
+    });
+    const slow = tool({
+      name: 'slow',
+      description: 'slow',
+      parameters: z.object({}),
+      execute: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return 'ok';
+      },
+    });
+    const tools = [
+      timed,
+      slow,
+      tool({
+        name: 'queued',
+        description: 'queued',
+        parameters: z.object({}),
+        execute: queued,
+      }),
+    ];
+    const model = new ScriptedModel([
+      tools.map(({ name }) => ({
+        ...TEST_MODEL_FUNCTION_CALL,
+        name,
+        callId: name,
+        arguments: '{}',
+      })),
+    ]);
+    const agent = new Agent({ name: 'agent', model, tools });
+    const result = new Runner({
+      tracingDisabled: true,
+      toolExecution: { maxFunctionToolConcurrency: 2 },
+    }).run(agent, 'hello', { cooperativeCancellation: true });
+    const settled = vi.fn();
+    void result.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(settled).not.toHaveBeenCalled();
+    release();
+    await expect(result).rejects.toThrow(/timed out/);
+    expect(queued).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('stops custom search callbacks after cooperative abort', async () => {
+  const controller = new AbortController();
+  const isEnabled = vi.fn(() => true);
+  const found = tool({
+    name: 'found',
+    description: 'found',
+    parameters: z.object({}),
+    isEnabled,
+    execute: async () => 'ok',
+  });
+  const execute = vi.fn(async () => {
+    controller.abort();
+    return found;
+  });
+  const search = attachClientToolSearchExecutor(
+    {
+      type: 'hosted_tool',
+      name: 'tool_search',
+      providerData: {
+        type: 'tool_search',
+        execution: 'client',
+        parameters: { type: 'object', properties: {} },
+      },
+    },
+    execute,
+  );
+  const model = new ScriptedModel([
+    ['one', 'two'].map(
+      (id) =>
+        ({
+          type: 'tool_search_call',
+          id,
+          status: 'completed',
+          arguments: {},
+          providerData: { call_id: id },
+        }) as protocol.ToolSearchCallItem,
+    ),
+  ]);
+  const agent = new Agent({ name: 'search', model, tools: [search] });
+  await expect(
+    new Runner({ tracingDisabled: true }).run(agent, 'hello', {
+      cooperativeCancellation: true,
+      signal: controller.signal,
+    }),
+  ).rejects.toBeDefined();
+  expect(execute).toHaveBeenCalledOnce();
+  expect(isEnabled).not.toHaveBeenCalled();
+});

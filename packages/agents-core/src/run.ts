@@ -1,3 +1,8 @@
+import {
+  bindCooperativeRun,
+  checkCancellation,
+  cooperativeSignal,
+} from './runner/cooperativeCancellation';
 import { getAgentToolStreamBuffer } from './runner/agentToolStream';
 import { Agent, AgentOutputType } from './agent';
 import { RunAgentUpdatedStreamEvent } from './events';
@@ -532,6 +537,12 @@ export type NonStreamRunOptions<
    * Run to completion without streaming incremental events; leave undefined or set to `false`.
    */
   stream?: false;
+  /**
+   * Check cancellation between Runner operations and wait for timed function
+   * tools to settle. Uncooperative tools can delay completion indefinitely.
+   * Opt in again when resuming. Started writes and cleanup may finish.
+   */
+  cooperativeCancellation?: boolean;
 };
 
 /**
@@ -754,6 +765,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
   ): Promise<
     RunResult<TContext, TAgent> | StreamedRunResult<TContext, TAgent>
   > {
+    const cooperative = !options.stream && options.cooperativeCancellation;
+    if (cooperative) options.signal?.throwIfAborted();
     const runHandoffInputGuardrails =
       (options?.runHandoffInputGuardrails ??
         this.config.runHandoffInputGuardrails) === true;
@@ -833,7 +846,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       input instanceof RunState
         ? input._context
         : resolvedOptions.context instanceof RunContext
-          ? resolvedOptions.context
+          ? cooperative || cooperativeSignal(resolvedOptions.context)
+            ? resolvedOptions.context._forkWithToolInput(
+                resolvedOptions.context.toolInput,
+              )
+            : resolvedOptions.context
           : new RunContext(resolvedOptions.context);
     const traceOverrides = {
       ...this.traceOverrides,
@@ -909,7 +926,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         ? acquireResumedSessionWriteOperation(resumedState)
         : undefined;
     let releaseResumedSessionWriteOperationOnReturn = true;
+    let releaseCancellation: (() => void) | undefined;
     try {
+      if (cooperativeSignal(runContext))
+        throw new UserError('This RunState is already running.');
+      if (cooperative) {
+        const signal = AbortSignal.any(options.signal ? [options.signal] : []);
+        signal.throwIfAborted();
+        effectiveOptions.signal = signal;
+        releaseCancellation = bindCooperativeRun(runContext, signal);
+      }
       let provisionalSessionHistoryTransactionSessionId: string | undefined;
       let provisionalSessionHistoryTransactionInputItems:
         AgentInputItem[] | undefined;
@@ -1034,6 +1060,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           }
           return streamResult;
         }
+        checkCancellation(runContext);
         const runResult = await this.#runIndividualNonStream(
           agent,
           preparedInput,
@@ -1066,6 +1093,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           pendingSessionWriteReconciled,
           sessionCompaction,
         );
+        checkCancellation(runContext);
         return runResult;
       };
 
@@ -1143,6 +1171,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         },
       );
     } finally {
+      releaseCancellation?.();
       if (releaseResumedSessionWriteOperationOnReturn) {
         releaseResumedSessionWriteOperation?.();
       }
@@ -1584,6 +1613,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         const outputGuardrailResultStart = state._outputGuardrailResults.length;
         let outputGuardrailBlocked = false;
         try {
+          checkCancellation(state._context);
           await finalizeOutputGuardrails({
             state,
             runnerOutputGuardrails: this.outputGuardrailDefs,
@@ -1720,13 +1750,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           }
 
           if (state._currentStep.type === 'next_step_interruption') {
+            const runConfigModel =
+              await this.#resolveSandboxRuntimeModelForAgent(
+                state._currentAgent,
+              );
+            checkCancellation(state._context);
             await prepareSandboxInterruptedTurnResume({
               startingAgent,
               state,
               sandboxRuntime,
-              runConfigModel: await this.#resolveSandboxRuntimeModelForAgent(
-                state._currentAgent,
-              ),
+              runConfigModel,
               toolNameCollisionPolicy: options.toolNameCollisionPolicy,
               tracingParent:
                 getRunStateTurnSpanParent(state) ?? state._currentAgentSpan,
@@ -1919,12 +1952,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             }
 
             const sessionPreparedTurnInput = [...turnInput];
+            checkCancellation(state._context);
+            const runConfigModel =
+              await this.#resolveSandboxRuntimeModelForAgent(
+                state._currentAgent,
+              );
+            checkCancellation(state._context);
             const preparedSandboxAgent = await sandboxRuntime.prepareAgent({
               currentAgent: state._currentAgent,
               turnInput,
-              runConfigModel: await this.#resolveSandboxRuntimeModelForAgent(
-                state._currentAgent,
-              ),
+              runConfigModel,
               tracingParent: currentTurnSpan?.span ?? state._currentAgentSpan,
             });
             sessionTurnInputUpdate?.(
@@ -1937,11 +1974,13 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 sessionPreparedTurnInput,
                 preparedSandboxAgent.turnInput,
               );
+            checkCancellation(state._context);
             const artifacts = await prepareAgentArtifacts(
               state,
               preparedSandboxAgent.executionAgent,
               options.toolNameCollisionPolicy,
             );
+            checkCancellation(state._context);
             const preparedCall = await this.#prepareModelCall(
               state,
               preparedSandboxAgent.executionAgent,
@@ -2136,6 +2175,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               );
             }
 
+            if (!isAcceptedResponseCheckpoint(state))
+              checkCancellation(state._context);
             const processedResponse = await processModelResponseAsync(
               state._lastTurnResponse,
               state._currentAgent,
@@ -2152,7 +2193,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               options.toolNotFoundBehavior,
               {
                 allowPromptSuppliedTools: preparedCall.allowPromptSuppliedTools,
-                beforeClientToolSearch: () =>
+                beforeClientToolSearch: () => {
+                  checkCancellation(state._context);
                   preflightModelResponseToolInvocations(
                     state._currentAgent,
                     state,
@@ -2161,7 +2203,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                     preparedCall.handoffs,
                     this,
                     options.signal,
-                  ),
+                  );
+                },
               },
             );
 
@@ -2183,6 +2226,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
 
             await guardrailTracker.awaitCompletion();
 
+            checkCancellation(state._context);
             markAcceptedResponseProcessingStarted(state);
 
             this.#captureResponseGuardrailBoundary(state, true);
@@ -2304,15 +2348,17 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         }
         attachRunStateToError(err, state);
         releaseUnusedSessionHistoryTransactionBinding(state);
-        const errorHandled = state._pendingSessionWrite
-          ? undefined
-          : await prepareRunErrorFinalOutput({
-              error: err,
-              state,
-              errorHandlers: options.errorHandlers,
-              responseAccepted: isAcceptedResponseCheckpoint(state),
-              attemptedErrors: attemptedRunErrorHandlers,
-            });
+        const errorHandled =
+          cooperativeSignal(state._context)?.aborted ||
+          state._pendingSessionWrite
+            ? undefined
+            : await prepareRunErrorFinalOutput({
+                error: err,
+                state,
+                errorHandlers: options.errorHandlers,
+                responseAccepted: isAcceptedResponseCheckpoint(state),
+                attemptedErrors: attemptedRunErrorHandlers,
+              });
         if (errorHandled) {
           try {
             return await finalizeCurrentOutput(errorHandled);
@@ -3867,9 +3913,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     validateModelTimeoutMs(modelSettings);
     state._lastModelSettings = modelSettings;
 
+    checkCancellation(state._context);
     const systemInstructions = await executionAgent.getSystemPrompt(
       state._context,
     );
+    checkCancellation(state._context);
     const prompt = await executionAgent.getPrompt(state._context);
     const allowPromptSuppliedTools =
       Boolean(prompt) &&
@@ -3879,6 +3927,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         artifacts.serializedHandoffs.length === 0
       );
 
+    checkCancellation(state._context);
     const {
       modelInput,
       sourceItems,
@@ -3901,6 +3950,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       state._modelResponses.length > 0 &&
       state._currentAgent.inputGuardrails.length > 0;
     if (guardedHandoff) {
+      checkCancellation(state._context);
       await checkHandoffInput(
         state,
         modelInput.input,

@@ -1,3 +1,4 @@
+import { checkCancellation } from './cooperativeCancellation';
 import { Agent, AgentOutputType } from '../agent';
 import { MaxTurnsExceededError, UserError } from '../errors';
 import {
@@ -453,6 +454,7 @@ async function runInputGuardrailsForTurn<
     await runGroup(guardrails.blocking);
   }
   if (guardrails.parallel.length > 0) {
+    checkCancellation(state._context);
     const parallelGuardrailPromise = runGroup(guardrails.parallel, true)
       .then((results) => {
         completeInitialInputGuardrails();

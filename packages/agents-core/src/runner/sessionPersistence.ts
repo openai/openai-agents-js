@@ -1,3 +1,4 @@
+import { checkCancellation } from '../runner/cooperativeCancellation';
 import { getLocalCompactionPairKey } from './toolResultCorrelation';
 import {
   getMcpToolBinding,
@@ -382,6 +383,7 @@ export async function prepareResumedSessionWrite(
     );
   }
 
+  checkCancellation(state._context);
   const sessionId = await session.getSessionId();
   if (sessionId.length === 0) {
     throw new UserError(
@@ -573,18 +575,21 @@ async function appendPreparedResumedSessionWrite(options: {
   preparation: ResumedSessionWritePreparation;
 }): Promise<void> {
   const { session, state, preparation } = options;
+  checkCancellation(state._context);
   const sessionId = await session.getSessionId();
   if (sessionId !== preparation.sessionId) {
     throw new UserError(
       'A prepared Session write belongs to a different session and cannot be resumed safely.',
     );
   }
+  checkCancellation(state._context);
   const storedItems = await getSessionItems(session, state._context);
   const { appendItems } = promotePreparedSessionWrite(
     session,
     state,
     storedItems,
   );
+  checkCancellation(state._context);
   await addSessionItems(
     session,
     appendItems,
@@ -780,6 +785,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
       }
       prepared = { appendReady: pending, appendItems };
     }
+    checkCancellation(state._context);
     const sessionId = await session.getSessionId();
     if (sessionId !== pending.sessionId) {
       throw new UserError(
@@ -787,6 +793,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
       );
     }
 
+    checkCancellation(state._context);
     const storedItems = await getSessionItems(session, state._context);
     const currentItems = getComparablePendingWriteItems(session, storedItems);
     if (currentItems.length !== storedItems.length) {
@@ -832,6 +839,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
       );
     }
     if (needsAppend) {
+      checkCancellation(state._context);
       await addSessionItems(
         session,
         appendItems,
@@ -915,6 +923,7 @@ export async function prepareSessionHistoryTransactionsForRun(
     return;
   }
 
+  checkCancellation(state._context);
   const sessionId = await session.getSessionId();
   if (boundSessionId !== undefined && boundSessionId !== sessionId) {
     throw new UserError(
@@ -1079,12 +1088,14 @@ async function completePendingApprovedToolInputCompaction(
       'Session persistence policy changed while compaction was pending.',
     );
   }
+  checkCancellation(state._context);
   if ((await session.getSessionId()) !== pending.sessionId) {
     throw new UserError(
       'A pending Session compaction belongs to a different session and cannot be resumed safely.',
     );
   }
   if (range) {
+    checkCancellation(state._context);
     const stored = await getSessionItems(session, state._context);
     const history = range.inAppend
       ? stored
@@ -1146,6 +1157,7 @@ async function assertBlockedSessionSuffixMatches(
   const expectedSuffix = normalizeItemsForSessionPersistence(
     extractOutputItemsFromRunItems(suffixRunItems, reasoningItemIdPolicy),
   );
+  checkCancellation(state._context);
   const currentItems = await getSessionItems(session, state._context);
   const comparableCurrentItems =
     session.prepareHistoryItemsForPersistenceComparison?.(currentItems) ??
@@ -1956,6 +1968,7 @@ export async function saveStreamInputToSession(
     );
     return;
   }
+  checkCancellation(runContext);
   await addSessionItems(session, sanitizedInput, runContext, compactionState);
 }
 
@@ -2182,6 +2195,7 @@ export async function prepareInputItemsWithSession(
   // callback removes them from the list it receives.
   const originalHistoryItems = new Set(historySnapshot);
 
+  checkCancellation(runContext);
   const combined = await sessionInputCallback(history, newInputItems);
   if (!Array.isArray(combined)) {
     throw new UserError(
@@ -2457,6 +2471,7 @@ async function persistRunItemsToSession(options: {
     }
   }
 
+  checkCancellation(state._context);
   const hadPendingHistoryTransaction =
     state._pendingSessionHistoryTransaction !== undefined;
   await prepareSessionHistoryTransactionsForRun(session, state, {
@@ -2574,6 +2589,7 @@ async function persistRunItemsToSession(options: {
   }
   assertPersistableCompactionBoundary(compactedItems);
   if (compactedItems[0]?.type === 'compaction') {
+    checkCancellation(state._context);
     const previousItems = await getSessionItems(session, state._context);
     await replaceSessionItemsWithRecovery(
       session,
@@ -2594,6 +2610,7 @@ async function persistRunItemsToSession(options: {
         preparation: resumedSessionWritePreparation,
       });
     } else {
+      checkCancellation(state._context);
       await addSessionItems(
         session,
         prepareCompactionApprovalsForStorage(
@@ -2648,6 +2665,7 @@ async function flushPendingSessionHistoryTransaction(
       'A pending session history transaction is missing its session binding.',
     );
   }
+  checkCancellation(state._context);
   const sessionId = await session.getSessionId();
   if (sessionId !== boundSessionId) {
     throw new UserError(
@@ -2668,8 +2686,10 @@ async function flushPendingSessionHistoryTransaction(
     transaction: buildPendingSessionHistoryTransaction(state),
   };
   if (isRunContextAwareSession(session)) {
+    checkCancellation(state._context);
     await session.applyHistoryTransaction(transactionArgs, state._context);
   } else {
+    checkCancellation(state._context);
     await session.applyHistoryTransaction(transactionArgs);
   }
   state._currentTurnPersistedItemCount = pending.persistedItemCount;
@@ -2755,6 +2775,7 @@ async function replaceSessionItemsWithRecovery(
   replacementItems: AgentInputItem[],
   runContext?: RunContext<any>,
 ): Promise<void> {
+  checkCancellation(runContext);
   assertValidCompactionItems(trimToLatestCompaction(previousItems));
   assertValidCompactionItems(trimToLatestCompaction(replacementItems));
   if (
@@ -2856,6 +2877,7 @@ async function runCompactionOnSession(
   state: RunState<any, any>,
   compactionMode?: OpenAIResponsesCompactionArgs['compactionMode'],
 ): Promise<void> {
+  checkCancellation(state._context);
   if (!isOpenAIResponsesCompactionAwareSession(session)) {
     return;
   }

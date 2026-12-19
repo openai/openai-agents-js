@@ -1,3 +1,7 @@
+import {
+  checkCancellation,
+  cooperativeSignal,
+} from './runner/cooperativeCancellation';
 import type { InputGuardrail, OutputGuardrail } from './guardrail';
 import { AgentHooks } from './lifecycle';
 import {
@@ -947,7 +951,11 @@ export class Agent<
         details?: ToolCallDetails,
       ) => {
         const typedParams = params as ToolExecuteArgument<TParameters>;
-        const runContext = resolveContext(context, typedParams);
+        const resolvedContext = resolveContext(context, typedParams);
+        const runContext =
+          details?.resumeState && cooperativeSignal(resolvedContext)
+            ? resolvedContext._forkWithToolInput(resolvedContext.toolInput)
+            : resolvedContext;
         const agentToolInvocation: AgentToolInvocation = {
           toolName: details?.toolCall?.name ?? baseTool.name,
           toolCallId: details?.toolCall?.callId,
@@ -1037,6 +1045,9 @@ export class Agent<
               })
             : await runner.run(this, runInput, {
                 ...runOptionsWithContext,
+                ...(cooperativeSignal(context)
+                  ? { cooperativeCancellation: true }
+                  : {}),
               });
           const streamPayload = {
             agent: this,
@@ -1099,6 +1110,7 @@ export class Agent<
           if ((completedResult.interruptions?.length ?? 0) > 0) {
             outputText = '';
           } else if (typeof customOutputExtractor === 'function') {
+            checkCancellation(context);
             outputText = await customOutputExtractor(
               completedResultWithAgentToolInvocation,
             );
@@ -1268,6 +1280,7 @@ export class Agent<
     const enabledTools: Tool<TContext>[] = [];
 
     for (const candidate of [...this.tools]) {
+      checkCancellation(runContext);
       if (candidate.type === 'function') {
         const maybeIsEnabled = (
           candidate as { isEnabled?: ToolEnabledFunction<TContext> | boolean }
@@ -1283,6 +1296,7 @@ export class Agent<
           continue;
         }
       }
+      checkCancellation(runContext);
       enabledTools.push(
         candidate.type === 'function'
           ? await applyMcpToolApprovalPolicy(candidate, this)
@@ -1308,6 +1322,7 @@ export class Agent<
     const handoffs = this.handoffs?.map((h) => getHandoff(h)) ?? [];
     const enabled: Handoff<any, any>[] = [];
     for (const handoff of handoffs) {
+      checkCancellation(runContext);
       if (await handoff.isEnabled({ runContext, agent: this })) {
         enabled.push(handoff);
       }

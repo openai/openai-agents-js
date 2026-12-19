@@ -28,9 +28,13 @@ function call(name: string, callId: string) {
 }
 
 describe('nested approval restoration', () => {
-  it.each([false, true])(
-    'keeps a current permanent rejection after nested resume (round trip: %s)',
-    async (roundTrip) => {
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+  ])(
+    'keeps a current permanent rejection after nested resume (round trip: %s, cooperative: %s)',
+    async (roundTrip, cooperativeCancellation) => {
       const execute = vi.fn(async () => 'executed');
       const protectedTool = tool({
         name: 'protected_tool',
@@ -80,11 +84,15 @@ describe('nested approval restoration', () => {
         ],
       });
       const runner = new Runner({ tracingDisabled: true });
-      const first = await runner.run(outer, 'start');
+      const first = await runner.run(outer, 'start', {
+        cooperativeCancellation,
+      });
       expect(first.interruptions).toHaveLength(1);
       const grant = first.interruptions[0];
       first.state.approve(grant, { alwaysApprove: true });
-      const paused = await runner.run(outer, first.state);
+      const paused = await runner.run(outer, first.state, {
+        cooperativeCancellation,
+      });
       expect(execute).toHaveBeenCalledTimes(1);
       expect(paused.interruptions).toHaveLength(1);
       const current = roundTrip
@@ -95,7 +103,9 @@ describe('nested approval restoration', () => {
         : paused.state;
       current.reject(grant, { alwaysReject: true, message: 'Grant revoked' });
       current.approve(current.getInterruptions()[0]);
-      const resumed = await runner.run(outer, current);
+      const resumed = await runner.run(outer, current, {
+        cooperativeCancellation,
+      });
       expect(resumed.finalOutput).toBe('Outer done');
       expect(resumed.interruptions).toHaveLength(0);
       expect(execute).toHaveBeenCalledTimes(1);

@@ -1,3 +1,7 @@
+import {
+  checkCancellation,
+  cooperativeSignal,
+} from '../runner/cooperativeCancellation';
 import type {
   Model,
   ModelRequest,
@@ -790,7 +794,7 @@ async function awaitWithTimedModelCallParentAbort<T>(
   signal: AbortSignal | undefined,
   timeoutMs: number | undefined,
 ): Promise<T> {
-  if (timeoutMs === undefined || !signal) {
+  if (timeoutMs === undefined || !signal || cooperativeSignal(signal)) {
     return await promise;
   }
   if (signal.aborted) {
@@ -1148,6 +1152,7 @@ export async function getResponseWithRetry(
   let attempt = 1;
   try {
     while (true) {
+      checkCancellation(request.signal);
       const requestForAttempt = shouldDisableProviderManagedRetry(
         request,
         attempt,
@@ -1181,6 +1186,11 @@ export async function getResponseWithRetry(
         failedAttemptUsage.record(caughtError);
         attemptScope.cleanup();
         const error = attemptScope.normalizeError(caughtError);
+        if (cooperativeSignal(request.signal)?.aborted) {
+          if (isStatefulRequest(request))
+            handlers.onPossiblyAcceptedRequestFailure?.();
+          throw error;
+        }
         let providerAdvice: ModelRetryAdvice | undefined;
         try {
           providerAdvice = await awaitWithTimedModelCallParentAbort(
@@ -1216,8 +1226,12 @@ export async function getResponseWithRetry(
           }
         };
         const throwIfParentAbortedAfterTimedFailure = () => {
-          if (timeoutMs !== undefined && request.signal?.aborted) {
+          if (
+            (timeoutMs !== undefined || cooperativeSignal(request.signal)) &&
+            request.signal?.aborted
+          ) {
             markPossiblyAcceptedFailure();
+            if (cooperativeSignal(request.signal)) throw error;
             throwAbortError(request.signal);
           }
         };

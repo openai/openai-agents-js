@@ -1,3 +1,4 @@
+import { checkCancellation } from './cooperativeCancellation';
 import type { Agent } from '../agent';
 import { ModelBehaviorError, UserError } from '../errors';
 import type { Handoff } from '../handoff';
@@ -807,6 +808,7 @@ export async function executeCustomClientToolSearch<TContext>(args: {
     );
   }
 
+  checkCancellation(runContext);
   const callbackRuntimeTools = normalizeClientToolSearchExecutorResult(
     await executor({
       agent,
@@ -838,6 +840,7 @@ export async function filterEnabledToolSearchRuntimeTools<TContext>(args: {
   const { agent, runContext, runtimeTools } = args;
   const enabledTools: Tool<TContext>[] = [];
   for (const runtimeTool of runtimeTools) {
+    checkCancellation(runContext);
     if (
       runtimeTool.type === 'function' &&
       !(await runtimeTool.isEnabled(runContext, agent))

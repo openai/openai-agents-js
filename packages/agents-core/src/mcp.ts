@@ -1,4 +1,8 @@
 import {
+  checkCancellation,
+  joinPreparation,
+} from './runner/cooperativeCancellation';
+import {
   FunctionTool,
   tool,
   Tool,
@@ -783,6 +787,7 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   tracingParent?: Span<any>;
 }) {
   const policy = getMcpToolApprovalPolicy(agent);
+  checkCancellation(runContext);
   const cacheKey = (generateMCPToolCacheKey || defaultMCPToolCacheKey)({
     server,
     agent,
@@ -807,6 +812,7 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   const cacheListing = beginServerToolsCacheListing(serverName);
 
   const listToolsForServer = async (span?: Span<MCPListToolsSpanData>) => {
+    checkCancellation(runContext);
     const fetchedMcpTools = snapshotMcpTools(
       cachedMcpTools ?? (await server.listTools()),
     );
@@ -815,6 +821,7 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
     if (server.toolFilter) {
       const filteredTools: MCPTool[] = [];
       for (const tool of fetchedMcpTools) {
+        checkCancellation(runContext);
         const filter = server.toolFilter;
         if (filter) {
           if (typeof filter === 'function') {
@@ -1064,7 +1071,8 @@ export async function getAllMcpTools<TContext = UnknownContext>(
   const toolNames = new Set<string>();
 
   if (includeServerInToolNames) {
-    const serverToolBatches = await Promise.all(
+    const serverToolBatches = await joinPreparation(
+      runContextFromOpts,
       mcpServers.map(async (server, serverIndex) => ({
         server,
         serverIndex,
@@ -1504,6 +1512,7 @@ export function mcpToFunctionTool(
     const meta = runContext
       ? await resolveMcpToolMeta(server, runContext, rawToolName, args)
       : undefined;
+    checkCancellation(runContext);
     const expectedDefinition =
       approvalDefinition ??
       (details as WithApprovalToolDefinition | undefined)?.[

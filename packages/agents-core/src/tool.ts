@@ -1,3 +1,4 @@
+import { cooperativeSignal } from './runner/cooperativeCancellation';
 import type { Agent } from './agent';
 import type { MCPTool } from './mcpShared';
 import type { Computer } from './computer';
@@ -116,6 +117,9 @@ export type ToolApprovalFunction<TParameters extends ToolInputParameters> = (
 
 export const FUNCTION_TOOL_PARSED_INPUT_CALLBACK = Symbol(
   'openai.agents.functionToolParsedInputCallback',
+);
+export const FUNCTION_TOOL_FATAL_TIMEOUT = Symbol(
+  'openai.agents.functionToolFatalTimeout',
 );
 export const FUNCTION_TOOL_INVALID_OUTPUT_FAILURE_CALLBACK = Symbol(
   'openai.agents.functionToolInvalidOutputFailureCallback',
@@ -236,6 +240,7 @@ export type ToolCallDetails = {
   resumeState?: string;
   signal?: AbortSignal;
   [FUNCTION_TOOL_PARSED_INPUT_CALLBACK]?: (input: unknown) => void;
+  [FUNCTION_TOOL_FATAL_TIMEOUT]?: (error: unknown) => void;
   [FUNCTION_TOOL_INVALID_OUTPUT_FAILURE_CALLBACK]?: (
     failure: InvalidToolOutputFailure,
   ) => void;
@@ -2186,6 +2191,17 @@ async function invokeFunctionToolWithTimeout<
       throw error;
     }
 
+    if (cooperativeSignal(runContext)) {
+      const fatal =
+        timeoutBehavior === 'raise_exception' && !details?.signal?.aborted;
+      try {
+        if (fatal) details?.[FUNCTION_TOOL_FATAL_TIMEOUT]?.(timeoutError);
+      } finally {
+        await invocationPromise?.catch(() => {});
+      }
+      if (fatal) throw timeoutError;
+      details?.signal?.throwIfAborted();
+    }
     const siblingCancellationSignal = details?.signal;
     if (
       siblingCancellationSignal &&
@@ -2498,6 +2514,10 @@ export function tool<
         throw error;
       }
 
+      const cancellation = cooperativeSignal(runContext);
+      if (cancellation?.aborted && toolErrorFunction) {
+        throw cancellation.reason;
+      }
       return resolveToolFailure(runContext, error, details);
     });
   }
