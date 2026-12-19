@@ -972,22 +972,6 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
     expect(rtc.status).toBe('connected');
   });
 
-  it('mute toggles sender tracks', async () => {
-    const trackState = { enabled: true };
-    class TrackPeerConnection extends FakeRTCPeerConnection {
-      getSenders() {
-        return [{ track: trackState } as any];
-      }
-    }
-    (global as any).RTCPeerConnection = TrackPeerConnection as any;
-    const rtc = new OpenAIRealtimeWebRTC();
-    await rtc.connect({ apiKey: 'ek_test' });
-    rtc.mute(true);
-    expect(trackState.enabled).toBe(false);
-    rtc.mute(false);
-    expect(trackState.enabled).toBe(true);
-  });
-
   it('sendEvent throws when not connected', () => {
     const rtc = new OpenAIRealtimeWebRTC();
     expect(() => rtc.sendEvent({ type: 'test' } as any)).toThrow();
@@ -1633,7 +1617,7 @@ describe('OpenAIRealtimeWebRTC microphone track ownership', () => {
   }
 
   function createFakeTrack() {
-    return { enabled: true, readyState: 'live', stop: vi.fn() };
+    return { kind: 'audio', enabled: true, readyState: 'live', stop: vi.fn() };
   }
 
   function installGlobals(microphoneTrack: any) {
@@ -1916,6 +1900,30 @@ describe('OpenAIRealtimeWebRTC microphone track ownership', () => {
 
     expect(microphoneTrack.stop).toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    'mutes only audio when a video sender is attached (video enabled: %s)',
+    async (enabled) => {
+      const audio = createFakeTrack();
+      const video = { ...createFakeTrack(), kind: 'video', enabled };
+      installGlobals(audio);
+      const rtc = new OpenAIRealtimeWebRTC({
+        changePeerConnection(pc) {
+          pc.addTrack(video as unknown as MediaStreamTrack);
+          return pc;
+        },
+      });
+      await rtc.connect({ apiKey: 'ek_test' });
+
+      rtc.mute(true);
+      expect(audio.enabled).toBe(false);
+      expect(video.enabled).toBe(enabled);
+      rtc.mute(false);
+      expect(audio.enabled).toBe(true);
+      expect(video.enabled).toBe(enabled);
+      rtc.close();
+    },
+  );
 
   it('preserves the mute state of a caller-supplied stream across close()', async () => {
     const callerTrack = createFakeTrack();
