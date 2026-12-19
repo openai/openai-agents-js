@@ -711,9 +711,7 @@ export function toolToOpenAI(tool: SerializedTool): ChatCompletionTool {
     };
   }
   throw new Error(
-    `Hosted tools are not supported with the ChatCompletions API. Got tool type: ${
-      tool.type
-    }, tool: ${JSON.stringify(tool)}`,
+    `Hosted tools are not supported with the ChatCompletions API. Got tool type: ${tool.type}. Use the Responses API instead.`,
   );
 }
 

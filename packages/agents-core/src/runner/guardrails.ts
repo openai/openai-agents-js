@@ -207,7 +207,14 @@ async function runGuardrailsWithTripwire<
   const guardrailPromises = guardrails.map(async (guardrail) => {
     const observedResult = await withGuardrailSpan(
       async (span) => {
-        const result = await guardrail.run(guardrailArgs);
+        let result: TResult;
+        try {
+          result = await guardrail.run(guardrailArgs);
+        } catch (error) {
+          // A guardrail exception can contain the very input it rejected.
+          span.setError({ message: 'Guardrail execution failed' });
+          throw error;
+        }
         const tripwireTriggered = result.output.tripwireTriggered;
         // A sibling may still be running. Stop retries now, but leave error
         // selection and result publication to the batch below.

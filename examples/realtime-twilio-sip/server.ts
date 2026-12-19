@@ -157,6 +157,15 @@ async function main() {
       return;
     }
 
+    if (
+      !request.headers['webhook-id'] ||
+      !request.headers['webhook-timestamp'] ||
+      !request.headers['webhook-signature']
+    ) {
+      return reply
+        .status(400)
+        .send({ error: 'Missing webhook signature headers.' });
+    }
     let event: Awaited<ReturnType<typeof openai.webhooks.unwrap>>;
     try {
       event = await openai.webhooks.unwrap(payload, request.headers);

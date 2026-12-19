@@ -155,18 +155,18 @@ async function main() {
       throw new Error(`Expected load_skill, saw: ${toolNames.join(', ')}`);
     }
 
-    const verification = await session.execCommand!({
+    const verification = await session.exec!({
       cmd: TARGET_TEST_CMD,
       workdir: 'repo',
-      yieldTimeMs: 1_000,
+      yieldTimeMs: 15_000,
       maxOutputTokens: 400,
     });
-    if (!verification.includes('Process exited with code 0')) {
-      throw new Error(`Post-run verification failed:\n${verification}`);
+    if (verification.sessionId !== undefined || verification.exitCode !== 0) {
+      throw new Error(`Post-run verification failed:\n${verification.output}`);
     }
-    if (!verification.includes('2 passed')) {
+    if (verification.stdout.trim() !== '2 passed') {
       throw new Error(
-        `Expected "2 passed" in verification output:\n${verification}`,
+        `Expected "2 passed" in verification output:\n${verification.output}`,
       );
     }
 

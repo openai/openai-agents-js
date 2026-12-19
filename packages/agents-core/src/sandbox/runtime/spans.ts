@@ -13,6 +13,7 @@ export async function withSandboxSpan<T>(
   data: Record<string, unknown>,
   fn: (span?: Span<CustomSpanData>) => Promise<T>,
   parent?: Span<any> | Trace,
+  includeSensitiveData = true,
 ): Promise<T> {
   const startedAt = Date.now();
   await emitSandboxEvent({
@@ -37,7 +38,11 @@ export async function withSandboxSpan<T>(
       return result;
     } catch (error) {
       const serializedError = serializeSandboxEventError(error);
-      recordSandboxSpanError(span, serializedError);
+      if (includeSensitiveData) {
+        recordSandboxSpanError(span, serializedError);
+      } else {
+        span?.setError({ message: 'Sandbox operation failed.' });
+      }
       await emitSandboxEvent({
         type: 'sandbox_operation',
         name,
@@ -61,7 +66,7 @@ export async function withSandboxSpan<T>(
       {
         data: {
           name,
-          data,
+          data: includeSensitiveData ? data : {},
         },
       },
       parent,

@@ -110,71 +110,72 @@ async function main() {
 
   const client = new UnixLocalSandboxClient();
   const pricingSession = await client.create(pricingManifest);
-  const rolloutSession = await client.create(rolloutManifest);
-
-  const pricingAgent = new SandboxAgent({
-    name: 'Pricing Packet Reviewer',
-    model,
-    instructions:
-      'Inspect renewal pricing documents and return a structured commercial review. Extract the exact requested discount percent and renewal term from pricing_summary.md, use the shell tool before answering, keep every field grounded in the files you inspected, and use relative paths because the shell already starts in the workspace root.',
-    defaultManifest: pricingManifest,
-    capabilities: [shell()],
-    outputType: PricingPacketReview,
-  });
-
-  const rolloutAgent = new SandboxAgent({
-    name: 'Rollout Risk Reviewer',
-    model,
-    instructions:
-      'Inspect rollout plans and return a structured delivery review. Use the shell tool before answering, keep the output tightly grounded in the rollout documents, list only blockers and evidence files that appear in the workspace, and use relative paths because the shell already starts in the workspace root.',
-    defaultManifest: rolloutManifest,
-    capabilities: [shell()],
-    outputType: RolloutRiskReview,
-  });
-
-  const orchestrator = new Agent({
-    name: 'Revenue Operations Coordinator',
-    model,
-    instructions:
-      'You coordinate renewal reviews. Before answering, you must use all three tools: review_pricing_packet, review_rollout_risk, and get_discount_approval_rule. Use the exact requested_discount_percent field from review_pricing_packet when calling get_discount_approval_rule, and keep the final recommendation grounded in the tool outputs.',
-    tools: [
-      pricingAgent.asTool({
-        toolName: 'review_pricing_packet',
-        toolDescription:
-          'Inspect the pricing packet and summarize commercial risk.',
-        customOutputExtractor(result: { finalOutput?: unknown }) {
-          return JSON.stringify(result.finalOutput);
-        },
-        runConfig: {
-          sandbox: { session: pricingSession },
-          tracingDisabled: true,
-          workflowName: 'Pricing packet review',
-        },
-        runOptions: {
-          maxTurns: 8,
-        },
-      }),
-      rolloutAgent.asTool({
-        toolName: 'review_rollout_risk',
-        toolDescription:
-          'Inspect the rollout packet and summarize implementation risk.',
-        customOutputExtractor(result: { finalOutput?: unknown }) {
-          return JSON.stringify(result.finalOutput);
-        },
-        runConfig: {
-          sandbox: { session: rolloutSession },
-          tracingDisabled: true,
-          workflowName: 'Rollout risk review',
-        },
-        runOptions: {
-          maxTurns: 8,
-        },
-      }),
-      discountApprovalRuleTool,
-    ],
-  });
-
+  let rolloutSession: typeof pricingSession | undefined;
   try {
+    rolloutSession = await client.create(rolloutManifest);
+
+    const pricingAgent = new SandboxAgent({
+      name: 'Pricing Packet Reviewer',
+      model,
+      instructions:
+        'Inspect renewal pricing documents and return a structured commercial review. Extract the exact requested discount percent and renewal term from pricing_summary.md, use the shell tool before answering, keep every field grounded in the files you inspected, and use relative paths because the shell already starts in the workspace root.',
+      defaultManifest: pricingManifest,
+      capabilities: [shell()],
+      outputType: PricingPacketReview,
+    });
+
+    const rolloutAgent = new SandboxAgent({
+      name: 'Rollout Risk Reviewer',
+      model,
+      instructions:
+        'Inspect rollout plans and return a structured delivery review. Use the shell tool before answering, keep the output tightly grounded in the rollout documents, list only blockers and evidence files that appear in the workspace, and use relative paths because the shell already starts in the workspace root.',
+      defaultManifest: rolloutManifest,
+      capabilities: [shell()],
+      outputType: RolloutRiskReview,
+    });
+
+    const orchestrator = new Agent({
+      name: 'Revenue Operations Coordinator',
+      model,
+      instructions:
+        'You coordinate renewal reviews. Before answering, you must use all three tools: review_pricing_packet, review_rollout_risk, and get_discount_approval_rule. Use the exact requested_discount_percent field from review_pricing_packet when calling get_discount_approval_rule, and keep the final recommendation grounded in the tool outputs.',
+      tools: [
+        pricingAgent.asTool({
+          toolName: 'review_pricing_packet',
+          toolDescription:
+            'Inspect the pricing packet and summarize commercial risk.',
+          customOutputExtractor(result: { finalOutput?: unknown }) {
+            return JSON.stringify(result.finalOutput);
+          },
+          runConfig: {
+            sandbox: { session: pricingSession },
+            tracingDisabled: true,
+            workflowName: 'Pricing packet review',
+          },
+          runOptions: {
+            maxTurns: 8,
+          },
+        }),
+        rolloutAgent.asTool({
+          toolName: 'review_rollout_risk',
+          toolDescription:
+            'Inspect the rollout packet and summarize implementation risk.',
+          customOutputExtractor(result: { finalOutput?: unknown }) {
+            return JSON.stringify(result.finalOutput);
+          },
+          runConfig: {
+            sandbox: { session: rolloutSession },
+            tracingDisabled: true,
+            workflowName: 'Rollout risk review',
+          },
+          runOptions: {
+            maxTurns: 8,
+          },
+        }),
+        discountApprovalRuleTool,
+      ],
+    });
+
     const result = await run(orchestrator, question, {});
 
     const toolNames = getToolNames(result.newItems);
@@ -194,7 +195,7 @@ async function main() {
     console.log(result.finalOutput);
   } finally {
     await pricingSession.close?.().catch(() => {});
-    await rolloutSession.close?.().catch(() => {});
+    await rolloutSession?.close?.().catch(() => {});
   }
 }
 

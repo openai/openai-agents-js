@@ -12,22 +12,10 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { WavRecorder, WavStreamPlayer } from 'wavtools';
-import { handleRefundRequest } from '../server/backendAgent.action';
 import { getToken } from '../server/token.action';
 import { App } from '@/components/App';
 import { hostedMcpTool } from '@openai/agents';
 import { CameraCapture } from '@/components/CameraCapture';
-
-const refundBackchannel = tool({
-  name: 'refundBackchannel',
-  description: 'Evaluate a refund',
-  parameters: z.object({
-    request: z.string(),
-  }),
-  execute: async ({ request }) => {
-    return handleRefundRequest(request);
-  },
-});
 
 const guardrails: RealtimeOutputGuardrail[] = [
   {
@@ -185,14 +173,11 @@ export default function Home() {
       },
     );
 
-    createdSession.on(
-      'mcp_tool_call_completed',
-      (_context, _agent, toolCall) => {
-        session.current?.transport?.sendEvent({
-          type: 'response.create',
-        });
-      },
-    );
+    createdSession.on('mcp_tool_call_completed', (_context, _agent) => {
+      session.current?.transport?.sendEvent({
+        type: 'response.create',
+      });
+    });
 
     return () => {
       const activePlayer = player.current;

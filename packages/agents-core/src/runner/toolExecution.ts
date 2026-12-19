@@ -1627,6 +1627,7 @@ async function runApprovedFunctionTool<TContext>(
       }
 
       const redactedBeforeToolEnd = refreshRedaction();
+      toolStarted = false;
       try {
         emitFunctionToolEnd(
           runner,
@@ -1715,7 +1716,10 @@ async function runApprovedFunctionTool<TContext>(
         message: 'Error running tool',
         data: {
           tool_name: traceToolName,
-          error: errorResult,
+          error: getTraceToolError(
+            runner.config.traceIncludeSensitiveData,
+            errorResult,
+          ),
         },
       });
 

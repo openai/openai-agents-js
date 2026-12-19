@@ -160,6 +160,7 @@ export interface CloudflareSandboxSessionState extends SandboxSessionState {
 export class CloudflareSandboxSession implements SandboxSession<CloudflareSandboxSessionState> {
   readonly state: CloudflareSandboxSessionState;
   private readonly apiKey?: string;
+  private readonly workerUrl: string;
   private readonly ptyProcesses = new PtyProcessRegistry();
   private readonly concurrencyLimits?: SandboxConcurrencyLimits;
   private archiveLimits?: SandboxArchiveLimits | null;
@@ -178,6 +179,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
       ...args.state,
       sandboxId: normalizeCloudflarePersistedSandboxId(args.state.sandboxId),
     };
+    this.workerUrl = args.state.workerUrl;
     this.apiKey = args.apiKey;
     this.concurrencyLimits = args.concurrencyLimits;
     this.setArchiveLimits(args.archiveLimits);
@@ -282,12 +284,13 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     let registered = false;
     let sessionId: number;
     try {
+      const endpoint = { ...this.state, workerUrl: this.workerUrl };
       socket = await openPtyWebSocket({
-        url: buildCloudflarePtyWebSocketUrl(this.state),
+        url: buildCloudflarePtyWebSocketUrl(endpoint),
         providerName: 'CloudflareSandboxClient',
         headers: buildCloudflarePtyWebSocketHeaders(this.apiKey),
         headersUnsupportedUrl: buildCloudflarePtyWebSocketUrl(
-          this.state,
+          endpoint,
           this.apiKey,
         ),
         configure: (pendingSocket) => {
@@ -1048,7 +1051,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     timeoutMs?: number,
   ): Promise<Response> {
     const headers = new Headers(init.headers ?? {});
-    const apiKey = this.apiKey ?? loadEnv().CLOUDFLARE_SANDBOX_API_KEY;
+    const apiKey = this.apiKey;
     if (apiKey) {
       headers.set('Authorization', `Bearer ${apiKey}`);
     }
@@ -1070,7 +1073,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         'cloudflare',
         'request worker',
         async () =>
-          await fetch(`${this.state.workerUrl}${path}`, {
+          await fetch(`${this.workerUrl}${path}`, {
             ...init,
             headers,
             ...(controller ? { signal: controller.signal } : {}),
@@ -1120,7 +1123,16 @@ export class CloudflareSandboxClient implements SandboxClient<
   readonly backendId = 'cloudflare';
   readonly serializedSessionStateRequiresFreshCreation = true;
   private readonly options: Partial<CloudflareSandboxClientOptions>;
-  private readonly deserializedSessionStates =
+  // Only trusted creation can bind a worker override and its credential.
+  readonly #liveWorkers = new WeakMap<
+    CloudflareSandboxSessionState,
+    {
+      workerUrl: string;
+      sandboxId: string;
+      apiKey: string | undefined;
+    }
+  >();
+  private static readonly deserializedSessionStates =
     new WeakSet<CloudflareSandboxSessionState>();
 
   constructor(options: Partial<CloudflareSandboxClientOptions> = {}) {
@@ -1270,6 +1282,11 @@ export class CloudflareSandboxClient implements SandboxClient<
         } catch (error) {
           await closeRemoteSessionOnManifestError('Cloudflare', session, error);
         }
+        this.#liveWorkers.set(session.state, {
+          workerUrl: normalizedWorkerUrl,
+          sandboxId,
+          apiKey,
+        });
         return session;
       },
     );
@@ -1319,14 +1336,14 @@ export class CloudflareSandboxClient implements SandboxClient<
       }),
       mounts: readOptionalRecordArray(state.mounts),
     };
-    this.deserializedSessionStates.add(deserializedState);
+    CloudflareSandboxClient.deserializedSessionStates.add(deserializedState);
     return deserializedState;
   }
 
   async resume(
     state: CloudflareSandboxSessionState,
   ): Promise<CloudflareSandboxSession> {
-    if (this.deserializedSessionStates.has(state)) {
+    if (CloudflareSandboxClient.deserializedSessionStates.has(state)) {
       throw new UserError(
         'CloudflareSandboxClient cannot safely resume persisted session state. Create a fresh sandbox from current trusted options.',
       );
@@ -1339,6 +1356,30 @@ export class CloudflareSandboxClient implements SandboxClient<
       state.workerUrl,
       'persisted workerUrl',
     );
+    const live = this.#liveWorkers.get(state);
+    if (
+      live &&
+      (live.workerUrl !== workerUrl || live.sandboxId !== sandboxId)
+    ) {
+      throw new UserError(
+        'Cloudflare resume requires the original trusted workerUrl and sandbox ID.',
+      );
+    }
+    // An empty or absent credential at creation must not fall back to another key.
+    const apiKey = live
+      ? live.apiKey
+      : (this.options.apiKey ?? loadEnv().CLOUDFLARE_SANDBOX_API_KEY);
+    if (
+      !live &&
+      apiKey &&
+      (!this.options.workerUrl ||
+        workerUrl !==
+          normalizeCloudflareWorkerUrl(this.options.workerUrl, 'workerUrl'))
+    ) {
+      throw new UserError(
+        'Cloudflare resume with credentials requires a matching trusted workerUrl on the client.',
+      );
+    }
     assertCloudflareManifestRoot(state.manifest);
     assertSandboxManifestMetadataSupported(
       'CloudflareSandboxClient',
@@ -1354,13 +1395,14 @@ export class CloudflareSandboxClient implements SandboxClient<
         sandboxId,
         workerUrl,
       },
-      apiKey: this.options.apiKey ?? loadEnv().CLOUDFLARE_SANDBOX_API_KEY,
+      apiKey,
     });
     if (!(await session.running())) {
       throw new UserError(
         `Cloudflare sandbox ${sandboxId} is no longer running.`,
       );
     }
+    if (live) this.#liveWorkers.set(session.state, live);
     return session;
   }
 }

@@ -520,6 +520,7 @@ describe('createAiSdkUiMessageStreamResponse', () => {
       (chunk) => chunk.type === 'tool-output-available',
     );
 
+    expect(toolInput?.providerExecuted).not.toBe(true);
     expect(toolInput).toMatchObject({
       toolCallId: 'call-1',
       toolName: 'get_weather',
@@ -1636,6 +1637,113 @@ describe('createAiSdkUiMessageStreamResponse', () => {
     ]);
   });
 
+  test('shows the full computer action batch before requesting approval', async () => {
+    const agent = new Agent({ name: 'Browser' });
+    const actions = [
+      { type: 'move', x: 1, y: 2 },
+      { type: 'click', x: 3, y: 4, button: 'left' },
+    ] as const;
+    const raw = {
+      type: 'computer_call' as const,
+      callId: 'batch',
+      status: 'completed' as const,
+      action: actions[0],
+      actions: [...actions],
+    };
+    const events = (async function* () {
+      yield new RunItemStreamEvent(
+        'tool_called',
+        new RunToolCallItem(raw, agent),
+      );
+      yield new RunItemStreamEvent(
+        'tool_approval_requested',
+        new RunToolApprovalItem(raw, agent, 'computer'),
+      );
+    })();
+    const chunks = await readUiMessageChunks(
+      createAiSdkUiMessageStreamResponse(events),
+    );
+    expect(
+      chunks.filter(
+        (chunk) =>
+          chunk.type === 'tool-input-available' ||
+          chunk.type === 'tool-approval-request',
+      ),
+    ).toMatchObject([
+      { type: 'tool-input-available', toolCallId: 'batch', input: { actions } },
+      { type: 'tool-approval-request', toolCallId: 'batch' },
+    ]);
+  });
+
+  test.each([true, false])(
+    'shows the MCP operation without provider credentials (source call present %s)',
+    async (withSource) => {
+      const agent = new Agent({ name: 'MCP' });
+      const providerData = {
+        ...(withSource ? { type: 'mcp_approval_request' } : {}),
+        id: 'request',
+        name: 'lookup',
+        server_label: 'inventory',
+        arguments: '{"id":7}',
+        authorization: 'synthetic-token',
+      };
+      const approval = new RunToolApprovalItem(
+        {
+          type: 'hosted_tool_call',
+          name: providerData.name,
+          status: 'in_progress',
+          id: providerData.id,
+          providerData,
+        },
+        agent,
+      );
+      const events = (async function* () {
+        if (withSource)
+          yield new RunItemStreamEvent(
+            'tool_called',
+            new RunToolCallItem(
+              {
+                type: 'hosted_tool_call',
+                status: 'completed',
+                name: 'mcp_approval_request',
+                id: 'outer',
+                providerData,
+              },
+              agent,
+            ),
+          );
+        yield new RunItemStreamEvent('tool_approval_requested', approval);
+      })();
+      const chunks = await readUiMessageChunks(
+        createAiSdkUiMessageStreamResponse(events),
+      );
+      expect(
+        chunks.filter(
+          (chunk) =>
+            chunk.type === 'tool-input-start' ||
+            chunk.type === 'tool-input-available' ||
+            chunk.type === 'tool-approval-request',
+        ),
+      ).toMatchObject([
+        {
+          type: 'tool-input-start',
+          toolCallId: 'request',
+          toolName: 'lookup',
+          providerExecuted: true,
+        },
+        {
+          type: 'tool-input-available',
+          toolCallId: 'request',
+          toolName: 'lookup',
+          providerExecuted: true,
+          input: { serverLabel: 'inventory', arguments: { id: 7 } },
+        },
+        { type: 'tool-approval-request', toolCallId: 'request' },
+      ]);
+      expect(JSON.stringify(chunks)).not.toContain('synthetic-token');
+    },
+  );
+
   test('emits approval requests with generated fallback ids', async () => {
     const agent = new Agent({ name: 'Test Agent' });
 
@@ -1656,6 +1764,11 @@ describe('createAiSdkUiMessageStreamResponse', () => {
 
     const response = createAiSdkUiMessageStreamResponse(events);
     const chunks = await readUiMessageChunks(response);
+    expect(
+      chunks.find((chunk) => chunk.type === 'tool-input-available'),
+    ).toMatchObject({
+      providerExecuted: true,
+    });
     const approvalRequest = chunks.find(
       (chunk) => chunk.type === 'tool-approval-request',
     );

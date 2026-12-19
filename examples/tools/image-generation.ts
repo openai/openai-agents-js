@@ -22,7 +22,10 @@ function openFile(filePath: string): void {
 async function main() {
   const agent = new Agent({
     name: 'Image generator',
-    instructions: 'You are a helpful agent.',
+    model: 'gpt-6.2-sol',
+    modelSettings: { toolChoice: 'required' },
+    instructions:
+      'Use the image generation tool to create or edit the requested image.',
     tools: [imageGenerationTool({ quality: 'low' })],
   });
 
@@ -94,20 +97,6 @@ async function main() {
     );
     fs.writeFileSync(revisedPath, revisedBuffer);
     openFile(revisedPath);
-    // or using result.output works too
-    // for (const response of result.output) {
-    //   if (
-    //     response.type === 'hosted_tool_call' &&
-    //     response.name === 'image_generation_call' &&
-    //     response.output
-    //   ) {
-    //     const buffer = Buffer.from(response.output, 'base64');
-    //     const tmpPath = path.join(os.tmpdir(), `image-${Date.now()}.png`);
-    //     fs.writeFileSync(tmpPath, buffer);
-    //     // console.log(`Image saved to ${tmpPath}`);
-    //     openFile(tmpPath);
-    //   }
-    // }
   });
 }
 

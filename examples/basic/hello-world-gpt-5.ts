@@ -13,13 +13,13 @@ const output = z.object({
 });
 
 async function main() {
-  await withTrace('GPT-5.4 Assistant', async () => {
+  await withTrace('GPT-5.6 Sol Assistant', async () => {
     const prompt =
       'Tell me about recursion in programming in a few sentences. Quickly responding with a single answer is fine.';
 
     const agent = new Agent({
-      name: 'GPT-5.4 Assistant',
-      model: 'gpt-5.4',
+      name: 'GPT-5.6 Sol Assistant',
+      model: 'gpt-5.6-sol',
       instructions: "You're a helpful assistant.",
       modelSettings: {
         reasoning: { effort: 'none' },
@@ -44,8 +44,8 @@ async function main() {
     // console.log(result2.finalOutput);
 
     const completionsAgent = new Agent({
-      name: 'GPT-5.4 Assistant',
-      model: new OpenAIChatCompletionsModel(new OpenAI(), 'gpt-5.4'),
+      name: 'GPT-5.6 Sol Assistant',
+      model: new OpenAIChatCompletionsModel(new OpenAI(), 'gpt-5.6-sol'),
       instructions: "You're a helpful assistant.",
       modelSettings: {
         reasoning: { effort: 'none' },

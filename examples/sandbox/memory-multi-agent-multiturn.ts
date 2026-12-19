@@ -144,17 +144,17 @@ async function main() {
       session: engineeringConversation,
     });
 
-    const verification = await session.execCommand?.({
+    const verification = await session.exec!({
       cmd: 'node --test',
-      yieldTimeMs: 1_500,
+      yieldTimeMs: 15_000,
       maxOutputTokens: 600,
     });
-    if (!verification?.includes('Process exited with code 0')) {
-      throw new Error(`Expected node --test to pass:\n${verification}`);
+    if (verification.sessionId !== undefined || verification.exitCode !== 0) {
+      throw new Error(`Expected node --test to pass:\n${verification.output}`);
     }
-    if (!verification.includes('pass 1')) {
+    if (!/^.*\bpass 1\s*$/m.test(verification.stdout)) {
       throw new Error(
-        `Expected node --test to discover 1 test:\n${verification}`,
+        `Expected node --test to discover 1 test:\n${verification.output}`,
       );
     }
 
@@ -178,7 +178,7 @@ async function main() {
     console.log('\n[memories/engineering/notes.md]');
     console.log(engineeringMemory.trim());
     console.log('\n[verification]');
-    console.log(verification);
+    console.log(verification.output);
   } finally {
     await session.close?.().catch(() => {});
   }

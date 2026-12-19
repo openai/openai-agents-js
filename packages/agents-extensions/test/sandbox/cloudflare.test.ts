@@ -234,6 +234,7 @@ describe('CloudflareSandboxClient', () => {
 
   afterEach(() => {
     vi.doUnmock('ws');
+    vi.unstubAllEnvs();
     global.fetch = originalFetch;
     globalThis.WebSocket = originalWebSocket;
     TestWebSocket.instances = [];
@@ -1704,6 +1705,41 @@ describe('CloudflareSandboxClient', () => {
     expect(started).toContain('Process exited with code 0');
   });
 
+  test('direct session construction does not attach ambient credentials to HTTP or PTY requests', async () => {
+    globalThis.WebSocket =
+      TestWebSocket as unknown as typeof globalThis.WebSocket;
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const original = await client.create(new Manifest());
+    const state = await client.deserializeSessionState(
+      await client.serializeSessionState(original.state),
+    );
+    vi.stubEnv('CLOUDFLARE_SANDBOX_API_KEY', 'synthetic-secret');
+    const session = new CloudflareSandboxSession({ state });
+    vi.mocked(global.fetch).mockClear();
+    await session.running();
+    const [, init] = vi.mocked(global.fetch).mock.calls[0];
+    expect(new Headers(init?.headers).has('Authorization')).toBe(false);
+    const started = session.execCommand({
+      cmd: 'echo ready',
+      tty: true,
+      yieldTimeMs: 250,
+    });
+    const socket = await TestWebSocket.nextInstance();
+    const sent = socket.nextSend();
+    socket.open();
+    socket.message(JSON.stringify({ type: 'ready' }));
+    await sent;
+    socket.message(JSON.stringify({ type: 'exit', code: 0 }));
+    socket.close();
+    await started;
+    expect(new URL(socket.url).searchParams.has('authorization')).toBe(false);
+    expect(new Headers(socket.options?.headers).has('Authorization')).toBe(
+      false,
+    );
+  });
+
   test('passes PTY auth through WebSocket headers for native runtimes', async () => {
     globalThis.WebSocket =
       TestWebSocket as unknown as typeof globalThis.WebSocket;
@@ -1819,6 +1855,69 @@ describe('CloudflareSandboxClient', () => {
 
     expect(new TextDecoder().decode(socket.sent[0] as Uint8Array)).toBe(
       "/bin/sh -c 'cd '\\''/workspace/app'\\'' || exit $?\nexport NODE_ENV='\\''test'\\'' && npm test'\n",
+    );
+  });
+
+  test.each(['override-key', ''])(
+    'preserves the per-worker credential %j through repeated live resume',
+    async (apiKey) => {
+      const client = new CloudflareSandboxClient({
+        workerUrl: 'https://default.example.com',
+        apiKey: 'default-key',
+      });
+      const session = await client.create(new Manifest(), {
+        workerUrl: 'https://worker.example.com',
+        apiKey,
+      });
+      vi.mocked(global.fetch).mockClear();
+      const first = await client.resume(session.state);
+      await client.resume(first.state);
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      for (const [, init] of vi.mocked(global.fetch).mock.calls) {
+        expect(new Headers(init?.headers).get('Authorization')).toBe(
+          apiKey ? 'Bearer override-key' : null,
+        );
+      }
+    },
+  );
+
+  test('a running check without credentials cannot authorize a worker for future keys', async () => {
+    vi.stubEnv('CLOUDFLARE_SANDBOX_API_KEY', undefined);
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://default.example.com',
+    });
+    const session = await client.resume({
+      manifest: new Manifest(),
+      workerUrl: 'https://worker.example.com',
+      sandboxId: 'cf_test',
+      environment: {},
+    });
+    vi.stubEnv('CLOUDFLARE_SANDBOX_API_KEY', 'new-key');
+    vi.mocked(global.fetch).mockClear();
+    await expect(client.resume(session.state)).rejects.toThrow(
+      /trusted workerUrl/,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  test('retains live worker overrides without trusting copied or mutated URLs', async () => {
+    const client = new CloudflareSandboxClient({ apiKey: 'client-key' });
+    const session = await client.create(new Manifest(), {
+      workerUrl: 'https://worker.example.com',
+    });
+    const resumed = await client.resume(session.state);
+    vi.mocked(global.fetch).mockClear();
+    await expect(client.resume({ ...session.state })).rejects.toThrow(
+      /trusted workerUrl/,
+    );
+    resumed.state.workerUrl = 'https://changed.example.test';
+    await expect(client.resume(resumed.state)).rejects.toThrow(
+      /trusted workerUrl/,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+    await resumed.running();
+    expect(vi.mocked(global.fetch).mock.calls[0][0]).toMatch(
+      /^https:\/\/worker\.example\.com\//,
     );
   });
 
@@ -2292,6 +2391,13 @@ describe('CloudflareSandboxClient', () => {
     delete serialized.__openaiAgentsNonResumableMountAuthority;
     const state = await client.deserializeSessionState(serialized);
 
+    const otherClient = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+      apiKey: 'synthetic',
+    });
+    await expect(otherClient.resume(state)).rejects.toThrow(
+      /cannot safely resume persisted session state/u,
+    );
     await expect(client.resume(state)).rejects.toThrow(
       /cannot safely resume persisted session state/u,
     );

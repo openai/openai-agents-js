@@ -349,6 +349,38 @@ describe('default function-tool failures', () => {
     await expect(runTool(failingTool, true, false)).rejects.toBeInstanceOf(
       ToolCallError,
     );
+    expect(
+      spans.filter((span) => span.spanData.type === 'function'),
+    ).toHaveLength(2);
+    expect(JSON.stringify(spans.map((span) => span.toJSON()))).not.toContain(
+      SECRET,
+    );
+  });
+
+  it('keeps guardrail exceptions out of exported spans', async () => {
+    const error = Object.assign(new Error(SECRET), {
+      data: { details: SECRET },
+    });
+    const agent = new Agent({
+      name: 'Test',
+      model: new ScriptedModel([[assistantMessage('done')]]),
+      inputGuardrails: [
+        {
+          name: 'check',
+          runInParallel: false,
+          execute: async () => {
+            throw error;
+          },
+        },
+      ],
+    });
+    await expect(
+      new Runner({ traceIncludeSensitiveData: false }).run(agent, 'start'),
+    ).rejects.toMatchObject({ error });
+    expect(spans.some((span) => span.spanData.type === 'guardrail')).toBe(true);
+    expect(JSON.stringify(spans.map((span) => span.toJSON()))).not.toContain(
+      SECRET,
+    );
   });
 
   it.each([

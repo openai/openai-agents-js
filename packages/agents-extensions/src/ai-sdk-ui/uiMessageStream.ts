@@ -17,6 +17,7 @@ import {
   shouldQueuePendingToolSearchCall,
   takePendingToolSearchCallId,
 } from '@openai/agents-core/utils';
+import { getHostedMcpApprovalRequestIdentity } from '@openai/agents-core/utils/internal';
 import type { UIMessageChunk } from 'ai';
 import { getCompletedReasoningId } from '../ai-sdk/reasoningIdentity';
 import { createUIMessageStreamResponse } from 'ai';
@@ -54,6 +55,7 @@ type ToolInputPayload = {
   toolCallId: string;
   toolName: string;
   input: unknown;
+  providerExecuted?: true;
 };
 
 type ToolOutputPayload = {
@@ -131,7 +133,9 @@ function parseJsonArgs(raw: string): unknown {
   }
 }
 
-function extractToolInput(item: RunToolCallItem): ToolInputPayload | null {
+function extractToolInput(
+  item: RunToolCallItem | RunToolApprovalItem,
+): ToolInputPayload | null {
   const raw = item.rawItem as any;
   const toolName = resolveToolName(raw);
   const toolCallId = resolveToolCallId(raw, toolName);
@@ -152,6 +156,24 @@ function extractToolInput(item: RunToolCallItem): ToolInputPayload | null {
     };
   }
 
+  const request = getHostedMcpApprovalRequestIdentity(raw);
+  if (
+    request?.toolName &&
+    request.serverLabel &&
+    typeof raw.providerData?.arguments === 'string'
+  ) {
+    return {
+      toolCallId: request.requestId ?? toolCallId,
+      toolName: request.toolName,
+      // Chat dispatches client tools as soon as their input is available.
+      providerExecuted: true,
+      input: {
+        serverLabel: request.serverLabel,
+        arguments: parseJsonArgs(raw.providerData.arguments),
+      },
+    };
+  }
+
   if (raw.type === 'hosted_tool_call') {
     const input =
       typeof raw.arguments === 'string' ? parseJsonArgs(raw.arguments) : {};
@@ -159,7 +181,12 @@ function extractToolInput(item: RunToolCallItem): ToolInputPayload | null {
   }
 
   if (raw.type === 'computer_call') {
-    return { toolCallId, toolName, input: raw.action };
+    // One approval covers all actions, even when a compatibility action is present.
+    const input =
+      raw.actions?.length > 1
+        ? { actions: raw.actions }
+        : (raw.actions?.[0] ?? raw.action);
+    return { toolCallId, toolName, input };
   }
 
   if (raw.type === 'shell_call') {
@@ -283,6 +310,7 @@ async function* buildUiMessageStream(
   let currentTextId = '';
   const streamedTextItemIds = new Set<string>();
   const startedToolCalls = new Set<string>();
+  const availableToolInputs = new Set<string>();
   const emittedToolOutputs = new Set<string>();
   const emittedReasoningIds = new Set<string>();
   const pendingReasoning = new Map<string, string>();
@@ -323,11 +351,27 @@ async function* buildUiMessageStream(
   const ensureToolInputStart = function* (
     toolCallId: string,
     toolName: string,
+    providerExecuted?: true,
   ): Generator<UIMessageChunk, void, void> {
     if (!startedToolCalls.has(toolCallId)) {
       startedToolCalls.add(toolCallId);
-      yield { type: 'tool-input-start', toolCallId, toolName, dynamic: true };
+      yield {
+        type: 'tool-input-start',
+        toolCallId,
+        toolName,
+        dynamic: true,
+        providerExecuted,
+      };
     }
+  };
+
+  const emitToolInput = function* (
+    payload: ToolInputPayload,
+  ): Generator<UIMessageChunk, void, void> {
+    const { toolCallId, toolName, providerExecuted } = payload;
+    yield* ensureToolInputStart(toolCallId, toolName, providerExecuted);
+    availableToolInputs.add(toolCallId);
+    yield { type: 'tool-input-available', ...payload, dynamic: true };
   };
 
   const emitReasoning = function* (
@@ -349,6 +393,7 @@ async function* buildUiMessageStream(
       // Call IDs belong to an agent; the handoff target can reuse them.
       yield* finishStep();
       startedToolCalls.clear();
+      availableToolInputs.clear();
       emittedToolOutputs.clear();
       emittedReasoningIds.clear();
       pendingReasoning.clear();
@@ -517,14 +562,7 @@ async function* buildUiMessageStream(
         yield* ensureMessageStart();
         const payload = extractToolInput(event.item as RunToolCallItem);
         if (payload) {
-          yield* ensureToolInputStart(payload.toolCallId, payload.toolName);
-          yield {
-            type: 'tool-input-available',
-            toolCallId: payload.toolCallId,
-            toolName: payload.toolName,
-            input: payload.input,
-            dynamic: true,
-          };
+          yield* emitToolInput(payload);
         }
         const hostedOutput = extractHostedToolOutput(
           event.item as RunToolCallItem,
@@ -622,11 +660,25 @@ async function* buildUiMessageStream(
         yield* ensureMessageStart();
         const item = event.item as RunToolApprovalItem;
         const raw = item.rawItem as any;
+        const requestId = getHostedMcpApprovalRequestIdentity(raw)?.requestId;
         const toolCallId: string =
+          requestId ||
           raw.callId ||
           raw.id ||
           `${item.toolName ?? 'tool'}-${createId('call')}`;
-        const approvalId: string = raw.id || toolCallId;
+        // Hosted approvals may arrive without a preceding tool_called event.
+        if (!availableToolInputs.has(toolCallId)) {
+          const payload = extractToolInput(item);
+          // The approval preview must not invoke a same-named client tool.
+          if (payload) {
+            yield* emitToolInput({
+              ...payload,
+              toolCallId,
+              providerExecuted: true,
+            });
+          }
+        }
+        const approvalId: string = requestId || raw.id || toolCallId;
         yield {
           type: 'tool-approval-request',
           toolCallId,

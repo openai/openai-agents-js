@@ -7,12 +7,17 @@ import ArrowUpIcon from './icons/ArrowUpIcon';
 export type AppProps = {
   title?: string;
   history?: AgentInputItem[];
-  onSend: (message: string) => void;
+  isLoading: boolean;
+  onSend: (message: string) => Promise<void>;
 };
 
-export function App({ title = 'Agent Demo', history, onSend }: AppProps) {
+export function App({
+  title = 'Agent Demo',
+  history,
+  onSend,
+  isLoading,
+}: AppProps) {
   const [message, setMessage] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -22,12 +27,10 @@ export function App({ title = 'Agent Demo', history, onSend }: AppProps) {
   }, [isLoading]);
 
   const handleSend = async () => {
-    if (!message.trim()) return;
-    setIsLoading(true);
+    if (isLoading || !message.trim()) return;
     const msg = message;
     setMessage('');
     await onSend(msg);
-    setIsLoading(false);
   };
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {

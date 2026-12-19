@@ -112,6 +112,7 @@ export type TwilioRealtimeTransportLayerOptions =
  * ```
  */
 export class TwilioRealtimeTransportLayer extends OpenAIRealtimeWebSocket {
+  #peerClosed = false;
   #twilioWebSocket: WebSocket | NodeWebSocket;
   #streamSid: string | null = null;
   #playbackGeneration: number = 0;
@@ -192,6 +193,9 @@ export class TwilioRealtimeTransportLayer extends OpenAIRealtimeWebSocket {
   }
 
   async connect(options: RealtimeTransportLayerConnectOptions) {
+    if (this.#peerClosed || this.#twilioWebSocket.readyState >= 2) {
+      throw new Error('Cannot connect after the Twilio peer has closed.');
+    }
     if (this.status === 'disconnected') {
       this.#resetInputTiming();
     }
@@ -255,20 +259,21 @@ export class TwilioRealtimeTransportLayer extends OpenAIRealtimeWebSocket {
       },
     );
     this.#twilioWebSocket.addEventListener('close', () => {
+      this.#peerClosed = true;
       this.#resetTwilioStream();
-      if (this.status !== 'disconnected') {
-        this.close();
-      }
+      // A connection can still be waiting for its API key.
+      this.close();
     });
     this.#twilioWebSocket.addEventListener(
       'error',
       (error: ErrorEvent | NodeErrorEvent) => {
+        this.#peerClosed = true;
         this.#resetTwilioStream();
+        this.close();
         this.emit('error', {
           type: 'error',
           error,
         });
-        this.close();
       },
     );
     this.on('response.output_audio.done', (event) => {

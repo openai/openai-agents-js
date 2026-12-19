@@ -5,16 +5,25 @@ const agent = new RealtimeAgent({
   instructions: 'Greet the user with cheer and answer questions.',
 });
 
-const myRecordedArrayBuffer = new ArrayBuffer(0);
-
 const wsSession = new RealtimeSession(agent, {
   transport: 'websocket',
   model: 'gpt-realtime-2.1',
 });
-await wsSession.connect({ apiKey: process.env.OPENAI_API_KEY! });
 
+wsSession.on('error', () => {
+  console.error('Realtime session error');
+  process.exitCode = 1;
+  wsSession.close();
+});
 wsSession.on('audio', (event) => {
   // event.data is a chunk of PCM16 audio
 });
 
-wsSession.sendAudio(myRecordedArrayBuffer);
+await wsSession.connect({ apiKey: process.env.OPENAI_API_KEY! });
+
+// Replace this 100 ms of silence with your own 24 kHz mono PCM16 audio.
+const chunk = new Int16Array(2400);
+wsSession.sendAudio(chunk.buffer);
+
+// Keep the session open for replies until the user presses Ctrl+C.
+process.on('SIGINT', () => wsSession.close());

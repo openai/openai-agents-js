@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest, NextResponse } from 'next/server';
+import { renderToStaticMarkup } from 'react-dom/server';
 
 const provider = vi.hoisted(() => ({
   cookies: new Map<string, string>(),
@@ -184,6 +185,14 @@ describe('browser-owned conversations', () => {
     ['ui', Page, postUi, '/api/session'],
     ['text', TextPage, postText, '/api/session?stream=text'],
   ] as const) {
+    async function expectUnavailableSession(session: string) {
+      const view = await page({ searchParams: { session } });
+      const html = renderToStaticMarkup(view);
+      expect(html).toContain('Session unavailable');
+      expect(html).toContain(name === 'text' ? 'href="/text"' : 'href="/"');
+      expect(html).not.toContain('Private astronomy question');
+    }
+
     it(`${name}: allows the owning browser to read and continue its conversation`, async () => {
       const { sessionId } = await openConversation(name);
       const view = await page({ searchParams: { session: sessionId } });
@@ -210,9 +219,7 @@ describe('browser-owned conversations', () => {
         false,
       );
       provider.create.mockClear();
-      await expect(
-        page({ searchParams: { session: alice.sessionId } }),
-      ).rejects.toThrow(`redirect:${bootstrap}`);
+      await expectUnavailableSession(alice.sessionId);
       expect(
         (await post(messageRequest({ sessionId: alice.sessionId }))).status,
       ).toBe(404);
@@ -231,13 +238,11 @@ describe('browser-owned conversations', () => {
       ).toBe(alice.sessionId);
     });
 
-    it(`${name}: rejects writes and redirects reads after cookie loss`, async () => {
+    it(`${name}: rejects writes and offers a manual restart after cookie loss`, async () => {
       const { sessionId } = await openConversation(name);
       provider.cookies = new Map();
       provider.create.mockClear();
-      await expect(
-        page({ searchParams: { session: sessionId } }),
-      ).rejects.toThrow(`redirect:${bootstrap}`);
+      await expectUnavailableSession(sessionId);
       expect((await post(messageRequest({ id: sessionId }))).status).toBe(404);
       expect(provider.getItems).not.toHaveBeenCalled();
       expect(provider.run).not.toHaveBeenCalled();
@@ -254,9 +259,7 @@ describe('browser-owned conversations', () => {
       await expect(page({ searchParams: {} })).rejects.toThrow(
         `redirect:${bootstrap}`,
       );
-      await expect(
-        page({ searchParams: { session: 'unknown' } }),
-      ).rejects.toThrow(`redirect:${bootstrap}`);
+      await expectUnavailableSession('unknown');
       expect(provider.create).not.toHaveBeenCalled();
       expect(provider.getItems).not.toHaveBeenCalled();
       expect(provider.run).not.toHaveBeenCalled();
