@@ -153,6 +153,7 @@ type RealtimeTransportListener = (...args: any[]) => void;
 type RealtimeTransportListenerRegistration = {
   listener: RealtimeTransportListener;
   once: boolean;
+  fired?: boolean;
 };
 
 export class UnexpectedRealtimeCallError extends Error {
@@ -316,6 +317,11 @@ export class ScriptedRealtimeTransport implements RealtimeTransportLayer {
     }
     for (const registration of [...registrations]) {
       if (registration.once) {
+        // A nested emission may have already invoked this snapshot entry.
+        if (registration.fired) {
+          continue;
+        }
+        registration.fired = true;
         this.#removeListenerRegistration(event, registration);
       }
       registration.listener(...args);

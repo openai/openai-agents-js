@@ -800,6 +800,27 @@ describe('ScriptedRealtimeTransport', () => {
     expect(() => transport.assertClosed()).not.toThrow();
   });
 
+  it('invokes a one-time observer only once when connecting triggers a disconnect', async () => {
+    const transport = new ScriptedRealtimeTransport();
+    const once = vi.fn();
+    const statuses: string[] = [];
+    transport.on('connection_change', (status) => {
+      if (status === 'connecting') {
+        transport.disconnect();
+      }
+    });
+    transport.once('connection_change', once);
+    transport.on('connection_change', (status) => statuses.push(status));
+
+    await expect(transport.connect({ apiKey: 'test' })).rejects.toMatchObject({
+      name: 'ScriptedRealtimeConnectionSupersededError',
+    });
+
+    expect(once).toHaveBeenCalledExactlyOnceWith('disconnected');
+    expect(statuses).toEqual(['disconnected', 'connecting']);
+    transport.assertClosed();
+  });
+
   it('removes one-time observers before invoking them', async () => {
     const transport = new ScriptedRealtimeTransport();
     const observerFailure = new Error('connecting observer failed');
