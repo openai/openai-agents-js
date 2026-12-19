@@ -78,6 +78,7 @@ import {
   runSandboxSessionPreStopHooks,
 } from '../src/sandbox/runtime/sessionLifecycle';
 import {
+  addSandboxEventSink,
   Capability,
   compaction,
   Entry,
@@ -9409,6 +9410,137 @@ describe('sandbox runner integration', () => {
       },
     });
     expect(state._sandbox?.sessionsByAgent.SandboxWorker).toBeUndefined();
+  });
+
+  describe('cancellation while preserving an approval interruption', () => {
+    function gatedAgent(name = 'Worker') {
+      const confirm = tool({
+        name: 'confirm',
+        description: 'Confirm the request.',
+        parameters: z.object({}).strict(),
+        needsApproval: true,
+        execute: async () => 'approved',
+      });
+      return new SandboxAgent({
+        name,
+        model: new ScriptedModel([
+          [functionCall(confirm.name, {}, { callId: 'approval' })],
+        ]),
+        tools: [confirm],
+        toolUseBehavior: 'stop_on_first_tool',
+      });
+    }
+
+    it.each([
+      'fresh',
+      'local history',
+      'caller session',
+      'caller state',
+      '__proto__',
+    ] as const)(
+      'closes only unreachable sandboxes when cancelled during approval serialization (%s)',
+      async (owner) => {
+        const controller = new AbortController();
+        const reason = new Error('cancel during serialization');
+        const client = new FakeSandboxClient();
+        const session =
+          owner === 'caller session' ? await client.create() : undefined;
+        const serialize = client.serializeSessionState.bind(client);
+        vi.spyOn(client, 'serializeSessionState').mockImplementationOnce(
+          async (...args) => {
+            controller.abort(reason);
+            return serialize(...args);
+          },
+        );
+        const agent = gatedAgent(owner === '__proto__' ? owner : undefined);
+        const state =
+          owner === 'caller state'
+            ? new RunState(new RunContext(undefined), 'Hello', agent, 10)
+            : undefined;
+        await expect(
+          run(agent, state ?? 'Hello', {
+            session:
+              owner === 'local history' ? new MemorySession() : undefined,
+            sandbox: { client, session },
+            signal: controller.signal,
+            cooperativeCancellation: true,
+          }),
+        ).rejects.toBe(reason);
+        expect(client.closeCalls).toEqual(
+          state || session ? [] : ['session-1'],
+        );
+        if (state) {
+          state.approve(state.getInterruptions()[0]!);
+          const resumed = await run(agent, state, { sandbox: { client } });
+          expect(resumed.finalOutput).toBe('approved');
+          expect(client.createCalls).toHaveLength(1);
+          expect(client.resumeCalls).toHaveLength(0);
+          expect(client.closeCalls).toEqual(['session-1']);
+        }
+      },
+    );
+
+    it('closes the interrupted child and parent when the parent checkpoint is lost', async () => {
+      const controller = new AbortController();
+      const reason = new Error('cancel during parent serialization');
+      const client = new FakeSandboxClient();
+      const serialize = client.serializeSessionState.bind(client);
+      vi.spyOn(client, 'serializeSessionState').mockImplementation(
+        async (...args) => {
+          if (args[0].sessionId === 'session-1') controller.abort(reason);
+          return serialize(...args);
+        },
+      );
+      const consult = gatedAgent().asTool({
+        toolName: 'consult',
+        toolDescription: 'Consult child.',
+      });
+      const parent = new SandboxAgent({
+        name: 'Parent',
+        tools: [consult],
+        model: new ScriptedModel([
+          [functionCall(consult.name, { input: 'hello' }, { callId: 'child' })],
+        ]),
+      });
+      await expect(
+        run(parent, 'Hello', {
+          sandbox: { client },
+          signal: controller.signal,
+          cooperativeCancellation: true,
+        }),
+      ).rejects.toBe(reason);
+      expect(client.closeCalls.sort()).toEqual(['session-1', 'session-2']);
+    });
+
+    it('preserves cancellation when the provider rejects reuse and close fails', async () => {
+      const controller = new AbortController();
+      const reason = new Error('cancel before provider close');
+      const client = new FreshCreatingLiveStateFakeSandboxClient();
+      client.failingSessionIds.add('session-1');
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const unsubscribe = addSandboxEventSink((event) => {
+        if (
+          event.name === 'sandbox.cleanup_sessions' &&
+          event.phase === 'start'
+        ) {
+          controller.abort(reason);
+        }
+      });
+      try {
+        await expect(
+          run(gatedAgent(), 'Hello', {
+            sandbox: { client },
+            signal: controller.signal,
+            cooperativeCancellation: true,
+          }),
+        ).rejects.toBe(reason);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(client.closeAttempts).toEqual(['session-1']);
+      } finally {
+        unsubscribe();
+        warn.mockRestore();
+      }
+    });
   });
 
   it('keeps owned sandbox sessions alive across approval interruptions', async () => {

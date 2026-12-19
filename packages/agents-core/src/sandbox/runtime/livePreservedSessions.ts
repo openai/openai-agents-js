@@ -1,7 +1,10 @@
 import type { Agent, AgentOutputType } from '../../agent';
+import logger, { logModelAndToolActionWarning } from '../../logger';
 import type { RunState } from '../../runState';
+import type { NextStep } from '../../runner/steps';
 import type { SandboxClient } from '../client';
 import type { SandboxSessionLike, SandboxSessionState } from '../session';
+import { cleanupSandboxSession } from './sessionLifecycle';
 import type {
   SerializedSandboxSessionEntry,
   SerializedSandboxState,
@@ -90,6 +93,64 @@ export function forgetLivePreservedOwnedSessions<TContext>(
   }
   if (liveSessions.size === 0) {
     livePreservedOwnedSessionsByRunState.delete(state);
+  }
+}
+
+export function warnSandboxCloseAfterCancellation(error: unknown): void {
+  logModelAndToolActionWarning(
+    logger,
+    'Failed to close sandbox after cancellation:',
+    error,
+  );
+}
+
+// The parent checkpoint only stores JSON for an interrupted agent tool.
+// Keep its live cleanup handles separate from the child's resume authority.
+const interruptedChildSessions = new WeakMap<
+  NextStep,
+  Set<SandboxSessionLike<SandboxSessionState>>
+>();
+
+function collectInterruptedSessions<TContext>(
+  state: RunState<TContext, Agent<TContext, AgentOutputType>>,
+  sessions = new Set<SandboxSessionLike<SandboxSessionState>>(),
+) {
+  // Rejected handles already went through cleanup during preservation.
+  for (const entry of livePreservedOwnedSessionEntries(state)) {
+    if (!entry.reuseRejected) sessions.add(entry.session);
+  }
+  if (state._currentStep) {
+    for (const session of interruptedChildSessions.get(state._currentStep) ??
+      []) {
+      sessions.add(session);
+    }
+  }
+  return sessions;
+}
+
+export function rememberInterruptedChildSessions<TContext>(
+  step: NextStep,
+  child: RunState<TContext, Agent<TContext, AgentOutputType>>,
+): void {
+  const sessions = collectInterruptedSessions(
+    child,
+    interruptedChildSessions.get(step),
+  );
+  if (sessions.size) interruptedChildSessions.set(step, sessions);
+}
+
+export async function discardInterruptedSessions<TContext>(
+  state: RunState<TContext, Agent<TContext, AgentOutputType>>,
+): Promise<void> {
+  const sessions = collectInterruptedSessions(state);
+  if (state._currentStep) interruptedChildSessions.delete(state._currentStep);
+  forgetLivePreservedOwnedSessions(state);
+  for (const session of sessions) {
+    try {
+      await cleanupSandboxSession(session);
+    } catch (error) {
+      warnSandboxCloseAfterCancellation(error);
+    }
   }
 }
 

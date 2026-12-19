@@ -187,7 +187,7 @@ export async function serializeSandboxRuntimeState(args: {
             );
             // Start from previous entries so handoff agents that were not
             // touched this turn keep their sandbox sessions in the RunState.
-            sessionsByAgent[plan.currentAgentKey] = {
+            const entry: SerializedSandboxSessionEntry = {
               backendId: client.backendId,
               currentAgentKey: plan.currentAgentKey,
               currentAgentName: plan.currentAgentName,
@@ -214,6 +214,13 @@ export async function serializeSandboxRuntimeState(args: {
                   }
                 : {}),
             };
+            // Even an agent named __proto__ needs an enumerable session entry.
+            Object.defineProperty(sessionsByAgent, plan.currentAgentKey, {
+              value: entry,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
           }
         }),
     );

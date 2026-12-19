@@ -62,6 +62,7 @@ import type { Session, SessionInputCallback } from './memory/session';
 import type { SandboxRunConfig } from './sandbox/client';
 import { SandboxRuntimeManager } from './sandbox/runtime';
 import type { SandboxRuntimeModel } from './sandbox/runtime/agentPreparation';
+import { discardInterruptedSessions } from './sandbox/runtime/livePreservedSessions';
 import type { AgentInputItem } from './types';
 import {
   ServerConversationTracker,
@@ -1061,7 +1062,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           return streamResult;
         }
         checkCancellation(runContext);
-        const runResult = await this.#runIndividualNonStream(
+        return this.#runIndividualNonStream(
           agent,
           preparedInput,
           effectiveOptions,
@@ -1093,8 +1094,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           pendingSessionWriteReconciled,
           sessionCompaction,
         );
-        checkCancellation(runContext);
-        return runResult;
       };
 
       if (this.config.tracingDisabled) {
@@ -2423,7 +2422,17 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           }
         } finally {
           finishRunnerSpan(taskSpan);
+          // Cancellation can arrive during serialization or interrupt Session
+          // persistence. Only a caller with the input RunState can still resume.
+          if (
+            preserveSandboxSessions &&
+            !isResumedState &&
+            cooperativeSignal(state._context)?.aborted
+          ) {
+            await discardInterruptedSessions(state);
+          }
         }
+        if (completedResult) checkCancellation(state._context);
       }
     });
   }

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { Agent } from '../agent';
 import { getAgentToolSourceAgent } from '../agentToolSourceRegistry';
 import type { RunResult } from '../result';
+import { rememberInterruptedChildSessions } from '../sandbox/runtime/livePreservedSessions';
 import type { Handoff, HandoffInputData } from '../handoff';
 import { ModelBehaviorError, ModelRefusalError, UserError } from '../errors';
 import {
@@ -1996,11 +1997,10 @@ function toolInterruptionStep<TContext>(
     state._currentStep &&
     interruptedAgentToolRunResults.get(state._currentStep);
   for (const result of functionResults) {
-    if (
-      result.type === 'function_output' &&
-      result.agentRunResult &&
-      !result.interruptions?.length
-    ) {
+    if (result.type !== 'function_output' || !result.agentRunResult) continue;
+    if (result.interruptions?.length) {
+      rememberInterruptedChildSessions(step, result.agentRunResult.state);
+    } else {
       children ??= new Map();
       children.set(result.runItem, result.agentRunResult);
     }

@@ -71,6 +71,7 @@ import {
   rememberRejectedLivePreservedOwnedSessionHandle,
   rememberLivePreservedOwnedSessions,
   type LivePreservedOwnedSessionEntry,
+  warnSandboxCloseAfterCancellation,
 } from './livePreservedSessions';
 import {
   applyManifestToProvidedSession,
@@ -298,6 +299,10 @@ export class SandboxRuntimeManager<TContext> {
           cleanupSpan,
         );
         await this.executeCleanupPlan(state, cleanupPlan, {
+          interruptionSignal:
+            preserveOwnedSessions && !this.runState
+              ? cooperativeSignal(state._context)
+              : undefined,
           onCloseError: () => {
             preserveCleanupHandles = true;
           },
@@ -520,6 +525,7 @@ export class SandboxRuntimeManager<TContext> {
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
     plan: SandboxCleanupPlan,
     options: {
+      interruptionSignal?: AbortSignal;
       onCloseError: () => void;
       tracingParent?: Span<any> | Trace;
     },
@@ -577,7 +583,13 @@ export class SandboxRuntimeManager<TContext> {
           state._sandbox = undefined;
         }
       }
-      if (closeErrors.length > 0) {
+      if (options.interruptionSignal?.aborted) {
+        // Preservation already closes handles that the provider cannot reuse.
+        // A secondary failure must not replace the earlier cancellation.
+        for (const error of closeErrors) {
+          warnSandboxCloseAfterCancellation(error);
+        }
+      } else if (closeErrors.length > 0) {
         options.onCloseError();
         throw lifecycleErrorForCloseErrors(
           'Failed to close one or more owned sandbox sessions.',
