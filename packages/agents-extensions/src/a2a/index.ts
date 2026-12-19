@@ -281,3 +281,5 @@ export class A2AClient {
     });
   }
 }
+
+export * from './executor';
