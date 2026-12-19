@@ -3,12 +3,12 @@
   "name": "realtime-twilio",
   "dependencies": {
     "@fastify/formbody": "^9.0.2",
-    "@fastify/websocket": "^11.3.7",
+    "@fastify/websocket": "^11.3.8",
     "@openai/agents": "workspace:*",
     "@openai/agents-extensions": "workspace:*",
     "dotenv": "^16.5.0",
-    "fastify": "^5.12.8",
-    "twilio": "^6.3.1",
+    "fastify": "^5.12.9",
+    "twilio": "^6.4.0",
     "ws": "^8.23.2",
     "zod": "^4.6.7"
   },

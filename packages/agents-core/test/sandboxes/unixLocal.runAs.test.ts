@@ -13,12 +13,21 @@ import {
 } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import {
   Manifest,
   UnixLocalSandboxClient,
   UnixLocalSandboxSession,
 } from '../../src/sandbox/local';
+import { canTestUnixPermissions, isSingleIdRoot } from './fixtures/unixUsers';
 
 const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADUlEQVR4nGP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==',
@@ -26,7 +35,30 @@ const png = Buffer.from(
 );
 const patch = '@@\n-before\n+after\n';
 
-describe.skipIf(process.platform === 'win32' || process.getuid?.() !== 0)(
+it.runIf(isSingleIdRoot)(
+  'refuses to read as an unmapped user instead of falling back to root',
+  async () => {
+    const session = await new UnixLocalSandboxClient({
+      fileIOProtection: 'required',
+    }).create(new Manifest({ entries: {} }));
+    try {
+      await writeFile(
+        join(session.state.workspaceRootPath, 'secret.txt'),
+        'private',
+        { mode: 0o600 },
+      );
+      const data = await session.readFile({ path: 'secret.txt' });
+      expect(Buffer.from(data).toString()).toBe('private');
+      await expect(
+        session.readFile({ path: 'secret.txt', runAs: 'nobody' }),
+      ).rejects.toThrow();
+    } finally {
+      await session.close();
+    }
+  },
+);
+
+describe.skipIf(!canTestUnixPermissions)(
   'UnixLocal filesystem runAs with real Unix permissions',
   () => {
     let root: string;
@@ -67,6 +99,36 @@ describe.skipIf(process.platform === 'win32' || process.getuid?.() !== 0)(
     afterEach(async () => {
       await session?.close();
       if (root) await rm(root, { recursive: true, force: true });
+    });
+
+    it('uses the trusted PTY interpreter when changing accounts with a relative host PATH', async () => {
+      await mkdir(join(workspace, 'bin'));
+      await writeFile(
+        join(workspace, 'bin/python3'),
+        '#!/bin/sh\ntouch unexpected\nexit 1\n',
+        { mode: 0o755 },
+      );
+      vi.stubEnv('PATH', './bin:/usr/bin:/bin');
+      vi.stubEnv('OPENAI_AGENTS_PYTHON', undefined);
+      try {
+        const result = await session.exec({
+          cmd: 'id -u; id -g',
+          tty: true,
+          runAs: 'nobody',
+          login: false,
+          shell: '/bin/sh',
+        });
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout.trim().split(/\s+/)).toEqual([
+          String(uid),
+          String(gid),
+        ]);
+        await expect(
+          lstat(join(workspace, 'unexpected')),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it('reads an owner-only file as root and denies the same read as nobody', async () => {

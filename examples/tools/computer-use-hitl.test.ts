@@ -154,8 +154,25 @@ describe.each(['singletonComputer', 'computerPerRequest'] as const)(
         true,
       );
       expect(mocks.question).toHaveBeenCalledOnce();
+      expect(mocks.question.mock.calls[0][0]).toContain(
+        '{"type":"double_click","x":10,"y":20}',
+      );
       expect(mocks.mouse.move).toHaveBeenCalledExactlyOnceWith(1, 2);
       expect(mocks.mouse.dblclick).toHaveBeenCalledExactlyOnceWith(10, 20);
+    });
+
+    it('maps wheel to the middle button', async () => {
+      await runExample([{ type: 'click', x: 1, y: 2, button: 'wheel' }]);
+      expect(mocks.mouse.click).toHaveBeenCalledExactlyOnceWith(1, 2, {
+        button: 'middle',
+      });
+    });
+
+    it('never substitutes a left click for a browser navigation button', async () => {
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      await runExample([{ type: 'click', x: 1, y: 2, button: 'back' }]);
+      expect(log).toHaveBeenCalledOnce();
+      expect(mocks.mouse.click).not.toHaveBeenCalled();
     });
 
     it('allows a pointer move without prompting', async () => {

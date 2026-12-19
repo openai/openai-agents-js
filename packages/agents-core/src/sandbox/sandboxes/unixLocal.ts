@@ -204,6 +204,9 @@ export class UnixLocalSandboxSession<
   readonly state: TState;
   protected readonly defaultShell?: string;
   protected archiveLimits?: SandboxArchiveLimits | null;
+  // A command belongs to the session from launch through completion, even
+  // when exec never publishes an ID. IDs are only for follow-up calls.
+  private readonly runningCommands = new Set<Promise<ActiveProcess>>();
   private readonly activeProcesses = new Map<number, ActiveProcess>();
   private nextSessionId = 1;
   private closePromise?: Promise<void>;
@@ -291,11 +294,12 @@ export class UnixLocalSandboxSession<
   }
 
   async exec(args: ExecCommandArgs): Promise<SandboxExecResult> {
-    this.assertSessionUsable();
+    this.assertCommandAllowed();
     const start = Date.now();
     const cwd = this.resolveCommandWorkdir(args.workdir);
     const logicalCwd = this.logicalWorkdirForPath(args.workdir);
-    const child = await this.spawnShellCommand(
+    const tty = args.tty ?? false;
+    const starting = this.spawnShellCommand(
       this.translateCommandInput(args.cmd),
       {
         cwd,
@@ -303,84 +307,44 @@ export class UnixLocalSandboxSession<
         shell: args.shell,
         login: args.login ?? true,
         runAs: args.runAs,
-        tty: args.tty ?? false,
+        tty,
       },
+    ).then((child) => this.trackChildProcess(child, { tty }));
+    this.runningCommands.add(starting);
+    const forget = () => this.runningCommands.delete(starting);
+    void starting.then((active) => active.donePromise.then(forget), forget);
+
+    const activeProcess = await starting;
+    await waitForProcessOrTimeout(
+      activeProcess,
+      args.yieldTimeMs ?? DEFAULT_EXEC_YIELD_TIME_MS,
     );
-    const activeProcess = this.trackChildProcess(child, {
-      tty: args.tty ?? false,
-    });
-
-    if (!args.tty) {
-      await waitForProcessOrTimeout(
-        activeProcess,
-        args.yieldTimeMs ?? DEFAULT_EXEC_YIELD_TIME_MS,
-      );
-      const processOutput = consumeActiveProcessOutput(activeProcess);
-      if (activeProcess.done) {
-        recordLocalExit(this, args, child, stockExecCommand);
-        const output = truncateOutput(
-          this.translateCommandOutput(processOutput.output),
-          args.maxOutputTokens,
-        );
-        return {
-          output: output.text,
-          stdout: this.translateCommandOutput(processOutput.stdout),
-          stderr: this.translateCommandOutput(processOutput.stderr),
-          wallTimeSeconds: elapsedSeconds(start),
-          exitCode: activeProcess.exitCode ?? 1,
-          originalTokenCount: output.originalTokenCount,
-        };
-      }
-
-      const output = truncateOutput(
-        this.translateCommandOutput(processOutput.output),
-        args.maxOutputTokens,
-      );
-      const sessionId = this.allocateProcessId(activeProcess);
-      return {
-        output: output.text,
-        stdout: this.translateCommandOutput(processOutput.stdout),
-        stderr: this.translateCommandOutput(processOutput.stderr),
-        wallTimeSeconds: elapsedSeconds(start),
-        sessionId,
-        originalTokenCount: output.originalTokenCount,
-      };
-    }
-
-    const yieldTimeMs = args.yieldTimeMs ?? DEFAULT_EXEC_YIELD_TIME_MS;
-
-    await waitForProcessOrTimeout(activeProcess, yieldTimeMs);
-
-    if (activeProcess.done) {
-      const processOutput = consumeActiveProcessOutput(activeProcess);
-      const output = truncateOutput(
-        this.translateCommandOutput(processOutput.output),
-        args.maxOutputTokens,
-      );
-      return {
-        output: output.text,
-        stdout: this.translateCommandOutput(processOutput.stdout),
-        stderr: this.translateCommandOutput(processOutput.stderr),
-        wallTimeSeconds: elapsedSeconds(start),
-        exitCode: activeProcess.exitCode ?? 1,
-        originalTokenCount: output.originalTokenCount,
-      };
-    }
-
-    const sessionId = this.allocateProcessId(activeProcess);
     const processOutput = consumeActiveProcessOutput(activeProcess);
     const output = truncateOutput(
       this.translateCommandOutput(processOutput.output),
       args.maxOutputTokens,
     );
-    return {
+    const result = {
       output: output.text,
       stdout: this.translateCommandOutput(processOutput.stdout),
       stderr: this.translateCommandOutput(processOutput.stderr),
       wallTimeSeconds: elapsedSeconds(start),
-      sessionId,
       originalTokenCount: output.originalTokenCount,
     };
+    if (activeProcess.done) {
+      if (!tty)
+        recordLocalExit(this, args, activeProcess.child, stockExecCommand);
+      return { ...result, exitCode: activeProcess.exitCode ?? 1 };
+    }
+    this.assertCommandAllowed();
+    return { ...result, sessionId: this.allocateProcessId(activeProcess) };
+  }
+
+  private assertCommandAllowed(): void {
+    this.assertSessionUsable();
+    if (this.closePromise || this.stopPromise) {
+      throw new UserError('Sandbox commands are stopping or closed.');
+    }
   }
 
   async writeStdin(args: WriteStdinArgs): Promise<string> {
@@ -680,17 +644,29 @@ export class UnixLocalSandboxSession<
   }
 
   private async stopActiveProcesses(): Promise<void> {
+    const stopProcess = async (activeProcess: ActiveProcess) => {
+      const { child } = activeProcess;
+      if (activeProcess.done) return;
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+      }
+      await waitForProcessOrTimeout(activeProcess, 250);
+      if (activeProcess.done) return;
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      // A descendant can keep the pipes open after the direct child exits.
+      // Bound that drain only on cancellation and still wait for child close.
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      await activeProcess.donePromise;
+    };
     await Promise.all(
-      [...this.activeProcesses.values()].map(async (activeProcess) => {
-        if (!activeProcess.done) {
-          activeProcess.child.kill('SIGTERM');
-          await waitForProcessOrTimeout(activeProcess, 250);
-        }
-        if (!activeProcess.done) {
-          activeProcess.child.kill('SIGKILL');
-          await activeProcess.donePromise.catch(() => {});
-        }
-      }),
+      Array.from(this.runningCommands, (starting) =>
+        // exec reports failed launches. They have no child to stop.
+        starting.then(stopProcess, () => {}),
+      ),
     );
     this.activeProcesses.clear();
   }
@@ -966,6 +942,7 @@ export class UnixLocalSandboxSession<
       login: args.login,
     });
     const runAs = await this.resolveCommandRunAs(args.runAs);
+    this.assertCommandAllowed();
     const env = buildCommandEnvironment({
       environment: this.state.environment,
       shellPath,
@@ -976,12 +953,13 @@ export class UnixLocalSandboxSession<
       return spawnInPseudoTerminal(shellPath, [flag, command], {
         cwd: args.cwd,
         env,
-        ...(runAs
+        runAs: runAs
           ? {
               uid: runAs.uid,
               gid: runAs.gid,
+              pythonExecutable: this.files.executable,
             }
-          : {}),
+          : undefined,
       });
     }
 
@@ -1782,10 +1760,17 @@ async function waitForProcessOrTimeout(
     return;
   }
 
-  await Promise.race([
-    activeProcess.donePromise,
-    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
-  ]);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      activeProcess.donePromise,
+      new Promise<void>((resolve) => {
+        timeout = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
   if (activeProcess.done) {
     await activeProcess.outputClosedPromise;
   }

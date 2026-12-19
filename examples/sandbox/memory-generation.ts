@@ -21,7 +21,7 @@ import {
 } from './support.ts';
 
 const TASK_PROMPT =
-  'Inspect the workspace, fix the invoice total bug in src/acme_metrics/report.mjs, run node --test, and summarize the fix.';
+  'Inspect the workspace, fix the invoice total bug in src/acme_metrics/report.mjs, run node --test, and summarize the fix. For future invoice work in this repository, always run the full Node test suite and report the passing count. Remember this workflow preference.';
 
 function buildManifest() {
   return new Manifest({
@@ -70,8 +70,8 @@ async function main() {
   requireOpenAIKey();
 
   const model = getStringArg('--model', DEFAULT_MODEL);
-  const phaseOneModel = getStringArg('--phase-one-model', 'gpt-5.4-mini');
-  const phaseTwoModel = getStringArg('--phase-two-model', 'gpt-5.4');
+  const phaseOneModel = getStringArg('--phase-one-model', 'gpt-6-luna');
+  const phaseTwoModel = getStringArg('--phase-two-model', 'gpt-6.2-sol');
   const manifest = buildManifest();
   const client = new UnixLocalSandboxClient();
   const session: SandboxSession<UnixLocalSandboxSessionState> =
@@ -106,6 +106,12 @@ async function main() {
 
     await session.runPreStopHooks?.();
 
+    // Extraction can legitimately skip a rollout with no durable learning.
+    if (!(await session.pathExists!('memories/raw_memories.md'))) {
+      throw new Error(
+        'No raw memories were generated. Check the phase-one model and its extraction output.',
+      );
+    }
     const [rawMemories, memorySummary, handbook] = await Promise.all([
       readFile(
         join(session.state.workspaceRootPath, 'memories/raw_memories.md'),

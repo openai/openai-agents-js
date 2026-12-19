@@ -2423,6 +2423,43 @@ describe('OpenAIChatCompletionsModel', () => {
     expect(client.chat.completions.create).not.toHaveBeenCalled();
   });
 
+  it.each(['non-streaming', 'streaming'] as const)(
+    'omits hosted tool credentials from %s failures and traces',
+    async (mode) => {
+      const processor = new RecordingProcessor();
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
+      const client = new FakeClient();
+      const model = new OpenAIChatCompletionsModel(client as any, 'gpt');
+      const request = {
+        input: 'u',
+        modelSettings: {},
+        outputType: 'text',
+        handoffs: [],
+        tracing: true,
+        tools: [
+          {
+            type: 'hosted_tool',
+            name: 'hosted_mcp',
+            providerData: {
+              type: 'mcp',
+              server_label: 'weather',
+              server_url: 'https://weather.example',
+              authorization: 'synthetic-private-value',
+            },
+          },
+        ],
+      };
+      const result = callModel(model, request, mode);
+      await expect(result).rejects.toThrow(/Hosted tools are not supported/);
+      await expect(result).rejects.not.toThrow(/synthetic-private-value/);
+      expect(client.chat.completions.create).not.toHaveBeenCalled();
+      expect(
+        JSON.stringify(processor.spansEnded.map((span) => span.toJSON())),
+      ).not.toContain('synthetic-private-value');
+    },
+  );
+
   it('rejects Programmatic Tool Calling before sending a request', async () => {
     const client = new FakeClient();
     const model = new OpenAIChatCompletionsModel(client as any, 'gpt');

@@ -528,7 +528,11 @@ open('/workspace/swaps-done', 'w').write(str(count))
       expect(await readFile(join(copied, 'run.sh'), 'utf8')).toBe(
         'echo configured script\n',
       );
-      expect((await stat(join(copied, 'run.sh'))).mode & 0o111).toBe(0o111);
+      // Git checks out an executable with the host umask. Docker should
+      // preserve those permissions, including any restricted group access.
+      expect((await stat(join(copied, 'run.sh'))).mode & 0o777).toBe(
+        0o777 & ~process.umask(),
+      );
       expect((await lstat(join(copied, 'run-link'))).isSymbolicLink()).toBe(
         true,
       );

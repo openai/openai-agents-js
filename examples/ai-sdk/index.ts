@@ -88,12 +88,10 @@ import { google } from '@ai-sdk/google';
   const _gpt = aisdk(openai.responses('gpt-6.2-sol'));
   const _claude = aisdk(anthropic('claude-sonnet-4-5'));
   const _gemini = aisdk(google('gemini-3-flash-preview'));
-  void _gptOSS;
-  void _gpt;
   void _claude;
   void _gemini;
-  // Switch the model to use for testing
-  const model = _gptOSS;
+  // Keep the OpenRouter example available when its key is configured.
+  const model = process.env.OPENROUTER_API_KEY ? _gptOSS : _gpt;
 
   const modelSettings: ModelSettings =
     model === _claude

@@ -1,10 +1,4 @@
-# Next.js Demo
-
-This example shows a basic example of how to use human-in-the-loop in a Next.js application.
-
-Right now it only uses a synchronous approach without streaming and storing in an in-memory DB.
-
-Eventually we will add more examples.
+This single-user Next.js demo pauses a weather lookup for approval and stores the pending run in memory. Each decision batch consumes one snapshot. A restart clears pending approvals. In production, authenticate the user, bind pending approvals to the user, expire unused requests and consume each snapshot atomically in shared storage.
 
 ## Run the example
 

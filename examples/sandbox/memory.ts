@@ -129,17 +129,17 @@ async function main() {
       maxTurns: 30,
       sandbox: { session: resumedSession },
     });
-    const verification = await resumedSession.execCommand?.({
+    const verification = await resumedSession.exec!({
       cmd: 'node --test',
-      yieldTimeMs: 1_500,
+      yieldTimeMs: 15_000,
       maxOutputTokens: 600,
     });
-    if (!verification?.includes('Process exited with code 0')) {
-      throw new Error(`Expected node --test to pass:\n${verification}`);
+    if (verification.sessionId !== undefined || verification.exitCode !== 0) {
+      throw new Error(`Expected node --test to pass:\n${verification.output}`);
     }
-    if (!verification.includes('pass 2')) {
+    if (!/^.*\bpass 2\s*$/m.test(verification.stdout)) {
       throw new Error(
-        `Expected node --test to discover 2 tests:\n${verification}`,
+        `Expected node --test to discover 2 tests:\n${verification.output}`,
       );
     }
 
@@ -155,7 +155,7 @@ async function main() {
     console.log('\n[memories/MEMORY.md]');
     console.log(memoryText.trim());
     console.log('\n[verification]');
-    console.log(verification);
+    console.log(verification.output);
   } finally {
     if (resumedSession) {
       await resumedSession.close?.().catch(() => {});

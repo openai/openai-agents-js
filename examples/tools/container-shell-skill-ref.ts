@@ -15,62 +15,88 @@ import {
 import OpenAI, { toFile } from 'openai';
 
 async function main() {
-  const skillReference = await resolveSkillReference(
-    new OpenAI({ apiKey: process.env.OPENAI_API_KEY }),
-  );
+  const client = new OpenAI();
+  const skill = await createDemoSkill(client);
+  const errors: unknown[] = [];
+  try {
+    if (!skill.default_version) {
+      throw new Error('The uploaded skill has no default version.');
+    }
+    const skillReference: ShellToolSkillReference = {
+      type: 'skill_reference',
+      skillId: skill.id,
+      version: skill.default_version,
+    };
+    await waitForSkillUsableInResponses(client, skillReference);
+    await withTrace('container-shell-tool-example', async () => {
+      const agent1 = new Agent({
+        name: 'Container Shell Agent',
+        model: 'gpt-6.2-sol',
+        modelSettings: { reasoning: { effort: 'low' } },
+        instructions: 'Use the available container to answer user requests.',
+        tools: [
+          shellTool({
+            environment: {
+              // container_auto creates a new container with the skill
+              type: 'container_auto',
+              networkPolicy: { type: 'disabled' },
+              skills: [
+                {
+                  type: 'skill_reference',
+                  skillId: skillReference.skillId,
+                  version: skillReference.version,
+                },
+              ],
+            },
+          }),
+        ],
+      });
+      const result1 = await run(
+        agent1,
+        'Use the csv-workbench skill. Create /mnt/data/orders.csv with columns id,region,amount,status and at least 6 rows. Then report total amount by region and count failed orders.',
+      );
+      console.log(`Agent: ${result1.finalOutput}`);
 
-  await withTrace('container-shell-tool-example', async () => {
-    const agent1 = new Agent({
-      name: 'Container Shell Agent',
-      model: 'gpt-6.2-sol',
-      modelSettings: { reasoning: { effort: 'low' } },
-      instructions: 'Use the available container to answer user requests.',
-      tools: [
-        shellTool({
-          environment: {
-            // container_auto creates a new container with the skill
-            type: 'container_auto',
-            networkPolicy: { type: 'disabled' },
-            skills: [
-              {
-                type: 'skill_reference',
-                skillId: skillReference.skillId,
-                version: skillReference.version,
-              },
-            ],
-          },
-        }),
-      ],
+      const containerId = getContainerIdFromShellItems(result1.rawResponses);
+
+      const agent2 = new Agent({
+        name: 'Container Reference Shell Agent',
+        model: 'gpt-6.2-sol',
+        modelSettings: { reasoning: { effort: 'low' } },
+        instructions:
+          'Reuse the existing shell container and answer concisely.',
+        tools: [
+          shellTool({
+            environment: {
+              // using a container that already exists
+              type: 'container_reference',
+              containerId,
+            },
+          }),
+        ],
+      });
+      const result2 = await run(
+        agent2,
+        'Run `ls -la /mnt/data`, then summarize in one sentence.',
+      );
+      console.log(`Agent (container reuse): ${result2.finalOutput}`);
     });
-    const result1 = await run(
-      agent1,
-      'Use the csv-workbench skill. Create /mnt/data/orders.csv with columns id,region,amount,status and at least 6 rows. Then report total amount by region and count failed orders.',
+  } catch (error) {
+    errors.push(error);
+  } finally {
+    try {
+      await client.skills.delete(skill.id);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    throw new AggregateError(
+      errors,
+      'The demo and skill deletion both failed.',
     );
-    console.log(`Agent: ${result1.finalOutput}`);
-
-    const containerId = getContainerIdFromShellItems(result1.rawResponses);
-
-    const agent2 = new Agent({
-      name: 'Container Reference Shell Agent',
-      model: 'gpt-6.2-sol',
-      modelSettings: { reasoning: { effort: 'low' } },
-      instructions: 'Reuse the existing shell container and answer concisely.',
-      tools: [
-        shellTool({
-          environment: {
-            // using a container that already exists
-            type: 'container_reference',
-            containerId,
-          },
-        }),
-      ],
-    });
-    const result2 = await run(
-      agent2,
-      'Run `ls -la /mnt/data`, then summarize in one sentence.',
-    );
-    console.log(`Agent (container reuse): ${result2.finalOutput}`);
-  });
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -126,57 +152,13 @@ const SKILL_DIR = path.join(
   SKILL_BUNDLE_NAME,
 );
 
-async function resolveSkillReference(
-  client: OpenAI,
-): Promise<ShellToolSkillReference> {
-  try {
-    // This is a demo skill available for SDK maintainers
-    const defaultReference: ShellToolSkillReference = {
-      type: 'skill_reference',
-      skillId: 'skill_698bbe879adc81918725cbc69dcae7960bc5613dadaed377',
-      version: '1',
-    };
-    await assertSkillUsableInResponses(client, defaultReference);
-    console.log(
-      `Using default skill: ${defaultReference.skillId} (version ${defaultReference.version})`,
-    );
-    return defaultReference;
-  } catch (_error) {
-    const created = await createDemoSkill(client);
-    console.log(
-      `Created fallback skill: ${created.skillId} (version ${created.version})`,
-    );
-    return created;
-  }
-}
-
-/**
- * Creates and uploads the demo skill bundle. This can take a while because
- * file upload and skill propagation are asynchronous.
- */
-async function createDemoSkill(
-  client: OpenAI,
-): Promise<ShellToolSkillReference> {
+async function createDemoSkill(client: OpenAI) {
   const bundle = await buildSkillZipBundle();
   const uploadedBundle = await toFile(bundle, `${SKILL_BUNDLE_NAME}.zip`, {
     type: 'application/zip',
   });
 
-  const skill = await client.skills.create({
-    files: uploadedBundle,
-  });
-  if (!skill.default_version) {
-    throw new Error(
-      `Skill ${skill.id} did not return a default version after upload.`,
-    );
-  }
-  const reference: ShellToolSkillReference = {
-    type: 'skill_reference',
-    skillId: skill.id,
-    version: skill.default_version,
-  };
-  await waitForSkillUsableInResponses(client, reference);
-  return reference;
+  return client.skills.create({ files: uploadedBundle });
 }
 
 function isSkillVersionNotFoundError(error: unknown): boolean {

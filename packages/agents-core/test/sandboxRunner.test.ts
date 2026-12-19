@@ -8236,6 +8236,38 @@ describe('sandbox runner integration', () => {
     },
   );
 
+  it('omits shell commands from capability spans when trace details are disabled', async () => {
+    const processor = new RecordingTracingProcessor();
+    setTraceProcessors([processor]);
+    setTracingDisabled(false);
+    const agent = new SandboxAgent({
+      name: 'Sandbox',
+      model: new ScriptedModel([
+        [
+          functionCall(
+            'exec_command',
+            { cmd: 'echo synthetic-secret' },
+            { callId: 'test' },
+          ),
+        ],
+        [fakeModelMessage('done')],
+      ]),
+      capabilities: [shell()],
+    });
+    await new Runner({ traceIncludeSensitiveData: false }).run(agent, 'start', {
+      sandbox: { client: new FakeSandboxClient() },
+    });
+    const execution = processor.spansEnded.find(
+      (span) =>
+        span.spanData.type === 'custom' &&
+        span.spanData.name === 'sandbox.exec',
+    );
+    expect(execution).toBeDefined();
+    expect(JSON.stringify(execution?.spanData)).not.toContain(
+      'synthetic-secret',
+    );
+  });
+
   it('keeps parallel sandbox capability spans under their function spans in browser runtimes', async () => {
     setTracingContextStorage(new BrowserAsyncLocalStorage());
     const processor = new RecordingTracingProcessor();

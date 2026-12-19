@@ -402,7 +402,11 @@ export class MultiTracingProcessor implements TracingProcessor {
   setProcessors(processors: TracingProcessor[]): void {
     logger.debug('Shutting down old processors');
     for (const processor of this.#processors) {
-      processor.shutdown();
+      if (!processors.includes(processor)) {
+        void Promise.resolve(processor.shutdown()).catch(() =>
+          logger.warn('Failed to shut down a replaced trace processor.'),
+        );
+      }
     }
     // A replacement has a new identity even if the caller reuses the array.
     this.#processors = processors.slice();

@@ -40,12 +40,21 @@ if pid == 0:
     try:
         uid = os.environ.pop('__OPENAI_AGENTS_PTY_UID', '')
         gid = os.environ.pop('__OPENAI_AGENTS_PTY_GID', '')
+        if uid and int(uid) != os.getuid():
+            import pwd
+            account = pwd.getpwuid(int(uid))
+            os.initgroups(account.pw_name, int(gid) if gid else account.pw_gid)
         if gid:
             os.setgid(int(gid))
         if uid:
             os.setuid(int(uid))
         restore_pty_child_signal_defaults()
-        os.execvpe(executable, argv, os.environ)
+        child_env = os.environ.pop('__OPENAI_AGENTS_PTY_CHILD_ENV', None)
+        if child_env is not None:
+            import json
+            os.execvpe(executable, argv, json.loads(child_env))
+        else:
+            os.execvpe(executable, argv, os.environ)
     except BaseException as exc:
         os.write(2, (str(exc) + '\n').encode())
         os._exit(127)
@@ -127,8 +136,7 @@ const checkedPtyBridgePythonExecutables = new Set<string>();
 type PseudoTerminalSpawnOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
-  uid?: number;
-  gid?: number;
+  runAs?: { uid: number; gid: number; pythonExecutable: string };
 };
 
 export function spawnInPseudoTerminal(
@@ -136,23 +144,37 @@ export function spawnInPseudoTerminal(
   args: string[],
   options: PseudoTerminalSpawnOptions = {},
 ): ChildProcessWithoutNullStreams {
-  const env = { ...(options.env ?? process.env) };
-  const pythonExecutable = process.env.OPENAI_AGENTS_PYTHON ?? 'python3';
+  // Apply the command's environment only after switching to the target account.
+  const { runAs } = options;
+  const switchingAccount = runAs && runAs.uid !== process.getuid?.();
+  const commandEnv = options.env ?? process.env;
+  const env: NodeJS.ProcessEnv = switchingAccount
+    ? { PATH: '/usr/bin:/bin' }
+    : { ...commandEnv };
+  delete env[PTY_BRIDGE_UID_ENV];
+  delete env[PTY_BRIDGE_GID_ENV];
+  delete env.__OPENAI_AGENTS_PTY_CHILD_ENV;
+  if (switchingAccount) {
+    env.__OPENAI_AGENTS_PTY_CHILD_ENV = JSON.stringify(commandEnv);
+  }
+  // A relative host PATH or Python override resolves under the command cwd.
+  // When switching users, reuse the absolute interpreter vetted at setup.
+  const pythonExecutable = switchingAccount
+    ? runAs.pythonExecutable
+    : (process.env.OPENAI_AGENTS_PYTHON ?? 'python3');
   assertPtyBridgePythonAvailable(pythonExecutable, {
     cwd: options.cwd,
     env,
   });
 
-  if (typeof options.uid === 'number') {
-    env[PTY_BRIDGE_UID_ENV] = String(options.uid);
-  }
-  if (typeof options.gid === 'number') {
-    env[PTY_BRIDGE_GID_ENV] = String(options.gid);
+  if (runAs) {
+    env[PTY_BRIDGE_UID_ENV] = String(runAs.uid);
+    env[PTY_BRIDGE_GID_ENV] = String(runAs.gid);
   }
 
   return spawn(
     pythonExecutable,
-    ['-c', PTY_BRIDGE_SCRIPT, executable, ...args],
+    ['-IS', '-c', PTY_BRIDGE_SCRIPT, executable, ...args],
     {
       cwd: options.cwd,
       env,
@@ -175,7 +197,7 @@ function assertPtyBridgePythonAvailable(
 
   const result = spawnSync(
     pythonExecutable,
-    ['-c', PTY_BRIDGE_PYTHON_CHECK_SCRIPT],
+    ['-IS', '-c', PTY_BRIDGE_PYTHON_CHECK_SCRIPT],
     {
       cwd: options.cwd,
       env: options.env,

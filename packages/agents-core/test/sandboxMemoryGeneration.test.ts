@@ -521,6 +521,19 @@ describe('Sandbox memory generation', () => {
     );
   });
 
+  it('keeps complete UTF-8 characters at both memory summary cuts', () => {
+    // Each 30,000-byte half of the budget ends inside a multibyte character.
+    const head = 'a'.repeat(29_999);
+    const tail = 'b'.repeat(29_999);
+    const rendered = renderMemoryReadPrompt({
+      memoryDir: 'memories',
+      memorySummary: `${head}🚀x界${tail}`,
+      liveUpdate: false,
+    });
+
+    expect(rendered).toContain(`${head}...2 tokens truncated...${tail}`);
+  });
+
   it('marks and truncates large phase-one rollout prompts with head and tail context', () => {
     const rolloutContents = `${'A'.repeat(720_000)}TAIL_CONTEXT`;
     const rendered = renderRolloutExtractionUserPrompt({

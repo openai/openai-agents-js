@@ -8,6 +8,7 @@ import {
   type SandboxClient,
   type SandboxClientCreateArgs,
   type SandboxClientOptions,
+  type SandboxClientResumeOptions,
   type SandboxPreservedSessionReuseOptions,
   type SandboxArchiveLimits,
   type SandboxConcurrencyLimits,
@@ -60,6 +61,7 @@ import {
   hydrateRemoteWorkspaceTar,
   assertResumeRecreateAllowed,
   materializeEnvironment,
+  manifestContainsLocalSource,
   mergeManifestEntryDelta,
   manifestMaterializationOptionsWithRunAs,
   persistRemoteWorkspaceTar,
@@ -1301,6 +1303,17 @@ export class DaytonaSandboxClient implements SandboxClient<
 > {
   readonly backendId = 'daytona';
   private readonly options: DaytonaSandboxClientOptions;
+  // Reuse the original authenticated client for live sessions, including when
+  // the provider itself resolved authentication from the environment.
+  readonly #liveClients = new WeakMap<
+    DaytonaSandboxSessionState,
+    {
+      client: DaytonaClientLike;
+      sandboxId: string;
+      apiUrl?: string;
+      apiKey?: string;
+    }
+  >();
 
   constructor(options: DaytonaSandboxClientOptions = {}) {
     this.options = options;
@@ -1429,6 +1442,12 @@ export class DaytonaSandboxClient implements SandboxClient<
           session.state.pauseOnExit = false;
           await closeRemoteSessionOnManifestError('Daytona', session, error);
         }
+        this.#liveClients.set(session.state, {
+          client,
+          sandboxId: sandbox.id,
+          apiUrl: resolvedOptions.apiUrl,
+          apiKey: resolvedOptions.apiKey,
+        });
         return session;
       },
     );
@@ -1499,14 +1518,23 @@ export class DaytonaSandboxClient implements SandboxClient<
 
   async resume(
     state: DaytonaSandboxSessionState,
+    options: SandboxClientResumeOptions<DaytonaSandboxClientOptions> = {},
   ): Promise<DaytonaSandboxSession> {
     assertRemoteSandboxSessionStateCanResume(state);
-    const client = await createDaytonaClient({
-      ...this.options,
-      apiKey: state.apiKey ?? this.options.apiKey,
-      apiUrl: state.apiUrl ?? this.options.apiUrl,
-      target: state.target ?? this.options.target,
-    });
+    const live = this.#liveClients.get(state);
+    if (
+      live &&
+      (live.apiKey !== state.apiKey ||
+        live.apiUrl !== state.apiUrl ||
+        live.sandboxId !== state.sandboxId)
+    ) {
+      throw new UserError(
+        'Daytona live resume requires the original apiUrl, credential and sandbox ID.',
+      );
+    }
+    const client =
+      live?.client ??
+      (await this.clientForRestoredState(state, options.clientOptions));
     let sandbox: DaytonaSandboxLike;
     try {
       sandbox = await client.get(state.sandboxId);
@@ -1517,7 +1545,19 @@ export class DaytonaSandboxClient implements SandboxClient<
         provider: 'daytona',
         details: { sandboxId: state.sandboxId },
       });
-      return await this.recreateFromPersistedState(client, state);
+      // A missing sandbox would turn a persisted path into a fresh host read.
+      if (!live && manifestContainsLocalSource(state.manifest)) {
+        throw new UserError(
+          'Daytona cannot recreate local sources from saved state. Create a new sandbox with a trusted manifest.',
+        );
+      }
+      const recreated = await this.recreateFromPersistedState(client, state);
+      if (live)
+        this.#liveClients.set(recreated.state, {
+          ...live,
+          sandboxId: recreated.state.sandboxId,
+        });
+      return recreated;
     }
     const session = new DaytonaSandboxSession({
       state,
@@ -1527,6 +1567,45 @@ export class DaytonaSandboxClient implements SandboxClient<
     await session.prepareWorkspaceRoot();
     await session.rematerializeMountEntries();
     return session;
+  }
+
+  private async clientForRestoredState(
+    state: DaytonaSandboxSessionState,
+    clientOptions?: DaytonaSandboxClientOptions,
+  ): Promise<DaytonaClientLike> {
+    const trusted = { ...this.options, ...clientOptions };
+    const { apiKey, apiUrl } = state;
+    // The provider would silently replace blank fields with ambient defaults.
+    if (apiUrl !== undefined && !apiUrl.trim())
+      throw new UserError(
+        'Daytona resume requires a nonempty apiUrl when provided.',
+      );
+    if (apiKey !== undefined && !apiKey.trim())
+      throw new UserError(
+        'Daytona resume requires a nonempty apiKey when provided.',
+      );
+
+    // Preserve standalone credentials only when no current account, host
+    // source, mount or runtime environment would be handed to that account.
+    if (
+      apiKey !== undefined &&
+      trusted.apiKey === undefined &&
+      trusted.apiUrl === undefined &&
+      trusted.target === undefined &&
+      Object.keys(state.environment ?? {}).length === 0 &&
+      Object.keys(trusted.env ?? {}).length === 0 &&
+      !manifestContainsLocalSource(state.manifest) &&
+      !manifestHasInContainerMounts(state.manifest)
+    ) {
+      return createDaytonaClient({ apiKey, apiUrl, target: state.target });
+    }
+    if (apiUrl !== undefined && apiUrl !== trusted.apiUrl) {
+      throw new UserError('Daytona resume requires a matching trusted apiUrl.');
+    }
+    if (apiKey !== undefined && apiKey !== trusted.apiKey) {
+      throw new UserError('Daytona resume requires a matching trusted apiKey.');
+    }
+    return createDaytonaClient(trusted);
   }
 
   private async recreateFromPersistedState(

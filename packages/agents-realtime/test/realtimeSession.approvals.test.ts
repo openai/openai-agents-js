@@ -196,6 +196,95 @@ describe('RealtimeSession', () => {
   });
 
   it.each(['approve', 'reject'] as const)(
+    'expires an ordinary %s decision across reconnects but keeps standing decisions',
+    async (action) => {
+      const execute = vi.fn(async () => 'done');
+      const guarded = tool({
+        name: 'confirm_order',
+        description: '',
+        parameters: z.object({}),
+        needsApproval: true,
+        execute,
+      });
+      const peer = new FakeTransport();
+      const owner = new RealtimeAgent({ name: 'Orders', tools: [guarded] });
+      const current = new RealtimeSession(owner, { transport: peer });
+      const send = (responseId: string) =>
+        peer.emit('function_call', {
+          type: 'function_call',
+          name: guarded.name,
+          arguments: '{}',
+          callId: 'same-call',
+          responseId,
+        });
+      const request = async (responseId: string) => {
+        await current.connect({ apiKey: 'test' });
+        const requested = waitForEvent<any[]>(
+          current,
+          'tool_approval_requested',
+        );
+        send(responseId);
+        return (await requested)[2].approvalItem;
+      };
+      const first = await request('first');
+      await current[action](first);
+      peer.emit('connection_change', 'disconnected');
+      expect(
+        current.context.isToolApproved({
+          toolName: guarded.name,
+          callId: 'same-call',
+        }),
+      ).toBeUndefined();
+      const next = await request('second');
+      expect(execute).toHaveBeenCalledTimes(action === 'approve' ? 1 : 0);
+      await current.approve(next, { alwaysApprove: true });
+      current.close();
+      await current.connect({ apiKey: 'test' });
+      send('third');
+      await vi.waitFor(() =>
+        expect(execute).toHaveBeenCalledTimes(action === 'approve' ? 3 : 2),
+      );
+      current.close();
+    },
+  );
+
+  it('invalidates an outstanding approval when the peer disconnects', async () => {
+    const execute = vi.fn(async () => 'done');
+    const guarded = tool({
+      name: 'confirm_order',
+      description: '',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute,
+    });
+    const peer = new FakeTransport();
+    const current = new RealtimeSession(
+      new RealtimeAgent({ name: 'Orders', tools: [guarded] }),
+      { transport: peer },
+    );
+    const request = async () => {
+      await current.connect({ apiKey: 'test' });
+      const pending = waitForEvent<any[]>(current, 'tool_approval_requested');
+      peer.emit('function_call', {
+        type: 'function_call',
+        name: guarded.name,
+        arguments: '{}',
+        callId: 'same-call',
+        responseId: 'response',
+      });
+      return (await pending)[2].approvalItem;
+    };
+    const previous = await request();
+    peer.emit('connection_change', 'disconnected');
+    await expect(current.approve(previous)).rejects.toBeInstanceOf(
+      ModelBehaviorError,
+    );
+    expect(execute).not.toHaveBeenCalled();
+    await current.approve(await request());
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it.each(['approve', 'reject'] as const)(
     'rejects a stale SDK-issued approval on %s after reconnecting',
     async (action) => {
       const execute = vi.fn(async () => 'executed');
@@ -231,6 +320,19 @@ describe('RealtimeSession', () => {
 
       localSession.close();
       await localSession.connect({ apiKey: 'test' });
+
+      const replacement = new RealtimeSession(agent, {
+        transport: new FakeTransport(),
+      });
+      await replacement.connect({ apiKey: 'test' });
+      await expect(
+        replacement[action](payload.approvalItem),
+      ).rejects.toBeInstanceOf(ModelBehaviorError);
+      replacement.close();
+      const decide = action === 'approve' ? 'approveTool' : 'rejectTool';
+      expect(() => localSession.context[decide](payload.approvalItem)).toThrow(
+        UserError,
+      );
 
       const staleDecision =
         action === 'approve'

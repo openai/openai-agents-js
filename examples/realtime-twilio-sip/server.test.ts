@@ -122,6 +122,11 @@ async function incoming(app: FastifyInstance) {
   return app.inject({
     method: 'POST',
     url: '/openai/webhook',
+    headers: {
+      'webhook-id': 'test',
+      'webhook-timestamp': '1',
+      'webhook-signature': 'test',
+    },
     payload: { synthetic: true },
   });
 }
@@ -312,6 +317,13 @@ describe('Twilio SIP example logging', () => {
       expect(missing.json()).toEqual({
         error: 'Missing raw body for webhook verification.',
       });
+      const unsigned = await app.inject({
+        method: 'POST',
+        url: '/openai/webhook',
+        payload: { synthetic: true },
+      });
+      expect(unsigned.statusCode).toBe(400);
+      expect(mocks.unwrap).not.toHaveBeenCalled();
       mocks.unwrap.mockRejectedValueOnce(
         new InvalidWebhookSignatureError('signature-sentinel'),
       );

@@ -125,7 +125,7 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
-/** @internal */
+/** Shared by the runner and approval stream adapters via utils/internal. */
 export function getHostedMcpApprovalRequestIdentity(
   value: unknown,
 ): HostedMcpApprovalRequestIdentity | undefined {

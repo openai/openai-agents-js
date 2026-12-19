@@ -41,7 +41,9 @@ export const EXTERNAL_COMMAND_KEYWORDS = [
   'dapr',
   'playwright',
 ];
-export const EXTERNAL_STARTS = new Set(['ai-sdk:start']);
+export const EXTERNAL_STARTS = new Set(
+  process.env.OPENROUTER_API_KEY ? ['ai-sdk:start'] : [],
+);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,6 +53,7 @@ const examplesDir = path.join(rootDir, 'examples');
 export const DEFAULT_INTERACTIVE_INPUTS = new Map([
   ['agent-patterns:start:agents-as-tools', 'Hello to Spanish and French\n'],
   ['agent-patterns:start:agents-as-tools-conditional', '2\nHello\n'],
+  ['agent-patterns:start:human-in-the-loop-server', 'y\n'],
   ['agent-patterns:start:deterministic', 'A short sci-fi story\n'],
   ['agent-patterns:start:llm-as-a-judge', 'A detective story\n'],
   ['agent-patterns:start:parallelization', 'Good morning\n'],
@@ -117,8 +120,6 @@ export const DEFAULT_AUTO_SKIP = [
   // Host shell commands require an operator to review every command batch.
   'tools:start:shell',
   'tools:start:local-shell',
-  // Tends to loop multiple times and produce very long output; skip in auto runs.
-  'agent-patterns:start:llm-as-a-judge',
   // Requires external connector auth not available in auto runs.
   'connectors:start',
   // Approval-prompt example that still needs manual input.
@@ -396,7 +397,11 @@ const detectTags = (start) => {
   const dirLower = start.dir.toLowerCase();
 
   if (
-    SERVER_COMMAND_KEYWORDS.some((keyword) => commandLower.includes(keyword)) ||
+    // The approval server example simulates a request locally and exits.
+    (getStartName(start) !== 'agent-patterns:start:human-in-the-loop-server' &&
+      SERVER_COMMAND_KEYWORDS.some((keyword) =>
+        commandLower.includes(keyword),
+      )) ||
     SERVER_PATH_KEYWORDS.some((keyword) => dirLower.includes(keyword))
   ) {
     tags.add('server');
@@ -740,8 +745,7 @@ const runStarts = async (
 
           const childEnv = { ...process.env };
           if (interactiveMode === 'auto' && start.tags.has('interactive')) {
-            childEnv.AUTO_APPROVE_HITL =
-              childEnv.AUTO_APPROVE_HITL ?? (autoInput ? '1' : '1');
+            childEnv.AUTO_APPROVE_HITL ??= '1';
           }
           if (start.scriptName.includes('apply-patch')) {
             childEnv.APPLY_PATCH_AUTO_APPROVE =

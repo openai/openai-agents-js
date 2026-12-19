@@ -109,6 +109,47 @@ export function validateHandoffToolInvocation(
   );
 }
 
+// A request may outlive the connection that issued it. Only keep an opaque
+// owner token on the public item so it cannot keep a whole session alive.
+const realtimeOwners = new WeakMap<RunToolApprovalItem, object>();
+const realtimeConnections = new WeakMap<
+  RunContext<any>,
+  {
+    owner: object;
+    functions: Map<Agent<any, any>, Map<string, string>>;
+  }
+>();
+
+export function bindRealtimeApproval(
+  context: RunContext<any>,
+  request: RunToolApprovalItem,
+  invocation: { callId: string; fingerprint: string },
+): void {
+  let connection = realtimeConnections.get(context);
+  if (!connection) {
+    connection = { owner: {}, functions: new Map() };
+    realtimeConnections.set(context, connection);
+  }
+  realtimeOwners.set(request, connection.owner);
+  if (request.rawItem.type === 'function_call') {
+    let calls = connection.functions.get(request.agent);
+    if (!calls) {
+      calls = new Map();
+      connection.functions.set(request.agent, calls);
+    }
+    calls.set(invocation.callId, invocation.fingerprint);
+  }
+}
+
+// Manually constructed items have no issuing connection.
+export function isCurrentRealtimeApproval(
+  context: RunContext<any>,
+  item: RunToolApprovalItem,
+): boolean {
+  const owner = realtimeOwners.get(item);
+  return !owner || owner === realtimeConnections.get(context)?.owner;
+}
+
 // Realtime keeps a trusted copy and gives the application a separate item.
 export function bindMcpApprovalRequests(
   context: RunContext<any>,
@@ -144,7 +185,9 @@ export function clearMcpApprovalCalls(
   context: RunContext<any>,
   bindings: ReadonlyMap<string, string>,
 ) {
-  context._clearMcpApprovalCalls(bindings);
+  const connection = realtimeConnections.get(context);
+  realtimeConnections.delete(context);
+  context._clearMcpApprovalCalls(bindings, connection?.functions);
 }
 
 export function getToolInvocationApproval(

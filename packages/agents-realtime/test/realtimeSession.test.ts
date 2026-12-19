@@ -1,4 +1,3 @@
-import { ScriptedRealtimeTransport } from '../src/testing';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { ScriptedRealtimeTransport } from '../src/testing';
 import { RealtimeSession } from '../src/realtimeSession';
@@ -500,6 +499,54 @@ describe('RealtimeSession', () => {
         type: 'function',
       }),
     ]);
+  });
+
+  it('retains history after a failed reconnect and clears it on success', async () => {
+    const message = createMessage('old', 'hello');
+    transport.emit('item_update', message);
+    session.close();
+    const update = vi.fn();
+    session.on('history_updated', update);
+    vi.spyOn(transport, 'connect').mockRejectedValueOnce(new Error('offline'));
+    await expect(session.connect({ apiKey: 'test' })).rejects.toThrow(
+      'offline',
+    );
+    expect(session.history).toEqual([message]);
+    expect(session.context.context.history).toEqual([message]);
+    expect(update).not.toHaveBeenCalled();
+    await session.connect({ apiKey: 'test' });
+    expect(session.history).toEqual([]);
+    expect(session.context.context.history).toEqual([]);
+    expect(update).toHaveBeenCalledWith([]);
+  });
+
+  it('keeps history if the transport disconnects before connect settles', async () => {
+    const peer = new ScriptedRealtimeTransport();
+    const current = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+      transport: peer,
+    });
+    await current.connect({ apiKey: 'test' });
+    const message = createMessage('old', 'hello');
+    peer.emit('item_update', message);
+    peer.disconnect();
+
+    const update = vi.fn();
+    current.on('history_updated', update);
+    const disconnectOnOpen = (status: string) => {
+      if (status === 'connected') queueMicrotask(() => peer.disconnect());
+    };
+    peer.on('connection_change', disconnectOnOpen);
+    await current.connect({ apiKey: 'test' });
+    expect(peer.status).toBe('disconnected');
+    expect(current.history).toEqual([message]);
+    expect(current.context.context.history).toEqual([message]);
+    expect(update).not.toHaveBeenCalled();
+
+    peer.off('connection_change', disconnectOnOpen);
+    await current.connect({ apiKey: 'test' });
+    expect(current.history).toEqual([]);
+    expect(update).toHaveBeenCalledExactlyOnceWith([]);
+    current.close();
   });
 
   it('updates history and emits history_updated', () => {

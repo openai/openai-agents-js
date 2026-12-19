@@ -8,7 +8,7 @@ const THINKING_PREFIX = styleText(['bgGray', 'black'], 'Thought');
 export async function main() {
   const agent = new Agent({
     name: 'Agent',
-    model: process.env.REASONING_MODEL_NAME || 'gpt-6.2-sol',
+    model: process.env.REASONING_MODEL_NAME || 'gpt-6.3-astra',
     modelSettings: {
       reasoning: { effort: 'high', summary: 'auto' },
       text: { verbosity: 'high' },

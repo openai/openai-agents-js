@@ -20,6 +20,7 @@ import { ApplyPatchOperation } from '../../types/protocol';
 import { encodeUint8ArrayToBase64 } from '../../utils/base64';
 import type { ViewImageArgs } from '../session';
 import type { ToolCallDetails } from '../../tool';
+import { includesFunctionToolErrorDetails } from '../../functionToolTracing';
 import { withSandboxSpan } from '../runtime/spans';
 import { isRecord } from '../shared/typeGuards';
 import {
@@ -570,6 +571,7 @@ class FilesystemCapability extends Capability {
               runAs: this._runAs,
             } satisfies ViewImageArgs),
           this.tracingParent(details),
+          !details || includesFunctionToolErrorDetails(details),
         );
       } catch (error) {
         return renderViewImageError(path, error);

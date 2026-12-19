@@ -8,12 +8,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   Manifest,
   UnixLocalSandboxClient,
   UnixLocalSandboxSession,
 } from '../../src/sandbox/local';
+import { withUnixLocalFileAccess } from '../../src/sandbox/sandboxes/shared/unixLocalFiles';
 
 const execFileAsync = promisify(execFile);
 const ACTIVE_PROCESS_POLL_MS = 50;
@@ -46,6 +47,122 @@ describe('UnixLocalSandboxClient process sessions', () => {
 
   afterEach(async () => {
     await rm(rootDir, { recursive: true, force: true });
+  });
+
+  it('isolates the PTY host interpreter from workspace Python modules', async () => {
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const session = await client.create(
+      new Manifest({
+        entries: {
+          'pty.py': {
+            type: 'file',
+            content: 'raise RuntimeError("workspace module loaded")',
+          },
+        },
+      }),
+    );
+    try {
+      const result = await session.exec({
+        cmd: 'printf isolated',
+        shell: '/bin/sh',
+        login: false,
+        tty: true,
+        yieldTimeMs: 5000,
+      });
+      expect(result.output).toContain('isolated');
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('closes the child before exec yields its first session ID', async () => {
+    const session = await new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+    }).create(new Manifest());
+    const pidFile = join(session.state.workspaceRootPath, 'pid');
+    let pid: number | undefined;
+    try {
+      const running = session.exec({
+        cmd: 'echo $$ > pid; exec sleep 15',
+        login: false,
+        shell: '/bin/sh',
+        yieldTimeMs: 10_000,
+      });
+      await vi.waitFor(async () => {
+        pid = Number(await readFile(pidFile, 'utf8'));
+        expect(pid).toBeGreaterThan(1);
+      });
+      await session.close();
+      expect(() => process.kill(pid!, 0)).toThrowError(
+        expect.objectContaining({ code: 'ESRCH' }),
+      );
+      pid = undefined;
+      expect((await running).sessionId).toBeUndefined();
+      await expect(session.exec({ cmd: 'true' })).rejects.toThrow('closed');
+    } finally {
+      if (pid && pid > 1) killProcessIfRunning(pid);
+      await session.close();
+    }
+  });
+
+  it('keeps a timed-out launch during file cleanup and detaches inherited pipes', async () => {
+    const session = await new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+    }).create(new Manifest());
+    const pidFile = join(session.state.workspaceRootPath, 'pids');
+    let shellPid = 0;
+    let descendantPid = 0;
+    let closing: Promise<void> | undefined;
+    try {
+      // Keep the same queue used by persistWorkspace busy through the first yield.
+      await withUnixLocalFileAccess(session.state, async () => {
+        const running = session.exec({
+          cmd: 'sleep 15 & echo $$ $! > pids; wait',
+          login: false,
+          shell: '/bin/sh',
+          yieldTimeMs: 1000,
+        });
+        await vi.waitFor(async () => {
+          [shellPid, descendantPid] = (await readFile(pidFile, 'utf8'))
+            .trim()
+            .split(' ')
+            .map(Number);
+          expect(shellPid).toBeGreaterThan(1);
+          expect(descendantPid).toBeGreaterThan(1);
+        });
+        closing = session.close();
+        await expect(running).rejects.toThrow('closed');
+      });
+      await closing;
+      expect(() => process.kill(shellPid, 0)).toThrowError(
+        expect.objectContaining({ code: 'ESRCH' }),
+      );
+      shellPid = 0;
+    } finally {
+      if (descendantPid > 1) killProcessIfRunning(descendantPid);
+      if (shellPid > 1) killProcessIfRunning(shellPid);
+      await session.close();
+    }
+  });
+
+  it('cancels a pending launch on stop and accepts the next command', async () => {
+    const session = await new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+    }).create(new Manifest());
+    try {
+      const running = session.exec({ cmd: 'touch unexpected', login: false });
+      await Promise.all([
+        expect(running).rejects.toThrow('stopping'),
+        session.stop(),
+      ]);
+      const next = await session.exec({
+        cmd: 'test ! -e unexpected',
+        login: false,
+      });
+      expect(next.exitCode).toBe(0);
+    } finally {
+      await session.close();
+    }
   });
 
   it('allocates a PTY for tty commands', async () => {
@@ -215,8 +332,9 @@ def write_with_stdin_marker(fd, data):
 
 os.write = write_with_stdin_marker
 os.waitpid = waitpid_after_stdin
-script = sys.argv[2]
-sys.argv = [sys.argv[0], *sys.argv[3:]]
+index = sys.argv.index('-c') + 1
+script = sys.argv[index]
+sys.argv = [sys.argv[0], *sys.argv[index+1:]]
 exec(script)
 `,
       { mode: 0o755 },
@@ -273,8 +391,9 @@ import sys
 
 ${forkPtyWithoutControllingTerminal}
 
-script = sys.argv[2]
-sys.argv = [sys.argv[0], *sys.argv[3:]]
+index = sys.argv.index('-c') + 1
+script = sys.argv[index]
+sys.argv = [sys.argv[0], *sys.argv[index+1:]]
 exec(script)
 `,
         { mode: 0o755 },

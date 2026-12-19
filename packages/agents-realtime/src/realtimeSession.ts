@@ -23,6 +23,8 @@ import {
   type FunctionToolPreparedInput,
   getSafeErrorType,
   bindMcpApprovalRequests,
+  bindRealtimeApproval,
+  isCurrentRealtimeApproval,
   clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
@@ -596,11 +598,6 @@ export class RealtimeSession<
 
     // Recompute currently available MCP tools based on the new agent's active server labels.
     this.#updateAvailableMcpTools();
-  }
-
-  async #setCurrentAgent(agent: SessionRealtimeAgent<TBaseContext>) {
-    const prepared = await this.#prepareAgent(agent);
-    this.#applyPreparedAgent(prepared);
   }
 
   #captureResponseDispatchSnapshot(
@@ -1333,6 +1330,7 @@ export class RealtimeSession<
           trustedApprovalItem,
           approvalItem,
         );
+        bindRealtimeApproval(this.#context, approvalItem, invocation);
         this.#getPendingFunctionCalls(agent).set(toolCall.callId, {
           toolCall: trustedToolCall,
           tool,
@@ -1737,6 +1735,14 @@ export class RealtimeSession<
   }
 
   #setEventListeners() {
+    this.#transport.on('connection_change', (status) => {
+      if (
+        status === 'disconnected' &&
+        this.#connectedGeneration !== undefined
+      ) {
+        this.#resetConnection();
+      }
+    });
     this.#transport.on('*', (event) => {
       this.emit('transport_event', event);
       // Handle completed user transcription events
@@ -2046,6 +2052,7 @@ export class RealtimeSession<
           trustedApprovalItem,
           decisionState: 'pending',
         };
+        bindRealtimeApproval(this.#context, approvalItem, invocation);
         this.#issuedApprovals.set(approvalItem, issued);
         agentInvocations.set(invocation.callId, issued);
         this.emit('tool_approval_requested', this.#context, agent, {
@@ -2119,19 +2126,9 @@ export class RealtimeSession<
    * @param options - The options for the connection.
    */
   async connect(options: RealtimeSessionConnectOptions) {
-    this.#connectionGeneration += 1;
+    this.#resetConnection();
     const connectionGeneration = this.#connectionGeneration;
-    this.#connectedGeneration = undefined;
-    this.#resetToolInvocationState();
-    this.#responseGeneration = 0;
-    this.#activeResponseId = undefined;
-    this.#playingAudio = undefined;
-    this.#outputGuardrailDeltaState.clear();
-    this.#interruptedByGuardrail = {};
-    this.#pendingResponseDispatchSnapshot = undefined;
-    this.#responseDispatchSnapshots.clear();
-    // makes sure the current agent is correctly set and loads the tools
-    await this.#setCurrentAgent(this.initialAgent);
+    const prepared = await this.#prepareAgent(this.initialAgent);
     if (connectionGeneration !== this.#connectionGeneration) {
       return;
     }
@@ -2150,13 +2147,15 @@ export class RealtimeSession<
     const initialSessionConfig = await this.#getSessionConfig(
       'initial',
       this.options.config,
-      undefined,
+      prepared,
       connectionGeneration,
       options.model ?? this.options.model ?? this.#transportDefaultModel,
     );
     if (connectionGeneration !== this.#connectionGeneration) {
       return;
     }
+    this.#applyPreparedAgent(prepared);
+    if (connectionGeneration !== this.#connectionGeneration) return;
     await this.#transport.connect({
       apiKey: options.apiKey ?? this.options.apiKey,
       model: initialSessionConfig.model,
@@ -2164,15 +2163,20 @@ export class RealtimeSession<
       callId: options.callId,
       initialSessionConfig,
     });
-    if (connectionGeneration !== this.#connectionGeneration) {
+    // The peer can disconnect between the connected event and this continuation.
+    if (
+      connectionGeneration !== this.#connectionGeneration ||
+      this.#transport.status !== 'connected'
+    ) {
       return;
     }
     this.#connectedGeneration = connectionGeneration;
+    this.#history = [];
+    this.#context.context.history = this.#history;
     // Ensure the cached lastSessionConfig includes everything passed as the initial session config
     // (the call above already set it via #getSessionConfig but in case additional overrides were
     // passed directly here in the future we could merge them). For now it's a no-op.
 
-    this.#history = [];
     this.emit('history_updated', this.#history);
   }
 
@@ -2231,8 +2235,13 @@ export class RealtimeSession<
    * Disconnect from the session.
    */
   close() {
-    this.#connectedGeneration = undefined;
+    this.#resetConnection();
+    this.#transport.close();
+  }
+
+  #resetConnection() {
     this.#connectionGeneration += 1;
+    this.#connectedGeneration = undefined;
     this.#responseGeneration = 0;
     this.#activeResponseId = undefined;
     this.#playingAudio = undefined;
@@ -2241,7 +2250,6 @@ export class RealtimeSession<
     this.#pendingResponseDispatchSnapshot = undefined;
     this.#resetToolInvocationState();
     this.#responseDispatchSnapshots.clear();
-    this.#transport.close();
   }
 
   /**
@@ -2265,6 +2273,11 @@ export class RealtimeSession<
   #validateIssuedApproval(
     approvalItem: RunToolApprovalItem,
   ): IssuedRealtimeApproval<TBaseContext> | undefined {
+    if (!isCurrentRealtimeApproval(this.#context, approvalItem)) {
+      throw new ModelBehaviorError(
+        'Tool approval belongs to a closed realtime connection.',
+      );
+    }
     let issued = this.#issuedApprovals.get(approvalItem);
     if (
       !issued &&

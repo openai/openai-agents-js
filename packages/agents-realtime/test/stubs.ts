@@ -63,6 +63,7 @@ export class FakeTransport
 
   async connect(options: RealtimeTransportLayerConnectOptions): Promise<void> {
     this.connectCalls.push(options);
+    this.status = 'connected';
   }
 
   sendEvent(event: RealtimeClientMessage): void {
@@ -91,6 +92,7 @@ export class FakeTransport
 
   close(): void {
     this.closeCalls += 1;
+    this.status = 'disconnected';
   }
 
   mute(muted: boolean): void {

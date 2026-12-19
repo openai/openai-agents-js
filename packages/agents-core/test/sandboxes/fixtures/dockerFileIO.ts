@@ -5,6 +5,14 @@ import { tmpdir } from 'node:os';
 import { expect, vi, type Mock } from 'vitest';
 import { DockerSandboxSession, Manifest } from '../../../src/sandbox/local';
 
+// Prefer the same GNU tools used by the container. Spawning a Node process
+// per path and mode probe can exhaust the timeout for multi-file copies.
+const hasGnuCoreutils = ['/usr/bin/realpath', '/usr/bin/stat'].every((tool) =>
+  childProcess
+    .spawnSync(tool, ['--version'], { encoding: 'utf8' })
+    .stdout?.includes('GNU coreutils'),
+);
+
 export const success = {
   status: 0,
   stdout: '',
@@ -63,6 +71,26 @@ export async function createDockerFileIOFixture(runDockerProcess: Mock) {
         ],
         options,
       );
+    }
+    if (hasGnuCoreutils) {
+      const realpathIndex = args.indexOf('/usr/bin/realpath');
+      if (realpathIndex >= 0) {
+        return native.spawn(
+          '/usr/bin/realpath',
+          args.slice(realpathIndex + 1),
+          options,
+        );
+      }
+      if (args.includes('stat') && args.includes('%f')) {
+        return native.spawn(
+          '/usr/bin/stat',
+          args.slice(args.indexOf('stat') + 1),
+          {
+            ...options,
+            env: { LC_ALL: 'C' },
+          },
+        );
+      }
     }
     if (args.includes('/usr/bin/realpath')) {
       // Use real OS path resolution, including missing tails, on macOS too.

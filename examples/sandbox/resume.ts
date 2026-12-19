@@ -207,14 +207,14 @@ if (import.meta.url === \`file://\${process.argv[1]}\`) {
       },
     );
 
-    const verification = await resumedSession.execCommand!({
+    const verification = await resumedSession.exec!({
       cmd: 'node --test',
-      yieldTimeMs: 1_500,
+      yieldTimeMs: 15_000,
       maxOutputTokens: 600,
     });
 
-    if (!verification.includes('Process exited with code 0')) {
-      throw new Error(`Expected node --test to pass:\n${verification}`);
+    if (verification.sessionId !== undefined || verification.exitCode !== 0) {
+      throw new Error(`Expected node --test to pass:\n${verification.output}`);
     }
 
     console.log(
@@ -224,7 +224,7 @@ if (import.meta.url === \`file://\${process.argv[1]}\`) {
     console.log('step_1:', firstResult.finalOutput);
     console.log('step_2:', secondResult.finalOutput);
     console.log('verification_command: node --test');
-    console.log('verification_result:', verification);
+    console.log('verification_result:', verification.output);
   } finally {
     if (resumedSession) {
       await resumedSession.close?.().catch(() => {});

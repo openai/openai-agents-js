@@ -2,12 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { randomUUID } from 'node:crypto';
 
 import { agent } from '@/agents';
-import {
-  protocol,
-  Runner,
-  RunState,
-  RunToolApprovalItem,
-} from '@openai/agents';
+import { protocol, Runner, RunState } from '@openai/agents';
 import type { AgentInputItem } from '@openai/agents';
 import { db } from '@/db';
 
@@ -19,14 +14,28 @@ function generateConversationId() {
 
 export async function POST(req: NextRequest) {
   try {
-    const data = await req.json();
-    const { messages, decisions } = data;
-    let { conversationId } = data;
-
-    if (!conversationId) {
-      // we will generate a conversation ID so we can keep track of the state in case of conversations
-      // this is just a key that we can use to store information in the database
-      conversationId = generateConversationId();
+    const data = await req.json().catch(() => null);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
+    }
+    const { messages, decisions = {} } = data;
+    if (
+      !decisions ||
+      typeof decisions !== 'object' ||
+      Array.isArray(decisions)
+    ) {
+      return NextResponse.json({ error: 'Invalid decisions' }, { status: 400 });
+    }
+    const resuming = Object.keys(decisions).length > 0;
+    // Only server-issued IDs can refer to pending approvals.
+    const conversationId = resuming
+      ? data.conversationId
+      : generateConversationId();
+    if (typeof conversationId !== 'string' || !conversationId) {
+      return NextResponse.json(
+        { error: 'Missing conversation ID' },
+        { status: 400 },
+      );
     }
 
     const runner = new Runner({
@@ -34,14 +43,8 @@ export async function POST(req: NextRequest) {
     });
 
     let input: AgentInputItem[] | RunState<any, any>;
-    if (
-      decisions &&
-      Object.keys(decisions).length > 0 &&
-      data.conversationId /* original conversationId */
-    ) {
-      // If we receive a new request with decisions, we will look up the current state in the database
-      const stateString = await db().get(data.conversationId);
-
+    if (resuming) {
+      const stateString = db().get(conversationId);
       if (!stateString) {
         return NextResponse.json(
           { error: 'Conversation not found' },
@@ -54,20 +57,30 @@ export async function POST(req: NextRequest) {
 
       const interruptions = state.getInterruptions();
 
-      interruptions.forEach((item: RunToolApprovalItem) => {
-        // For each interruption, we will then check if the decision is to approve or reject the tool call
-        if (item.type === 'tool_approval_item' && 'callId' in item.rawItem) {
-          const callId = item.rawItem.callId;
-
-          if (decisions[callId] === 'approved') {
-            state.approve(item);
-          } else if (decisions[callId] === 'rejected') {
-            state.reject(item);
-          }
-        }
-      });
-
-      // We will use the new updated state to continue the run
+      if (interruptions.length !== Object.keys(decisions).length) {
+        return NextResponse.json(
+          { error: 'Expected one decision per approval' },
+          { status: 400 },
+        );
+      }
+      for (const item of interruptions) {
+        const callId = 'callId' in item.rawItem && item.rawItem.callId;
+        const decision =
+          callId && Object.hasOwn(decisions, callId) && decisions[callId];
+        if (decision === 'approved') state.approve(item);
+        else if (decision === 'rejected') state.reject(item);
+        else
+          return NextResponse.json(
+            { error: 'Invalid decision' },
+            { status: 400 },
+          );
+      }
+      if (!db().consume(conversationId, stateString)) {
+        return NextResponse.json(
+          { error: 'Approval already handled' },
+          { status: 409 },
+        );
+      }
       input = state;
     } else {
       const parsedMessages = messageHistorySchema.safeParse(messages ?? []);
@@ -106,8 +119,7 @@ export async function POST(req: NextRequest) {
       history: result.history,
       conversationId,
     });
-  } catch (error) {
-    console.error(error);
+  } catch {
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 },
