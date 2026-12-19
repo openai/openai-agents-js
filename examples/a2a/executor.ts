@@ -1,30 +1,29 @@
 import { AgentCard, SendMessageRequest } from '@a2a-js/sdk';
-import {
-  DefaultRequestHandler,
-  InMemoryTaskStore,
-  ServerCallContext,
-} from '@a2a-js/sdk/server';
+import { InMemoryTaskStore, ServerCallContext } from '@a2a-js/sdk/server';
 import { Agent } from '@openai/agents';
 import { assistantMessage, ScriptedModel } from '@openai/agents/testing';
-import { A2AExecutor, withPublisher } from '@openai/agents-extensions/a2a';
+import {
+  A2ARequestHandler,
+  withPublisher,
+} from '@openai/agents-extensions/a2a/server';
 
 // A deterministic model keeps this single-user example entirely in process.
 const agent = new Agent({
   name: 'Warehouse',
   model: new ScriptedModel([[assistantMessage('7 blue mugs')]]),
 });
-const executor = new A2AExecutor(agent, {
-  runConfig: { tracingDisabled: true },
-  prepare: () => ({
-    hooks: withPublisher((publish) => (runner) => {
-      runner.on('agent_start', () => publish('Checking stock'));
-    }),
-  }),
-});
-const handler = new DefaultRequestHandler(
+const handler = new A2ARequestHandler(
   AgentCard.fromJSON({ name: agent.name, capabilities: { streaming: true } }),
   new InMemoryTaskStore(),
-  executor,
+  agent,
+  {
+    runConfig: { tracingDisabled: true },
+    prepare: () => ({
+      hooks: withPublisher((publish) => (runner) => {
+        runner.on('agent_start', () => publish('Checking stock'));
+      }),
+    }),
+  },
 );
 const request = SendMessageRequest.fromJSON({
   message: {

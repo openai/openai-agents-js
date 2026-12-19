@@ -18,12 +18,16 @@ import {
   Artifact,
   Task,
   Part,
+  Role,
   GetTaskRequest,
   SendMessageRequest,
   TaskState,
   CancelTaskRequest,
 } from '@a2a-js/sdk';
-import { UnsupportedOperationError } from '@a2a-js/sdk/errors';
+import {
+  RequestMalformedError,
+  UnsupportedOperationError,
+} from '@a2a-js/sdk/errors';
 import {
   DefaultRequestHandler,
   JsonRpcTransportHandler,
@@ -31,14 +35,14 @@ import {
   ServerCallContext,
 } from '@a2a-js/sdk/server';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { A2AClient } from '../src/a2a';
 import {
-  A2AClient,
-  A2AExecutor,
+  A2ARequestHandler,
   A2ARetryableResumeError,
   withPublisher,
   type A2APublisher,
   type A2AExecutorOptions,
-} from '../src/a2a';
+} from '@openai/agents-extensions/a2a/server';
 
 const context = new ServerCallContext();
 function gate() {
@@ -64,13 +68,14 @@ function server<C = UnknownContext>(
   agent: Agent<C>,
   options?: A2AExecutorOptions<C>,
 ) {
-  return new DefaultRequestHandler(
+  return new A2ARequestHandler(
     AgentCard.fromJSON({ capabilities: { streaming: true } }),
     new InMemoryTaskStore(),
-    new A2AExecutor(agent, {
+    agent,
+    {
       runConfig: { tracingDisabled: true },
       ...options,
-    }),
+    },
   );
 }
 function clientFor(handler: DefaultRequestHandler) {
@@ -98,7 +103,7 @@ function setup(options?: A2AExecutorOptions) {
   };
 }
 
-describe('A2AExecutor', () => {
+describe('A2ARequestHandler', () => {
   it('runs a local agent and exposes one typed artifact', async () => {
     const { handler, model } = setup();
     const task = await handler.sendMessage(
@@ -287,21 +292,91 @@ describe('A2AExecutor', () => {
     return { store, id };
   }
 
+  it('requires a user role on a new task and keeps it stable during dispatch', async () => {
+    let receivedRole: Role | undefined;
+    const { handler, model } = setup({
+      prepare(request) {
+        receivedRole = request.userMessage.role;
+        return {};
+      },
+    });
+    const req = request();
+    req.message!.role = Role.ROLE_UNSPECIFIED;
+    await expect(handler.sendMessage(req, context)).rejects.toBeInstanceOf(
+      RequestMalformedError,
+    );
+    expect(model.calls).toHaveLength(0);
+
+    req.message!.role = Role.ROLE_USER;
+    const pending = handler.sendMessage(req, context);
+    req.message!.role = Role.ROLE_AGENT;
+    expect(await pending).toMatchObject({
+      status: { state: TaskState.TASK_STATE_COMPLETED },
+    });
+    expect(receivedRole).toBe(Role.ROLE_USER);
+  });
+
+  it.each(['SendMessage', 'SendStreamingMessage'])(
+    'rejects an agent role before %s can store it in task history',
+    async (method) => {
+      const { store, id } = await pausedTask();
+      const handler = new A2ARequestHandler(
+        AgentCard.fromJSON({ capabilities: { streaming: true } }),
+        store,
+        new Agent({ name: 'Stock', model: new ScriptedModel([]) }),
+        { runConfig: { tracingDisabled: true } },
+      );
+      // A valid follow-up records both the caller and the executor's pause.
+      await handler.sendMessage(request(id), context);
+      const rpc = new JsonRpcTransportHandler(handler);
+      const read = () =>
+        rpc.handle(
+          { jsonrpc: '2.0', id: 1, method: 'GetTask', params: { id } },
+          context,
+        );
+      const before = await read();
+      expect(before).toMatchObject({
+        result: {
+          history: [{ role: 'ROLE_USER' }, { role: 'ROLE_AGENT' }],
+          status: { state: 'TASK_STATE_INPUT_REQUIRED' },
+        },
+      });
+      const save = vi.spyOn(store, 'save');
+      const response = await rpc.handle(
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method,
+          params: {
+            message: {
+              role: 'ROLE_AGENT',
+              messageId: crypto.randomUUID(),
+              taskId: id,
+              parts: [{ text: 'Stock reserved.' }],
+            },
+          },
+        },
+        context,
+      );
+      expect(await read()).toEqual(before);
+      expect(save).not.toHaveBeenCalled();
+      expect(response).toMatchObject({ error: { code: -32602 } });
+    },
+  );
+
   it('keeps cancellation final while the handler saves a follow-up', async () => {
     const { store, id } = await pausedTask();
     const prepare = vi.fn(() => ({}));
     const claim = vi.fn(async () => null);
-    const handler = new DefaultRequestHandler(
+    const handler = new A2ARequestHandler(
       AgentCard.fromJSON({}),
       store,
-      new A2AExecutor(
-        new Agent({ name: 'Stock', model: new ScriptedModel([]) }),
-        {
-          runConfig: { tracingDisabled: true },
-          prepare,
-          approvals: { async save() {}, claim },
-        },
-      ),
+      new Agent({ name: 'Stock', model: new ScriptedModel([]) }),
+      {
+        runConfig: { tracingDisabled: true },
+        prepare,
+        approvals: { async save() {}, claim },
+      },
     );
     // Leave the default bus paused, then block dispatch after saving history.
     await handler.sendMessage(request(id), context);
@@ -341,7 +416,9 @@ describe('A2AExecutor', () => {
     const history = new Promise<number>((resolve) => {
       observed = resolve;
     });
-    const executor = new A2AExecutor(
+    const handler = new A2ARequestHandler(
+      AgentCard.fromJSON({}),
+      store,
       new Agent({ name: 'Stock', model: new ScriptedModel([]) }),
       {
         runConfig: { tracingDisabled: true },
@@ -354,11 +431,6 @@ describe('A2AExecutor', () => {
           },
         },
       },
-    );
-    const handler = new DefaultRequestHandler(
-      AgentCard.fromJSON({}),
-      store,
-      executor,
     );
     const req = request(id);
     req.configuration!.returnImmediately = true;

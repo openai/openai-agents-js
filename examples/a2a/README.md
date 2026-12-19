@@ -55,7 +55,9 @@ Persist the order, user, peer, context and task identifiers before confirming. I
 
 Run `pnpm -F a2a exec tsx executor.ts` after building the workspace. This in-process example needs no warehouse server or credentials. The official JS handler streams task events, including "Checking stock" and a final artifact containing "7 blue mugs". Replace the scripted model with your own configured agent for real work.
 
-Pass `new A2AExecutor(agent)` to the official `DefaultRequestHandler`. The default mapping joins decoded text and JSON parts with newlines and returns a text or JSON artifact. Use `inputMapper(message)` for other initial inputs and `outputMapper(result, request)` to choose your own accepted media types and complete artifacts. Each artifact needs a unique ID within the task. Only publish information intended for the caller.
+Import `A2ARequestHandler` from `@openai/agents-extensions/a2a/server`. Pass the agent card, task store, agent, and optional executor settings to the constructor. The handler accepts only messages with `ROLE_USER`. It rejects other roles before saving a message or starting a run.
+
+The default mapping joins decoded text and JSON parts with newlines and returns a text or JSON artifact. Use `inputMapper(message)` for other initial inputs and `outputMapper(result, request)` to choose your own accepted media types and complete artifacts. Each artifact needs a unique ID within the task. Only publish information intended for the caller.
 
 With the `@a2a-js/sdk` 1.3.0 JSON-RPC handler, send a nullable value inside an object, for example `{ "data": { "value": null } }`. The handler decodes `{ "data": null }` as a part with no content before the executor or `inputMapper` sees it. The default mapper fails a new task before preparation. On an approval follow-up, the task stays in `INPUT_REQUIRED` and the executor skips `claim`.
 

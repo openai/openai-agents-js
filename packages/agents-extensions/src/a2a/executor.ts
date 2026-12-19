@@ -1,16 +1,25 @@
 import {
+  type AgentCard,
   Artifact,
   Message,
   type Part,
   Role,
+  type SendMessageRequest,
+  type StreamResponse,
   Task,
   TaskState,
 } from '@a2a-js/sdk';
-import { TaskNotCancelableError } from '@a2a-js/sdk/errors';
+import {
+  RequestMalformedError,
+  TaskNotCancelableError,
+} from '@a2a-js/sdk/errors';
+import { DefaultRequestHandler } from '@a2a-js/sdk/server';
 import type {
   AgentExecutor,
   ExecutionEventBus,
   RequestContext,
+  ServerCallContext,
+  TaskStore,
 } from '@a2a-js/sdk/server';
 import {
   type Agent,
@@ -246,13 +255,62 @@ class Publication {
   }
 }
 
+// The default handler saves follow-ups before calling the executor. Keep the
+// checked role stable while the handler awaits storage or stream iteration.
+function userRequest(request: SendMessageRequest): SendMessageRequest {
+  const message = request.message && { ...request.message };
+  if (message?.role !== Role.ROLE_USER)
+    throw new RequestMalformedError('Expected a message with role ROLE_USER.');
+  return { ...request, message };
+}
+
+// Forward the optional arguments after the card, task store and executor.
+type HandlerOptions =
+  ConstructorParameters<typeof DefaultRequestHandler> extends [
+    unknown,
+    unknown,
+    unknown,
+    ...infer Options,
+  ]
+    ? Options
+    : never;
+
 /**
  * Expose an Agent through the official A2A DefaultRequestHandler.
  * Authenticate and serialize requests for each task in the application.
  * Runner streaming is intentionally unsupported. The handler owns event bus
  * settlement and each request awaits its own non-streaming Runner.
  */
-export class A2AExecutor<
+export class A2ARequestHandler<
+  C = UnknownContext,
+  O extends AgentOutputType = TextOutput,
+> extends DefaultRequestHandler {
+  constructor(
+    card: AgentCard,
+    store: TaskStore,
+    agent: Agent<C, O>,
+    options?: A2AExecutorOptions<C, O>,
+    ...handlerOptions: HandlerOptions
+  ) {
+    super(card, store, new A2AExecutor(agent, options), ...handlerOptions);
+  }
+
+  override async sendMessage(
+    request: SendMessageRequest,
+    context: ServerCallContext,
+  ): Promise<Message | Task> {
+    return super.sendMessage(userRequest(request), context);
+  }
+
+  override sendMessageStream(
+    request: SendMessageRequest,
+    context: ServerCallContext,
+  ): AsyncGenerator<StreamResponse, void, undefined> {
+    return super.sendMessageStream(userRequest(request), context);
+  }
+}
+
+class A2AExecutor<
   C = UnknownContext,
   O extends AgentOutputType = TextOutput,
 > implements AgentExecutor {
@@ -309,7 +367,6 @@ export class A2AExecutor<
       } = this.options;
       const modes = outputModes(request);
       if (
-        message.role !== Role.ROLE_USER ||
         !message.messageId.trim() ||
         !message.parts.length ||
         (task && (!approvals || !mapInput(message)?.trim()))

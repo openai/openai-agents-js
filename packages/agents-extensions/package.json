@@ -73,6 +73,11 @@
       "types": "./dist/a2a/index.d.ts",
       "require": "./dist/a2a/index.js",
       "import": "./dist/a2a/index.mjs"
+    },
+    "./a2a/server": {
+      "types": "./dist/a2a/executor.d.ts",
+      "require": "./dist/a2a/executor.js",
+      "import": "./dist/a2a/executor.mjs"
     }
   },
   "peerDependencies": {
@@ -177,6 +182,9 @@
       ],
       "a2a": [
         "dist/a2a/index.d.ts"
+      ],
+      "a2a/server": [
+        "dist/a2a/executor.d.ts"
       ]
     }
   }
