@@ -1232,6 +1232,59 @@ describe('OpenAIResponsesWSModel', () => {
     await model.close();
   });
 
+  it.each([
+    ['https://api.openai.com/v1', 'https://compatible.example/v1', false],
+    ['https://compatible.example/v1', 'https://eu.api.openai.com/v1', true],
+  ] as const)(
+    'formats an inline image for the socket chosen after changing %s to %s',
+    async (start, end, formatted) => {
+      const png =
+        'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGNQSFhAU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAKVJgD1zyg4fAAAAAElFTkSuQmCC';
+      const client = createFakeClient();
+      client.baseURL = start;
+      TestWebSocket.onCreate = (socket) => {
+        socket.onSend(() => {
+          socket.queueJSON({
+            type: 'response.completed',
+            response: {
+              id: 'resp_image',
+              status: 'completed',
+              output: [],
+              usage: {},
+            },
+            sequence_number: 0,
+          });
+        });
+      };
+      const model = new OpenAIResponsesWSModel(client, 'test');
+      try {
+        await withTrace('test', async () => {
+          const pending = model.getResponse({
+            systemInstructions: undefined,
+            input: [
+              { role: 'user', content: [{ type: 'input_image', image: png }] },
+            ],
+            modelSettings: {},
+            tools: [],
+            outputType: 'text',
+            handoffs: [],
+            tracing: false,
+          });
+          client.baseURL = end;
+          await pending;
+        });
+        const socket = TestWebSocket.instances[0];
+        expect(socket.url).toBe(end.replace('https:', 'wss:') + '/responses');
+        const part = JSON.parse(socket.sent[0]).input[0].content[0];
+        expect(part.image_url).toBe(
+          formatted ? 'data:image/png;base64,' + png : png,
+        );
+      } finally {
+        await model.close();
+      }
+    },
+  );
+
   it('binds redacted websocket response ID trust to the URL used for the request', async () => {
     const responseSpans = captureResponseSpans();
     const fakeClient = createFakeClient();

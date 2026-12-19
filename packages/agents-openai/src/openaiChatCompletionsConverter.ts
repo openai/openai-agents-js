@@ -13,6 +13,7 @@ import {
   protocol,
   UserError,
 } from '@openai/agents-core';
+import { formatBase64Image } from '@openai/agents-core/utils/internal';
 import { getProviderDataWithoutReservedKeys } from './utils/providerData';
 import logger from './logger';
 
@@ -21,6 +22,7 @@ const OMITTED_TOOL_OUTPUT_PLACEHOLDER = '[tool output omitted]';
 
 type ItemsToMessagesOptions = {
   strictFeatureValidation?: boolean;
+  formatBase64Images?: boolean;
 };
 
 type ChatCompletionAssistantMessageWithReasoning =
@@ -117,6 +119,7 @@ export function extractAllAssistantContent(
 
 export function extractAllUserContent(
   content: protocol.UserMessageItem['content'],
+  formatBase64Images = false,
 ): string | ChatCompletionContentPart[] {
   if (typeof content === 'string') {
     return content;
@@ -159,7 +162,10 @@ export function extractAllUserContent(
       out.push({
         type: 'image_url',
         image_url: {
-          url: imageSource,
+          url:
+            formatBase64Images && typeof c.image === 'string'
+              ? formatBase64Image(c.image)
+              : imageSource,
           // Honor the top-level `detail` field, matching the Responses path
           // (openaiResponsesModel) and the Python SDK. `providerData.image_url.detail`
           // still takes precedence (spread last) to preserve existing behavior.
@@ -413,7 +419,7 @@ export function itemsToMessages(
       } else if (role === 'user') {
         result.push({
           role,
-          content: extractAllUserContent(content),
+          content: extractAllUserContent(content, options.formatBase64Images),
           ...getProviderDataWithoutReservedKeys(providerData, [
             'role',
             'content',

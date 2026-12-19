@@ -27,10 +27,7 @@ export function imageOutputFromBytes(
   };
 }
 
-export function sniffImageMediaType(
-  bytes: Uint8Array,
-  path?: string,
-): string | null {
+export function sniffInlineImageMediaType(bytes: Uint8Array): string | null {
   if (
     matchesBytes(bytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
   ) {
@@ -44,6 +41,17 @@ export function sniffImageMediaType(
   }
   if (matchesAscii(bytes, 0, 'RIFF') && matchesAscii(bytes, 8, 'WEBP')) {
     return 'image/webp';
+  }
+  return null;
+}
+
+export function sniffImageMediaType(
+  bytes: Uint8Array,
+  path?: string,
+): string | null {
+  const inlineType = sniffInlineImageMediaType(bytes);
+  if (inlineType) {
+    return inlineType;
   }
   if (matchesAscii(bytes, 0, 'BM')) {
     return 'image/bmp';

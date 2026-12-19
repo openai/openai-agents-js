@@ -595,6 +595,7 @@ function getShellCallProviderDataForInput(
 
 function getInputMessageContent(
   entry: protocol.UserContent,
+  userImages?: OpenAI.Responses.ResponseInputImage[],
 ): OpenAI.Responses.ResponseInputContent {
   if (entry.type === 'input_text') {
     return {
@@ -622,7 +623,7 @@ function getInputMessageContent(
     } else if (typeof (entry as any).fileId === 'string') {
       imageEntry.file_id = (entry as any).fileId;
     }
-    return {
+    const image = {
       ...imageEntry,
       ...(entry.promptCacheBreakpoint
         ? { prompt_cache_breakpoint: entry.promptCacheBreakpoint }
@@ -634,6 +635,10 @@ function getInputMessageContent(
         'file_id',
       ]),
     };
+    if (typeof entry.image === 'string') {
+      userImages?.push(image);
+    }
+    return image;
   } else if (entry.type === 'input_file') {
     const fileEntry: OpenAI.Responses.ResponseInputFile = {
       type: 'input_file',
@@ -761,6 +766,7 @@ function getOutputMessageContent(
 
 function getMessageItem(
   item: protocol.MessageItem,
+  userImages?: OpenAI.Responses.ResponseInputImage[],
 ):
   | OpenAI.Responses.ResponseInputMessageItem
   | OpenAI.Responses.ResponseOutputMessage
@@ -797,7 +803,9 @@ function getMessageItem(
     return {
       id: item.id,
       role: 'user',
-      content: item.content.map(getInputMessageContent),
+      content: item.content.map((entry) =>
+        getInputMessageContent(entry, userImages),
+      ),
       ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
         'id',
         'role',
@@ -940,6 +948,7 @@ function stripOutputOnlyCreatedBy<T extends OpenAI.Responses.ResponseInputItem>(
 
 function getInputItems(
   input: ModelRequest['input'],
+  userImages?: OpenAI.Responses.ResponseInputImage[],
 ): OpenAI.Responses.ResponseInputItem[] {
   if (typeof input === 'string') {
     return [
@@ -952,7 +961,7 @@ function getInputItems(
 
   const inputItems = input.map((item): OpenAI.Responses.ResponseInputItem => {
     if (isMessageItem(item)) {
-      return getMessageItem(item);
+      return getMessageItem(item, userImages);
     }
 
     if (item.type === 'tool_search_call') {
