@@ -1675,16 +1675,22 @@ describe('createAiSdkUiMessageStreamResponse', () => {
     ]);
   });
 
-  test.each([true, false])(
-    'shows the MCP operation without provider credentials (source call present %s)',
-    async (withSource) => {
+  const largeIdArgs = '{"records":[{"id":9007199254740993}]}';
+  test.each([
+    [true, '{"id":7}', { id: 7 }],
+    [false, '{"id":7}', { id: 7 }],
+    [true, largeIdArgs, largeIdArgs],
+    [false, largeIdArgs, largeIdArgs],
+  ] as const)(
+    'shows exact MCP arguments without provider credentials (source call present %s, input %s)',
+    async (withSource, args, expected) => {
       const agent = new Agent({ name: 'MCP' });
       const providerData = {
         ...(withSource ? { type: 'mcp_approval_request' } : {}),
         id: 'request',
         name: 'lookup',
         server_label: 'inventory',
-        arguments: '{"id":7}',
+        arguments: args,
         authorization: 'synthetic-token',
       };
       const approval = new RunToolApprovalItem(
@@ -1736,7 +1742,7 @@ describe('createAiSdkUiMessageStreamResponse', () => {
           toolCallId: 'request',
           toolName: 'lookup',
           providerExecuted: true,
-          input: { serverLabel: 'inventory', arguments: { id: 7 } },
+          input: { serverLabel: 'inventory', arguments: expected },
         },
         { type: 'tool-approval-request', toolCallId: 'request' },
       ]);

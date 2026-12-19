@@ -133,6 +133,26 @@ function parseJsonArgs(raw: string): unknown {
   }
 }
 
+function parseMcpApprovalArgs(raw: string): unknown {
+  try {
+    let exact = true;
+    const args = JSON.parse(
+      raw,
+      (_key, value, context?: { source?: string }) => {
+        // The server executes the original arguments. Keep the text if a
+        // number would change on display or its source is unavailable.
+        if (typeof value === 'number' && String(value) !== context?.source) {
+          exact = false;
+        }
+        return value;
+      },
+    );
+    return exact ? args : raw;
+  } catch {
+    return raw;
+  }
+}
+
 function extractToolInput(
   item: RunToolCallItem | RunToolApprovalItem,
 ): ToolInputPayload | null {
@@ -169,7 +189,7 @@ function extractToolInput(
       providerExecuted: true,
       input: {
         serverLabel: request.serverLabel,
-        arguments: parseJsonArgs(raw.providerData.arguments),
+        arguments: parseMcpApprovalArgs(raw.providerData.arguments),
       },
     };
   }
