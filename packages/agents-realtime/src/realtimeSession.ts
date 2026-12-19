@@ -2157,6 +2157,10 @@ export class RealtimeSession<
 
   /**
    * Update the history of the session.
+   * OpenAI Realtime requires existing items to keep their relative order.
+   * Return a new array or modify the callback's shallow copy. Do not mutate
+   * session.history or the shared item objects directly.
+   * @throws UserError if existing items are reordered with OpenAI Realtime.
    * @param newHistory - The new history to set.
    */
   updateHistory(
@@ -2164,7 +2168,7 @@ export class RealtimeSession<
   ) {
     let updatedHistory;
     if (typeof newHistory === 'function') {
-      updatedHistory = newHistory(this.#history);
+      updatedHistory = newHistory([...this.#history]);
     } else {
       updatedHistory = newHistory;
     }
