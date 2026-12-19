@@ -114,6 +114,37 @@ describe('OpenAIRealtimeWebSocket', () => {
     expect(ws.muted).toBeNull();
   });
 
+  it('restores the transport model after a connection override', async () => {
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+      transport: new OpenAIRealtimeWebSocket({ model: 'gpt-realtime-mini' }),
+    });
+
+    async function connect(model?: string) {
+      const connecting = session.connect({ apiKey: 'ek_test', model });
+      await vi.runAllTimersAsync();
+      await connecting;
+      return {
+        model: new URL(lastFakeSocket.url).searchParams.get('model'),
+        update: JSON.parse(lastFakeSocket.sent[0]),
+      };
+    }
+
+    expect(await connect('gpt-realtime')).toMatchObject({
+      model: 'gpt-realtime',
+      update: { type: 'session.update', session: { model: 'gpt-realtime' } },
+    });
+    session.close();
+
+    expect(await connect()).toMatchObject({
+      model: 'gpt-realtime-mini',
+      update: {
+        type: 'session.update',
+        session: { model: 'gpt-realtime-mini' },
+      },
+    });
+    session.close();
+  });
+
   it('connection flow emits connection_change events', async () => {
     const ws = new OpenAIRealtimeWebSocket();
     const statuses: string[] = [];

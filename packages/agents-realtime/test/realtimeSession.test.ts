@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { ScriptedRealtimeTransport } from '../src/testing';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
 import type { RealtimeItem } from '../src/items';
@@ -56,6 +57,38 @@ class FakeMCPServer implements MCPServer {
     },
   ]);
 }
+
+describe('RealtimeSession connection model', () => {
+  it.each([undefined, 'gpt-realtime'])(
+    'uses the connect override and falls back to %s on reconnect',
+    async (model) => {
+      const transport = new ScriptedRealtimeTransport();
+      const session = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+        transport,
+        model,
+      });
+
+      await session.connect({ apiKey: 'test', model: 'gpt-realtime-mini' });
+      const first = await transport.expectCall('connect');
+      expect(first.options.model).toBe('gpt-realtime-mini');
+      expect(first.options.initialSessionConfig?.model).toBe(
+        'gpt-realtime-mini',
+      );
+
+      await session.updateAgent(new RealtimeAgent({ name: 'B' }));
+      const update = await transport.expectCall('updateSessionConfig');
+      expect(update.config.model).toBe('gpt-realtime-mini');
+      session.close();
+      await transport.expectCall('close');
+
+      await session.connect({ apiKey: 'test' });
+      const second = await transport.expectCall('connect');
+      expect(second.options.model).toBe(model);
+      expect(second.options.initialSessionConfig?.model).toBe(model);
+      session.close();
+    },
+  );
+});
 
 describe('RealtimeSession', () => {
   let transport: FakeTransport;
@@ -487,6 +520,35 @@ describe('RealtimeSession', () => {
     expect(update).toHaveBeenCalledWith([]);
   });
 
+  it('keeps history if the transport disconnects before connect settles', async () => {
+    const peer = new ScriptedRealtimeTransport();
+    const current = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+      transport: peer,
+    });
+    await current.connect({ apiKey: 'test' });
+    const message = createMessage('old', 'hello');
+    peer.emit('item_update', message);
+    peer.disconnect();
+
+    const update = vi.fn();
+    current.on('history_updated', update);
+    const disconnectOnOpen = (status: string) => {
+      if (status === 'connected') queueMicrotask(() => peer.disconnect());
+    };
+    peer.on('connection_change', disconnectOnOpen);
+    await current.connect({ apiKey: 'test' });
+    expect(peer.status).toBe('disconnected');
+    expect(current.history).toEqual([message]);
+    expect(current.context.context.history).toEqual([message]);
+    expect(update).not.toHaveBeenCalled();
+
+    peer.off('connection_change', disconnectOnOpen);
+    await current.connect({ apiKey: 'test' });
+    expect(current.history).toEqual([]);
+    expect(update).toHaveBeenCalledExactlyOnceWith([]);
+    current.close();
+  });
+
   it('updates history and emits history_updated', () => {
     const historyEvents: RealtimeItem[][] = [];
     session.on('history_updated', (h) => {
@@ -646,6 +708,146 @@ describe('RealtimeSession', () => {
     expect(normalizedConfig.audio?.input?.transcription).toEqual(
       DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input?.transcription,
     );
+  });
+
+  it.each([
+    ['manual update', 'branch_hours'],
+    ['handoff', 'hours'],
+  ])(
+    'preserves tool dispatch when reading initial config after a %s',
+    async (transition, name) => {
+      const hours = (name: string, value: string) =>
+        tool({
+          name,
+          description: 'Office hours.',
+          parameters: z.object({}),
+          execute: async () => value,
+        });
+      const branch = new RealtimeAgent({
+        name: 'Branch',
+        tools: [hours(name, '10-18')],
+      });
+      const main = new RealtimeAgent({
+        name: 'Main',
+        instructions: 'Main office',
+        tools: [hours('hours', '9-17')],
+        handoffs: [branch],
+      });
+      const transport = new ScriptedRealtimeTransport();
+      const session = new RealtimeSession(main, { transport });
+      const errors = vi.fn();
+      session.on('error', errors);
+      await session.connect({ apiKey: 'test' });
+      await transport.expectCall('connect');
+      if (transition === 'manual update') {
+        await session.updateAgent(branch);
+      } else {
+        transport.emit('function_call', {
+          type: 'function_call',
+          name: 'transfer_to_Branch',
+          callId: 'transfer',
+          responseId: 'first',
+          arguments: '{}',
+        });
+      }
+      await transport.expectCall('updateSessionConfig');
+      if (transition === 'handoff') {
+        await transport.expectCall('sendFunctionCallOutput');
+      }
+      expect(session.currentAgent).toBe(branch);
+      const initial = await session.getInitialSessionConfig({
+        providerData: { preview: true },
+      });
+      expect(initial.instructions).toBe('Main office');
+      expect(initial.tools).toContainEqual(
+        expect.objectContaining({ name: 'hours' }),
+      );
+      const started = vi.fn();
+      session.on('agent_start', started);
+      transport.emit('turn_started', {
+        type: 'response_started',
+        providerData: { response: { id: 'next' } },
+      });
+      transport.emit('function_call', {
+        type: 'function_call',
+        name,
+        callId: 'lookup',
+        arguments: '{}',
+        responseId: 'next',
+      });
+      expect(
+        (await transport.expectCall('sendFunctionCallOutput')).output,
+      ).toBe('10-18');
+      expect(session.currentAgent).toBe(branch);
+      expect(started).toHaveBeenCalledWith(session.context, branch);
+      expect(errors).not.toHaveBeenCalled();
+      await session.updateAgent(main);
+      expect(
+        (await transport.expectCall('updateSessionConfig')).config.providerData
+          ?.preview,
+      ).toBeUndefined();
+      session.close();
+    },
+  );
+
+  it('preserves a pre-connect tool restriction across connect and agent updates', async () => {
+    const transport = new ScriptedRealtimeTransport();
+    const agent = new RealtimeAgent({
+      name: 'First',
+      tools: [
+        tool({
+          name: 'lookup',
+          description: 'Look up hours.',
+          parameters: z.object({}),
+          execute: async () => '9-17',
+        }),
+      ],
+    });
+    const session = new RealtimeSession(agent, { transport });
+    const preview = await session.getInitialSessionConfig({
+      toolChoice: 'none',
+    });
+    expect(preview.toolChoice).toBe('none');
+    await session.connect({ apiKey: 'test' });
+    const { options } = await transport.expectCall('connect');
+    expect(options.initialSessionConfig?.toolChoice).toBe('none');
+    await session.updateAgent(new RealtimeAgent({ name: 'Next' }));
+    expect(
+      (await transport.expectCall('updateSessionConfig')).config.toolChoice,
+    ).toBe('none');
+    session.close();
+  });
+
+  it('ignores a stale preview that finishes after a connection closes', async () => {
+    let started!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => (started = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const agent = new RealtimeAgent({
+      name: 'First',
+      instructions: vi
+        .fn(async () => 'Ready')
+        .mockImplementationOnce(async () => {
+          started();
+          await released;
+          return 'Preview';
+        }),
+    });
+    const transport = new ScriptedRealtimeTransport();
+    const session = new RealtimeSession(agent, { transport });
+    const stale = session.getInitialSessionConfig({ toolChoice: 'auto' });
+    await waiting;
+    await session.getInitialSessionConfig({ toolChoice: 'none' });
+    await session.connect({ apiKey: 'test' });
+    await transport.expectCall('connect');
+    session.close();
+    await transport.expectCall('close');
+    release();
+    expect((await stale).toolChoice).toBe('auto');
+    await session.connect({ apiKey: 'test' });
+    const { options } = await transport.expectCall('connect');
+    expect(options.initialSessionConfig?.toolChoice).toBe('none');
+    session.close();
   });
 
   it('preserves PCM defaults for custom transports and initial configuration', async () => {

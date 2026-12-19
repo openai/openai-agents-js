@@ -110,6 +110,20 @@ function hasAssistantOutputAudio(item: RealtimeItem): boolean {
   );
 }
 
+function serializeHistoryItem(item: RealtimeItem): string {
+  // Ignore object key order while preserving JSON values and array positions.
+  return JSON.stringify(item, (_, value) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return value;
+    }
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, value[key]]),
+    );
+  });
+}
+
 /**
  * Compare two conversation histories to determine the removals, additions, and updates.
  * @param oldHistory - The old history.
@@ -120,17 +134,30 @@ export function diffRealtimeHistory(
   oldHistory: RealtimeItem[],
   newHistory: RealtimeItem[],
 ): RealtimeHistoryDiff {
+  const oldPositions = new Map(
+    oldHistory.map((item, index) => [item.itemId, index]),
+  );
+  let lastPosition = -1;
+  for (const item of newHistory) {
+    const position = oldPositions.get(item.itemId);
+    if (position === undefined) continue;
+    if (position < lastPosition) {
+      throw new UserError(
+        'updateHistory() cannot reorder existing items. Keep their relative order when inserting, removing, or editing items.',
+      );
+    }
+    lastPosition = position;
+  }
+
   const removals = oldHistory.filter(
     (item) => !newHistory.some((newItem) => newItem.itemId === item.itemId),
   );
-  const additions = newHistory.filter(
-    (item) => !oldHistory.some((oldItem) => oldItem.itemId === item.itemId),
-  );
+  const additions = newHistory.filter((item) => !oldPositions.has(item.itemId));
   const updates = newHistory.filter((item) =>
     oldHistory.some(
       (oldItem) =>
         oldItem.itemId === item.itemId &&
-        JSON.stringify(oldItem) !== JSON.stringify(item),
+        serializeHistoryItem(oldItem) !== serializeHistoryItem(item),
     ),
   );
   const unsupportedReplay = [...additions, ...updates].find(

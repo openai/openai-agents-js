@@ -805,7 +805,7 @@ export class OpenAIRealtimeWebRTC
     if (this.#state.peerConnection) {
       const peerConnection = this.#state.peerConnection;
       peerConnection.getSenders().forEach((sender) => {
-        if (sender.track) {
+        if (sender.track?.kind === 'audio') {
           sender.track.enabled = !muted;
         }
       });

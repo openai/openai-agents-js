@@ -62,6 +62,7 @@ import {
 import { RealtimeItem } from './items';
 import {
   DEFAULT_OPENAI_REALTIME_SESSION_CONFIG,
+  OpenAIRealtimeBase,
   OpenAIRealtimeModels,
 } from './openaiRealtimeBase';
 import { OpenAIRealtimeWebRTC } from './openaiRealtimeWebRtc';
@@ -205,7 +206,7 @@ export type RealtimeSessionConnectOptions = {
   apiKey: string | (() => string | Promise<string>);
 
   /**
-   * The model to use for the connection.
+   * The model to use for this connection, overriding the session constructor model.
    */
   model?: OpenAIRealtimeModels | (string & {});
 
@@ -451,6 +452,7 @@ export class RealtimeSession<
   // the agent would drop audio format overrides (e.g. g711_ulaw) and revert to
   // transport defaults causing issues for integrations like Twilio.
   #lastSessionConfig: Partial<RealtimeSessionConfig> | null = null;
+  #transportDefaultModel?: string;
   #defaultAudioFormat: RealtimeAudioFormat | undefined;
   #automaticallyTriggerResponseForMcpToolCalls: boolean = true;
   #toolExecution: RealtimeToolExecutionConfig | undefined;
@@ -598,11 +600,6 @@ export class RealtimeSession<
     this.#updateAvailableMcpTools();
   }
 
-  async #setCurrentAgent(agent: SessionRealtimeAgent<TBaseContext>) {
-    const prepared = await this.#prepareAgent(agent);
-    this.#applyPreparedAgent(prepared);
-  }
-
   #captureResponseDispatchSnapshot(
     responseId: string,
   ): RealtimeDispatchSnapshot<TBaseContext> | undefined {
@@ -621,10 +618,11 @@ export class RealtimeSession<
   }
 
   async #getSessionConfig(
-    phase: 'initial' | 'update',
+    phase: 'initial' | 'update' | 'preview',
     additionalConfig: Partial<RealtimeSessionConfig> = {},
     preparedAgent?: PreparedRealtimeAgentState<TBaseContext>,
     connectionGeneration?: number,
+    model = this.options.model,
   ): Promise<Partial<RealtimeSessionConfig>> {
     const configAgent = preparedAgent?.agent ?? this.#currentAgent;
     const configTools = preparedAgent?.toolDefinitions ?? this.#currentTools;
@@ -713,11 +711,18 @@ export class RealtimeSession<
     }
 
     // Note: Certain fields cannot be updated after the session begins, such as voice and model
+    // WebRTC can reuse a connection even when a later connect requests another model.
+    if (phase === 'update') {
+      model =
+        this.#transport instanceof OpenAIRealtimeBase
+          ? this.#transport.currentModel
+          : this.#lastSessionConfig?.model;
+    }
     const fullConfig: Partial<RealtimeSessionConfig> = {
       ...base,
       instructions,
       voice: resolvedVoice,
-      model: this.options.model,
+      model,
       tools: configTools,
       tracing: tracingConfig,
       prompt:
@@ -726,11 +731,14 @@ export class RealtimeSession<
           : configAgent.prompt,
     };
 
-    // Update our cache so subsequent updates inherit the full set including any
-    // dynamic fields we just overwrote.
+    // Pre-connect overrides seed the next connection. A preview must never
+    // replace the configuration of a live or newer session.
     if (
-      connectionGeneration === undefined ||
-      connectionGeneration === this.#connectionGeneration
+      (phase !== 'preview' ||
+        (this.#connectedGeneration === undefined &&
+          this.#transport.status === 'disconnected')) &&
+      (connectionGeneration === undefined ||
+        connectionGeneration === this.#connectionGeneration)
     ) {
       this.#lastSessionConfig = fullConfig;
     }
@@ -761,11 +769,9 @@ export class RealtimeSession<
   async getInitialSessionConfig(
     overrides: Partial<RealtimeSessionConfig> = {},
   ): Promise<Partial<RealtimeSessionConfig>> {
-    await this.#setCurrentAgent(this.initialAgent);
-    return this.#getSessionConfig('initial', {
-      ...(this.options.config ?? {}),
-      ...(overrides ?? {}),
-    });
+    const generation = this.#connectionGeneration;
+    const prepared = await this.#prepareAgent(this.initialAgent);
+    return this.#getSessionConfig('preview', overrides, prepared, generation);
   }
 
   /**
@@ -2131,11 +2137,19 @@ export class RealtimeSession<
       this.#setEventListeners();
       this.#eventListenersAttached = true;
     }
+    // Built-in transports replace currentModel when connecting with an override.
+    if (
+      options.model !== undefined &&
+      this.#transport instanceof OpenAIRealtimeBase
+    ) {
+      this.#transportDefaultModel ??= this.#transport.currentModel;
+    }
     const initialSessionConfig = await this.#getSessionConfig(
       'initial',
       this.options.config,
       prepared,
       connectionGeneration,
+      options.model ?? this.options.model ?? this.#transportDefaultModel,
     );
     if (connectionGeneration !== this.#connectionGeneration) {
       return;
@@ -2144,12 +2158,16 @@ export class RealtimeSession<
     if (connectionGeneration !== this.#connectionGeneration) return;
     await this.#transport.connect({
       apiKey: options.apiKey ?? this.options.apiKey,
-      model: this.options.model,
+      model: initialSessionConfig.model,
       url: options.url,
       callId: options.callId,
       initialSessionConfig,
     });
-    if (connectionGeneration !== this.#connectionGeneration) {
+    // The peer can disconnect between the connected event and this continuation.
+    if (
+      connectionGeneration !== this.#connectionGeneration ||
+      this.#transport.status !== 'connected'
+    ) {
       return;
     }
     this.#connectedGeneration = connectionGeneration;
@@ -2164,6 +2182,10 @@ export class RealtimeSession<
 
   /**
    * Update the history of the session.
+   * OpenAI Realtime requires existing items to keep their relative order.
+   * Return a new array or modify the callback's shallow copy. Do not mutate
+   * session.history or the shared item objects directly.
+   * @throws UserError if existing items are reordered with OpenAI Realtime.
    * @param newHistory - The new history to set.
    */
   updateHistory(
@@ -2171,7 +2193,7 @@ export class RealtimeSession<
   ) {
     let updatedHistory;
     if (typeof newHistory === 'function') {
-      updatedHistory = newHistory(this.#history);
+      updatedHistory = newHistory([...this.#history]);
     } else {
       updatedHistory = newHistory;
     }

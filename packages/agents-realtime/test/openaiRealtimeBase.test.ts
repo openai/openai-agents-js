@@ -14,6 +14,8 @@ import {
   DEFAULT_OPENAI_REALTIME_SESSION_CONFIG,
   OpenAIRealtimeBase,
 } from '../src/openaiRealtimeBase';
+import { OpenAIRealtimeWebSocket } from '../src/openaiRealtimeWebsocket';
+import { OpenAIRealtimeSIP } from '../src/openaiRealtimeSip';
 import logger from '../src/logger';
 import { responseDoneEventSchema } from '../src/openaiRealtimeEvents';
 import { hostedMcpTool, tool } from '@openai/agents-core';
@@ -61,6 +63,41 @@ function createToolCall() {
     responseId: 'response-1',
   };
 }
+
+describe('session payload defaults', () => {
+  const build = () => new OpenAIRealtimeWebSocket().buildSessionPayload({});
+
+  it('isolates edits from earlier and later WebSocket payloads and SDK defaults', () => {
+    const defaults = structuredClone(DEFAULT_OPENAI_REALTIME_SESSION_CONFIG);
+    const earlier = build();
+    const baseline = structuredClone(earlier);
+    const payload = build();
+
+    payload.audio.input.format.rate = 8000;
+    payload.audio.output.format.type = 'audio/pcmu';
+    payload.audio.input.turn_detection.create_response = false;
+    payload.audio.input.transcription.language = 'en';
+    payload.output_modalities[0] = 'text';
+
+    expect(earlier).toEqual(baseline);
+    expect(build()).toEqual(baseline);
+    expect(DEFAULT_OPENAI_REALTIME_SESSION_CONFIG).toEqual(defaults);
+  });
+
+  it('isolates SIP payloads with only a voice override', async () => {
+    const agent = new RealtimeAgent({ name: 'Assistant' });
+    const payload = await OpenAIRealtimeSIP.buildInitialConfig(agent, {
+      config: { audio: { output: { voice: 'marin' } } },
+    });
+    payload.audio.input.turn_detection.eagerness = 'high';
+
+    const next = await OpenAIRealtimeSIP.buildInitialConfig(agent);
+    expect(next.audio.input.turn_detection).toEqual({ type: 'semantic_vad' });
+    expect(build().audio.input.turn_detection).toEqual({
+      type: 'semantic_vad',
+    });
+  });
+});
 
 describe('OpenAIRealtimeBase helpers', () => {
   beforeEach(() => {

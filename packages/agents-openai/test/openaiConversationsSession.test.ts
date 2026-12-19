@@ -144,7 +144,10 @@ describe('OpenAIConversationsSession', () => {
 
     const result = await session.getItems();
 
-    expect(list).toHaveBeenCalledWith('conv-123', { order: 'asc' });
+    expect(list).toHaveBeenCalledWith('conv-123', {
+      include: ['computer_call_output.output.image_url'],
+      order: 'asc',
+    });
     expect(convertToOutputItemMock).toHaveBeenCalledWith(responseOutput);
     expect(result).toEqual(convertedItems);
   });
@@ -228,7 +231,11 @@ describe('OpenAIConversationsSession', () => {
 
     const result = await session.getItems(1);
 
-    expect(list).toHaveBeenCalledWith('conv-123', { limit: 1, order: 'desc' });
+    expect(list).toHaveBeenCalledWith('conv-123', {
+      limit: 1,
+      include: ['computer_call_output.output.image_url'],
+      order: 'desc',
+    });
     expect(convertToOutputItemMock).not.toHaveBeenCalled();
     expect(result).toEqual([
       {
@@ -425,7 +432,11 @@ describe('OpenAIConversationsSession', () => {
 
     const result = await session.getItems(2);
 
-    expect(list).toHaveBeenCalledWith('conv-123', { limit: 2, order: 'desc' });
+    expect(list).toHaveBeenCalledWith('conv-123', {
+      limit: 2,
+      include: ['computer_call_output.output.image_url'],
+      order: 'desc',
+    });
     expect(convertToOutputItemMock).toHaveBeenCalledTimes(1);
     expect(result).toHaveLength(2);
     expect(result.map((item: any) => item.id)).toEqual([
@@ -492,7 +503,11 @@ describe('OpenAIConversationsSession', () => {
 
     const popped = await session.popItem();
 
-    expect(list).toHaveBeenCalledWith('conv-123', { limit: 1, order: 'desc' });
+    expect(list).toHaveBeenCalledWith('conv-123', {
+      limit: 1,
+      include: ['computer_call_output.output.image_url'],
+      order: 'desc',
+    });
     expect(deleteMock).toHaveBeenCalledWith('resp-1-msg-3', {
       conversation_id: 'conv-123',
     });
@@ -1913,7 +1928,10 @@ describe('OpenAIConversationsSession', () => {
     const items = await session.getItems();
 
     expect(createConversation).toHaveBeenCalledTimes(1);
-    expect(list).toHaveBeenCalledWith('conv-new', { order: 'asc' });
+    expect(list).toHaveBeenCalledWith('conv-new', {
+      include: ['computer_call_output.output.image_url'],
+      order: 'asc',
+    });
     expect(items).toEqual([
       {
         id: 'user-1',
@@ -1952,7 +1970,11 @@ describe('OpenAIConversationsSession', () => {
     });
 
     const popped = await session.popItem();
-    expect(list).toHaveBeenCalledWith('conv-new', { limit: 1, order: 'desc' });
+    expect(list).toHaveBeenCalledWith('conv-new', {
+      limit: 1,
+      include: ['computer_call_output.output.image_url'],
+      order: 'desc',
+    });
     expect(deleteItem).toHaveBeenCalledWith('assistant-3', {
       conversation_id: 'conv-new',
     });

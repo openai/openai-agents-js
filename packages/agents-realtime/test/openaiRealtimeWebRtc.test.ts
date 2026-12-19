@@ -447,6 +447,35 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
     });
   });
 
+  it('keeps the first connect model when WebRTC joins a pending connection', async () => {
+    const transport = new OpenAIRealtimeWebRTC();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+      transport,
+      model: 'gpt-realtime',
+    });
+    const key = createDeferred<string>();
+    const connect = vi.spyOn(transport, 'connect');
+    const first = session.connect({
+      apiKey: () => key.promise,
+      model: 'gpt-realtime-mini',
+    });
+    await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
+    const second = session.connect({ apiKey: 'ek_second' });
+    await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(2));
+    key.resolve('ek_first');
+    await Promise.all([first, second]);
+
+    const channel = lastChannel as FakeRTCDataChannel;
+    const expected = {
+      type: 'session.update',
+      session: { model: 'gpt-realtime-mini' },
+    };
+    expect(JSON.parse(channel.sent[0])).toMatchObject(expected);
+    await session.updateAgent(new RealtimeAgent({ name: 'B' }));
+    expect(JSON.parse(channel.sent.at(-1)!)).toMatchObject(expected);
+    session.close();
+  });
+
   it('updates currentModel on connect', async () => {
     const rtc = new OpenAIRealtimeWebRTC();
     await rtc.connect({ apiKey: 'ek_test', model: 'rtc-model' });
@@ -970,22 +999,6 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
 
     await rtc.connect({ apiKey: 'ek_test' });
     expect(rtc.status).toBe('connected');
-  });
-
-  it('mute toggles sender tracks', async () => {
-    const trackState = { enabled: true };
-    class TrackPeerConnection extends FakeRTCPeerConnection {
-      getSenders() {
-        return [{ track: trackState } as any];
-      }
-    }
-    (global as any).RTCPeerConnection = TrackPeerConnection as any;
-    const rtc = new OpenAIRealtimeWebRTC();
-    await rtc.connect({ apiKey: 'ek_test' });
-    rtc.mute(true);
-    expect(trackState.enabled).toBe(false);
-    rtc.mute(false);
-    expect(trackState.enabled).toBe(true);
   });
 
   it('sendEvent throws when not connected', () => {
@@ -1633,7 +1646,7 @@ describe('OpenAIRealtimeWebRTC microphone track ownership', () => {
   }
 
   function createFakeTrack() {
-    return { enabled: true, readyState: 'live', stop: vi.fn() };
+    return { kind: 'audio', enabled: true, readyState: 'live', stop: vi.fn() };
   }
 
   function installGlobals(microphoneTrack: any) {
@@ -1916,6 +1929,30 @@ describe('OpenAIRealtimeWebRTC microphone track ownership', () => {
 
     expect(microphoneTrack.stop).toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    'mutes only audio when a video sender is attached (video enabled: %s)',
+    async (enabled) => {
+      const audio = createFakeTrack();
+      const video = { ...createFakeTrack(), kind: 'video', enabled };
+      installGlobals(audio);
+      const rtc = new OpenAIRealtimeWebRTC({
+        changePeerConnection(pc) {
+          pc.addTrack(video as unknown as MediaStreamTrack);
+          return pc;
+        },
+      });
+      await rtc.connect({ apiKey: 'ek_test' });
+
+      rtc.mute(true);
+      expect(audio.enabled).toBe(false);
+      expect(video.enabled).toBe(enabled);
+      rtc.mute(false);
+      expect(audio.enabled).toBe(true);
+      expect(video.enabled).toBe(enabled);
+      rtc.close();
+    },
+  );
 
   it('preserves the mute state of a caller-supplied stream across close()', async () => {
     const callerTrack = createFakeTrack();

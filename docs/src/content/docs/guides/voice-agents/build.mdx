@@ -77,6 +77,10 @@ Additional `RealtimeSession` options you can set at construction time:
 | `toolErrorFormatter` | `ToolErrorFormatter` | Customize tool approval rejection messages returned to the model. |
 | `toolExecution` | `RealtimeToolExecutionConfig` | SDK-side execution settings for local realtime function tools. Set `preApprovalInputGuardrails: true` to run input guardrails before pending approval requests. |
 
+`RealtimeSession` makes a shallow copy of the `context` object's own enumerable properties and adds the session history. If you pass a class instance directly as `context`, the copy lacks the class's prototype methods, even if TypeScript allows calls to those methods.
+
+To keep those methods available to dynamic instructions and function tools, store the instance in a plain object. For example, pass `context: { tenant: new Tenant() }` and call `runContext.context.tenant.label()` on the original instance.
+
 `connect(...)` options:
 
 | Option | Type | Purpose |
