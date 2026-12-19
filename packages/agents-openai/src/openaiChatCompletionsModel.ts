@@ -24,7 +24,7 @@ import type {
 import OpenAI from 'openai';
 import type { Stream } from 'openai/streaming';
 import logger from './logger';
-import { HEADERS } from './defaults';
+import { DEFAULT_OPENAI_MODEL, HEADERS } from './defaults';
 import { CompletionUsage } from 'openai/resources/completions';
 import type {
   ResponseFormatText,
@@ -42,7 +42,7 @@ import {
 import { protocol } from '@openai/agents-core';
 import { getOpenAIRetryAdvice } from './retryAdvice';
 import { normalizePromptCacheRetention } from './utils/modelSettings';
-import type { OpenAIClient } from './openaiClient';
+import { providerOwnedClients, type OpenAIClient } from './openaiClient';
 import {
   contentFilterRefusal,
   redactContentFilterReasons,
@@ -807,9 +807,17 @@ export class OpenAIChatCompletionsModel implements Model {
 
     // Keep the existing mapping for compatible providers, explicit overrides, and predicted outputs.
     const { maxTokens } = request.modelSettings;
+    const regionalDefault =
+      this.#model === DEFAULT_OPENAI_MODEL &&
+      !('model' in providerData) &&
+      providerOwnedClients.has(this.#client) &&
+      /^https:\/\/(?:us|eu|ae|au|in|jp)\.api\.openai\.com\/v1\/?$/.test(
+        this.#client.baseURL,
+      );
     const tokenLimitField =
       maxTokens !== undefined &&
-      isOfficialOpenAIEndpoint(this.#client.baseURL, 'http') &&
+      (regionalDefault ||
+        isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')) &&
       ![
         'max_tokens',
         'max_completion_tokens',
