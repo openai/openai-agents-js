@@ -1,5 +1,14 @@
 # @openai/agents
 
+## 0.24.1
+
+### Patch Changes
+
+- Updated dependencies [e5a3a6e]
+  - @openai/agents-core@0.24.1
+  - @openai/agents-openai@0.24.1
+  - @openai/agents-realtime@0.24.1
+
 ## 0.24.0
 
 ### Patch Changes

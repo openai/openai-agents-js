@@ -1,5 +1,13 @@
 # @openai/agents-extensions
 
+## 0.24.1
+
+### Patch Changes
+
+- 23004bd: feat(extensions): expose local agents as A2A tasks with progress, cancellation and private approval resumption
+- Updated dependencies [e5a3a6e]
+  - @openai/agents-core@0.24.1
+
 ## 0.24.0
 
 ### Minor Changes
