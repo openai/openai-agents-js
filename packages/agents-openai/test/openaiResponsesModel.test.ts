@@ -6,6 +6,7 @@ import {
 import { HEADERS } from '../src/defaults';
 import { ResponsesWebSocketInternalError } from '../src/responsesWebSocketConnection';
 import OpenAI from 'openai';
+import { z } from 'zod';
 import {
   fileSearchTool,
   imageGenerationTool,
@@ -15,8 +16,10 @@ import {
 } from '../src';
 import {
   Agent,
+  tool,
   retryPolicies,
   Runner,
+  RunContext,
   RunState,
   type AgentInputItem,
   type ModelRequest,
@@ -949,6 +952,52 @@ describe('OpenAIResponsesModel', () => {
         replaySafety: 'unsafe',
         responseStarted: true,
       });
+    },
+  );
+
+  it.each(['completed', 'incomplete'] as const)(
+    'rejects a cancelled response without executing its %s function call or requesting another turn',
+    async (status) => {
+      const create = vi.fn().mockResolvedValueOnce({
+        id: 'resp_cancelled',
+        status: 'cancelled',
+        usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+        output: [
+          {
+            type: 'function_call',
+            id: 'fc_lookup',
+            call_id: 'call_lookup',
+            name: 'lookup',
+            arguments: '{}',
+            status,
+          },
+        ],
+      });
+      const execute = vi.fn(async () => 'done');
+      const agent = new Agent({
+        name: 'LookupAgent',
+        model: new OpenAIResponsesModel(
+          { responses: { create } } as unknown as OpenAI,
+          'gpt-test',
+        ),
+        tools: [
+          tool({
+            name: 'lookup',
+            description: 'Look up a record.',
+            parameters: z.object({}),
+            execute,
+          }),
+        ],
+      });
+
+      const context = new RunContext();
+      const run = new Runner({ tracingDisabled: true }).run(agent, 'lookup', {
+        context,
+      });
+      await expect(run).rejects.toThrow(ModelBehaviorError);
+      expect(execute).not.toHaveBeenCalled();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(context.usage.totalTokens).toBe(7);
     },
   );
 
