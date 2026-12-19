@@ -1596,6 +1596,259 @@ describe('RealtimeSession', () => {
     expect(startEvents).toBe(2);
   });
 
+  it.each([
+    'instructions',
+    'transport',
+    'superseded',
+    'late failure',
+    'tool handoff',
+  ])(
+    'keeps new responses on the committed agent after an update (%s)',
+    async (scenario) => {
+      const lookup = (name: string) =>
+        tool({
+          name: 'lookup',
+          description: name,
+          parameters: z.object({}),
+          execute: async () => name,
+        });
+      const latest = new RealtimeAgent({
+        name: 'Latest',
+        instructions: 'Latest',
+        tools: [lookup('Latest')],
+      });
+      const first = new RealtimeAgent({
+        name: 'First',
+        tools: [lookup('First')],
+        handoffs: [latest],
+      });
+      const transport = new FakeTransport();
+      const session = new RealtimeSession(first, { transport });
+      await session.connect({ apiKey: 'test' });
+      const handoff = vi.fn();
+      const sourceHandoff = vi.fn();
+      session.on('agent_handoff', handoff);
+      first.on('agent_handoff', sourceHandoff);
+      const failure = new Error('update failed');
+      let entered!: () => void;
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => (entered = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const candidate = new RealtimeAgent({
+        name: 'Candidate',
+        tools: [lookup('Candidate')],
+        instructions: async () => {
+          entered();
+          await gate;
+          if (scenario === 'instructions' || scenario === 'late failure')
+            throw failure;
+          return 'Candidate';
+        },
+      });
+      const pending = session.updateAgent(candidate);
+      await waiting;
+      expect(session.currentAgent).toBe(first);
+      const superseded =
+        scenario === 'superseded' || scenario === 'tool handoff';
+      const overlap = superseded || scenario === 'late failure';
+      if (scenario === 'tool handoff') {
+        const transferred = transport.waitForNextFunctionCallOutput();
+        transport.emit('function_call', {
+          type: 'function_call',
+          name: 'transfer_to_Latest',
+          arguments: '{}',
+          callId: 'transfer',
+          responseId: 'original',
+        } as any);
+        await transferred;
+      } else if (overlap) await session.updateAgent(latest);
+      if (scenario === 'transport') {
+        vi.spyOn(transport, 'updateSessionConfig').mockImplementationOnce(
+          () => {
+            throw failure;
+          },
+        );
+      }
+      release();
+      if (superseded) await expect(pending).resolves.toBe(candidate);
+      else await expect(pending).rejects.toBe(failure);
+
+      const active = overlap ? latest : first;
+      expect(session.currentAgent).toBe(active);
+      expect(handoff).toHaveBeenCalledTimes(overlap ? 1 : 0);
+      expect(sourceHandoff).toHaveBeenCalledTimes(overlap ? 1 : 0);
+      expect(transport.updateSessionConfigCalls).toHaveLength(overlap ? 1 : 0);
+      if (overlap) {
+        expect(transport.updateSessionConfigCalls[0]).toMatchObject({
+          instructions: 'Latest',
+          tools: [{ name: 'lookup', description: 'Latest' }],
+        });
+      }
+      transport.emit('turn_started', {
+        type: 'response_started',
+        providerData: { response: { id: 'fresh' } },
+      });
+      const output = transport.waitForNextFunctionCallOutput();
+      transport.emit('function_call', {
+        type: 'function_call',
+        name: 'lookup',
+        arguments: '{}',
+        callId: 'lookup-call',
+        responseId: 'fresh',
+      } as any);
+      expect((await output)[1]).toBe(active.name);
+      session.close();
+    },
+  );
+
+  it('completes a superseded handoff without transferring away from a newer agent', async () => {
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => (entered = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const target = new RealtimeAgent({
+      name: 'Target',
+      instructions: 'Target',
+    });
+    const isEnabled = vi.fn(async () => true);
+    const transfer = handoff(target, { isEnabled });
+    const first = new RealtimeAgent({ name: 'First', handoffs: [transfer] });
+    const latest = new RealtimeAgent({
+      name: 'Latest',
+      instructions: 'Latest',
+    });
+    const transport = new FakeTransport();
+    const session = new RealtimeSession(first, { transport });
+    await session.connect({ apiKey: 'test' });
+    isEnabled.mockImplementationOnce(async () => {
+      entered();
+      await gate;
+      return true;
+    });
+    const output = transport.waitForNextFunctionCallOutput();
+    transport.emit('function_call', {
+      type: 'function_call',
+      name: 'transfer_to_Target',
+      arguments: '{}',
+      callId: 'transfer',
+      responseId: 'original',
+    } as any);
+    await waiting;
+    await session.updateAgent(latest);
+    release();
+    expect((await output)[1]).toContain('superseded');
+    expect(session.currentAgent).toBe(latest);
+    expect(
+      transport.updateSessionConfigCalls.map((config) => config.instructions),
+    ).toEqual(['Latest']);
+    session.close();
+  });
+
+  it('keeps a pending update when a typed handoff fails validation', async ({
+    onTestFinished,
+  }) => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => {
+      logged.mockRestore();
+    });
+    const transfer = handoff(new RealtimeAgent({ name: 'Target' }), {
+      inputType: z.object({ reason: z.string() }),
+      onHandoff: vi.fn(),
+    });
+    const first = new RealtimeAgent({ name: 'First', handoffs: [transfer] });
+    const transport = new FakeTransport();
+    const session = new RealtimeSession(first, { transport });
+    await session.connect({ apiKey: 'test' });
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => (entered = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const next = new RealtimeAgent({
+      name: 'Next',
+      instructions: async () => {
+        entered();
+        await gate;
+        return 'Next';
+      },
+    });
+    const pending = session.updateAgent(next);
+    await waiting;
+    const error = new Promise<unknown>((resolve) =>
+      session.on('error', (event) => resolve(event.error)),
+    );
+    transport.emit('function_call', {
+      type: 'function_call',
+      name: transfer.toolName,
+      arguments: '{}',
+      callId: 'invalid',
+      responseId: 'original',
+    } as TransportToolCallEvent);
+    expect(await error).toBeInstanceOf(ModelBehaviorError);
+    expect(logged).toHaveBeenCalled();
+    release();
+    await pending;
+    expect(session.currentAgent.name).toBe(next.name);
+    expect(transport.updateSessionConfigCalls).toMatchObject([
+      { instructions: 'Next', tools: [] },
+    ]);
+    session.close();
+  });
+
+  it('binds queued turns and MCP approvals to the new agent after a synchronous send', async () => {
+    const agent = (name: string) =>
+      new RealtimeAgent({
+        name,
+        tools: [
+          tool({
+            name: 'lookup',
+            description: name,
+            parameters: z.object({}),
+            execute: async () => name,
+          }),
+        ],
+      });
+    const transport = new FakeTransport();
+    const session = new RealtimeSession(agent('First'), { transport });
+    await session.connect({ apiKey: 'test' });
+    const next = agent('Next');
+    const approval = waitForEvent<any[]>(session, 'tool_approval_requested');
+    // Queue both events at the transport boundary before the caller resumes.
+    const send = transport.updateSessionConfig.bind(transport);
+    vi.spyOn(transport, 'updateSessionConfig').mockImplementationOnce(
+      (config) => {
+        send(config);
+        queueMicrotask(() => {
+          transport.emit('turn_started', {
+            type: 'response_started',
+            providerData: { response: { id: 'fresh' } },
+          });
+          transport.emit('mcp_approval_request', {
+            itemId: 'approval',
+            type: 'mcp_approval_request',
+            serverLabel: 'server',
+            name: 'lookup',
+            arguments: {},
+            approved: null,
+          });
+        });
+      },
+    );
+    await session.updateAgent(next);
+    const [, owner, request] = await approval;
+    expect(owner.name).toBe('Next');
+    expect(request.approvalItem.agent).toBe(next);
+    const output = transport.waitForNextFunctionCallOutput();
+    transport.emit('function_call', {
+      type: 'function_call',
+      name: 'lookup',
+      arguments: '{}',
+      callId: 'lookup-call',
+      responseId: 'fresh',
+    } as TransportToolCallEvent);
+    expect((await output)[1]).toBe('Next');
+    session.close();
+  });
+
   it('preserves custom audio formats across updateAgent', async () => {
     const t = new FakeTransport();
     const agent = new RealtimeAgent({ name: 'Orig', handoffs: [] });
