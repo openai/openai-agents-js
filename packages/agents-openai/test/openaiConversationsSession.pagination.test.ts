@@ -37,21 +37,22 @@ describe('OpenAIConversationsSession pagination', () => {
       },
     );
 
-    const list = vi.fn((_conversationId: string, query: any) =>
-      new ConversationCursorPage(
-        paginationClient,
-        new Response(),
-        {
-          data: firstPage,
-          has_more: true,
-          last_id: 'user-100',
-        },
-        {
-          method: 'get',
-          path: '/conversations/conv-123/items',
-          query,
-        } as any,
-      ),
+    const list = vi.fn(
+      (_conversationId: string, query: any) =>
+        new ConversationCursorPage(
+          paginationClient,
+          new Response(),
+          {
+            data: firstPage,
+            has_more: true,
+            last_id: 'user-100',
+          },
+          {
+            method: 'get',
+            path: '/conversations/conv-123/items',
+            query,
+          } as any,
+        ),
     );
     const session = new OpenAIConversationsSession({
       client: {
@@ -72,11 +73,17 @@ describe('OpenAIConversationsSession pagination', () => {
 
     expect(list).toHaveBeenCalledWith('conv-123', {
       limit: 100,
+      include: ['computer_call_output.output.image_url'],
       order: 'desc',
     });
     expect(paginationClient.requestAPIList).toHaveBeenCalledTimes(1);
     expect(nextPageQueries).toEqual([
-      { limit: 100, order: 'desc', after: 'user-100' },
+      {
+        limit: 100,
+        include: ['computer_call_output.output.image_url'],
+        order: 'desc',
+        after: 'user-100',
+      },
     ]);
     expect(result).toHaveLength(150);
     expect(result[0]?.id).toBe('user-50');
