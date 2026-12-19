@@ -1,5 +1,6 @@
-import { EventEmitter } from 'node:events';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { EventEmitter, once } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import OpenAI from 'openai';
 import { WebSocket } from 'ws';
 import { setTracingDisabled } from '@openai/agents';
@@ -13,7 +14,7 @@ import {
 } from '@openai/agents/testing';
 import { createOrderAgent } from './agent';
 import { DelegationHandler, type ResponseEnvelope } from './delegation';
-import { handleBrowser, relay } from './server';
+import { buildServer, handleBrowser, relay } from './server';
 
 const sidebands = vi.hoisted(() => [] as Socket[]);
 vi.mock('ws', async (importOriginal) => {
@@ -497,6 +498,24 @@ it('buffers bounded diagnostics and flushes only operational metadata after a fa
   expect(JSON.stringify(notify.mock.calls)).not.toMatch(
     /private-|sk-synthetic/,
   );
+});
+
+it('serves the Live page with headers that prevent framing', async () => {
+  const server = buildServer(new OpenAI({ apiKey: 'synthetic-test-key' }));
+  server.listen(0, '127.0.0.1');
+  onTestFinished(() => {
+    server.close();
+  });
+  await once(server, 'listening');
+  const { port } = server.address() as AddressInfo;
+  const response = await fetch(`http://127.0.0.1:${port}/`);
+  expect(response.status).toBe(200);
+  expect(response.headers.get('Content-Type')).toBe('text/html');
+  expect(await response.text()).toContain('id="camera"');
+  expect(response.headers.get('Content-Security-Policy')).toBe(
+    "frame-ancestors 'none'",
+  );
+  expect(response.headers.get('X-Frame-Options')).toBe('DENY');
 });
 
 it('rejects browser-controlled tool messages before session creation', async () => {
