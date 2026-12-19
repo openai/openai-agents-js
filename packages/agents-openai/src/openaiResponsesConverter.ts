@@ -993,7 +993,7 @@ function getInputItems(
             (tool) =>
               toOpenAIToolSearchOutputToolPayload(
                 tool,
-              ) as OpenAI.Responses.Tool,
+              ) as OpenAI.Responses.ResponseToolSearchOutputItemParam['tools'][number],
           ),
           ...(callId ? { call_id: callId } : {}),
           ...(execution ? { execution } : {}),

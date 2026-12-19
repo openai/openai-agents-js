@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { UserError } from '../../errors';
 import { tool, type Tool, type ToolCallDetails } from '../../tool';
 import type { ExecCommandArgs, WriteStdinArgs } from '../session';
+import { includesFunctionToolErrorDetails } from '../../functionToolTracing';
 import { withSandboxSpan } from '../runtime/spans';
 import { withShellExitSpan } from '../shared/shellExit';
 import {
@@ -141,6 +142,7 @@ class ShellCapability extends Capability {
               );
             },
             this.tracingParent(details),
+            !details || includesFunctionToolErrorDetails(details),
           );
         },
       }),
@@ -213,6 +215,7 @@ class ShellCapability extends Capability {
                 );
               },
               this.tracingParent(details),
+              !details || includesFunctionToolErrorDetails(details),
             ),
         }),
       );

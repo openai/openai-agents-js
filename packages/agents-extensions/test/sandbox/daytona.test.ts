@@ -1453,6 +1453,149 @@ describe('DaytonaSandboxClient', () => {
     expect(executeCommandMock).not.toHaveBeenCalled();
   });
 
+  test.each(['apiKey', 'apiUrl'] as const)(
+    'rejects an empty stored %s before selecting ambient defaults',
+    async (field) => {
+      const original = new DaytonaSandboxClient();
+      const session = await original.create(new Manifest());
+      const client = new DaytonaSandboxClient({
+        apiUrl: 'https://private.example.test',
+        apiKey: 'private-key',
+      });
+      const restored = await client.deserializeSessionState({
+        ...(await original.serializeSessionState(session.state)),
+        [field]: '',
+      });
+      daytonaConstructorMock.mockClear();
+      await expect(client.resume(restored)).rejects.toThrow(field);
+      expect(daytonaConstructorMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test('never sends current credentials to an endpoint restored without its key', async () => {
+    const original = new DaytonaSandboxClient({
+      apiUrl: 'https://former.example.test',
+    });
+    const session = await original.create(new Manifest());
+    const current = new DaytonaSandboxClient({
+      apiUrl: 'https://current.example.test',
+      apiKey: 'current-key',
+    });
+    const restored = await current.deserializeSessionState(
+      await original.serializeSessionState(session.state),
+    );
+    daytonaConstructorMock.mockClear();
+    await expect(current.resume(restored)).rejects.toThrow(/apiUrl/);
+    expect(daytonaConstructorMock).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    'https://former.example.test',
+    'https://current.example.test',
+    undefined,
+  ])(
+    'does not send current environment values to a saved account at %s',
+    async (apiUrl) => {
+      const original = new DaytonaSandboxClient({
+        apiUrl,
+        apiKey: 'saved-key',
+      });
+      const session = await original.create(new Manifest());
+      const current = new DaytonaSandboxClient({
+        apiUrl: 'https://current.example.test',
+        apiKey: 'current-key',
+        env: { TOKEN: 'current-token' },
+      });
+      const restored = await current.deserializeSessionState(
+        await original.serializeSessionState(session.state),
+      );
+      expect(restored.environment).toMatchObject({ TOKEN: 'current-token' });
+      daytonaConstructorMock.mockClear();
+      createMock.mockClear();
+      getMock.mockClear();
+      await expect(current.resume(restored)).rejects.toThrow(/trusted api/);
+      expect(daytonaConstructorMock).not.toHaveBeenCalled();
+      expect(getMock).not.toHaveBeenCalled();
+      expect(createMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([
+    { type: 'local_file', src: 'package.json' },
+    { type: 'dir', children: { data: { type: 'local_dir', src: 'fixtures' } } },
+  ])(
+    'rejects a saved account with a host-backed $type before lookup',
+    async (entry) => {
+      const client = new DaytonaSandboxClient();
+      const restored = await client.deserializeSessionState({
+        sandboxId: 'missing',
+        apiKey: 'saved-key',
+        manifest: {
+          root: '/home/daytona/workspace',
+          entries: { sample: entry },
+        },
+      });
+      getMock.mockRejectedValueOnce(new Error('sandbox missing'));
+
+      await expect(client.resume(restored)).rejects.toThrow(/trusted apiKey/);
+      expect(daytonaConstructorMock).not.toHaveBeenCalled();
+      expect(uploadFileMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test('rejects a conflicting saved account even without runtime inputs', async () => {
+    const client = new DaytonaSandboxClient({ apiKey: 'current-key' });
+    const restored = await client.deserializeSessionState({
+      sandboxId: 'existing',
+      apiKey: 'saved-key',
+      manifest: { root: '/home/daytona/workspace', entries: {} },
+    });
+
+    await expect(client.resume(restored)).rejects.toThrow(/trusted apiKey/);
+    expect(daytonaConstructorMock).not.toHaveBeenCalled();
+  });
+
+  test('requires a trusted manifest to recreate local files even on the current account', async () => {
+    const client = new DaytonaSandboxClient({ apiKey: 'current-key' });
+    const restored = await client.deserializeSessionState({
+      sandboxId: 'missing',
+      manifest: {
+        root: '/home/daytona/workspace',
+        entries: { sample: { type: 'local_file', src: 'package.json' } },
+      },
+    });
+    getMock.mockRejectedValueOnce(new Error('sandbox missing'));
+
+    await expect(client.resume(restored)).rejects.toThrow(/trusted manifest/);
+    expect(getMock).toHaveBeenCalledWith('missing');
+    expect(createMock).not.toHaveBeenCalled();
+    expect(uploadFileMock).not.toHaveBeenCalled();
+  });
+
+  test.each(['override-key', undefined])(
+    'retains the live client across pause with per-create key %s',
+    async (apiKey) => {
+      const client = new DaytonaSandboxClient({
+        env: { TOKEN: 'client-value' },
+      });
+      const session = await client.create(new Manifest(), {
+        apiUrl: 'https://override.example.test',
+        apiKey,
+        pauseOnExit: true,
+      });
+      await session.close();
+      daytonaConstructorMock.mockClear();
+      const resumed = await client.resume(session.state);
+      expect(daytonaConstructorMock).not.toHaveBeenCalled();
+      expect(resumed.state.sandboxId).toBe(session.state.sandboxId);
+      daytonaConstructorMock.mockClear();
+      await expect(client.resume({ ...session.state })).rejects.toThrow(
+        /apiUrl/,
+      );
+      expect(daytonaConstructorMock).not.toHaveBeenCalled();
+    },
+  );
+
   test('persists create-time client auth options for serialized resume', async () => {
     const client = new DaytonaSandboxClient();
     const session = await client.create(new Manifest(), {

@@ -106,7 +106,7 @@ function pythonExecutable(mode: LocalFileIOProtection): string {
 
 /** Owns trusted file workers independently of sandbox shell processes. */
 export class UnixLocalFiles {
-  private readonly executable: string;
+  readonly executable: string;
 
   constructor(mode: LocalFileIOProtection = 'required') {
     this.executable = pythonExecutable(mode);

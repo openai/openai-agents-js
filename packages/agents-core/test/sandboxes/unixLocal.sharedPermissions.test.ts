@@ -29,6 +29,7 @@ import {
   UnixLocalSandboxClient,
   UnixLocalSandboxSession,
 } from '../../src/sandbox/local';
+import { canTestUnixPermissions } from './fixtures/unixUsers';
 import { UNIX_LOCAL_FILE_WORKER } from '../../src/sandbox/sandboxes/shared/unixLocalFileWorker';
 
 vi.mock('node:child_process', async (importOriginal) => ({
@@ -38,7 +39,7 @@ vi.mock('node:child_process', async (importOriginal) => ({
 const patch = '@@\n-before\n+after\n';
 const supplementalGroup = process.env.UNIX_LOCAL_TEST_SUPPLEMENTAL_GID;
 
-describe.skipIf(process.platform === 'win32' || process.getuid?.() !== 0)(
+describe.skipIf(!canTestUnixPermissions)(
   'UnixLocal shared Unix permissions',
   () => {
     let root: string;

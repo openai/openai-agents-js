@@ -1599,105 +1599,34 @@ function truncatePhaseOneRollout(value: string): string {
 }
 
 function truncateTextByApproxTokens(value: string, maxTokens: number): string {
-  return truncateTextByByteBudget(
-    value,
-    Math.max(0, maxTokens) * APPROX_BYTES_PER_TOKEN,
-    'tokens',
-  );
-}
-
-function truncateTextByByteBudget(
-  value: string,
-  maxBytes: number,
-  unit: 'tokens' | 'chars',
-): string {
-  if (!value) {
-    return '';
-  }
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const maxBytes = Math.max(0, maxTokens) * APPROX_BYTES_PER_TOKEN;
   const source = TEXT_ENCODER.encode(value);
   if (source.byteLength <= maxBytes) {
     return value;
   }
-  if (maxBytes <= 0) {
-    return formatTruncationMarker(unit, removedUnits(unit, source.byteLength));
-  }
 
+  // UTF-8 continuation bytes start with 10. Move each cut inward to
+  // retain only complete characters within its half of the byte budget.
   const leftBudget = Math.floor(maxBytes / 2);
-  const rightBudget = maxBytes - leftBudget;
-  const { prefixEnd, suffixStart, removedChars } = splitStringByByteBudget(
-    value,
-    leftBudget,
-    rightBudget,
+  let prefixEnd = leftBudget;
+  let suffixStart = source.byteLength - (maxBytes - leftBudget);
+  while (prefixEnd > 0 && (source[prefixEnd] & 0xc0) === 0x80) {
+    prefixEnd--;
+  }
+  while (
+    suffixStart < source.byteLength &&
+    (source[suffixStart] & 0xc0) === 0x80
+  ) {
+    suffixStart++;
+  }
+
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const prefix = decoder.decode(source.subarray(0, prefixEnd));
+  const suffix = decoder.decode(source.subarray(suffixStart));
+  const removedTokens = Math.ceil(
+    (source.byteLength - maxBytes) / APPROX_BYTES_PER_TOKEN,
   );
-  const prefix = decoder.decode(source.slice(0, prefixEnd));
-  const suffix = decoder.decode(source.slice(suffixStart));
-  const removedBytes = Math.max(0, source.byteLength - maxBytes);
-  return `${prefix}${formatTruncationMarker(unit, removedUnits(unit, removedBytes, removedChars))}${suffix}`;
-}
-
-function splitStringByByteBudget(
-  value: string,
-  beginningBytes: number,
-  endBytes: number,
-): { prefixEnd: number; suffixStart: number; removedChars: number } {
-  if (!value) {
-    return { prefixEnd: 0, suffixStart: 0, removedChars: 0 };
-  }
-
-  const sourceLength = TEXT_ENCODER.encode(value).byteLength;
-  const tailStartTarget = Math.max(0, sourceLength - endBytes);
-  let prefixEnd = 0;
-  let suffixStart = sourceLength;
-  let removedChars = 0;
-  let suffixStarted = false;
-  let byteIndex = 0;
-
-  for (const char of value) {
-    const charLength = TEXT_ENCODER.encode(char).byteLength;
-    const charEnd = byteIndex + charLength;
-    if (charEnd <= beginningBytes) {
-      prefixEnd = charEnd;
-      byteIndex = charEnd;
-      continue;
-    }
-
-    if (byteIndex >= tailStartTarget) {
-      if (!suffixStarted) {
-        suffixStart = byteIndex;
-        suffixStarted = true;
-      }
-      byteIndex = charEnd;
-      continue;
-    }
-
-    removedChars += 1;
-    byteIndex = charEnd;
-  }
-
-  if (suffixStart < prefixEnd) {
-    suffixStart = prefixEnd;
-  }
-
-  return { prefixEnd, suffixStart, removedChars };
-}
-
-function removedUnits(
-  unit: 'tokens' | 'chars',
-  removedBytes: number,
-  removedChars = 0,
-): number {
-  if (unit === 'tokens') {
-    return Math.ceil(Math.max(0, removedBytes) / APPROX_BYTES_PER_TOKEN);
-  }
-  return Math.max(0, removedChars);
-}
-
-function formatTruncationMarker(
-  unit: 'tokens' | 'chars',
-  removedCount: number,
-): string {
-  return `...${removedCount} ${unit} truncated...`;
+  return `${prefix}...${removedTokens} tokens truncated...${suffix}`;
 }
 
 function renderPhaseTwoInputSelection(

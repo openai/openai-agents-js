@@ -14,6 +14,7 @@ import {
 import { UnknownContext } from './types';
 import { Usage } from './usage';
 import {
+  isCurrentRealtimeApproval,
   getToolInvocationCallId,
   getToolInvocationFingerprint,
   type ApprovalCapableToolCall,
@@ -588,23 +589,41 @@ export class RunContext<TContext = UnknownContext> {
   }
 
   /** @internal Realtime keeps the context, but call IDs belong to one connection. */
-  _clearMcpApprovalCalls(bindings: ReadonlyMap<string, string>): void {
-    if (!bindings.size) return;
+  _clearMcpApprovalCalls(
+    bindings: ReadonlyMap<string, string>,
+    functionCalls: ReadonlyMap<
+      Agent<any, any>,
+      ReadonlyMap<string, string>
+    > = new Map(),
+  ): void {
+    if (!bindings.size && !functionCalls.size) return;
     const { mcpCalls, approvalsByAgent } = this.#functionApprovalState;
-    for (const [agent, calls] of mcpCalls) {
+    for (const agent of new Set([
+      ...mcpCalls.keys(),
+      ...functionCalls.keys(),
+    ])) {
+      const calls = mcpCalls.get(agent);
       const invocations = this.#approvalInvocations.get(agent);
       const decided = new Set<string>();
-      for (const [id, call] of calls) {
-        const fingerprint = bindings.get(call.binding);
-        if (fingerprint === undefined) continue;
-        calls.delete(id);
-        // A pending call can share an ID with a non-function decision.
+      // Revoke only the exact invocation owned by this connection.
+      const expire = (id: string, fingerprint: string) => {
         if (invocations?.get(id) === fingerprint) {
           invocations.delete(id);
           decided.add(id);
         }
+      };
+      if (calls) {
+        for (const [id, call] of calls) {
+          const fingerprint = bindings.get(call.binding);
+          if (fingerprint === undefined) continue;
+          calls.delete(id);
+          expire(id, fingerprint);
+        }
+        if (!calls.size) mcpCalls.delete(agent);
       }
-      if (!calls.size) mcpCalls.delete(agent);
+      for (const [id, fingerprint] of functionCalls.get(agent) ?? []) {
+        if (!calls?.has(id)) expire(id, fingerprint);
+      }
       if (!decided.size) continue;
       if (invocations?.size === 0) this.#approvalInvocations.delete(agent);
       const approvals = approvalsByAgent.get(agent);
@@ -1940,6 +1959,11 @@ export class RunContext<TContext = UnknownContext> {
     approvalItem: RunToolApprovalItem,
     persistent: boolean,
   ): string {
+    if (!isCurrentRealtimeApproval(this, approvalItem)) {
+      throw new UserError(
+        'Use an approval request from the current realtime connection.',
+      );
+    }
     const issued = mcpApprovalRequests.get(approvalItem);
     const current =
       approvalItem.rawItem.type === 'function_call'

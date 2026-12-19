@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from '@openai/agents-core/_shims';
 import { Trace, TraceOptions } from './traces';
 import { getGlobalTraceProvider } from './provider';
 import { Span, SpanError } from './spans';
+import logger from '../logger';
 import { StreamedRunResult } from '../result';
 
 type ContextState = {
@@ -295,13 +296,16 @@ function _wrapFunctionWithTraceLifecycle<T>(
         const streamLoopPromise = result._getStreamLoopPromise();
         if (streamLoopPromise) {
           cleanupDeferred = true;
-          streamLoopPromise.finally(async () => {
+          const finishTrace = async () => {
             try {
               await trace.end();
+            } catch {
+              logger.warn('Failed to end a streamed trace.');
             } finally {
               cleanupContext();
             }
-          });
+          };
+          void streamLoopPromise.then(finishTrace, finishTrace);
 
           return result;
         }

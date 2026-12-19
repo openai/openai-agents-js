@@ -1,3 +1,4 @@
+export { getHostedMcpApprovalRequestIdentity } from '../toolIdentity';
 export { getFunctionToolApprovalInput } from './functionToolApproval';
 export {
   getModelVisibleSessionItems,
@@ -37,6 +38,8 @@ export {
 } from '../logger';
 export {
   bindMcpApprovalRequests,
+  bindRealtimeApproval,
+  isCurrentRealtimeApproval,
   clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,

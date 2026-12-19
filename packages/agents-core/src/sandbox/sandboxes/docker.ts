@@ -1863,14 +1863,13 @@ export class DockerSandboxClient implements SandboxClient<
       workspaceRootPath,
       removeWorkspace: false,
     } satisfies StartedDockerCleanupToken;
-    this.failedCreateCleanupTokens.set(container.containerId, cleanupToken);
     try {
       await provisionDockerAccounts(container.containerId, state.manifest);
     } catch (error) {
       try {
         await cleanupStartedDockerContainer(cleanupToken);
-        this.failedCreateCleanupTokens.delete(container.containerId);
       } catch (cleanupError) {
+        this.failedCreateCleanupTokens.set(container.containerId, cleanupToken);
         throw new SandboxLifecycleError(
           'Docker sandbox restart failed and cleanup could not complete.',
           { errors: [error, cleanupError] },
@@ -1878,7 +1877,6 @@ export class DockerSandboxClient implements SandboxClient<
       }
       throw error;
     }
-    this.failedCreateCleanupTokens.delete(container.containerId);
     return nextState;
   }
 

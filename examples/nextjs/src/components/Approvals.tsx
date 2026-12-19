@@ -1,7 +1,6 @@
 import type { RunToolApprovalItem } from '@openai/agents';
 import {
   Dialog,
-  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,

@@ -8,6 +8,7 @@ import {
   createMCPListToolsSpan,
   createTaskSpan,
   createTurnSpan,
+  withResponseSpan,
   withAgentSpan,
   withFunctionSpan,
 } from '../src/tracing/createSpans';
@@ -177,6 +178,21 @@ describe('with*Span helpers', () => {
   afterEach(() => {
     setTraceProcessors([defaultProcessor()]);
     setTracingDisabled(true);
+  });
+
+  it('respects response span opt-outs and caller identifiers', async () => {
+    await withTrace('workflow', async () => {
+      await withResponseSpan(async () => {}, { disabled: true });
+      await withResponseSpan(async () => {}, {
+        spanId: 'span_test',
+        data: { response_id: 'resp_test' },
+      });
+    });
+    expect(processor.spansEnded).toHaveLength(1);
+    expect(processor.spansEnded[0]).toMatchObject({
+      spanId: 'span_test',
+      spanData: { type: 'response', response_id: 'resp_test' },
+    });
   });
 
   it('records errors and restores the previous span when the callback throws', async () => {

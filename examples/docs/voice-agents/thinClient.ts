@@ -1,27 +1,21 @@
 import { OpenAIRealtimeWebRTC } from '@openai/agents/realtime';
 
-const client = new OpenAIRealtimeWebRTC();
-const audioBuffer = new ArrayBuffer(0);
+// In a browser, fetch a short-lived client secret from your server.
+export async function connectVoiceClient(clientSecret: string) {
+  const client = new OpenAIRealtimeWebRTC();
 
-await client.connect({
-  apiKey: '<api key>',
-  model: 'gpt-realtime-2.1',
-  initialSessionConfig: {
-    instructions: 'Speak like a pirate',
-    outputModalities: ['audio'],
-    audio: {
-      input: {
-        format: 'pcm16',
-      },
-      output: {
-        format: 'pcm16',
-        voice: 'ash',
+  await client.connect({
+    apiKey: clientSecret,
+    model: 'gpt-realtime-2.1',
+    initialSessionConfig: {
+      instructions: 'Speak like a pirate',
+      outputModalities: ['audio'],
+      audio: {
+        output: { voice: 'ash' },
       },
     },
-  },
-});
+  });
 
-// Listen for audio when you manage playback yourself
-client.on('audio', (newAudio) => {});
-
-client.sendAudio(audioBuffer);
+  // WebRTC handles microphone input and playback. Call client.close() when done.
+  return client;
+}

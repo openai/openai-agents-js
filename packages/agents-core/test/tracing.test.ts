@@ -2098,6 +2098,8 @@ describe('MultiTracingProcessor', () => {
     multiProcessor.setProcessors([processor1]);
     expect(processor1.shutdown).not.toHaveBeenCalled();
     expect(processor2.shutdown).not.toHaveBeenCalled();
+    multiProcessor.setProcessors([processor1, processor2]);
+    expect(processor1.shutdown).not.toHaveBeenCalled();
     multiProcessor.setProcessors([processor2]);
     expect(processor1.shutdown).toHaveBeenCalled();
     expect(processor2.shutdown).not.toHaveBeenCalled();

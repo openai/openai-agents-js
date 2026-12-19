@@ -4,7 +4,10 @@ import { getDefaultOpenAIClient, getDefaultOpenAIKey } from '../defaults';
 import { convertToOutputItem, getInputItems } from '../openaiResponsesModel';
 import { protocol, UserError } from '@openai/agents-core';
 import type { ConversationItem as APIConversationItem } from 'openai/resources/conversations/items';
-import type { Message as APIConversationMessage } from 'openai/resources/conversations/conversations';
+import type {
+  ConversationInputItem,
+  Message as APIConversationMessage,
+} from 'openai/resources/conversations/conversations';
 import {
   OPENAI_SESSION_API,
   type OpenAISessionApiTagged,
@@ -329,7 +332,7 @@ export class OpenAIConversationsSession
 
 function normalizeItemsForConversationPersistence(
   items: AgentInputItem[],
-): OpenAI.Responses.ResponseInputItem[] {
+): ConversationInputItem[] {
   const normalizedItems = stripProviderModelForConversationPersistence(items);
   return stripConversationPersistenceMetadata(getInputItems(normalizedItems));
 }
@@ -386,10 +389,10 @@ const CONVERSATION_ITEM_TYPES_WITH_PRESERVED_IDS = new Set([
 
 function stripConversationPersistenceMetadata(
   items: OpenAI.Responses.ResponseInputItem[],
-): OpenAI.Responses.ResponseInputItem[] {
+): ConversationInputItem[] {
   return items.flatMap((item) => {
     if (Array.isArray(item) || item === null || typeof item !== 'object') {
-      return [item];
+      return [item as ConversationInputItem];
     }
     const record = item as unknown as Record<string, unknown>;
     if (isUnpersistableReasoningItem(record)) {
@@ -406,7 +409,7 @@ function stripConversationPersistenceMetadata(
     ) {
       delete rest.id;
     }
-    return [rest as unknown as OpenAI.Responses.ResponseInputItem];
+    return [rest as unknown as ConversationInputItem];
   });
 }
 

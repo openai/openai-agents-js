@@ -2,9 +2,9 @@
   "private": true,
   "name": "ai-sdk",
   "dependencies": {
-    "@ai-sdk/anthropic": "^4.0.111",
-    "@ai-sdk/google": "^4.0.128",
-    "@ai-sdk/openai": "^4.0.125",
+    "@ai-sdk/anthropic": "^4.0.120",
+    "@ai-sdk/google": "^4.0.139",
+    "@ai-sdk/openai": "^4.0.134",
     "@openai/agents": "workspace:*",
     "@openai/agents-extensions": "workspace:*",
     "@openrouter/ai-sdk-provider": "^3.1.0",
@@ -19,7 +19,7 @@
     "start:image-tool-output": "node image-tool-output.ts"
   },
   "devDependencies": {
-    "ai": "^7.0.163"
+    "ai": "^7.1.5"
   },
   "engines": {
     "node": "^22.18.0 || ^24.0.0 || >=26.0.0"

@@ -194,6 +194,8 @@ function dockerSpawnResult(args: {
   remainActive?: boolean;
 }) {
   const child = new EventEmitter() as EventEmitter & {
+    exitCode: number | null;
+    signalCode: NodeJS.Signals | null;
     stdout: PassThrough;
     stderr: PassThrough;
     stdin: EventEmitter & {
@@ -202,6 +204,8 @@ function dockerSpawnResult(args: {
     };
     kill: ReturnType<typeof vi.fn>;
   };
+  child.exitCode = null;
+  child.signalCode = null;
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.stdin = Object.assign(new EventEmitter(), {
@@ -209,6 +213,8 @@ function dockerSpawnResult(args: {
     end: vi.fn(),
   });
   const close = (status: number | null, signal: NodeJS.Signals | null) => {
+    child.exitCode = status;
+    child.signalCode = signal;
     child.stdout.end();
     child.stderr.end();
     child.emit('close', status, signal);

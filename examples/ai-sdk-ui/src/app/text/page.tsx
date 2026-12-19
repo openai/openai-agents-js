@@ -27,8 +27,17 @@ export default async function TextStreamPage({ searchParams }: PageProps) {
 
   const ownerId = sessionId ? await getOwnerId(sessionId) : undefined;
   const entry = sessionId ? findSession(sessionId, ownerId) : undefined;
-  if (!sessionId || !entry) {
+  if (!sessionId) {
     redirect('/api/session?stream=text');
+  }
+
+  if (!entry) {
+    return (
+      <p>
+        Session unavailable. Enable cookies and{' '}
+        <a href="/text">start a new chat</a>.
+      </p>
+    );
   }
 
   const session = new OpenAIConversationsSession({

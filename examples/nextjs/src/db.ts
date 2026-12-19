@@ -10,7 +10,12 @@ export class Database<Value> {
     this.#database = new Map();
   }
 
-  async get(key: string) {
+  // Consume the exact snapshot we validated, before executing any approved tools.
+  consume(key: string, expected: Value) {
+    return this.#database.get(key) === expected && this.#database.delete(key);
+  }
+
+  get(key: string) {
     return this.#database.get(key);
   }
 

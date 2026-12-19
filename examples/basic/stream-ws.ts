@@ -22,6 +22,7 @@ import readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import {
   Agent,
+  type CallModelInputFilter,
   isOpenAIResponsesRawModelStreamEvent,
   Runner,
   tool,
@@ -115,6 +116,17 @@ const submitRefundTool = tool({
   },
 });
 
+// This WebSocket session replays calls as input. Keep callId to pair each
+// result with its call, but omit the server-assigned item ID on replay.
+const prepareWebSocketInput: CallModelInputFilter = ({ modelData }) => ({
+  ...modelData,
+  input: modelData.input.map((item) => {
+    if (item.type !== 'function_call') return item;
+    const { id: _id, ...call } = item;
+    return call;
+  }),
+});
+
 async function runStreamedTurn(
   runner: Runner,
   agent: Agent,
@@ -125,6 +137,7 @@ async function runStreamedTurn(
 
   let streamedResult = await runner.run(agent, prompt, {
     stream: true,
+    callModelInputFilter: prepareWebSocketInput,
     ...(previousResponseId ? { previousResponseId } : {}),
   });
 
@@ -192,7 +205,10 @@ async function runStreamedTurn(
       }
     }
 
-    streamedResult = await runner.run(agent, state, { stream: true });
+    streamedResult = await runner.run(agent, state, {
+      stream: true,
+      callModelInputFilter: prepareWebSocketInput,
+    });
   }
 
   if (!streamedResult.lastResponseId) {

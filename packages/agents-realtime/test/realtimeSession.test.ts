@@ -468,6 +468,25 @@ describe('RealtimeSession', () => {
     ]);
   });
 
+  it('retains history after a failed reconnect and clears it on success', async () => {
+    const message = createMessage('old', 'hello');
+    transport.emit('item_update', message);
+    session.close();
+    const update = vi.fn();
+    session.on('history_updated', update);
+    vi.spyOn(transport, 'connect').mockRejectedValueOnce(new Error('offline'));
+    await expect(session.connect({ apiKey: 'test' })).rejects.toThrow(
+      'offline',
+    );
+    expect(session.history).toEqual([message]);
+    expect(session.context.context.history).toEqual([message]);
+    expect(update).not.toHaveBeenCalled();
+    await session.connect({ apiKey: 'test' });
+    expect(session.history).toEqual([]);
+    expect(session.context.context.history).toEqual([]);
+    expect(update).toHaveBeenCalledWith([]);
+  });
+
   it('updates history and emits history_updated', () => {
     const historyEvents: RealtimeItem[][] = [];
     session.on('history_updated', (h) => {

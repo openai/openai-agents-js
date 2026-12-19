@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   OpenAIRealtimeWebSocket,
   type OpenAIRealtimeWebSocketOptions,
@@ -117,6 +117,31 @@ describe('RealtimeSession transport audio defaults', () => {
       }
     },
   );
+
+  it('does not open an upstream socket if Twilio closes during instruction resolution', async () => {
+    const peer = new RecordingSocket();
+    const createWebSocket = vi.fn(
+      async () => new RecordingSocket() as unknown as WebSocket,
+    );
+    const transport = new TwilioRealtimeTransportLayer({
+      twilioWebSocket: peer as unknown as WebSocket,
+      createWebSocket,
+      skipOpenEventListeners: true,
+    });
+    const agent = new RealtimeAgent({
+      name: 'First',
+      instructions: async () => {
+        await Promise.resolve();
+        peer.close();
+        return 'Test';
+      },
+    });
+    const session = new RealtimeSession(agent, { transport });
+    await expect(session.connect({ apiKey: 'ek_test' })).rejects.toThrow(
+      /Twilio peer/,
+    );
+    expect(createWebSocket).not.toHaveBeenCalled();
+  });
 
   it('retains ordinary WebSocket defaults across agent updates', async () => {
     const socket = new RecordingSocket();

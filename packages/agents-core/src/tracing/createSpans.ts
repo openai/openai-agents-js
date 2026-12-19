@@ -110,13 +110,12 @@ export function createResponseSpan(
   options?: CreateArgs<ResponseSpanData>,
   parent?: Span<any> | Trace,
 ): Span<ResponseSpanData> {
-  options = {};
   return getGlobalTraceProvider().createSpan(
     {
       ...options,
       data: {
         type: 'response',
-        ...options.data,
+        ...options?.data,
       },
     },
     parent,
