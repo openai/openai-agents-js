@@ -73,7 +73,9 @@ In `@a2a-js/sdk` 1.3.0, the handler can accept cancellation after the executor f
 
 ### Approval boundary
 
-Authenticate and authorize before dispatch. Serialize sends per task through the handler's final store update, including across workers. The JS handler can persist a follow-up message before calling the executor. Keep private data out of messages and task history. Use the same in-process bus manager for execution and cancellation. Route cancellation to the worker owning the run.
+Authenticate and authorize before dispatch. With `@a2a-js/sdk` 1.3.0, check the decoded message role before calling `DefaultRequestHandler.sendMessage()` or `DefaultRequestHandler.sendMessageStream()`. Reject any message whose role is not `Role.ROLE_USER`. The handler can save a follow-up in task history before `A2AExecutor` checks the role. Without this check at the service boundary, caller-supplied text can appear in history as an agent message.
+
+Serialize sends per task through the handler's final store update, including across workers. Keep private data out of messages and task history. Use the same in-process bus manager for execution and cancellation. Route cancellation to the worker owning the run.
 
 The default handler retains the event bus at an approval pause. The executor uses it to detect cancellation while the handler saves a follow-up. After canceling a paused task, clean up the retained bus once all pending sends settle.
 
