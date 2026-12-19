@@ -1,3 +1,4 @@
+import { ScriptedRealtimeTransport } from '../src/testing';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
@@ -627,6 +628,146 @@ describe('RealtimeSession', () => {
     expect(normalizedConfig.audio?.input?.transcription).toEqual(
       DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input?.transcription,
     );
+  });
+
+  it.each([
+    ['manual update', 'branch_hours'],
+    ['handoff', 'hours'],
+  ])(
+    'preserves tool dispatch when reading initial config after a %s',
+    async (transition, name) => {
+      const hours = (name: string, value: string) =>
+        tool({
+          name,
+          description: 'Office hours.',
+          parameters: z.object({}),
+          execute: async () => value,
+        });
+      const branch = new RealtimeAgent({
+        name: 'Branch',
+        tools: [hours(name, '10-18')],
+      });
+      const main = new RealtimeAgent({
+        name: 'Main',
+        instructions: 'Main office',
+        tools: [hours('hours', '9-17')],
+        handoffs: [branch],
+      });
+      const transport = new ScriptedRealtimeTransport();
+      const session = new RealtimeSession(main, { transport });
+      const errors = vi.fn();
+      session.on('error', errors);
+      await session.connect({ apiKey: 'test' });
+      await transport.expectCall('connect');
+      if (transition === 'manual update') {
+        await session.updateAgent(branch);
+      } else {
+        transport.emit('function_call', {
+          type: 'function_call',
+          name: 'transfer_to_Branch',
+          callId: 'transfer',
+          responseId: 'first',
+          arguments: '{}',
+        });
+      }
+      await transport.expectCall('updateSessionConfig');
+      if (transition === 'handoff') {
+        await transport.expectCall('sendFunctionCallOutput');
+      }
+      expect(session.currentAgent).toBe(branch);
+      const initial = await session.getInitialSessionConfig({
+        providerData: { preview: true },
+      });
+      expect(initial.instructions).toBe('Main office');
+      expect(initial.tools).toContainEqual(
+        expect.objectContaining({ name: 'hours' }),
+      );
+      const started = vi.fn();
+      session.on('agent_start', started);
+      transport.emit('turn_started', {
+        type: 'response_started',
+        providerData: { response: { id: 'next' } },
+      });
+      transport.emit('function_call', {
+        type: 'function_call',
+        name,
+        callId: 'lookup',
+        arguments: '{}',
+        responseId: 'next',
+      });
+      expect(
+        (await transport.expectCall('sendFunctionCallOutput')).output,
+      ).toBe('10-18');
+      expect(session.currentAgent).toBe(branch);
+      expect(started).toHaveBeenCalledWith(session.context, branch);
+      expect(errors).not.toHaveBeenCalled();
+      await session.updateAgent(main);
+      expect(
+        (await transport.expectCall('updateSessionConfig')).config.providerData
+          ?.preview,
+      ).toBeUndefined();
+      session.close();
+    },
+  );
+
+  it('preserves a pre-connect tool restriction across connect and agent updates', async () => {
+    const transport = new ScriptedRealtimeTransport();
+    const agent = new RealtimeAgent({
+      name: 'First',
+      tools: [
+        tool({
+          name: 'lookup',
+          description: 'Look up hours.',
+          parameters: z.object({}),
+          execute: async () => '9-17',
+        }),
+      ],
+    });
+    const session = new RealtimeSession(agent, { transport });
+    const preview = await session.getInitialSessionConfig({
+      toolChoice: 'none',
+    });
+    expect(preview.toolChoice).toBe('none');
+    await session.connect({ apiKey: 'test' });
+    const { options } = await transport.expectCall('connect');
+    expect(options.initialSessionConfig?.toolChoice).toBe('none');
+    await session.updateAgent(new RealtimeAgent({ name: 'Next' }));
+    expect(
+      (await transport.expectCall('updateSessionConfig')).config.toolChoice,
+    ).toBe('none');
+    session.close();
+  });
+
+  it('ignores a stale preview that finishes after a connection closes', async () => {
+    let started!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => (started = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const agent = new RealtimeAgent({
+      name: 'First',
+      instructions: vi
+        .fn(async () => 'Ready')
+        .mockImplementationOnce(async () => {
+          started();
+          await released;
+          return 'Preview';
+        }),
+    });
+    const transport = new ScriptedRealtimeTransport();
+    const session = new RealtimeSession(agent, { transport });
+    const stale = session.getInitialSessionConfig({ toolChoice: 'auto' });
+    await waiting;
+    await session.getInitialSessionConfig({ toolChoice: 'none' });
+    await session.connect({ apiKey: 'test' });
+    await transport.expectCall('connect');
+    session.close();
+    await transport.expectCall('close');
+    release();
+    expect((await stale).toolChoice).toBe('auto');
+    await session.connect({ apiKey: 'test' });
+    const { options } = await transport.expectCall('connect');
+    expect(options.initialSessionConfig?.toolChoice).toBe('none');
+    session.close();
   });
 
   it('preserves PCM defaults for custom transports and initial configuration', async () => {
