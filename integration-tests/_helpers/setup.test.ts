@@ -1,3 +1,6 @@
+import { createServer, type RequestListener } from 'node:http';
+import { once } from 'node:events';
+import { installNodeFixture } from './installNodeFixture';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -49,6 +52,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.mocked(writeFile).mockImplementation(fs.writeFile);
   await fs.rm(temporaryRoot, { recursive: true, force: true });
 });
@@ -69,7 +73,8 @@ describe('integration registry setup', () => {
         path.join(repositoryRoot, 'integration-tests', directory, '.npmrc'),
         'utf8',
       );
-      expect(config).toContain('@openai:registry=https://registry.npmjs.org');
+      expect(config).not.toMatch(/registry\s*=/);
+      expect(config).toContain('package-lock=false');
       expect(config).not.toContain('localhost');
     }
   });
@@ -92,15 +97,19 @@ describe('integration registry setup', () => {
     }
   });
 
-  it('routes all fixtures locally for a run, then restores exact original bytes', async () => {
+  it('routes scoped fixtures locally for a run, then restores exact original bytes', async () => {
     const teardown = await setup();
-    for (const file of originals.keys()) {
+    for (const [file, original] of originals) {
+      if (file === path.join(temporaryRoot, 'integration-tests/node/.npmrc')) {
+        expect(await fs.readFile(file)).toEqual(original);
+        continue;
+      }
       expect(await fs.readFile(file, 'utf8')).toContain(
         '\n@openai:registry=http://localhost:4873\n',
       );
     }
     // Verify npm's effective configuration, including duplicate-key precedence.
-    const fixture = path.join(temporaryRoot, 'integration-tests/node');
+    const fixture = path.join(temporaryRoot, 'integration-tests/node-zod4');
     expect(
       execFileSync('npm', ['config', 'get', '@openai:registry'], {
         cwd: fixture,
@@ -155,3 +164,155 @@ describe('integration registry setup', () => {
     expect(writeFile).toHaveBeenCalledTimes(4);
   });
 });
+
+it('installs local SDK tarballs and authenticates only to the Codex mirror', async ({
+  onTestFinished,
+}) => {
+  async function serve(handler: RequestListener) {
+    const server = createServer(handler);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    onTestFinished(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string')
+      throw new Error('Missing port');
+    return `http://127.0.0.1:${address.port}`;
+  }
+
+  const cwd = path.join(temporaryRoot, 'integration-tests/node');
+  await fs.copyFile(
+    path.join(repositoryRoot, 'integration-tests/node/.npmrc'),
+    path.join(cwd, '.npmrc'),
+  );
+  await fs.writeFile(
+    path.join(cwd, 'package.json'),
+    JSON.stringify({
+      private: true,
+      dependencies: {
+        '@openai/agents': 'latest',
+        '@openai/agents-extensions': 'latest',
+        '@openai/codex-sdk': '1.0.0',
+      },
+    }),
+  );
+  // Serve minimal npm archives without depending on a workspace build or network.
+  const packageDir = path.join(temporaryRoot, 'package');
+  await fs.mkdir(packageDir);
+  const archives = new Map<string, Buffer>();
+  const sdk = [
+    'agents',
+    'agents-core',
+    'agents-openai',
+    'agents-realtime',
+    'agents-extensions',
+  ];
+  const codexPackages = ['codex-sdk', 'codex'];
+  for (const id of [...sdk, ...codexPackages]) {
+    await fs.writeFile(
+      path.join(packageDir, 'package.json'),
+      JSON.stringify({
+        name: `@openai/${id}`,
+        version: '1.0.0',
+      }),
+    );
+    archives.set(
+      id,
+      execFileSync('tar', ['-czf', '-', 'package'], {
+        cwd: temporaryRoot,
+        stdio: 'pipe',
+      }),
+    );
+  }
+
+  const localRequests = new Set<string>();
+  let localAuth = false;
+  const local = await serve((req, res) => {
+    localAuth ||= !!req.headers.authorization;
+    const id = req.url?.split('/')[2] ?? '';
+    if (!sdk.includes(id)) return void res.writeHead(404).end();
+    localRequests.add(id);
+    res.end(archives.get(id));
+  });
+
+  let denied = false;
+  const authenticated = new Set<string>();
+  const mirror = await serve((req, res) => {
+    if (req.headers.authorization !== 'Bearer fixture-only') {
+      denied = true;
+      res.writeHead(401).end('{}');
+      return;
+    }
+    // npm escapes the slash in scoped package metadata requests.
+    const route = (req.url ?? '').replace(/%2f/gi, '/');
+    const id = codexPackages.find(
+      (pkg) =>
+        route === `/npm/@openai/${pkg}` ||
+        route === `/npm/@openai/${pkg}/-/${pkg}.tgz`,
+    );
+    if (!id) return void res.writeHead(404).end();
+    authenticated.add(route);
+    if (route.endsWith('.tgz')) return void res.end(archives.get(id));
+    const name = `@openai/${id}`;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(
+      JSON.stringify({
+        name,
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name,
+            version: '1.0.0',
+            dependencies:
+              id === 'codex-sdk' ? { '@openai/codex': '1.0.0' } : {},
+            dist: { tarball: `${mirror}/npm/${name}/-/${id}.tgz` },
+          },
+        },
+      }),
+    );
+  });
+  const userConfig = path.join(temporaryRoot, 'user.npmrc');
+  const registryConfig = `registry=${mirror}/npm/\n`;
+  await fs.writeFile(userConfig, registryConfig);
+  for (const key of [
+    'npm_config_registry',
+    'NPM_CONFIG_REGISTRY',
+    'NPM_CONFIG_USERCONFIG',
+  ])
+    vi.stubEnv(key, undefined);
+  vi.stubEnv('npm_config_userconfig', userConfig);
+  vi.stubEnv('npm_config_cache', path.join(temporaryRoot, 'cache'));
+  vi.stubEnv('npm_config_audit', 'false');
+  vi.stubEnv('npm_config_fetch_retries', '0');
+
+  const teardown = await setup();
+  try {
+    vi.unstubAllGlobals();
+    const unknown = await fetch(`${mirror}/npm/@openai/codex/unexpected`, {
+      headers: { Authorization: 'Bearer fixture-only' },
+    });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.text()).toBe('');
+
+    await expect(installNodeFixture(cwd, local)).rejects.toThrow('E401');
+    expect(denied).toBe(true);
+    await fs.appendFile(
+      userConfig,
+      `//${new URL(mirror).host}/npm/:_authToken=fixture-only\n`,
+    );
+    await installNodeFixture(cwd, local);
+    expect(localAuth).toBe(false);
+    expect(localRequests).toEqual(new Set(sdk));
+    for (const id of codexPackages) {
+      expect(authenticated).toContain(`/npm/@openai/${id}`);
+      expect(authenticated).toContain(`/npm/@openai/${id}/-/${id}.tgz`);
+      await fs.access(
+        path.join(cwd, 'node_modules/@openai', id, 'package.json'),
+      );
+    }
+  } finally {
+    await teardown();
+  }
+}, 20000);

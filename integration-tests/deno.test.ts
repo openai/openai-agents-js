@@ -7,7 +7,6 @@ import path from 'node:path';
 import { createIntegrationSubprocessEnv } from './_helpers/env';
 
 const denoCwd = './integration-tests/deno';
-const denoNpmrcPath = path.resolve(denoCwd, '.npmrc');
 let denoCacheDir = '';
 let execa = execaBase({ cwd: denoCwd });
 
@@ -19,7 +18,6 @@ describe('Deno', () => {
       cwd: denoCwd,
       env: createIntegrationSubprocessEnv({
         DENO_DIR: denoCacheDir,
-        NPM_CONFIG_USERCONFIG: denoNpmrcPath,
       }),
     });
 

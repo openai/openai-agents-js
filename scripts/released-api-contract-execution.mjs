@@ -494,8 +494,7 @@ async function packPublishedPackage(
       '--ignore-scripts',
       '--pack-destination',
       packDirectory,
-      '--registry',
-      registry,
+      ...(registry ? ['--registry', registry] : []),
     ],
     packDirectory,
   );
@@ -516,11 +515,7 @@ async function packPublishedPackage(
   };
 }
 
-export async function installTarballs(
-  packageRecords,
-  registry,
-  install = runNpm,
-) {
+export async function installTarballs(packageRecords, install = runNpm) {
   const installRoot = await mkdtemp(
     path.join(tmpdir(), 'agents-api-contract-install-'),
   );
@@ -537,14 +532,7 @@ export async function installTarballs(
       `${JSON.stringify({ private: true, dependencies }, null, 2)}\n`,
     );
     await install(
-      [
-        'install',
-        '--ignore-scripts',
-        '--no-package-lock',
-        '--omit=optional',
-        '--registry',
-        registry,
-      ],
+      ['install', '--ignore-scripts', '--no-package-lock', '--omit=optional'],
       installRoot,
     );
     return installRoot;
@@ -554,7 +542,7 @@ export async function installTarballs(
   }
 }
 
-export async function materializePublished(contractPackages, registry) {
+export async function materializePublished(contractPackages) {
   const packDirectory = await mkdtemp(
     path.join(tmpdir(), 'agents-api-contract-pack-'),
   );
@@ -565,12 +553,12 @@ export async function materializePublished(contractPackages, registry) {
       packed[name] = await packPublishedPackage(
         name,
         baseline.version,
-        registry,
+        undefined,
         baseline.integrity,
         packDirectory,
       );
     }
-    const installRoot = await installTarballs(packed, registry);
+    const installRoot = await installTarballs(packed);
     const roots = Object.fromEntries(
       PUBLIC_PACKAGES.map(([name]) => [
         name,
@@ -591,7 +579,7 @@ export async function materializePublished(contractPackages, registry) {
   }
 }
 
-export async function installOptionalPeers(materialized, registry) {
+export async function installOptionalPeers(materialized) {
   const extensionManifest = await readJson(
     path.join(materialized.roots['@openai/agents-extensions'], 'package.json'),
   );
@@ -608,8 +596,6 @@ export async function installOptionalPeers(materialized, registry) {
       '--no-package-lock',
       '--no-save',
       ...optionalSpecs,
-      '--registry',
-      registry,
     ],
     materialized.installRoot,
   );
@@ -656,13 +642,7 @@ export async function installFromRegistry(registry, allOptionals) {
       `${JSON.stringify({ private: true, type: 'module', dependencies }, null, 2)}\n`,
     );
     await runNpm(
-      [
-        'install',
-        '--ignore-scripts',
-        '--no-package-lock',
-        '--registry',
-        'https://registry.npmjs.org',
-      ],
+      ['install', '--ignore-scripts', '--no-package-lock'],
       installRoot,
     );
     return {

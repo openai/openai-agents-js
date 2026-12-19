@@ -6,7 +6,7 @@ It is intentionally not part of the `pnpm` workspace and instead installs the pa
 
 Each fixture declares npm in `packageManager` so Dependabot treats its manifest independently instead of adopting the ancestor pnpm workspace. This metadata does not change the Bun or Deno commands used by their runtime tests.
 
-Committed fixture `.npmrc` files use public npm so Dependabot can resolve dependencies without registry credentials. The integration-test global setup temporarily routes `@openai` packages to the local Verdaccio registry and restores each original `.npmrc` during teardown, including after a partial setup failure. Run fixtures through the integration-test commands below to use locally published packages.
+Fixture `.npmrc` files disable npm lockfile generation and inherit the configured registry. Dependabot and GitHub Actions use public npm by default. Configure a mirror in your user `~/.npmrc` and use the same registry in Bun if you override its defaults. The Node fixture installs SDK tarballs directly from local Verdaccio so npm can use its configured registry and scoped credentials for Codex. Verdaccio only serves local packages. For the remaining fixtures with checked-in `.npmrc` files, global setup temporarily routes the `@openai` scope to Verdaccio and restores each original file during teardown, including after a partial setup failure. Run fixtures through the integration-test commands below to use locally published packages.
 
 ## How to run integration tests
 

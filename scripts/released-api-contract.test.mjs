@@ -1301,7 +1301,8 @@ type Combined = Imported & { value: string };`,
   test('removes temporary installs when npm installation fails', async () => {
     let installRoot;
     await expect(
-      installTarballs({}, 'https://registry.npmjs.org', async (_args, cwd) => {
+      installTarballs({}, async (args, cwd) => {
+        expect(args).not.toContain('--registry');
         installRoot = cwd;
         throw new Error('installation failed');
       }),
