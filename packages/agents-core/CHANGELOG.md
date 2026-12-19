@@ -1,5 +1,11 @@
 # @openai/agents-core
 
+## 0.24.1
+
+### Patch Changes
+
+- e5a3a6e: feat(core): add opt-in cooperative cancellation to non-streaming runs
+
 ## 0.24.0
 
 ### Minor Changes

@@ -3,9 +3,9 @@
 
 export const METADATA = {
   "name": "@openai/agents-core",
-  "version": "0.24.0",
+  "version": "0.24.1",
   "versions": {
-    "@openai/agents-core": "0.24.0",
+    "@openai/agents-core": "0.24.1",
     "openai": "^7.71.0"
   }
 };
