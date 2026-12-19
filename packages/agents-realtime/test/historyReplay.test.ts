@@ -135,6 +135,48 @@ describe('OpenAI realtime history replay', () => {
     ]);
   });
 
+  it('only deletes the removed item when retained object keys change order', () => {
+    const base = new TestBase();
+    const retained = [
+      assistantAudio('audio', 'response'),
+      mcpCall('call', 'result'),
+      userText('text', 'hello'),
+    ];
+    const reordered = JSON.parse(JSON.stringify(retained), (_, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).reverse())
+        : value,
+    );
+
+    base.resetHistory([...retained, userText('old', 'remove')], reordered);
+
+    expect(base.events).toEqual([
+      expect.objectContaining({
+        type: 'conversation.item.delete',
+        item_id: 'old',
+      }),
+    ]);
+  });
+
+  it('replays a message when content order changes', () => {
+    const base = new TestBase();
+    const message = {
+      itemId: 'text',
+      type: 'message',
+      role: 'user',
+      status: 'completed',
+      content: [
+        { type: 'input_text', text: 'first' },
+        { type: 'input_text', text: 'second' },
+      ],
+    } as const;
+    base.resetHistory(
+      [{ ...message, content: [...message.content] }],
+      [{ ...message, content: [...message.content].reverse() }],
+    );
+    expect(createEvents(base.events)).toHaveLength(1);
+  });
+
   it('adds a new message item without touching unrelated history', () => {
     const base = new TestBase();
     const oldHistory: RealtimeItem[] = [];
