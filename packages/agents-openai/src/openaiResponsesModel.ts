@@ -1392,7 +1392,9 @@ function getUnsuccessfulResponseTerminalType(
   }
 
   const status = (response as { status?: unknown } | undefined)?.status;
-  return status === 'failed' || status === 'incomplete'
+  return status === 'failed' ||
+    status === 'incomplete' ||
+    status === 'cancelled'
     ? `response.${status}`
     : undefined;
 }
