@@ -1,3 +1,4 @@
+import { cooperativeSignal } from '../../runner/cooperativeCancellation';
 import { refreshPreparedAgentTools } from '../../agentToolConfiguration';
 import type { Agent, AgentOutputType } from '../../agent';
 import logger, { logModelAndToolActionWarning } from '../../logger';
@@ -690,12 +691,15 @@ export class SandboxRuntimeManager<TContext> {
         runAgent: args.runAgent,
         tracingParent: args.tracingParent,
       });
+      if (cooperativeSignal(state._context)?.aborted) return;
+      const sdkSessionId = await args.sdkSessionId?.();
+      if (cooperativeSignal(state._context)?.aborted) return;
       await manager.enqueueState(state, {
         exception: args.exception,
         inputOverride: args.inputOverride,
         rolloutIdentity: {
           conversationId: state._conversationId ?? undefined,
-          sdkSessionId: await args.sdkSessionId?.(),
+          sdkSessionId,
           groupId: args.groupId,
         },
       });

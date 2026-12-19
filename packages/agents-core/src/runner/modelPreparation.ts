@@ -1,3 +1,7 @@
+import {
+  checkCancellation,
+  joinPreparation,
+} from '../runner/cooperativeCancellation';
 import { Agent, AgentOutputType } from '../agent';
 import type { Computer } from '../computer';
 import { UserError } from '../errors';
@@ -69,6 +73,7 @@ async function initComputerOnce(
     return;
   }
   const initPromise = (async () => {
+    checkCancellation(state._context);
     await computer.initRun?.(state._context);
   })();
   initMap.set(computer, initPromise);
@@ -122,7 +127,9 @@ export async function prepareAgentArtifacts<
     );
   }
   validateClientToolSearchSupport(capabilities.tools);
+  checkCancellation(state._context);
   await warmUpComputerTools(capabilities.tools, state._context);
+  checkCancellation(state._context);
   await initializeComputerTools(capabilities.tools, state);
   state.setCurrentAgentSpan(
     ensureAgentSpan({
@@ -138,7 +145,8 @@ export async function prepareAgentArtifacts<
     serializedHandoffs: capabilities.handoffs.map((handoff) =>
       serializeHandoff(handoff),
     ),
-    serializedTools: await Promise.all(
+    serializedTools: await joinPreparation(
+      state._context,
       capabilities.tools.map(async (tool) =>
         serializeTool(
           tool.type === 'computer'
@@ -166,15 +174,18 @@ async function collectAgentCapabilities<TContext>(
   tools: Tool<TContext>[];
 }> {
   const handoffs = await executionAgent.getEnabledHandoffs(state._context);
+  checkCancellation(state._context);
   const configuredTools = (await executionAgent.getAllTools(
     state._context,
     state._currentAgentSpan,
   )) as Tool<TContext>[];
+  checkCancellation(state._context);
   const runtimeLoadedTools = state.getToolSearchRuntimeTools(
     state._currentAgent,
   ) as Tool<TContext>[];
   const enabledRuntimeTools = (
-    await Promise.all(
+    await joinPreparation(
+      state._context,
       runtimeLoadedTools.map(async (tool) => ({
         tool,
         enabled:
@@ -382,7 +393,8 @@ async function warmUpComputerTools<TContext>(
     return;
   }
 
-  await Promise.all(
+  await joinPreparation(
+    runContext,
     computerTools.map(async (tool) => {
       await resolveComputer({ tool, runContext });
     }),
@@ -401,12 +413,14 @@ async function initializeComputerTools<TContext>(
     return;
   }
 
-  await Promise.all(
+  await joinPreparation(
+    state._context,
     computerTools.map(async (tool) => {
       const computer = await resolveComputer({
         tool,
         runContext: state._context,
       });
+      checkCancellation(state._context);
       await initComputerOnce(computer, state);
     }),
   );

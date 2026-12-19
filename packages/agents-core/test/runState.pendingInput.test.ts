@@ -3586,3 +3586,33 @@ describe('RunState pending input', () => {
     ).toHaveLength(1);
   });
 });
+
+it('resumes accepted server output after cooperative abort without another request', async () => {
+  const controller = new AbortController();
+  // Abort after ScriptedModel's final signal check to simulate a late provider response.
+  class LateModel extends ScriptedModel {
+    override async getResponse(request: ModelRequest) {
+      const response = await super.getResponse(request);
+      controller.abort();
+      return response;
+    }
+  }
+  const model = new LateModel([[fakeModelMessage('accepted')]]);
+  const agent = new Agent({ name: 'server', model });
+  const state = createResumableState(agent);
+  state.setConversationContext('conversation-1');
+  state.addInput('durable input');
+  const runner = new Runner({ tracingDisabled: true });
+  const options = {
+    conversationId: 'conversation-1',
+    cooperativeCancellation: true,
+  };
+  await expect(
+    runner.run(agent, state, { ...options, signal: controller.signal }),
+  ).rejects.toBeDefined();
+  expect(state.pendingInput).toEqual([]);
+  expect((await runner.run(agent, state, options)).finalOutput).toBe(
+    'accepted',
+  );
+  expect(model.calls).toHaveLength(1);
+});

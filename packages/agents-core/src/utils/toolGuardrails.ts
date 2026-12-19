@@ -1,3 +1,4 @@
+import { checkCancellation } from '../runner/cooperativeCancellation';
 import type {
   ToolGuardrailFunctionOutput,
   ToolInputGuardrailDefinition,
@@ -37,6 +38,7 @@ export async function runToolInputGuardrails<
 }): Promise<{ type: 'allow' } | { type: 'reject'; message: string }> {
   const list = guardrails ?? [];
   for (const guardrail of list) {
+    checkCancellation(context);
     const output = await guardrail.run({
       context,
       agent,
@@ -82,6 +84,7 @@ export async function runToolOutputGuardrails<
   const list = guardrails ?? [];
   let finalOutput = toolOutput;
   for (const guardrail of list) {
+    checkCancellation(context);
     const output = await guardrail.run({
       context,
       agent,

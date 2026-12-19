@@ -1,3 +1,4 @@
+import { checkCancellation } from './cooperativeCancellation';
 import { randomUUID } from '@openai/agents-core/_shims';
 import {
   isOpenAIResponsesCompactionOwnershipAwareSession,
@@ -162,6 +163,7 @@ export async function resumeAcceptedModelResponse<
       state,
     );
   }
+  checkCancellation(state._context);
   markAcceptedResponseProcessingStarted(state);
   const turnResult = await resolveTurnAfterModelResponse(
     state._currentAgent,

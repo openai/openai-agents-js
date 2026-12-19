@@ -1,3 +1,4 @@
+import { cooperativeSignal } from './cooperativeCancellation';
 import {
   FunctionToolApprovalInputError,
   getFunctionToolApprovalInput,
@@ -62,6 +63,7 @@ import {
   FunctionToolResult,
   FunctionToolCustomDataContext,
   ToolCallDetails,
+  FUNCTION_TOOL_FATAL_TIMEOUT,
   FUNCTION_TOOL_INVALID_OUTPUT_FAILURE_CALLBACK,
   FUNCTION_TOOL_PARSED_INPUT_CALLBACK,
   ApplyPatchToolCustomDataContext,
@@ -154,6 +156,7 @@ type FunctionToolCallDeps<TContext = UnknownContext> = {
   toolErrorFormatter?: ToolErrorFormatter;
   agentToolParentRunConfig?: Partial<RunConfig>;
   signal?: AbortSignal;
+  reserveFailure?: (error: unknown) => void;
   onInvalidOutputFailure?: (failure: InvalidToolOutputFailure) => void;
 };
 
@@ -367,11 +370,13 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
   const executePreparedToolRun = async (
     toolRun: ToolRunFunction<TContext>,
     executionSignal = signal,
+    reserveFailure?: (error: unknown) => void,
   ) => {
-    const executionDeps =
-      executionSignal === deps.signal
-        ? deps
-        : { ...deps, signal: executionSignal };
+    const executionDeps = {
+      ...deps,
+      signal: executionSignal,
+      reserveFailure: reserveFailure ?? onFatalFailure,
+    };
     if (executionSignal?.aborted) {
       return buildFunctionCancellationResult(executionDeps, toolRun);
     }
@@ -534,8 +539,13 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
   const executeToolRun = async (
     toolRun: ToolRunFunction<TContext>,
     executionSignal = signal,
+    reserveFailure?: (error: unknown) => void,
   ) => {
-    const result = await executePreparedToolRun(toolRun, executionSignal);
+    const result = await executePreparedToolRun(
+      toolRun,
+      executionSignal,
+      reserveFailure,
+    );
     if (
       result.type !== 'function_approval' &&
       (result.type !== 'function_output' || !result.interruptions?.length)
@@ -639,6 +649,7 @@ async function executeToolRunsWithConcurrency<TContext, TToolRun>(
   executeToolRun: (
     toolRun: TToolRun,
     signal?: AbortSignal,
+    reserveFailure?: (error: unknown) => void,
   ) => Promise<FunctionToolResult<TContext>>,
   parentSignal?: AbortSignal,
   onFatalFailure?: () => void,
@@ -650,7 +661,9 @@ async function executeToolRunsWithConcurrency<TContext, TToolRun>(
   ) {
     return runWithSiblingCancellation(
       toolRuns.map(
-        (toolRun) => (signal?: AbortSignal) => executeToolRun(toolRun, signal),
+        (toolRun) =>
+          (signal?: AbortSignal, reserveFailure?: (error?: unknown) => void) =>
+            executeToolRun(toolRun, signal, reserveFailure),
       ),
       parentSignal,
       onFatalFailure,
@@ -669,7 +682,11 @@ async function executeToolRunsWithConcurrency<TContext, TToolRun>(
       const currentIndex = nextIndex;
       nextIndex += 1;
       try {
-        const result = await executeToolRun(toolRuns[currentIndex], signal);
+        const result = await executeToolRun(
+          toolRuns[currentIndex],
+          signal,
+          reserveFailure,
+        );
         results[currentIndex] = result;
       } catch (error) {
         reserveFailure?.();
@@ -1422,6 +1439,7 @@ async function runApprovedFunctionTool<TContext>(
           ),
           resumeState,
           ...(signal ? { signal } : {}),
+          [FUNCTION_TOOL_FATAL_TIMEOUT]: deps.reserveFailure,
           [FUNCTION_TOOL_PARSED_INPUT_CALLBACK]: (input: unknown) => {
             executedInput = cloneForCustomDataContext(input);
           },
@@ -1689,9 +1707,10 @@ async function runApprovedFunctionTool<TContext>(
         return buildSiblingCancellationResult();
       }
       const redacted = refreshRedaction();
-      const errorResult = redacted
-        ? REDACTED_TOOL_ERROR_MESSAGE
-        : String(error);
+      const errorResult =
+        redacted || cooperativeSignal(state._context)?.aborted
+          ? REDACTED_TOOL_ERROR_MESSAGE
+          : String(error);
       span?.setError({
         message: 'Error running tool',
         data: {
