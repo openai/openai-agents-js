@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { URL } from 'node:url';
 import vm from 'node:vm';
@@ -49,11 +50,14 @@ class Element extends Target {
 const source = fs.readFileSync('examples/live/static/app.js', 'utf8');
 
 // Control WebRTC events and deferred browser work without a microphone or API.
-function browserFixture() {
+function browserFixture(videoCapabilities) {
   const elements = Object.fromEntries(
     [
       'call-control',
       'mute',
+      'camera',
+      'camera-status',
+      'preview',
       'audio',
       'play-audio',
       'audio-status',
@@ -73,6 +77,8 @@ function browserFixture() {
   const debugEvents = elements['debug-events'];
   const debugToggle = elements['debug-toggle'];
   control.dataset.state = inference.dataset.state = 'idle';
+  elements.camera.disabled = true;
+  elements.preview.hidden = true;
   playAudio.hidden = true;
   debugToggle.checked = false;
   debugEvents.textContent = 'Connect to see session events.';
@@ -99,15 +105,34 @@ function browserFixture() {
       super();
       Peer.last = this;
       this.events.close = () => {};
+      this.events.readyState = 'open';
+      this.events.sent = [];
+      this.events.send = (data) => this.events.sent.push(JSON.parse(data));
     }
 
     addTrack() {}
+
+    addTransceiver(kind, { direction }) {
+      assert.equal(kind, 'video');
+      assert.equal(direction, 'sendonly');
+      assert.equal(this.offerCreated, undefined);
+      this.video = {
+        currentDirection: direction,
+        sender: {
+          async replaceTrack(track) {
+            this.track = track;
+          },
+        },
+      };
+      return this.video;
+    }
 
     createDataChannel() {
       return this.events;
     }
 
     async createOffer() {
+      this.offerCreated = true;
       return { sdp: 'offer' };
     }
 
@@ -149,17 +174,21 @@ function browserFixture() {
   const timers = new Map();
   const window = new Target();
   const mediaDevices = {
-    async getUserMedia() {
+    async getUserMedia({ audio, video }) {
+      if (video) return mediaDevices.openCamera();
+      assert.equal(audio, true);
       track.enabled = true;
       return { getTracks: () => [track], getAudioTracks: () => [track] };
     },
   };
   const context = vm.createContext({
+    crypto: { randomUUID },
     document: {
       querySelector: (selector) => elements[selector.slice(1)],
       createElement: () => new Element(),
     },
     navigator: { mediaDevices },
+    RTCRtpSender: { getCapabilities: () => videoCapabilities },
     RTCPeerConnection: Peer,
     WebSocket: Socket,
     MediaStream: class {},
@@ -208,6 +237,134 @@ const closed = {
   reason: 'close_requested',
   usage: { seconds: 1 },
 };
+
+function cameraStream() {
+  const track = new Target();
+  track.stop = () => {
+    track.readyState = 'ended';
+  };
+  return { track, getVideoTracks: () => [track] };
+}
+
+test('keeps a voice call usable when the browser lacks H.264', async () => {
+  const browser = browserFixture({ codecs: [{ mimeType: 'video/VP8' }] });
+  await browser.clickCall();
+  browser.peer.startSession();
+  assert.equal(browser.peer.video, undefined);
+  assert.equal(browser.elements.camera.disabled, true);
+  assert.equal(browser.elements.mute.disabled, false);
+  assert.equal(browser.control.dataset.state, 'connected');
+});
+
+test('shares only on request, keeps audio and syncs camera changes on speech wake', async () => {
+  const browser = browserFixture();
+  const { camera, preview, mute } = browser.elements;
+  const stream = cameraStream();
+  let requests = 0;
+  browser.mediaDevices.openCamera = () => {
+    requests++;
+    return stream;
+  };
+  await browser.clickCall();
+  const { video, events } = browser.peer;
+  assert.equal(requests, 0);
+  assert.equal(camera.disabled, true);
+  browser.peer.startSession();
+  await camera.listeners.click();
+  assert.equal(requests, 1);
+  assert.equal(video.sender.track, stream.track);
+  assert.equal(preview.srcObject, stream);
+  assert.equal(preview.hidden, false);
+  assert.equal(events.sent.length, 0);
+  await browser.socket.receive({ type: 'session.resumed' });
+  assert.equal(events.sent[0].type, 'session.instructions.append');
+  assert.equal(events.sent[0].delegation_id, null);
+  assert.match(events.sent[0].content, /camera is on/);
+  mute.listeners.click();
+  assert.equal(browser.track.enabled, false);
+  assert.equal(video.sender.track, stream.track);
+  mute.listeners.click();
+  await browser.socket.receive({ type: 'session.paused' });
+  await camera.listeners.click();
+  assert.equal(video.sender.track, null);
+  assert.equal(stream.track.readyState, 'ended');
+  assert.equal(preview.srcObject, null);
+  assert.equal(browser.inference.dataset.state, 'standby');
+  assert.equal(events.sent.length, 1);
+  await browser.socket.receive({ type: 'session.resumed' });
+  assert.match(events.sent[1].content, /camera is off/);
+  assert.notEqual(events.sent[0].event_id, events.sent[1].event_id);
+  assert.equal(browser.track.enabled, true);
+  assert.equal(browser.track.stops, 0);
+  const next = cameraStream();
+  browser.mediaDevices.openCamera = () => next;
+  await camera.listeners.click();
+  assert.equal(video.sender.track, next.track);
+  await next.track.listeners.ended();
+  assert.equal(video.sender.track, null);
+  assert.equal(camera.disabled, false);
+  assert.equal(preview.hidden, true);
+});
+
+test('camera failure leaves the call available for voice and retry', async () => {
+  const browser = browserFixture();
+  const { camera } = browser.elements;
+  await browser.clickCall();
+  browser.peer.startSession();
+  browser.mediaDevices.openCamera = () => {
+    throw new Error('Permission denied');
+  };
+  await camera.listeners.click();
+  assert.equal(camera.disabled, false);
+  assert.match(browser.elements['camera-status'].textContent, /Keep talking/);
+  const stream = cameraStream();
+  browser.mediaDevices.openCamera = () => stream;
+  browser.peer.video.sender.replaceTrack = async () => {
+    throw new Error('Cannot attach');
+  };
+  await camera.listeners.click();
+  assert.equal(stream.track.readyState, 'ended');
+  assert.equal(camera.disabled, false);
+  assert.equal(browser.control.dataset.state, 'connected');
+  assert.equal(browser.track.stops, 0);
+});
+
+test.each(['permission', 'attachment'])(
+  'disconnect during camera %s preserves a replacement call',
+  async (stage) => {
+    const browser = browserFixture();
+    const { camera, preview } = browser.elements;
+    await browser.clickCall();
+    browser.peer.startSession();
+    const stream = cameraStream();
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    browser.mediaDevices.openCamera = () =>
+      stage === 'permission' ? pending.promise : stream;
+    browser.peer.video.sender.replaceTrack = () => {
+      started.resolve();
+      return pending.promise;
+    };
+    const sharing = camera.listeners.click();
+    if (stage === 'attachment') await started.promise;
+    await browser.clickCall();
+    if (stage === 'attachment') assert.equal(stream.track.readyState, 'ended');
+    await browser.socket.receive(closed);
+    await browser.clickCall();
+    browser.peer.startSession();
+    const next = cameraStream();
+    browser.mediaDevices.openCamera = () => next;
+    await camera.listeners.click();
+    pending.resolve(stream);
+    await sharing;
+    assert.equal(stream.track.readyState, 'ended');
+    assert.equal(preview.srcObject, next);
+    assert.equal(browser.peer.video.sender.track, next.track);
+    browser.leavePage();
+    assert.equal(next.track.readyState, 'ended');
+    assert.equal(preview.srcObject, null);
+  },
+);
 
 test('late browser failures preserve finished and replacement calls', async () => {
   const browser = browserFixture();
@@ -357,7 +514,7 @@ test('shows Standby and resumes on one call with the conversation intact', async
     ['You', 'Find order A0042.'],
     [
       'Specialist',
-      'Looking up the order\nResult submitted: A0042 has shipped.',
+      'Checking orders and stock\nResult submitted: A0042 has shipped.',
     ],
     ['You', 'Actually, the last digit is three.'],
     ['Assistant', 'A0043 is processing.'],
@@ -415,7 +572,7 @@ test('renders only safe citation links as text in the conversation', async () =>
   assert.equal(link.rel, 'noopener noreferrer');
 });
 
-test('follows new conversation entries when near the bottom', async () => {
+test('scrolls the conversation box to the latest fragment and new entry', async () => {
   const browser = browserFixture();
   const log = browser.elements['conversation-log'];
   await browser.clickCall();
@@ -431,11 +588,12 @@ test('follows new conversation entries when near the bottom', async () => {
 
   await input('Find order ');
   assert.equal(log.scrollTop, bottom());
-  log.scrollTop = 10;
+  log.scrollTop = 0;
   await input('A0042.');
+  assert.equal(log.scrollTop, bottom());
+  log.scrollTop = 0;
   await output('One ');
-  assert.equal(log.scrollTop, 10);
-  log.scrollTop = bottom() - 20;
+  assert.equal(log.scrollTop, bottom());
   await output('moment.');
   assert.equal(log.scrollTop, bottom());
 });
