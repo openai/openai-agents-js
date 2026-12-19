@@ -27,6 +27,7 @@ import {
 import logger from './logger';
 import {
   parseRealtimeEvent,
+  type RealtimeServerEvent,
   responseDoneEventSchema,
 } from './openaiRealtimeEvents';
 import {
@@ -38,7 +39,11 @@ import {
   RealtimeTransportEventTypes,
   TransportToolCallEvent,
 } from './transportLayerEvents';
-import { arrayBufferToBase64, diffRealtimeHistory } from './utils';
+import {
+  arrayBufferToBase64,
+  diffRealtimeHistory,
+  serializeHistoryItem,
+} from './utils';
 import { EventEmitterDelegate } from '@openai/agents-core/utils';
 
 /**
@@ -182,7 +187,7 @@ export abstract class OpenAIRealtimeBase
   // recreations while the session still exposes server-confirmed history.
   #pendingHistoryRequests = new Map<
     string,
-    { itemId: string; kind: 'create' | 'delete' }
+    { itemId: string; kind: 'create' | 'delete'; snapshot?: string }
   >();
   #historyRequestSeq = 0;
 
@@ -253,20 +258,30 @@ export abstract class OpenAIRealtimeBase
     const result = parseRealtimeEvent(event);
     const { data: parsed, raw } = result;
     if (raw === null) return;
-    this.emit('*', cloneRealtimeData(raw));
-    if (parsed === null) return;
-
-    if (parsed.type === 'conversation.item.added' && parsed.item.id) {
-      this.#settleHistoryRequest(parsed.item.id, 'create');
-    }
-
-    if (parsed.type === 'error') {
-      // The Realtime API reports the offending client event under `error.event_id`.
+    if (parsed?.type === 'error') {
+      // Retire the failed request before transport_event listeners can retry it.
       const causedBy = (parsed.error as { event_id?: unknown } | undefined)
         ?.event_id;
       if (typeof causedBy === 'string') {
         this.#pendingHistoryRequests.delete(causedBy);
       }
+    }
+    // Keep the create visible until all synchronous listeners have seen the
+    // addition. A listener can queue a new request for the same item.
+    const acknowledged =
+      parsed?.type === 'conversation.item.added' && parsed.item.id
+        ? this.#findHistoryRequest(parsed.item.id, 'create')
+        : undefined;
+    try {
+      this.emit('*', cloneRealtimeData(raw));
+      if (parsed) this.#dispatchEvent(parsed);
+    } finally {
+      if (acknowledged) this.#pendingHistoryRequests.delete(acknowledged);
+    }
+  }
+
+  #dispatchEvent(parsed: RealtimeServerEvent): void {
+    if (parsed.type === 'error') {
       this.emit('error', { type: 'error', error: parsed });
     } else if (parsed.type.includes('.')) {
       // Wire notifications use dotted names. Undotted names belong to SDK
@@ -337,7 +352,8 @@ export abstract class OpenAIRealtimeBase
     }
 
     if (parsed.type === 'conversation.item.deleted') {
-      this.#settleHistoryRequest(parsed.item_id, 'delete');
+      const deleted = this.#findHistoryRequest(parsed.item_id, 'delete');
+      if (deleted) this.#pendingHistoryRequests.delete(deleted);
       this.emit('item_deleted', {
         itemId: parsed.item_id,
       });
@@ -626,11 +642,13 @@ export abstract class OpenAIRealtimeBase
 
   // Successful replies identify the item, so retire its oldest matching request.
   // `done` finalizes content and must not settle another create of the same ID.
-  #settleHistoryRequest(itemId: string, kind: 'create' | 'delete'): void {
+  #findHistoryRequest(
+    itemId: string,
+    kind: 'create' | 'delete',
+  ): string | undefined {
     for (const [eventId, request] of this.#pendingHistoryRequests) {
       if (request.itemId === itemId && request.kind === kind) {
-        this.#pendingHistoryRequests.delete(eventId);
-        return;
+        return eventId;
       }
     }
   }
@@ -639,9 +657,10 @@ export abstract class OpenAIRealtimeBase
     itemId: string,
     kind: 'create' | 'delete',
     event: RealtimeClientMessage,
+    snapshot?: string,
   ): void {
     const eventId = `agents_${kind}_${++this.#historyRequestSeq}`;
-    this.#pendingHistoryRequests.set(eventId, { itemId, kind });
+    this.#pendingHistoryRequests.set(eventId, { itemId, kind, snapshot });
     try {
       this.sendEvent({ ...event, event_id: eventId });
     } catch (error) {
@@ -1076,10 +1095,22 @@ export abstract class OpenAIRealtimeBase
    * @param newHistory - The new history of the conversation.
    */
   resetHistory(oldHistory: RealtimeItem[], newHistory: RealtimeItem[]): void {
-    const { removals, additions, updates } = diffRealtimeHistory(
-      oldHistory,
-      newHistory,
-    );
+    const diff = diffRealtimeHistory(oldHistory, newHistory);
+
+    // Compare only proposed changes so unchanged entries from confirmed
+    // history cannot undo an in-flight edit. A later delete supersedes a create.
+    const pendingCreates = new Map<string, string>();
+    for (const request of this.#pendingHistoryRequests.values()) {
+      if (request.snapshot !== undefined)
+        pendingCreates.set(request.itemId, request.snapshot);
+      else pendingCreates.delete(request.itemId);
+    }
+    const needsSend = (item: RealtimeItem) =>
+      !pendingCreates.has(item.itemId) ||
+      pendingCreates.get(item.itemId) !== serializeHistoryItem(item);
+    const additions = diff.additions.filter(needsSend);
+    const updates = diff.updates.filter(needsSend);
+    const { removals } = diff;
 
     // MCP items cannot be recreated once their conversation entry is deleted, so
     // reject additions/updates before sending a single client event. A same-ID
@@ -1184,13 +1215,18 @@ export abstract class OpenAIRealtimeBase
         if (item.role !== 'system' && item.status) {
           itemEntry.status = item.status;
         }
-        this.#sendHistoryRequest(item.itemId, 'create', {
-          type: 'conversation.item.create',
-          ...(index < lastAnchoredIndex
-            ? { previous_item_id: previousItemId }
-            : {}),
-          item: itemEntry,
-        });
+        this.#sendHistoryRequest(
+          item.itemId,
+          'create',
+          {
+            type: 'conversation.item.create',
+            ...(index < lastAnchoredIndex
+              ? { previous_item_id: previousItemId }
+              : {}),
+            item: itemEntry,
+          },
+          serializeHistoryItem(item),
+        );
         previousItemId = item.itemId;
       } else if (item.type === 'function_call') {
         logger.warn(

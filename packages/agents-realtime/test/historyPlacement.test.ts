@@ -124,8 +124,10 @@ class HistoryTransport extends OpenAIRealtimeBase {
   }
 }
 
-async function setup(items = [message('a'), message('b'), message('c')]) {
-  const transport = new HistoryTransport();
+async function setup(
+  items = [message('a'), message('b'), message('c')],
+  transport = new HistoryTransport(),
+) {
   const session = new RealtimeSession(new RealtimeAgent({ name: 'test' }), {
     transport,
   });
@@ -178,6 +180,53 @@ describe('Realtime history placement with delayed acknowledgements', () => {
     expect(transport.sent).toEqual([]);
     expect(ids(session.history)).toEqual(['a', 'b', 'c']);
   });
+
+  it.each([0, 1, 2, 3, 'item_update'] as const)(
+    'reuses an explicit correction at reply boundary %s',
+    async (count) => {
+      const transport = new HistoryTransport();
+      // Register before the session so this listener still sees the old history.
+      let onUpdate: (() => void) | undefined;
+      transport.on('item_update', () => onUpdate?.());
+      const { session, errors } = await setup(undefined, transport);
+      const corrected = session.history.map((item) =>
+        item.itemId === 'b' && item.type === 'message' && item.role === 'user'
+          ? {
+              ...item,
+              content: [{ type: 'input_text' as const, text: 'corrected' }],
+            }
+          : item,
+      );
+      // A repeated correction may use a different property order.
+      session.updateHistory(
+        corrected.map(({ itemId, ...item }) => ({ ...item, itemId })),
+      );
+      if (count === 'item_update') {
+        onUpdate = () => {
+          onUpdate = undefined;
+          session.updateHistory(insertX(corrected));
+        };
+        transport.flush();
+      } else {
+        for (let i = 0; i < count; i++)
+          transport.deliver(transport.replies.shift()!);
+        session.updateHistory(insertX(corrected));
+      }
+      expect(transport.sent).toMatchObject([
+        { type: 'conversation.item.delete', item_id: 'b' },
+        { type: 'conversation.item.create', item: { id: 'b' } },
+        {
+          type: 'conversation.item.create',
+          item: { id: 'x' },
+          previous_item_id: 'b',
+        },
+      ]);
+      transport.flush();
+      expect(session.history).toMatchObject(insertX(corrected));
+      expect(errors).toEqual([]);
+      session.close();
+    },
+  );
 
   it('inserts after a pending recreation and preserves corrected content', async () => {
     const { transport, session, errors } = await setup();
@@ -275,23 +324,23 @@ describe('Realtime history placement with delayed acknowledgements', () => {
     session.close();
   });
 
-  it('allows restoration after a failed recreation', async () => {
+  it('allows an immediate retry from the failed recreation transport event', async () => {
     const { transport, session, errors } = await setup();
     transport.failNextCreate = true;
-    session.updateHistory((history) =>
-      history.map((item) =>
-        item.itemId === 'b' ? message('b', 'corrected') : item,
-      ),
+    const corrected = session.history.map((item) =>
+      item.itemId === 'b' ? message('b', 'corrected') : item,
     );
+    session.on('transport_event', (event) => {
+      if (event.type === 'error') {
+        expect(ids(session.history)).toEqual(['a', 'c']);
+        session.updateHistory(corrected);
+      }
+    });
+    session.updateHistory(corrected);
     transport.flush();
-    expect(errors).toHaveLength(1);
-    expect(ids(session.history)).toEqual(['a', 'c']);
-    session.updateHistory([
-      message('a'),
-      message('b', 'restored'),
-      message('c'),
-    ]);
-    transport.flush();
+    expect(session.history[1]).toMatchObject({
+      content: [{ type: 'input_text', text: 'corrected' }],
+    });
     session.updateHistory(insertX);
     transport.flush();
     expect(ids(transport.history)).toEqual(['a', 'b', 'x', 'c']);

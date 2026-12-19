@@ -110,7 +110,7 @@ function hasAssistantOutputAudio(item: RealtimeItem): boolean {
   );
 }
 
-function serializeHistoryItem(item: RealtimeItem): string {
+export function serializeHistoryItem(item: RealtimeItem): string {
   // Ignore object key order while preserving JSON values and array positions.
   return JSON.stringify(item, (_, value) => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
