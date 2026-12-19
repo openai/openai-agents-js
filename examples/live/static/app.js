@@ -1,6 +1,9 @@
-/* global document, navigator, RTCPeerConnection, MediaStream, WebSocket, URL, location, window, performance, setTimeout, clearTimeout */
+/* global crypto, document, navigator, RTCPeerConnection, MediaStream, WebSocket, URL, location, window, performance, setTimeout, clearTimeout */
 const callControl = document.querySelector('#call-control');
 const mute = document.querySelector('#mute');
+const camera = document.querySelector('#camera');
+const cameraStatus = document.querySelector('#camera-status');
+const preview = document.querySelector('#preview');
 const audio = document.querySelector('#audio');
 const playAudio = document.querySelector('#play-audio');
 const audioStatus = document.querySelector('#audio-status');
@@ -36,7 +39,7 @@ const timelineLabels = {
 };
 
 const specialistMessages = {
-  working: 'Looking up the order',
+  working: 'Checking orders and stock',
   result_submitted: 'Result submitted',
   continued: 'GPT-Live continuation requested',
 };
@@ -118,10 +121,6 @@ debugToggle.addEventListener('change', updateDebugPanel);
 updateDebugPanel();
 
 function appendTimeline(source, content) {
-  const distanceFromBottom =
-    conversationLog.scrollHeight -
-    conversationLog.clientHeight -
-    conversationLog.scrollTop;
   const previous = timeline.lastElementChild;
   const isText = typeof content === 'string';
   if (isText && previous?.dataset.source === source) {
@@ -142,10 +141,8 @@ function appendTimeline(source, content) {
     timeline.append(entry);
   }
 
-  if (distanceFromBottom <= 24) {
-    conversationLog.scrollTop =
-      conversationLog.scrollHeight - conversationLog.clientHeight;
-  }
+  conversationLog.scrollTop =
+    conversationLog.scrollHeight - conversationLog.clientHeight;
 }
 
 function appendWebSources(sources) {
@@ -215,7 +212,86 @@ async function startAssistantAudio(call) {
   }
 }
 
+function releaseCamera(call) {
+  call.cameraTrack?.stop();
+  call.cameraTrack = undefined;
+  if (active !== call) return;
+  camera.disabled = true;
+  camera.dataset.sharing = 'false';
+  camera.textContent = 'Share camera';
+  preview.hidden = true;
+  preview.srcObject = null;
+  cameraStatus.textContent =
+    'Camera off. Describe an item by voice or share video with OpenAI.';
+}
+
+function reportCamera(call) {
+  // During Standby, deliver only the latest change when speech resumes.
+  call.cameraUpdatePending = inferencePanel.dataset.state !== 'active';
+  if (call.cameraUpdatePending || call.events.readyState !== 'open') return;
+  try {
+    call.events.send(
+      JSON.stringify({
+        type: 'session.instructions.append',
+        event_id: crypto.randomUUID(),
+        delegation_id: null,
+        content: !preview.hidden
+          ? "The camera is on. Use fresh frames for the current view. Don't announce this change."
+          : "The camera is off. Earlier images are history. You have no live view. Don't announce this change.",
+      }),
+    );
+  } catch {
+    // A closing data channel must not prevent camera cleanup.
+    traceDebug(call, 'Could not report camera state');
+  }
+}
+
+async function stopSharing(call) {
+  releaseCamera(call);
+  reportCamera(call);
+  try {
+    await call.video.sender.replaceTrack(null);
+  } catch {
+    // Local capture has stopped even if the connection closed during detachment.
+  }
+  if (active === call && !call.closing) camera.disabled = false;
+}
+
+camera.addEventListener('click', async () => {
+  const call = active;
+  if (!call || call.closing || camera.disabled) return;
+  if (call.cameraTrack) return stopSharing(call);
+
+  camera.disabled = true;
+  cameraStatus.textContent = 'Waiting for camera access...';
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    const [track] = stream.getVideoTracks();
+    if (active !== call || call.closing) return track.stop();
+    call.cameraTrack = track;
+    await call.video.sender.replaceTrack(track);
+    if (active !== call || call.closing) return;
+    if (track.readyState === 'ended') return stopSharing(call);
+    track.addEventListener('ended', () => {
+      if (call.cameraTrack === track) return stopSharing(call);
+    });
+    preview.srcObject = stream;
+    preview.hidden = false;
+    camera.dataset.sharing = 'true';
+    camera.textContent = 'Stop sharing';
+    cameraStatus.textContent =
+      'Sharing camera with OpenAI, even while muted or in Standby.';
+    reportCamera(call);
+  } catch {
+    if (active !== call || call.closing) return;
+    releaseCamera(call);
+    cameraStatus.textContent = 'Camera unavailable. Keep talking or try again.';
+  }
+  if (active === call && !call.closing) camera.disabled = false;
+});
+
 function cleanup(call) {
+  releaseCamera(call);
   clearTimeout(call.timeout);
   call.microphone?.getTracks().forEach((track) => track.stop());
   call.events?.close();
@@ -236,6 +312,7 @@ function end(call) {
   if (active !== call || call.closing) return;
   clearTimeout(call.timeout);
   call.closing = true;
+  releaseCamera(call);
   traceDebug(call, 'Disconnecting');
   setCallControl('closing');
   mute.disabled = true;
@@ -308,6 +385,16 @@ callControl.addEventListener('click', async () => {
     call.microphone
       .getTracks()
       .forEach((track) => call.peer.addTrack(track, call.microphone));
+    // Negotiate video once, without requesting camera access.
+    const capabilities = globalThis.RTCRtpSender?.getCapabilities?.('video');
+    if (
+      !capabilities ||
+      capabilities.codecs.some(
+        (codec) => codec.mimeType.toLowerCase() === 'video/h264',
+      )
+    ) {
+      call.video = call.peer.addTransceiver('video', { direction: 'sendonly' });
+    }
     call.peer.addEventListener('track', (event) => {
       if (active !== call || call.closing) return;
       audio.srcObject = new MediaStream([event.track]);
@@ -325,6 +412,10 @@ callControl.addEventListener('click', async () => {
         if (inferencePanel.dataset.state === 'idle') setInference('waiting');
         setCallControl('connected');
         mute.disabled = false;
+        camera.disabled = call.video?.currentDirection !== 'sendonly';
+        if (camera.disabled)
+          cameraStatus.textContent =
+            'Video unavailable. You can still use voice.';
       }
       // The server is the only function executor; this channel never runs tools.
     });
@@ -377,6 +468,8 @@ callControl.addEventListener('click', async () => {
             setInference(
               event.type === 'session.paused' ? 'standby' : 'active',
             );
+            if (event.type === 'session.resumed' && call.cameraUpdatePending)
+              reportCamera(call);
           }
         } else if (
           event.type === 'session.input_transcript.delta' ||

@@ -1,6 +1,6 @@
 # GPT-Live with an Agents SDK specialist
 
-This local browser example uses GPT-Live 1.1, an Agents SDK order specialist, and hosted Web Search to demonstrate speech-triggered Standby, multilingual conversation, and Responses delegation. The managed Responses backend calls `ask_order_agent` for order questions. The Node.js server runs the specialist with `run()` and returns the result.
+This local browser example uses GPT-Live-1.2 with optional camera sharing, an Agents SDK clothing specialist, and hosted Web Search to demonstrate speech-triggered Standby, multilingual conversation, and Responses delegation. The managed Responses backend calls `ask_order_agent` for stock checks and order questions. The Node.js server runs the specialist with `run()` and returns the result.
 
 ## When to use this pattern
 
@@ -41,30 +41,35 @@ pnpm -F live start
 
 Open [http://localhost:8000](http://localhost:8000), select **Connect**, and grant microphone permission. Try this sequence in one call.
 
-1. When the demo is waiting for speech, ask "What's the status of order A zero zero four two?" To try a language switch, ask for the reply in Japanese. The fictional order A0042 has shipped and is expected September 15.
-2. After the assistant finishes speaking, stay quiet until the inference panel shows **Standby**. Inference pauses after 20 seconds without an input or output transcript. The same call and conversation history stay available.
-3. Say "Actually, the last digit is three. Could you tell me the status in English?" Speech resumes inference. The specialist checks order A0043, which is processing with no shipping date confirmed.
+1. Ask "Do you have a navy hoodie in medium?" The specialist should find 36 in stock. Try "What about a red one in XL?" That size is sold out. You can ask in another language or leave out the size to check all sizes.
+2. Optionally select **Share camera** and allow camera access. Use the mirrored preview to show your top. Ask "Do you have a top like this in the same color, size M?" Then try "Same shape, but in blue." The assistant should check stock for each request. A visual match is approximate. If the view is unclear or the camera is unavailable, describe the garment by voice.
+3. If the camera is on, select **Stop sharing**. Ask "What's the status of order A zero zero four two?" The navy hoodie in M has shipped and is expected September 15.
+4. Wait for **Standby** after 20 seconds without an input or output transcript. Say "Actually, the last digit is three. Could you tell me the status in Japanese?" Speech resumes the same conversation. Order A0043 is a white crew-neck T-shirt in L, still processing with no confirmed shipping date.
 
-If the browser blocks autoplay, select **Play assistant audio**. The microphone button mutes local capture while backend work continues. **Disconnect** aborts application-owned Agent runs, requests Live finalization, and releases the microphone and connections.
+**Camera privacy**
+
+Video goes to OpenAI while sharing, including when the microphone is muted or the call is in Standby. Only speech wakes the session. Keep the garment in view as you speak. Select **Stop sharing** to end capture. Earlier images can remain in context, and recent buffered frames can still reach the managed Responses model.
+
+If the browser blocks autoplay, select **Play assistant audio**. The microphone button mutes only microphone input while backend work continues. **Disconnect** aborts application-owned Agent runs, requests Live finalization, and releases the camera, microphone and connections.
 
 To try hosted Web Search, say "Search the web for the latest OpenAI API news." When the backend cites sources, their links appear in the conversation timeline. Turn on **Debug events** to see the last call's event trace beside the timeline on wider screens and below it on smaller screens. The trace records browser and sideband timing and command identifiers without including raw event payloads.
 
-The example uses the Live HTTP and WebSocket endpoints. Active and Standby time have [different rates](https://developers.openai.com/api/docs/models/gpt-live-1.1). The app shows their durations after disconnection when Live reports both. Both backend models can incur separate usage charges.
+The example uses the Live HTTP and WebSocket endpoints. See [Live session pricing](https://developers.openai.com/api/docs/pricing#live-session-duration) for active and Standby rates. The app shows their durations after disconnection when Live reports both. Both backend models can incur separate usage charges.
 
 ## How it works
 
-1. The browser creates a WebRTC offer and sends it over an application WebSocket.
-2. The server creates a Live session with speech wake and Responses delegation and attaches a sideband before returning the SDP answer. Audio travels between the browser and OpenAI. The sideband forwards `session.paused` and `session.resumed` so the browser can display the inference state.
+1. The browser creates a WebRTC offer with microphone audio and a send-only video transceiver when supported. It sends the offer over an application WebSocket. The camera stays off until the caller selects **Share camera**. The browser uses `replaceTrack()` to start and stop video on the same connection.
+2. The server creates a Live session with speech wake and Responses delegation and attaches a sideband before returning the SDP answer. Media travels between the browser and OpenAI. The sideband forwards `session.paused` and `session.resumed` so the browser can display the inference state.
 3. The managed Responses model turns the conversation into a self-contained `ask_order_agent(request)` function call.
 4. The server collects completed function items from nested `response.output_item.done` events. It does not read pending calls from the empty terminal `response.output` snapshot.
-5. A promise queue runs the specialist while the receiver continues processing Live events. The specialist uses a read-only `lookup_order` tool.
+5. A promise queue runs the specialist while the receiver continues processing Live events. The specialist uses `lookup_order` for order status and `check_stock` for inventory. Both tools are read-only.
 6. The worker submits every required `function_call_output` for a completed response before sending one `response.create` continuation.
 
 The server executes the specialist function. The managed Responses backend runs [hosted Web Search](https://developers.openai.com/api/docs/guides/live-delegation#add-hosted-tools) and the server extracts citations from completed backend message items. The browser timeline displays transcript fragments, specialist updates, and source links in arrival order. It preserves transcript fragments verbatim and groups adjacent updates from the same speaker or the specialist. Listen to the call for the assistant's spoken reply.
 
 ### What the specialist knows on each call
 
-During the Live conversation, Live supplies context to the managed Responses backend. The backend's instructions ask it to include the relevant context, order ID, and latest corrections in each `ask_order_agent` request. The specialist receives that request string, not the full voice transcript or an automatically shared conversation history.
+During the Live conversation, Live supplies context to the managed Responses backend. When sharing video, GPT-Live can include [sampled frames](https://developers.openai.com/api/docs/guides/live-delegation#add-images-and-visual-context) in that context, which can add cost and latency. The specialist receives only the text of each `ask_order_agent` request. The backend should translate visual references and corrections into a self-contained request such as "Check a blue V-neck sweater in M."
 
 For example, after "Check order A0042" followed by "Actually, A0043," a self-contained specialist request could be "Check the status of order A0043. The user corrected the earlier order ID A0042." A request such as "Actually, A0043" alone leaves the specialist without the task it needs to perform.
 
@@ -82,7 +87,7 @@ This is a localhost demo. The server binds to `127.0.0.1:8000` and accepts the t
 
 The example has no persistence, automatic reconnection, application-level retries, write operations, or client delegation. Duplicate function events are ignored within one connection. Agent errors become a short failure result; transport errors stop processing instead of rerunning work or blindly resending results. The configured SDK model retry policy still applies within a specialist run.
 
-Corrections are handled through the managed Responses model's conversation context and subsequent function calls. Every result includes its order ID and returns to the original call ID. The example does not infer cancellation from transcript fragments or claim that a spoken correction cancels work already running.
+Corrections are handled through the managed Responses model's conversation context and subsequent function calls. Each function result returns to the original call ID. Stock checks require no order ID. The example does not infer cancellation from transcript fragments or claim that a spoken correction cancels work already running.
 
 If the initial browser offer or Live session creation fails, the browser and server terminal identify the failed stage. OpenAI HTTP failures include the status, fixed troubleshooting guidance, and request ID when available; network errors and timeouts have separate messages. Raw API error messages, response bodies, headers, and credentials are not logged. Keep the request ID when reporting a failure.
 

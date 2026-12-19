@@ -95,6 +95,55 @@ function responseEvents(
   );
 }
 
+it.each([
+  { style: 'hoodie', color: 'navy', size: 'M', stock: { M: 36 } },
+  { style: 'hoodie', color: 'red', size: 'XL', stock: { XL: 0 } },
+  { style: 'blazer', color: 'silver', size: 'S', stock: {} },
+  {
+    style: 'crew-neck T-shirt',
+    color: 'white',
+    size: null,
+    stock: { XS: 12, S: 24, M: 36, L: 30, XL: 18, XXL: 10 },
+  },
+])(
+  'checks $color $style stock for size $size through the specialist',
+  async ({ stock, ...item }) => {
+    const model = new ScriptedModel([
+      modelResponse([
+        functionCall('check_stock', item, { callId: 'lookup_1' }),
+      ]),
+      modelResponse([assistantMessage('Stock checked.')]),
+    ]);
+    const send = vi.fn();
+    const handler = new DelegationHandler(
+      createOrderAgent(model),
+      send,
+      vi.fn(),
+      vi.fn(),
+    );
+    const request = `Check stock for a ${item.color} ${item.style}, ${item.size ?? 'all sizes'}.`;
+    for (const event of responseEvents(['stock'], 'response_1', request))
+      handler.receive(event);
+    await handler.settled();
+    expect(model.calls[1].request.input).toContainEqual(
+      expect.objectContaining({
+        type: 'function_call_result',
+        output: expect.objectContaining({
+          text: JSON.stringify({
+            style: item.style,
+            color: item.color,
+            stock_by_size: stock,
+          }),
+        }),
+      }),
+    );
+    expect(send.mock.calls[0][0].item).toMatchObject({
+      call_id: 'stock',
+      output: 'Stock checked.',
+    });
+  },
+);
+
 it('runs the specialist tool, deduplicates calls, and continues after all results', async () => {
   const model = new ScriptedModel([
     modelResponse([
@@ -163,7 +212,9 @@ it('runs the specialist tool, deduplicates calls, and continues after all result
       expect.objectContaining({
         type: 'function_call_result',
         output: expect.objectContaining({
-          text: expect.stringContaining('September 15'),
+          text: expect.stringContaining(
+            'Navy hoodie, size M. Shipped. Expected delivery: September 15.',
+          ),
         }),
       }),
     ]),
@@ -653,6 +704,9 @@ it('creates a speech-wake session with both tools and forwards the SDP unchanged
     't=0 0',
     'm=audio 9 UDP/TLS/RTP/SAVPF 111',
     'a=rtpmap:111 opus/48000/2',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96',
+    'a=rtpmap:96 H264/90000',
+    'a=sendonly',
     '',
   ].join('\r\n');
   const session = handleBrowser(browser.asWebSocket(), client);
@@ -664,7 +718,7 @@ it('creates a speech-wake session with both tools and forwards the SDP unchanged
       body: expect.objectContaining({
         transport: { type: 'webrtc', sdp },
         session: expect.objectContaining({
-          model: 'gpt-live-1.1',
+          model: 'gpt-live-1.2',
           wake_policy: { type: 'speech' },
           idle_timeout_s: 20,
           delegation: {
