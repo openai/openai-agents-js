@@ -110,6 +110,20 @@ function hasAssistantOutputAudio(item: RealtimeItem): boolean {
   );
 }
 
+function serializeHistoryItem(item: RealtimeItem): string {
+  // Ignore object key order while preserving JSON values and array positions.
+  return JSON.stringify(item, (_, value) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return value;
+    }
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, value[key]]),
+    );
+  });
+}
+
 /**
  * Compare two conversation histories to determine the removals, additions, and updates.
  * @param oldHistory - The old history.
@@ -130,7 +144,7 @@ export function diffRealtimeHistory(
     oldHistory.some(
       (oldItem) =>
         oldItem.itemId === item.itemId &&
-        JSON.stringify(oldItem) !== JSON.stringify(item),
+        serializeHistoryItem(oldItem) !== serializeHistoryItem(item),
     ),
   );
   const unsupportedReplay = [...additions, ...updates].find(
