@@ -676,11 +676,13 @@ export class OpenAIRealtimeWebSocket
           url = options.url;
           this.#defaultUrl = options.url;
         } else if (callId) {
-          url = `wss://api.openai.com/v1/realtime?call_id=${callId}`;
+          const params = new URLSearchParams({ call_id: callId });
+          url = `wss://api.openai.com/v1/realtime?${params}`;
         } else if (this.#defaultUrl) {
           url = this.#defaultUrl;
         } else {
-          url = `wss://api.openai.com/v1/realtime?model=${this.currentModel}`;
+          const params = new URLSearchParams({ model: this.currentModel });
+          url = `wss://api.openai.com/v1/realtime?${params}`;
         }
         this.#url = url;
 

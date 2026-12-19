@@ -145,6 +145,29 @@ describe('OpenAIRealtimeWebSocket', () => {
     session.close();
   });
 
+  it.each([
+    ['model', 'model', 'gpt-realtime&call_id=call_other#part'],
+    ['callId', 'call_id', 'call_test+%26&model=other#part'],
+  ])(
+    'keeps %s in one WebSocket query parameter',
+    async (option, key, value) => {
+      const session = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+        transport: 'websocket',
+      });
+      const connecting = session.connect({
+        apiKey: 'ek_test',
+        [option]: value,
+      });
+      await vi.runAllTimersAsync();
+      await connecting;
+
+      const url = new URL(lastFakeSocket.url);
+      expect([...url.searchParams]).toEqual([[key, value]]);
+      expect(url.hash).toBe('');
+      session.close();
+    },
+  );
+
   it('connection flow emits connection_change events', async () => {
     const ws = new OpenAIRealtimeWebSocket();
     const statuses: string[] = [];
