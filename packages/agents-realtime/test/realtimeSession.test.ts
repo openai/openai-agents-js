@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { ScriptedRealtimeTransport } from '../src/testing';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
 import type { RealtimeItem } from '../src/items';
@@ -56,6 +57,38 @@ class FakeMCPServer implements MCPServer {
     },
   ]);
 }
+
+describe('RealtimeSession connection model', () => {
+  it.each([undefined, 'gpt-realtime'])(
+    'uses the connect override and falls back to %s on reconnect',
+    async (model) => {
+      const transport = new ScriptedRealtimeTransport();
+      const session = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+        transport,
+        model,
+      });
+
+      await session.connect({ apiKey: 'test', model: 'gpt-realtime-mini' });
+      const first = await transport.expectCall('connect');
+      expect(first.options.model).toBe('gpt-realtime-mini');
+      expect(first.options.initialSessionConfig?.model).toBe(
+        'gpt-realtime-mini',
+      );
+
+      await session.updateAgent(new RealtimeAgent({ name: 'B' }));
+      const update = await transport.expectCall('updateSessionConfig');
+      expect(update.config.model).toBe('gpt-realtime-mini');
+      session.close();
+      await transport.expectCall('close');
+
+      await session.connect({ apiKey: 'test' });
+      const second = await transport.expectCall('connect');
+      expect(second.options.model).toBe(model);
+      expect(second.options.initialSessionConfig?.model).toBe(model);
+      session.close();
+    },
+  );
+});
 
 describe('RealtimeSession', () => {
   let transport: FakeTransport;
