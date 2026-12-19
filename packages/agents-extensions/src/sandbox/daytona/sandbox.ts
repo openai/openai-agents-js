@@ -8,6 +8,7 @@ import {
   type SandboxClient,
   type SandboxClientCreateArgs,
   type SandboxClientOptions,
+  type SandboxClientResumeOptions,
   type SandboxPreservedSessionReuseOptions,
   type SandboxArchiveLimits,
   type SandboxConcurrencyLimits,
@@ -1517,6 +1518,7 @@ export class DaytonaSandboxClient implements SandboxClient<
 
   async resume(
     state: DaytonaSandboxSessionState,
+    options: SandboxClientResumeOptions<DaytonaSandboxClientOptions> = {},
   ): Promise<DaytonaSandboxSession> {
     assertRemoteSandboxSessionStateCanResume(state);
     const live = this.#liveClients.get(state);
@@ -1530,7 +1532,9 @@ export class DaytonaSandboxClient implements SandboxClient<
         'Daytona live resume requires the original apiUrl, credential and sandbox ID.',
       );
     }
-    const client = live?.client ?? (await this.clientForRestoredState(state));
+    const client =
+      live?.client ??
+      (await this.clientForRestoredState(state, options.clientOptions));
     let sandbox: DaytonaSandboxLike;
     try {
       sandbox = await client.get(state.sandboxId);
@@ -1567,7 +1571,9 @@ export class DaytonaSandboxClient implements SandboxClient<
 
   private async clientForRestoredState(
     state: DaytonaSandboxSessionState,
+    clientOptions?: DaytonaSandboxClientOptions,
   ): Promise<DaytonaClientLike> {
+    const trusted = { ...this.options, ...clientOptions };
     const { apiKey, apiUrl } = state;
     // The provider would silently replace blank fields with ambient defaults.
     if (apiUrl !== undefined && !apiUrl.trim())
@@ -1583,23 +1589,23 @@ export class DaytonaSandboxClient implements SandboxClient<
     // source, mount or runtime environment would be handed to that account.
     if (
       apiKey !== undefined &&
-      this.options.apiKey === undefined &&
-      this.options.apiUrl === undefined &&
-      this.options.target === undefined &&
+      trusted.apiKey === undefined &&
+      trusted.apiUrl === undefined &&
+      trusted.target === undefined &&
       Object.keys(state.environment ?? {}).length === 0 &&
-      Object.keys(this.options.env ?? {}).length === 0 &&
+      Object.keys(trusted.env ?? {}).length === 0 &&
       !manifestContainsLocalSource(state.manifest) &&
       !manifestHasInContainerMounts(state.manifest)
     ) {
       return createDaytonaClient({ apiKey, apiUrl, target: state.target });
     }
-    if (apiUrl !== undefined && apiUrl !== this.options.apiUrl) {
+    if (apiUrl !== undefined && apiUrl !== trusted.apiUrl) {
       throw new UserError('Daytona resume requires a matching trusted apiUrl.');
     }
-    if (apiKey !== undefined && apiKey !== this.options.apiKey) {
+    if (apiKey !== undefined && apiKey !== trusted.apiKey) {
       throw new UserError('Daytona resume requires a matching trusted apiKey.');
     }
-    return createDaytonaClient(this.options);
+    return createDaytonaClient(trusted);
   }
 
   private async recreateFromPersistedState(

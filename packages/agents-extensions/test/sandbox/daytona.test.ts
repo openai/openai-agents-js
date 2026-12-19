@@ -1,7 +1,10 @@
 import { makePaxRecord, makeTarArchive } from './tarFixture';
+import { Runner } from '@openai/agents-core';
+import { ScriptedModel, assistantMessage } from '@openai/agents-core/testing';
 import {
   boxMount,
   Manifest,
+  SandboxAgent,
   SandboxMountError,
   SandboxProviderError,
   SandboxUnsupportedFeatureError,
@@ -12,6 +15,7 @@ import { liveMountCredentialAuthorityMatches } from '@openai/agents-core/sandbox
 import {
   DaytonaCloudBucketMountStrategy,
   DaytonaSandboxClient,
+  type DaytonaSandboxClientOptions,
 } from '../../src/sandbox/daytona';
 import {
   resolvedRemoteEffectivePathFromCommand,
@@ -1471,6 +1475,67 @@ describe('DaytonaSandboxClient', () => {
       expect(daytonaConstructorMock).not.toHaveBeenCalled();
     },
   );
+
+  describe('restoring a Daytona account through the runner', () => {
+    const account = {
+      apiUrl: 'https://saved.example.test',
+      apiKey: 'saved-key',
+    };
+
+    async function resume(
+      options: DaytonaSandboxClientOptions,
+      defaults?: DaytonaSandboxClientOptions,
+    ) {
+      const client = new DaytonaSandboxClient(defaults);
+      const sessionState = await client.deserializeSessionState({
+        ...account,
+        sandboxId: 'daytona-test',
+        manifest: { root: '/home/daytona/workspace', entries: {} },
+      });
+      const agent = new SandboxAgent({
+        name: 'DaytonaWorker',
+        defaultManifest: new Manifest(),
+        model: new ScriptedModel([[assistantMessage('done')]]),
+      });
+      return new Runner({ tracingDisabled: true }).run(agent, 'Hello', {
+        sandbox: { client, sessionState, options },
+      });
+    }
+
+    test('uses matching per-run credentials with the current environment', async () => {
+      const result = await resume({
+        ...account,
+        env: { TOKEN: 'current-token' },
+      });
+      expect(result.finalOutput).toBe('done');
+      expect(daytonaConstructorMock).toHaveBeenCalledWith(
+        expect.objectContaining(account),
+      );
+      expect(getMock).toHaveBeenCalledWith('daytona-test');
+    });
+
+    test('overrides the default key and inherits the configured endpoint', async () => {
+      await resume(
+        { apiKey: account.apiKey },
+        { ...account, apiKey: 'default-key' },
+      );
+      expect(daytonaConstructorMock).toHaveBeenCalledWith(
+        expect.objectContaining(account),
+      );
+    });
+
+    test.each(['apiUrl', 'apiKey'] as const)(
+      'rejects a conflicting per-run %s before provider access',
+      async (field) => {
+        const override =
+          field === 'apiUrl' ? 'https://other.example.test' : 'other-key';
+        await expect(resume({ ...account, [field]: override })).rejects.toThrow(
+          field,
+        );
+        expect(daytonaConstructorMock).not.toHaveBeenCalled();
+      },
+    );
+  });
 
   test('never sends current credentials to an endpoint restored without its key', async () => {
     const original = new DaytonaSandboxClient({
