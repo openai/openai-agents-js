@@ -151,6 +151,34 @@ function ids(items: RealtimeItem[]) {
 }
 
 describe('Realtime history placement with delayed acknowledgements', () => {
+  it('rejects a pair swap even with updated predecessors before sending changes', async () => {
+    const { session, transport } = await setup(
+      ['a', 'b', 'c', 'd'].map((id) => message(id)),
+    );
+    const [a, b, c, d] = session.history.filter(
+      (item) => item.type === 'message',
+    );
+    expect(() =>
+      session.updateHistory([
+        { ...c, previousItemId: null },
+        d,
+        { ...a, previousItemId: 'd' },
+        b,
+      ]),
+    ).toThrow('cannot reorder existing items');
+    expect(transport.sent).toEqual([]);
+    expect(ids(session.history)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('rejects callback reversal without applying an append or changing local history', async () => {
+    const { session, transport } = await setup();
+    expect(() =>
+      session.updateHistory((history) => [...history.reverse(), message('x')]),
+    ).toThrow('cannot reorder existing items');
+    expect(transport.sent).toEqual([]);
+    expect(ids(session.history)).toEqual(['a', 'b', 'c']);
+  });
+
   it('inserts after a pending recreation and preserves corrected content', async () => {
     const { transport, session, errors } = await setup();
     session.updateHistory((history) =>
