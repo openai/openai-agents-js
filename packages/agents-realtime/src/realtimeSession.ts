@@ -60,6 +60,7 @@ import {
 import { RealtimeItem } from './items';
 import {
   DEFAULT_OPENAI_REALTIME_SESSION_CONFIG,
+  OpenAIRealtimeBase,
   OpenAIRealtimeModels,
 } from './openaiRealtimeBase';
 import { OpenAIRealtimeWebRTC } from './openaiRealtimeWebRtc';
@@ -203,7 +204,7 @@ export type RealtimeSessionConnectOptions = {
   apiKey: string | (() => string | Promise<string>);
 
   /**
-   * The model to use for the connection.
+   * The model to use for this connection, overriding the session constructor model.
    */
   model?: OpenAIRealtimeModels | (string & {});
 
@@ -449,6 +450,7 @@ export class RealtimeSession<
   // the agent would drop audio format overrides (e.g. g711_ulaw) and revert to
   // transport defaults causing issues for integrations like Twilio.
   #lastSessionConfig: Partial<RealtimeSessionConfig> | null = null;
+  #transportDefaultModel?: string;
   #defaultAudioFormat: RealtimeAudioFormat | undefined;
   #automaticallyTriggerResponseForMcpToolCalls: boolean = true;
   #toolExecution: RealtimeToolExecutionConfig | undefined;
@@ -623,6 +625,7 @@ export class RealtimeSession<
     additionalConfig: Partial<RealtimeSessionConfig> = {},
     preparedAgent?: PreparedRealtimeAgentState<TBaseContext>,
     connectionGeneration?: number,
+    model = this.options.model,
   ): Promise<Partial<RealtimeSessionConfig>> {
     const configAgent = preparedAgent?.agent ?? this.#currentAgent;
     const configTools = preparedAgent?.toolDefinitions ?? this.#currentTools;
@@ -711,11 +714,18 @@ export class RealtimeSession<
     }
 
     // Note: Certain fields cannot be updated after the session begins, such as voice and model
+    // WebRTC can reuse a connection even when a later connect requests another model.
+    if (phase === 'update') {
+      model =
+        this.#transport instanceof OpenAIRealtimeBase
+          ? this.#transport.currentModel
+          : this.#lastSessionConfig?.model;
+    }
     const fullConfig: Partial<RealtimeSessionConfig> = {
       ...base,
       instructions,
       voice: resolvedVoice,
-      model: this.options.model,
+      model,
       tools: configTools,
       tracing: tracingConfig,
       prompt:
@@ -2130,16 +2140,26 @@ export class RealtimeSession<
       this.#setEventListeners();
       this.#eventListenersAttached = true;
     }
+    // Built-in transports replace currentModel when connecting with an override.
+    if (
+      options.model !== undefined &&
+      this.#transport instanceof OpenAIRealtimeBase
+    ) {
+      this.#transportDefaultModel ??= this.#transport.currentModel;
+    }
     const initialSessionConfig = await this.#getSessionConfig(
       'initial',
       this.options.config,
+      undefined,
+      connectionGeneration,
+      options.model ?? this.options.model ?? this.#transportDefaultModel,
     );
     if (connectionGeneration !== this.#connectionGeneration) {
       return;
     }
     await this.#transport.connect({
       apiKey: options.apiKey ?? this.options.apiKey,
-      model: this.options.model,
+      model: initialSessionConfig.model,
       url: options.url,
       callId: options.callId,
       initialSessionConfig,

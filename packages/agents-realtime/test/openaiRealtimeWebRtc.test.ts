@@ -447,6 +447,35 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
     });
   });
 
+  it('keeps the first connect model when WebRTC joins a pending connection', async () => {
+    const transport = new OpenAIRealtimeWebRTC();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+      transport,
+      model: 'gpt-realtime',
+    });
+    const key = createDeferred<string>();
+    const connect = vi.spyOn(transport, 'connect');
+    const first = session.connect({
+      apiKey: () => key.promise,
+      model: 'gpt-realtime-mini',
+    });
+    await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
+    const second = session.connect({ apiKey: 'ek_second' });
+    await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(2));
+    key.resolve('ek_first');
+    await Promise.all([first, second]);
+
+    const channel = lastChannel as FakeRTCDataChannel;
+    const expected = {
+      type: 'session.update',
+      session: { model: 'gpt-realtime-mini' },
+    };
+    expect(JSON.parse(channel.sent[0])).toMatchObject(expected);
+    await session.updateAgent(new RealtimeAgent({ name: 'B' }));
+    expect(JSON.parse(channel.sent.at(-1)!)).toMatchObject(expected);
+    session.close();
+  });
+
   it('updates currentModel on connect', async () => {
     const rtc = new OpenAIRealtimeWebRTC();
     await rtc.connect({ apiKey: 'ek_test', model: 'rtc-model' });
