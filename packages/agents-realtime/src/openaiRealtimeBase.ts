@@ -156,7 +156,7 @@ function normalizeRealtimeMessageContent(
   });
 }
 
-function cloneRealtimeEvent<T>(event: T): T {
+function cloneRealtimeData<T>(event: T): T {
   if (typeof globalThis.structuredClone === 'function') {
     return globalThis.structuredClone(event);
   }
@@ -253,7 +253,7 @@ export abstract class OpenAIRealtimeBase
     const result = parseRealtimeEvent(event);
     const { data: parsed, raw } = result;
     if (raw === null) return;
-    this.emit('*', cloneRealtimeEvent(raw));
+    this.emit('*', cloneRealtimeData(raw));
     if (parsed === null) return;
 
     if (parsed.type === 'conversation.item.added' && parsed.item.id) {
@@ -729,6 +729,7 @@ export abstract class OpenAIRealtimeBase
   ): RealtimeSessionPayload {
     const newConfig = toNewSessionConfig(config);
 
+    const defaults = cloneRealtimeData(DEFAULT_OPENAI_REALTIME_SESSION_CONFIG);
     const noiseReductionOverride = newConfig.audio?.input?.noiseReduction;
     const transcriptionOverride = newConfig.audio?.input?.transcription;
     const turnDetectionOverride = OpenAIRealtimeBase.buildTurnDetectionConfig(
@@ -740,44 +741,34 @@ export abstract class OpenAIRealtimeBase
       instructions: newConfig.instructions,
       model: newConfig.model ?? this.#model,
       output_modalities:
-        newConfig.outputModalities ??
-        DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.outputModalities,
+        newConfig.outputModalities ?? defaults.outputModalities,
       audio: {
         input: {
           format:
-            newConfig.audio?.input?.format ??
-            DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input?.format,
+            newConfig.audio?.input?.format ?? defaults.audio?.input?.format,
           noise_reduction:
             noiseReductionOverride === undefined
-              ? DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input
-                  ?.noiseReduction
+              ? defaults.audio?.input?.noiseReduction
               : noiseReductionOverride,
           transcription:
             transcriptionOverride === undefined
-              ? DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input
-                  ?.transcription
+              ? defaults.audio?.input?.transcription
               : transcriptionOverride,
           turn_detection:
             turnDetectionOverride === undefined
-              ? DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input
-                  ?.turnDetection
+              ? defaults.audio?.input?.turnDetection
               : turnDetectionOverride,
         },
         output: {
           format:
-            newConfig.audio?.output?.format ??
-            DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.output?.format,
+            newConfig.audio?.output?.format ?? defaults.audio?.output?.format,
           voice:
-            newConfig.audio?.output?.voice ??
-            DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.output?.voice,
+            newConfig.audio?.output?.voice ?? defaults.audio?.output?.voice,
           speed:
-            newConfig.audio?.output?.speed ??
-            DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.output?.speed,
+            newConfig.audio?.output?.speed ?? defaults.audio?.output?.speed,
         },
       },
-      tool_choice:
-        newConfig.toolChoice ??
-        DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.toolChoice,
+      tool_choice: newConfig.toolChoice ?? defaults.toolChoice,
       ...(typeof newConfig.parallelToolCalls === 'undefined'
         ? {}
         : { parallel_tool_calls: newConfig.parallelToolCalls }),
