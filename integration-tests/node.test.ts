@@ -2,6 +2,7 @@ import { describe, test, expect, beforeAll } from 'vitest';
 import { execa as execaBase } from 'execa';
 import { readFile } from 'node:fs/promises';
 
+import { installNodeFixture } from './_helpers/installNodeFixture';
 import { createIntegrationSubprocessEnv } from './_helpers/env';
 
 const execa = execaBase({
@@ -15,7 +16,10 @@ describe('Node.js', () => {
     console.log('[node] Removing node_modules');
     await execa`rm -rf node_modules`;
     console.log('[node] Installing dependencies');
-    await execa`npm install`;
+    await installNodeFixture(
+      './integration-tests/node',
+      'http://localhost:4873',
+    );
   });
 
   test('should be able to run using CommonJS', { timeout: 15000 }, async () => {

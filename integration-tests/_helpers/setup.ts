@@ -1,11 +1,11 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+// The Node fixture installs SDK tarballs explicitly so npm can resolve Codex.
 const fixtureDirectories = [
   'bun',
   'cloudflare-workers/worker',
   'deno',
-  'node',
   'node-ai-sdk-v2-ts',
   'node-ai-sdk-v3-ts',
   'node-ai-sdk-v4-ts',

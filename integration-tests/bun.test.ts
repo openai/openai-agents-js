@@ -26,7 +26,7 @@ describe('Bun', () => {
     console.log('[bun] Removing node_modules');
     await execa`rm -rf node_modules`;
     console.log('[bun] Installing dependencies');
-    await execa`bun install --minimum-release-age=0`;
+    await execa`bun install --no-save --minimum-release-age=0`;
   });
 
   test('should be able to run', { timeout: 15_000 }, async () => {
@@ -63,7 +63,6 @@ describe('Bun', () => {
   );
 
   afterAll(async () => {
-    await execa`rm -f bun.lock`;
     await rm(bunCacheDir, { recursive: true, force: true });
   });
 });

@@ -23,7 +23,6 @@ const excludedFixtureDirectories = new Set([
 ]);
 const baseEnv = createIntegrationSubprocessEnv({
   EXPO_NO_TELEMETRY: '1',
-  NPM_CONFIG_USERCONFIG: npmConfigPath,
   OPENAI_API_KEY: undefined,
 });
 const fixtureExeca = execaBase({
@@ -62,7 +61,7 @@ describe('React Native', () => {
     await writeFile(
       npmConfigPath,
       [
-        'registry=https://registry.npmjs.org/',
+        'package-lock=false',
         '@openai:registry=http://localhost:4873/',
         '',
       ].join('\n'),

@@ -85,10 +85,7 @@ function workspaceRoots() {
 }
 
 async function validateSource(contract) {
-  const baseline = await materializePublished(
-    contract.packages,
-    'https://registry.npmjs.org',
-  );
+  const baseline = await materializePublished(contract.packages);
   try {
     const baselinePackages = await loadPackageSet(baseline.roots, 'dist');
     const selectedPublicTypeAliases = contract.selectedPublicTypeAliases ?? [];
@@ -122,10 +119,7 @@ async function validateSource(contract) {
 }
 
 async function validateDist(contract) {
-  const baseline = await materializePublished(
-    contract.packages,
-    'https://registry.npmjs.org',
-  );
+  const baseline = await materializePublished(contract.packages);
   try {
     const baselinePackages = await loadPackageSet(baseline.roots, 'dist');
     const candidatePackages = await loadPackageSet(workspaceRoots(), 'dist');
@@ -183,8 +177,7 @@ async function validatePackage(contract, registry) {
 
   await withAcquiredResources(
     [
-      () =>
-        materializePublished(contract.packages, 'https://registry.npmjs.org'),
+      () => materializePublished(contract.packages),
       () => installFromRegistry(registry, true),
     ],
     async ([baseline, allOptionals]) => {
@@ -232,15 +225,9 @@ async function promote(contract, version, contractPath) {
   const hasPreviousBaseline = Object.keys(previousPackages).length > 0;
   return withAcquiredResources(
     [
-      () => materializePublished(packageSpec, 'https://registry.npmjs.org'),
+      () => materializePublished(packageSpec),
       ...(hasPreviousBaseline
-        ? [
-            () =>
-              materializePublished(
-                previousPackages,
-                'https://registry.npmjs.org',
-              ),
-          ]
+        ? [() => materializePublished(previousPackages)]
         : []),
     ],
     async ([released, baseline]) => {
@@ -278,7 +265,7 @@ async function promote(contract, version, contractPath) {
           isSafeWithoutOptionalPeers,
         )),
       );
-      await installOptionalPeers(released, 'https://registry.npmjs.org');
+      await installOptionalPeers(released);
       errors.push(...(await validateRuntime(packages, surfaces)));
       errors.push(
         ...(await validatePublicSpecifiers(

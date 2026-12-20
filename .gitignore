@@ -157,3 +157,9 @@ bundled/
 
 .pnpm-store/
 .vercel/
+
+# Local package manager lockfiles. The workspace uses pnpm-lock.yaml.
+package-lock.json
+bun.lock
+bun.lockb
+deno.lock
