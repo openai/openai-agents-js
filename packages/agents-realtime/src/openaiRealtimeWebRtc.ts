@@ -457,6 +457,11 @@ export class OpenAIRealtimeWebRTC
                 this._onMessage(event);
                 return;
               }
+              // Listeners can interrupt synchronously as soon as they see the response.
+              if (parsed?.type === 'response.created') {
+                this.#cancelOngoingResponse = true;
+                this.#responseCreateSequencer.markResponseCreated();
+              }
               this._onMessage(event);
               if (
                 this.#connectAttemptId !== attemptId ||
@@ -472,10 +477,7 @@ export class OpenAIRealtimeWebRTC
                 this.#responseCreateSequencer.handleResponseCreateError(parsed);
               }
 
-              if (parsed.type === 'response.created') {
-                this.#cancelOngoingResponse = true;
-                this.#responseCreateSequencer.markResponseCreated();
-              } else if (parsed.type === 'response.done') {
+              if (parsed.type === 'response.done') {
                 this.#cancelOngoingResponse = false;
                 this.#responseCreateSequencer.markResponseDone();
               }

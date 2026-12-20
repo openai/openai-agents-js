@@ -205,6 +205,39 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
     });
   });
 
+  it('cancels the response once when agent_start interrupts synchronously', async () => {
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'Agent' }), {
+      transport: new OpenAIRealtimeWebRTC(),
+    });
+    session.on('agent_start', () => session.interrupt());
+    await session.connect({ apiKey: 'ek_test' });
+
+    // Observe the WebRTC messages sent during synchronous session event delivery.
+    const channel = lastChannel as FakeRTCDataChannel;
+    channel.sent.length = 0;
+    channel.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'response.created',
+          event_id: 'created',
+          response: { id: 'resp_1', status: 'in_progress', output: [] },
+        }),
+      }),
+    );
+
+    expect(channel.sent.map((data) => JSON.parse(data))).toEqual([
+      { type: 'response.cancel' },
+      { type: 'output_audio_buffer.clear' },
+    ]);
+
+    channel.sent.length = 0;
+    session.interrupt();
+    expect(channel.sent.map((data) => JSON.parse(data))).toEqual([
+      { type: 'output_audio_buffer.clear' },
+    ]);
+    session.close();
+  });
+
   it('preserves known server payloads on wildcard events', async () => {
     const rtc = new OpenAIRealtimeWebRTC();
     await rtc.connect({ apiKey: 'ek_test' });
