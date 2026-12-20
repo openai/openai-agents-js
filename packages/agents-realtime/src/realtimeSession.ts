@@ -887,25 +887,37 @@ export class RealtimeSession<
       return undefined;
     }
 
-    sourceAgent.emit('agent_handoff', this.#context, newAgent);
-    if (!this.#isCurrentRealtimeInvocation(invocation)) {
-      return undefined;
-    }
-    this.emit('agent_handoff', this.#context, sourceAgent, newAgent);
-    if (!this.#isCurrentRealtimeInvocation(invocation)) {
-      return undefined;
-    }
-
-    // update session with new agent
-    this.#applyPreparedAgent(prepared);
-    const output = getTransferMessage(newAgent);
-    this.#sendCommittedFunctionCallOutput(
-      sourceAgent,
-      invocation,
-      toolCall,
-      output,
-      true,
+    // The transport already has the target's tools. Finish each step while the
+    // invocation is live, even if a listener throws. Report the first error.
+    const errors: unknown[] = [];
+    const finishStep = (step: () => void) => {
+      if (!this.#isCurrentRealtimeInvocation(invocation)) return;
+      try {
+        step();
+      } catch (error) {
+        errors.push(error);
+      }
+    };
+    finishStep(() => {
+      sourceAgent.emit('agent_handoff', this.#context, newAgent);
+      if (this.#isCurrentRealtimeInvocation(invocation)) {
+        this.emit('agent_handoff', this.#context, sourceAgent, newAgent);
+      }
+    });
+    finishStep(() => this.#applyPreparedAgent(prepared));
+    finishStep(() =>
+      this.#sendCommittedFunctionCallOutput(
+        sourceAgent,
+        invocation,
+        toolCall,
+        getTransferMessage(newAgent),
+        true,
+      ),
     );
+    for (const error of errors.slice(1)) {
+      logToolActionError(logger, 'Error completing handoff', error);
+    }
+    if (errors.length) throw errors[0];
 
     return newAgent;
   }
@@ -2020,6 +2032,7 @@ export class RealtimeSession<
     });
 
     this.#transport.on('mcp_tool_call_completed', (toolCall) => {
+      const generation = this.#connectionGeneration;
       this.emit(
         'mcp_tool_call_completed',
         this.#context,
@@ -2027,7 +2040,11 @@ export class RealtimeSession<
         toolCall,
       );
 
-      if (this.#automaticallyTriggerResponseForMcpToolCalls) {
+      if (
+        this.#automaticallyTriggerResponseForMcpToolCalls &&
+        generation === this.#connectionGeneration &&
+        this.#transport.status === 'connected'
+      ) {
         if (this.#transport.requestResponse) {
           this.#transport.requestResponse();
         } else {

@@ -10,6 +10,7 @@ import {
   ModelBehaviorError,
   UserError,
   handoff,
+  hostedMcpTool,
   tool,
   type MCPServer,
 } from '@openai/agents-core';
@@ -1494,6 +1495,148 @@ describe('RealtimeSession', () => {
     expect(sourceHandoff).not.toHaveBeenCalled();
     expect(localTransport.updateSessionConfigCalls).toHaveLength(0);
     expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(0);
+  });
+
+  it.each(['agent', 'session'])(
+    'keeps the submitted handoff when a %s listener throws',
+    async (observer) => {
+      const sourceCall = vi.fn(async () => 'source');
+      const targetCall = vi.fn(async () => 'target');
+      const lookup = (execute: () => Promise<string>) =>
+        tool({
+          name: 'lookup',
+          description: 'Look up an order',
+          parameters: z.object({}),
+          execute,
+        });
+      const target = new RealtimeAgent({
+        name: 'Billing',
+        tools: [lookup(targetCall)],
+      });
+      const source = new RealtimeAgent({
+        name: 'Support',
+        tools: [lookup(sourceCall)],
+        handoffs: [target],
+      });
+      const wire = new FakeTransport();
+      const active = new RealtimeSession(source, { transport: wire });
+      const failure = new Error('observer failed');
+      const log = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const fail = () => {
+        throw failure;
+      };
+      if (observer === 'agent') source.on('agent_handoff', fail);
+      else active.on('agent_handoff', fail);
+      const errors = vi.fn();
+      active.on('error', errors);
+      await active.connect({ apiKey: 'test' });
+
+      wire.emit('function_call', {
+        type: 'function_call',
+        name: 'transfer_to_Billing',
+        callId: 'handoff',
+        arguments: '{}',
+        responseId: 'first',
+      });
+      await vi.waitFor(() =>
+        expect(errors).toHaveBeenCalledWith({ type: 'error', error: failure }),
+      );
+      expect(log).toHaveBeenCalledOnce();
+      log.mockRestore();
+      expect(active.currentAgent.name).toBe(target.name);
+      expect(wire.sendFunctionCallOutputCalls).toHaveLength(1);
+
+      const result = wire.waitForNextFunctionCallOutput();
+      wire.emit('function_call', {
+        type: 'function_call',
+        name: 'lookup',
+        callId: 'order',
+        arguments: '{}',
+        responseId: 'next',
+      });
+      expect((await result)[1]).toBe('target');
+      expect(targetCall).toHaveBeenCalledOnce();
+      expect(sourceCall).not.toHaveBeenCalled();
+      active.close();
+    },
+  );
+
+  it('preserves the handoff error and caches the transfer when an MCP listener also throws', async () => {
+    const target = new RealtimeAgent({ name: 'Billing' });
+    const source = new RealtimeAgent({
+      name: 'Support',
+      handoffs: [target],
+      tools: [
+        hostedMcpTool({
+          serverLabel: 'example',
+          serverUrl: 'https://example.invalid/mcp',
+          requireApproval: 'always',
+        }),
+      ],
+    });
+    const wire = new FakeTransport();
+    const active = new RealtimeSession(source, { transport: wire });
+    const log = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const errors = vi.fn();
+    active.on('error', errors);
+    await active.connect({ apiKey: 'test' });
+    wire.emit('mcp_tools_listed', {
+      serverLabel: 'example',
+      tools: [
+        {
+          name: 'lookup',
+          description: 'Look up an order',
+          input_schema: { type: 'object' },
+        },
+      ],
+    });
+    const failure = new Error('handoff failed');
+    active.on('agent_handoff', () => {
+      throw failure;
+    });
+    active.on('mcp_tools_changed', () => {
+      throw new Error('tools changed');
+    });
+    const call = {
+      type: 'function_call',
+      name: 'transfer_to_Billing',
+      callId: 'handoff',
+      arguments: '{}',
+      responseId: 'first',
+    } as const;
+    wire.emit('function_call', call);
+    await vi.waitFor(() =>
+      expect(errors).toHaveBeenCalledWith({ type: 'error', error: failure }),
+    );
+    expect(wire.sendFunctionCallOutputCalls).toHaveLength(1);
+    const updates = wire.updateSessionConfigCalls.length;
+    wire.emit('function_call', call);
+    await vi.waitFor(() =>
+      expect(wire.sendFunctionCallOutputCalls).toHaveLength(2),
+    );
+    expect(wire.updateSessionConfigCalls).toHaveLength(updates);
+    expect(errors).toHaveBeenCalledOnce();
+    log.mockRestore();
+    active.close();
+  });
+
+  it('skips the automatic MCP response when the completion listener closes the session', () => {
+    const completed = {
+      itemId: 'mcp',
+      type: 'mcp_call',
+      name: 'end_call',
+      arguments: '{}',
+      output: 'done',
+      status: 'completed',
+    } as const;
+    transport.emit('mcp_tool_call_completed', completed);
+    expect(transport.sendEventCalls).toEqual([{ type: 'response.create' }]);
+    session.on('mcp_tool_call_completed', () => session.close());
+    transport.emit('mcp_tool_call_completed', {
+      ...completed,
+      itemId: 'terminal',
+    });
+    expect(transport.sendEventCalls).toHaveLength(1);
   });
 
   it('does not apply a handoff after a handoff listener closes the session', async () => {
