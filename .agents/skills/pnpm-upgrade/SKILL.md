@@ -10,9 +10,9 @@ Use these steps to update pnpm and CI pins without blunt search/replace.
 ## Steps (run from repo root)
 
 1. Resolve the target pnpm release
-   - Query the npm registry before changing the local toolchain: `PNPM_VERSION=$(curl -fsSL https://registry.npmjs.org/pnpm/latest | jq -r .version)`.
+   - Use the same npm configuration for discovery and preflight. Run `PNPM_VERSION=$(npm view pnpm@latest version)` before changing the local toolchain.
    - Abort if the version is missing.
-   - Resolve the exact package integrity: `curl -fsSL "https://registry.npmjs.org/pnpm/${PNPM_VERSION}" | jq -r .dist.integrity`.
+   - Resolve the exact package integrity: `npm view "pnpm@${PNPM_VERSION}" dist.integrity`.
    - Store the result as `PNPM_INTEGRITY`.
    - Abort if the integrity is missing or does not start with `sha512-`.
    - Convert the base64 digest after `sha512-` to lowercase hex, for example:
@@ -55,7 +55,7 @@ Use these steps to update pnpm and CI pins without blunt search/replace.
 8. Verify
    - Run `pnpm -v` and confirm it matches the version portion of `packageManager`.
    - Confirm `packageManager` keeps the exact `+sha512.${PNPM_SHA512_HEX}` suffix.
-   - `git diff` to ensure only intended workflow/package.json changes.
+   - Review `git diff` for the intended workflow and `package.json` changes. Include the generated pnpm toolchain entries in `pnpm-lock.yaml` and verify that workspace dependencies are unchanged.
 
 9. Follow-up
    - If runtime code/build/test config was changed (not typical here), run `$code-change-verification`; otherwise, a light check is enough.
