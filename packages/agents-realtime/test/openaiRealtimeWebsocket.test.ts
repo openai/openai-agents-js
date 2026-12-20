@@ -114,6 +114,29 @@ describe('OpenAIRealtimeWebSocket', () => {
     expect(ws.muted).toBeNull();
   });
 
+  it.each(['alloy', undefined])(
+    'discards the preview voice when connecting with agent voice %s',
+    async (voice) => {
+      const session = new RealtimeSession(
+        new RealtimeAgent({ name: 'A', voice }),
+        { transport: 'websocket' },
+      );
+      const preview = await session.getInitialSessionConfig({
+        audio: { output: { voice: 'marin', speed: 1.2 } },
+      });
+
+      // Check the serialized update because nested voice takes precedence on the wire.
+      const connecting = session.connect({ apiKey: 'ek_test' });
+      await vi.runAllTimersAsync();
+      await connecting;
+      const output = sentPayloads()[0].session.audio.output;
+      expect(output.voice).toBe(voice);
+      expect(output.speed).toBe(1.2);
+      expect(preview).toMatchObject({ audio: { output: { voice: 'marin' } } });
+      session.close();
+    },
+  );
+
   it('restores the transport model after a connection override', async () => {
     const session = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
       transport: new OpenAIRealtimeWebSocket({ model: 'gpt-realtime-mini' }),

@@ -711,6 +711,12 @@ export class RealtimeSession<
           },
         },
       };
+    } else if ('audio' in base && base.audio?.output?.voice !== undefined) {
+      // A cached nested voice would override the current voice during normalization.
+      base.audio = {
+        ...base.audio,
+        output: { ...base.audio.output, voice: resolvedVoice },
+      };
     }
 
     // Note: Certain fields cannot be updated after the session begins, such as voice and model
