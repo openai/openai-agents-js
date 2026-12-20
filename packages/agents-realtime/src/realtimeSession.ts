@@ -898,12 +898,12 @@ export class RealtimeSession<
         errors.push(error);
       }
     };
-    finishStep(() => {
-      sourceAgent.emit('agent_handoff', this.#context, newAgent);
-      if (this.#isCurrentRealtimeInvocation(invocation)) {
-        this.emit('agent_handoff', this.#context, sourceAgent, newAgent);
-      }
-    });
+    finishStep(() =>
+      sourceAgent.emit('agent_handoff', this.#context, newAgent),
+    );
+    finishStep(() =>
+      this.emit('agent_handoff', this.#context, sourceAgent, newAgent),
+    );
     finishStep(() => this.#applyPreparedAgent(prepared));
     finishStep(() =>
       this.#sendCommittedFunctionCallOutput(

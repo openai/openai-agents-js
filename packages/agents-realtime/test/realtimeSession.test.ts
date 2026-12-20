@@ -1639,32 +1639,50 @@ describe('RealtimeSession', () => {
     expect(transport.sendEventCalls).toHaveLength(1);
   });
 
-  it('does not apply a handoff after a handoff listener closes the session', async () => {
-    const targetAgent = new RealtimeAgent({ name: 'CloseHandoffTarget' });
-    const localHandoff = handoff(targetAgent);
-    const sourceAgent = new RealtimeAgent({
-      name: 'CloseHandoffSource',
-      handoffs: [localHandoff],
-    });
-    const localTransport = new FakeTransport();
-    const localSession = new RealtimeSession(sourceAgent, {
-      transport: localTransport,
-    });
-    localSession.on('agent_handoff', () => localSession.close());
-    await localSession.connect({ apiKey: 'test' });
+  it.each([false, true])(
+    'respects a session close during handoff (source listener throws: %s)',
+    async (throws) => {
+      const targetAgent = new RealtimeAgent({ name: 'CloseHandoffTarget' });
+      const localHandoff = handoff(targetAgent);
+      const sourceAgent = new RealtimeAgent({
+        name: 'CloseHandoffSource',
+        handoffs: [localHandoff],
+      });
+      const localTransport = new FakeTransport();
+      const localSession = new RealtimeSession(sourceAgent, {
+        transport: localTransport,
+      });
+      const close = vi.fn(() => localSession.close());
+      localSession.on('agent_handoff', close);
+      const errors = vi.fn();
+      localSession.on('error', errors);
+      const failure = new Error('source listener failed');
+      const log = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      if (throws) {
+        sourceAgent.on('agent_handoff', () => {
+          throw failure;
+        });
+      }
+      await localSession.connect({ apiKey: 'test' });
 
-    localTransport.emit('function_call', {
-      type: 'function_call',
-      name: localHandoff.toolName,
-      callId: 'close-handoff-call',
-      arguments: '{}',
-      responseId: 'close-handoff-response',
-    } as any);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+      localTransport.emit('function_call', {
+        type: 'function_call',
+        name: localHandoff.toolName,
+        callId: 'close-handoff-call',
+        arguments: '{}',
+        responseId: 'close-handoff-response',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(localSession.currentAgent).toBe(sourceAgent);
-    expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(0);
-  });
+      log.mockRestore();
+      expect(close).toHaveBeenCalledOnce();
+      if (throws)
+        expect(errors).toHaveBeenCalledWith({ type: 'error', error: failure });
+      else expect(errors).not.toHaveBeenCalled();
+      expect(localSession.currentAgent).toBe(sourceAgent);
+      expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(0);
+    },
+  );
 
   it('replays a committed realtime handoff without invoking it twice', async () => {
     const targetAgent = new RealtimeAgent({ name: 'ReplayTarget' });
