@@ -16,7 +16,7 @@
   "dependencies": {
     "@openai/agents-core": "workspace:*",
     "@types/ws": "^8.18.2",
-    "ws": "^8.23.2"
+    "ws": "^8.23.3"
   },
   "exports": {
     ".": {
