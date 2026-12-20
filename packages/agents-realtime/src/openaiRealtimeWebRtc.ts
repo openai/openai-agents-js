@@ -319,7 +319,6 @@ export class OpenAIRealtimeWebRTC
             const removeConfigAckListeners = () => {
               if (timeoutId !== undefined) clearTimeout(timeoutId);
               dataChannel.removeEventListener('message', onConfigAck);
-              dataChannel.removeEventListener('close', onClose);
             };
             const fail = (
               error: unknown,
@@ -417,7 +416,17 @@ export class OpenAIRealtimeWebRTC
               }
             };
             const onClose = () => {
-              finish();
+              if (
+                !isActiveAttempt() ||
+                this.#state.dataChannel !== dataChannel
+              ) {
+                return;
+              }
+              if (settled) {
+                this.close();
+              } else {
+                finish();
+              }
             };
             timeoutId = setTimeout(() => {
               if (!settled) {
@@ -488,6 +497,7 @@ export class OpenAIRealtimeWebRTC
             detachOpenHandlers = () => {
               removeConfigAckListeners();
               dataChannel.removeEventListener('message', onMessage);
+              dataChannel.removeEventListener('close', onClose);
             };
 
             try {

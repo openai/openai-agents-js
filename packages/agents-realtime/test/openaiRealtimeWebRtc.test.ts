@@ -159,6 +159,27 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
     lastChannel = null;
   });
 
+  it('disconnects when the established data channel closes and can reconnect', async () => {
+    const rtc = new OpenAIRealtimeWebRTC();
+    const disconnected = vi.fn();
+    rtc.on('disconnected', disconnected);
+    await rtc.connect({ apiKey: 'ek_test' });
+    const previous = lastChannel as FakeRTCDataChannel;
+    previous.close();
+    expect(rtc.status).toBe('disconnected');
+    expect(disconnected).toHaveBeenCalledOnce();
+
+    await rtc.connect({ apiKey: 'ek_test' });
+    expect(lastChannel).not.toBe(previous);
+    previous.dispatchEvent(new Event('close'));
+    rtc.sendEvent({ type: 'input_audio_buffer.clear' });
+    expect(JSON.parse(lastChannel!.sent.at(-1)!)).toEqual({
+      type: 'input_audio_buffer.clear',
+    });
+    expect(disconnected).toHaveBeenCalledOnce();
+    rtc.close();
+  });
+
   it('sends response.cancel when interrupting during a response', async () => {
     const rtc = new OpenAIRealtimeWebRTC();
     await rtc.connect({ apiKey: 'ek_test' });
