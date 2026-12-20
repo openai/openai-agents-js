@@ -410,6 +410,10 @@ export function buildServer(client: OpenAI) {
       const content = await readFile(
         new URL(`./static/${file[0]}`, import.meta.url),
       );
+      if (file[1] === 'text/html') {
+        response.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+        response.setHeader('X-Frame-Options', 'DENY');
+      }
       response.writeHead(200, { 'Content-Type': file[1] }).end(content);
     } catch {
       response.writeHead(500).end();
