@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -143,8 +143,15 @@ async function main() {
     throw new Error('--action-ref must be a 40-character commit SHA.');
   }
 
-  const manifest = await fetchJson(
-    `https://registry.npmjs.org/pnpm/${encodeURIComponent(version)}`,
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+    throw new Error('--version must be an exact pnpm version.');
+  }
+  const manifest = JSON.parse(
+    execFileSync('npm', ['view', `pnpm@${version}`, '--json'], {
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    }),
   );
   if (manifest.version !== version) {
     throw new Error(
