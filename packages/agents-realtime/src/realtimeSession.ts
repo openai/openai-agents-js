@@ -438,6 +438,9 @@ export class RealtimeSession<
   #activeResponseId: string | undefined;
   #responseGeneration = 0;
   #connectionGeneration = 0;
+  // Explicit updates and tool handoffs compete for the same session configuration.
+  #agentUpdateId = 0;
+  #committedAgentUpdateId = 0;
   #connectedGeneration: number | undefined;
   // Other transports retain their turn-based audio start behavior.
   #playingAudio: { part?: PlaybackPart } | undefined;
@@ -734,6 +737,7 @@ export class RealtimeSession<
     // Pre-connect overrides seed the next connection. A preview must never
     // replace the configuration of a live or newer session.
     if (
+      phase !== 'update' &&
       (phase !== 'preview' ||
         (this.#connectedGeneration === undefined &&
           this.#transport.status === 'disconnected')) &&
@@ -742,18 +746,38 @@ export class RealtimeSession<
     ) {
       this.#lastSessionConfig = fullConfig;
     }
+    return fullConfig;
+  }
 
+  #submitAgentUpdate(
+    id: number,
+    generation: number,
+    fullConfig: Partial<RealtimeSessionConfig>,
+  ): boolean {
+    if (
+      generation !== this.#connectionGeneration ||
+      id < this.#committedAgentUpdateId
+    ) {
+      return false;
+    }
+
+    let wireConfig = fullConfig;
     // Empty tool arrays retain their released transport semantics elsewhere.
     // Only agent transitions without a target prompt explicitly revoke old tools.
     // Keep this wire override out of the cache so later prompts can inherit tools.
-    if (phase === 'update' && configTools?.length === 0 && !fullConfig.prompt) {
-      return {
+    if (fullConfig.tools?.length === 0 && !fullConfig.prompt) {
+      wireConfig = {
         ...fullConfig,
         providerData: { ...fullConfig.providerData, tools: [] },
       };
     }
 
-    return fullConfig;
+    // The transport contract is synchronous. Publish before queued events run.
+    this.#transport.updateSessionConfig(wireConfig);
+    if (generation !== this.#connectionGeneration) return false;
+    this.#committedAgentUpdateId = id;
+    this.#lastSessionConfig = fullConfig;
+    return true;
   }
 
   /**
@@ -803,23 +827,22 @@ export class RealtimeSession<
 
   async updateAgent(newAgent: RealtimeAgent<TBaseContext>) {
     const generation = this.#connectionGeneration;
-    const isCurrent = () => generation === this.#connectionGeneration;
+    const id = ++this.#agentUpdateId;
     const prepared = await this.#prepareAgent(newAgent);
-    if (!isCurrent()) return newAgent;
-    this.#currentAgent.emit('agent_handoff', this.#context, newAgent);
-    if (!isCurrent()) return newAgent;
-    this.emit('agent_handoff', this.#context, this.#currentAgent, newAgent);
-    if (!isCurrent()) return newAgent;
-
+    if (
+      generation !== this.#connectionGeneration ||
+      id < this.#committedAgentUpdateId
+    ) {
+      return newAgent;
+    }
+    const config = await this.#getSessionConfig('update', {}, prepared);
+    if (!this.#submitAgentUpdate(id, generation, config)) return newAgent;
+    const sourceAgent = this.#currentAgent;
     this.#applyPreparedAgent(prepared);
-    const config = await this.#getSessionConfig(
-      'update',
-      {},
-      prepared,
-      generation,
-    );
-    if (isCurrent()) await this.#transport.updateSessionConfig(config);
-
+    sourceAgent.emit('agent_handoff', this.#context, newAgent);
+    if (generation === this.#connectionGeneration) {
+      this.emit('agent_handoff', this.#context, sourceAgent, newAgent);
+    }
     return newAgent;
   }
 
@@ -828,6 +851,7 @@ export class RealtimeSession<
     handoff: Handoff,
     sourceAgent: SessionRealtimeAgent<TBaseContext>,
     invocation: CanonicalRealtimeToolInvocation,
+    id: number,
   ) {
     if (!this.#isCurrentRealtimeInvocation(invocation)) {
       return undefined;
@@ -843,17 +867,23 @@ export class RealtimeSession<
     if (!this.#isCurrentRealtimeInvocation(invocation)) {
       return undefined;
     }
-    const sessionConfig = await this.#getSessionConfig(
-      'update',
-      {},
-      prepared,
-      invocation.connectionGeneration,
-    );
-    if (!this.#isCurrentRealtimeInvocation(invocation)) {
-      return undefined;
-    }
-    await this.#transport.updateSessionConfig(sessionConfig);
-    if (!this.#isCurrentRealtimeInvocation(invocation)) {
+    const sessionConfig = await this.#getSessionConfig('update', {}, prepared);
+    if (
+      !this.#submitAgentUpdate(
+        id,
+        invocation.connectionGeneration,
+        sessionConfig,
+      )
+    ) {
+      if (this.#isCurrentRealtimeInvocation(invocation)) {
+        this.#sendCommittedFunctionCallOutput(
+          sourceAgent,
+          invocation,
+          toolCall,
+          'Handoff superseded by a newer agent update.',
+          false,
+        );
+      }
       return undefined;
     }
 
@@ -1512,6 +1542,8 @@ export class RealtimeSession<
       invocation,
       toolCall,
       async () => {
+        // Reserve order before enablement can suspend. Only a successful send supersedes other updates.
+        const handoffId = candidateHandoff ? ++this.#agentUpdateId : undefined;
         const [toolEnabled, handoffEnabled] = await Promise.all([
           Promise.all(
             dispatchSnapshot.functionTools.map((tool) =>
@@ -1572,12 +1604,13 @@ export class RealtimeSession<
         }
 
         const possibleHandoff = handoffMap.get(toolCall.name);
-        if (possibleHandoff) {
+        if (possibleHandoff && handoffId !== undefined) {
           await this.#handleHandoff(
             toolCall,
             possibleHandoff,
             filteredSnapshot.agent,
             invocation,
+            handoffId,
           );
           return;
         }
