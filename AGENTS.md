@@ -74,7 +74,14 @@ Determine documentation necessity separately from delivery timing. Required `doc
 
 Implement the smallest supported behavior requested. Reuse existing sources of truth; every new abstraction, state field, compatibility branch, or test permutation needs a requirement, released contract, durable boundary, or verified risk. Constructibility and a released-version reproducer alone do not establish support.
 
-When related findings repeatedly expand the same design, stop adding conditions, group root causes, and reassess the complete diff against the original requirement. A second related finding that adds another compatibility case, protocol hop, or test permutation triggers this reset. Prefer deleting unsupported branch-local machinery or rejecting unsupported inputs before side effects with an existing alternative. Follow `$implementation-strategy` for the detailed reset procedure; preserve released contracts and unrelated user changes.
+Before extending a fix for a second distinct case, compare the decision, its owner and the observable effect across review rounds. If the same rule needs another special case or a caller starts mirroring another component's lifecycle, use the [complexity reset](.agents/skills/implementation-strategy/SKILL.md#complexity-reset) before editing. Duplicate reports and shared labels alone do not trigger a reset. Preserve released contracts and unrelated user changes.
+
+### Design principles
+
+- **Fix the source of recurring problems.** When a change corrects an output or works around behavior produced elsewhere, check whether the problem would recur through normal use. If the evidence points to a defect in the underlying mechanism, prefer fixing it there. A focused correction is sufficient when the mechanism already works as intended.
+- **Identify the underlying user need.** Evaluate the desired outcome independently of the proposed implementation. Existing APIs may support that outcome while requiring callers to duplicate substantial logic, rely on implementation details, or coordinate steps the SDK can enforce more reliably.
+- **Choose the right ownership boundary.** Consider first-class SDK support for demonstrated, reusable capabilities that fit the SDK's responsibilities. Keep application-specific policy, business logic, and orchestration with the application. Prefer extending existing concepts when their semantics and lifecycle match.
+- **Keep the scope proportional to the evidence.** Apply these principles when choosing between materially different solutions. Do not expand routine changes, require speculative abstractions, or block an otherwise sound fix solely because a broader design might be desirable.
 
 ### ExecPlans
 
@@ -84,7 +91,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 
 ### Finding threshold and supported scope
 
-- Report runtime defects only with a supported trigger and concrete caller-visible, compatibility, security, persistence, or lifecycle consequence.
+- Report runtime defects only with a supported trigger and concrete caller-visible, compatibility, security, persistence, or lifecycle consequence. A credible path suffices without a reported incident. Check external inputs and supported historical state before ruling a case out. If only an impossible state justifies new machinery, identify the smallest safe removal and what must still work. Avoid adding guards for that state.
 - Flag abstractions, state, validation, compatibility/fallbacks, dependencies, or parallel paths lacking a task requirement, released contract, supported durable state, or verified runtime/platform risk. Identify the machinery and smallest safe removal/replacement.
 - Flag validation/compatibility/fallbacks/tests for synthetic values without a supported producer, released contract, durable boundary, or actual untrusted-input path causing concrete consequences. TypeScript constructibility, fabricated objects, monkeypatches, and helper calls bypassing public/wire owners do not establish support—including extreme/non-finite numbers and impossible enum/union members unless intentionally supported.
 - Do not duplicate public-type exclusions or authoritative provider validation. SDK fail-fast validation requires harm before upstream rejection: irreversible effects, persistent corruption, security/privacy exposure, avoidable billing, repeated resource use, or errors too late/opaque to correct reasonably. Security claims require tracing attacker input through a real trust boundary to the protected outcome.

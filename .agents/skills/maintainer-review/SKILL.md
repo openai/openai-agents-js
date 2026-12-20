@@ -75,6 +75,8 @@ An ambiguous contract is not itself evidence that the contract should change. Wh
 
 When a report establishes only a harmless or speculative logic-level improvement, prefer `Not worth completing` or `Close` rather than requesting implementation refinements. Use `Needs evidence` only when a specific missing reproduction or consequence trace could realistically change the practical-impact decision.
 
+Apply the [design principles](../../../AGENTS.md#design-principles) separately to the need and the proposed API. For example, a request to add customer-specific authorization to tool execution may reveal a reusable need to pause for approval. Check whether existing approval and resume APIs meet that need and what callers must coordinate. Keep customer policy in the application. Assess the submitted patch on its merits and describe any separable SDK improvement as follow-up.
+
 1. Restate the desired user outcome without naming the requested API, class, file, option, or implementation. Separate the actual constraint from the reporter's preferred mechanism.
 2. Trace the closest supported ways to achieve that outcome in the current release and current target. Inspect the owning code path, public API, tests, and relevant docs rather than assuming that an unfamiliar capability is missing. Consider configuration, composition, cloning, callbacks, extension points, provider adapters, and caller-owned code.
 3. Determine whether the report shows a capability gap, an ergonomics or discoverability gap, an unsupported use case, or no demonstrated gap. A more convenient spelling is not automatically a missing capability.
@@ -143,7 +145,7 @@ Produce the result from static evidence:
 
 Before a positive assessment, complete the pass in step 2 and be able to state all of the following from concrete evidence:
 
-1. The user outcome that current supported behavior cannot achieve, or the supported contract that the reported defect violates.
+1. The user outcome and concrete gap in current support, including any demonstrated cost or risk of correct composition, or the supported contract the defect violates.
 2. The closest existing API or composition path and the exact reason it is insufficient.
 3. Why the proposed behavior belongs at the chosen abstraction layer instead of a caller, provider, adapter, validation, documentation, or existing extension point.
 4. Why the proposed permanent contract is better than no code change and the strongest narrower alternative.
