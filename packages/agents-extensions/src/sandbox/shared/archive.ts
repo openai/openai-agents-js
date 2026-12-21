@@ -11,7 +11,10 @@ import { shellQuote, validateRemoteSandboxPathForManifest } from './paths';
 import type { RemoteManifestWriter } from './types';
 
 const TAR_BLOCK_SIZE = 512;
-const ZERO_BLOCK = new Uint8Array(TAR_BLOCK_SIZE);
+// Bound synchronous end-marker checks even when the input limit is disabled.
+const MAX_TAR_END_BYTES = 1024 * 1024;
+// BusyBox tar skips larger PAX headers and uses the fallback name.
+const MAX_PAX_OVERRIDE_HEADER_BYTES = 0xfffff;
 
 export type RemoteWorkspaceTarCommandResult = {
   status: number;
@@ -139,8 +142,7 @@ export async function hydrateRemoteWorkspaceTar(args: {
   archiveLimits?: SandboxArchiveLimits | null;
 }): Promise<void> {
   const root = args.manifest.root;
-  const archive = toWorkspaceArchiveBytes(args.data);
-  validateWorkspaceTarArchive(archive, {
+  const archive = prepareWorkspaceTarForHydration(args.data, {
     allowSymlinks: false,
     rejectRelPaths: workspaceTarProtectedPaths(args.manifest),
     archiveLimits: args.archiveLimits,
@@ -220,17 +222,37 @@ export function validateWorkspaceTarArchive(
   data: WorkspaceArchiveData,
   options: WorkspaceTarValidationOptions = {},
 ): void {
-  const bytes = toWorkspaceArchiveBytes(data);
+  processWorkspaceTarArchive(data, options, 'validate');
+}
+
+// Hydration owns the entire backing buffer so transports can send it directly.
+export function prepareWorkspaceTarForHydration(
+  data: WorkspaceArchiveData,
+  options: WorkspaceTarValidationOptions,
+): Uint8Array<ArrayBuffer> {
+  return processWorkspaceTarArchive(data, options, 'hydrate');
+}
+
+function processWorkspaceTarArchive(
+  data: WorkspaceArchiveData,
+  options: WorkspaceTarValidationOptions,
+  operation: 'validate' | 'hydrate',
+): Uint8Array<ArrayBuffer> {
+  const input = toWorkspaceArchiveBytes(data);
   const archiveLimits = resolveSandboxArchiveLimits(options.archiveLimits);
   const rejectedPaths = [...(options.rejectRelPaths ?? [])].map(
     normalizeTarRelPath,
   );
-  checkArchiveInputBytes(bytes.byteLength, archiveLimits);
+  checkArchiveInputBytes(input.byteLength, archiveLimits);
+  // Only ArrayBuffer inputs still share caller storage after conversion.
+  const bytes =
+    operation === 'hydrate' && data instanceof ArrayBuffer
+      ? input.slice()
+      : input;
   const root: TarPathNode = {};
   const members: TarMember[] = [];
   let extractedBytes = 0;
-  let pendingLongName: string | undefined;
-  let pendingPax: Record<string, string> | undefined;
+  let pending: TarPathOverrides = {};
 
   try {
     for (let offset = 0; offset < bytes.byteLength;) {
@@ -238,63 +260,84 @@ export function validateWorkspaceTarArchive(
       if (header.byteLength < TAR_BLOCK_SIZE) {
         throw tarError('<tar>', 'truncated header');
       }
-      offset += TAR_BLOCK_SIZE;
-
-      if (blocksEqual(header, ZERO_BLOCK)) {
+      // Some extractors treat an empty name and prefix as an end marker
+      // before reading the type or size, and can continue after one marker.
+      if (header[0] === 0 && header[345] === 0) {
+        if (bytes.byteLength - offset > MAX_TAR_END_BYTES) {
+          throw tarError('<tar>', 'tar end padding exceeds limit');
+        }
+        for (let i = offset; i < bytes.byteLength; i++) {
+          if (bytes[i] !== 0) {
+            throw tarError('<tar>', 'nonzero data at tar end marker');
+          }
+        }
         break;
       }
+      if (offset === 0) {
+        assertUncompressedTarHeader(header);
+      }
+      offset += TAR_BLOCK_SIZE;
 
       const rawType = header[156] === 0 ? '' : String.fromCharCode(header[156]);
+      const name =
+        pending.path ??
+        joinTarName(
+          readTarString(header, 0, 100),
+          readTarString(header, 345, 155),
+        );
+      if (
+        operation === 'hydrate' &&
+        parseTarOctal(header, 148, 8, 'checksum') !== tarHeaderChecksum(header)
+      ) {
+        throw tarError(name, 'invalid tar header checksum');
+      }
+
       const size = parseTarOctal(header, 124, 12);
-      const payload = bytes.subarray(offset, offset + size);
+      // GNU tar treats slash-terminated regular names as directories.
+      const isDirectory =
+        rawType === '5' ||
+        ((rawType === '0' || rawType === '') && name.endsWith('/'));
+      if (size !== 0 && (isDirectory || rawType === '2')) {
+        const kind = isDirectory ? 'directory' : 'symlink';
+        throw tarError(name, `nonzero ${kind} size`);
+      }
+      const payloadEnd = offset + size;
+      const payload = bytes.subarray(offset, payloadEnd);
       if (payload.byteLength !== size) {
         throw tarError('<tar>', 'truncated member payload');
       }
       offset += Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
 
       if (rawType === 'x' || rawType === 'g') {
-        const pax = parsePaxPayload(payload);
-        if (pax.size !== undefined) {
-          throw tarError(
-            readTarString(header, 0, 100),
-            'PAX size override not allowed',
-          );
-        }
-        if (pax['GNU.sparse.name'] !== undefined) {
-          throw tarError(
-            readTarString(header, 0, 100),
-            'PAX GNU.sparse.name override not allowed',
-          );
-        }
-        if (rawType === 'x') {
-          pendingPax = pax;
-          continue;
-        }
-        for (const key of ['path', 'linkpath'] as const) {
-          if (pax[key] !== undefined) {
-            throw tarError(
-              readTarString(header, 0, 100),
-              `global PAX ${key} override not allowed`,
-            );
-          }
-        }
+        const headerName = readTarString(header, 0, 100);
+        parsePaxPayload(
+          payload,
+          headerName,
+          rawType === 'x' ? pending : undefined,
+        );
         continue;
       }
       if (rawType === 'L') {
-        pendingLongName = trimTarString(decodeBytes(payload));
+        // GNU tar can read an unterminated name through the end of the block.
+        if (
+          !payload.includes(0) &&
+          bytes.subarray(payloadEnd, offset).some((byte) => byte !== 0)
+        ) {
+          throw tarError('<tar>', 'nonzero GNU long-name padding');
+        }
+        setTarPathOverride(
+          pending,
+          'path',
+          readTarString(payload, 0, payload.byteLength),
+        );
+        pending.gnuLongName = true;
         continue;
       }
 
-      const name =
-        pendingPax?.path ??
-        pendingLongName ??
-        joinTarName(
-          readTarString(header, 0, 100),
-          readTarString(header, 345, 155),
-        );
-      const linkName = pendingPax?.linkpath ?? readTarString(header, 157, 100);
-      pendingPax = undefined;
-      pendingLongName = undefined;
+      const checkTrimmedLongName =
+        rejectedPaths.length > 0 && pending.gnuLongName && name.endsWith('\n');
+      const linkName = pending.linkpath ?? readTarString(header, 157, 100);
+      pending = {};
 
       if (
         shouldSkipTarMember(name, {
@@ -306,7 +349,7 @@ export function validateWorkspaceTarArchive(
       }
       const mode =
         rejectedPaths.length > 0 && rawType === '5'
-          ? parseTarOctal(header, 100, 8)
+          ? parseTarOctal(header, 100, 8, 'mode')
           : undefined;
       if (rawType === '5' && safeTarMemberRelPath(name) === null) {
         assertTarMemberDoesNotOverlapRejectedPath(
@@ -326,10 +369,22 @@ export function validateWorkspaceTarArchive(
         options.rootName,
         mode,
       );
+      // Retain the legacy GNU long-name protection without trimming path identity.
+      if (checkTrimmedLongName) {
+        assertTarMemberDoesNotOverlapRejectedPath(
+          { ...member, path: normalizeTarRelPath(name.slice(0, -1)) },
+          rejectedPaths,
+          options.rootName,
+          mode,
+        );
+      }
       checkArchiveMemberCount(members.length + 1, name, archiveLimits);
       if (member.type === 'file') {
         extractedBytes += size;
         checkArchiveExtractedBytes(extractedBytes, name, archiveLimits);
+        if (operation === 'hydrate') {
+          normalizeTarRegularHeader(header, name, isDirectory);
+        }
       }
 
       // Index one component at a time so deep names never require hashing every prefix.
@@ -378,11 +433,123 @@ export function validateWorkspaceTarArchive(
       cause: error instanceof Error ? error.message : String(error),
     });
   }
+  return bytes;
+}
+
+function assertUncompressedTarHeader(header: Uint8Array): void {
+  // Require the POSIX or old GNU magic and version for format detection.
+  const prefix = String.fromCharCode(...header);
+  const magic = prefix.slice(257, 265);
+  const isPosix = magic.startsWith('ustar\0') && magic.endsWith('00');
+  if (!isPosix && magic !== 'ustar  \0') {
+    throw tarError('<tar>', 'invalid tar magic');
+  }
+
+  // libarchive accepts bytes through DEL in leading UU and Base64 lines.
+  // The NUL in the TAR magic bounds this search to the first header.
+  const [asciiLines] = prefix.split(/[^\x20-\x7f\r\n]/u, 1);
+  if (/^begin(?:-base64)? [0-7]{3,} .+[\r\n]/mu.test(asciiLines)) {
+    throw tarError('<tar>', 'encoded tar input not allowed');
+  }
+
+  // Check binary filter signatures before decoding the member name.
+  // Legacy LZMA uses a properties byte and a nonzero, aligned dictionary size.
+  const view = new DataView(
+    header.buffer,
+    header.byteOffset,
+    header.byteLength,
+  );
+  const dictionarySize = view.getUint32(1, true);
+  const looksLikeLzma =
+    header[0] <= 224 && dictionarySize !== 0 && dictionarySize % 4096 === 0;
+  // Require a block or end marker so a name like BZh9.txt remains valid.
+  const looksLikeBzip2 =
+    /^BZh[1-9]/u.test(prefix) &&
+    (prefix.startsWith('1AY&SY', 4) || prefix.startsWith('\x17rE8P\x90', 4));
+  if (
+    looksLikeLzma ||
+    looksLikeBzip2 ||
+    prefix.startsWith('\x1f\x8b') || // gzip.
+    prefix.startsWith('\x1f\x9d') || // compress.
+    prefix.startsWith('\xfd7zXZ\0') ||
+    prefix.startsWith('\x89LZO') ||
+    prefix.startsWith('\xffLZMA') ||
+    prefix.startsWith('\x04\x22\x4d\x18') || // LZ4.
+    prefix.startsWith('\x28\xb5\x2f\xfd') || // Zstandard.
+    // Skippable LZ4 or Zstandard frame.
+    ((header[0] & 0xf0) === 0x50 && prefix.startsWith('\x2a\x4d\x18', 1)) ||
+    prefix.startsWith('\xed\xab\xee\xdb') || // RPM filter.
+    prefix.startsWith('GRZipII\0\x02\x04:)') ||
+    (prefix.startsWith('LRZI\0') && header[5] !== 0) ||
+    (prefix.startsWith('LZIP') && header[4] <= 1 && header[5] !== 0)
+  ) {
+    throw tarError('<tar>', 'compressed tar input not allowed');
+  }
+
+  // bsdtar can select another format if any first-header numeric field is
+  // malformed, even with a valid checksum. The member walk checks size.
+  for (const [field, start, length] of [
+    ['mode', 100, 8],
+    ['uid', 108, 8],
+    ['gid', 116, 8],
+    ['mtime', 136, 12],
+    ['devmajor', 329, 8],
+    ['devminor', 337, 8],
+  ] as const) {
+    // Unused metadata can be blank or GNU base-256. Fields the SDK consumes
+    // still have to pass the stricter octal parser.
+    if (header[start] === 0x80 || header[start] === 0xff) {
+      continue;
+    }
+    if (tarOctalDigits(header, start, length) === undefined) {
+      throw tarError('<tar>', `invalid octal ${field}`);
+    }
+  }
+}
+
+function tarHeaderChecksum(header: Uint8Array): number {
+  // Count the checksum field as eight spaces without modifying the header.
+  let sum = 0;
+  for (let i = 0; i < header.length; i++) {
+    sum += i >= 148 && i < 156 ? 0x20 : header[i];
+  }
+  return sum;
+}
+
+function normalizeTarRegularHeader(
+  header: Uint8Array,
+  name: string,
+  isDirectory: boolean,
+): void {
+  const mode = parseTarOctal(header, 100, 8, 'mode');
+  if ((mode & 0o6000) === 0) {
+    return;
+  }
+
+  const encoder = new TextEncoder();
+  if (isDirectory) {
+    // Some extractors rely on the type flag alone. Preserve the directory mode
+    // without sending a privileged regular-file header.
+    header[156] = '5'.charCodeAt(0);
+  } else {
+    const permissions = (mode & ~0o6000).toString(8).padStart(7, '0');
+    // Leave room for the terminating NUL before the UID field.
+    if (permissions.length > 7) {
+      throw tarError(name, 'tar mode does not fit the header field');
+    }
+    header.set(encoder.encode(`${permissions}\0`), 100);
+  }
+  header.set(
+    encoder.encode(
+      `${tarHeaderChecksum(header).toString(8).padStart(6, '0')}\0 `,
+    ),
+    148,
+  );
 }
 
 export function toWorkspaceArchiveBytes(
   data: WorkspaceArchiveData,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   if (typeof data === 'string') {
     return new TextEncoder().encode(data);
   }
@@ -692,8 +859,39 @@ function normalizePosixPathWithoutRoot(path: string): string[] | null {
   return normalized;
 }
 
-function parsePaxPayload(payload: Uint8Array): Record<string, string> {
-  const values: Record<string, string> = Object.create(null);
+type TarPathOverrides = {
+  path?: string;
+  linkpath?: string;
+  gnuLongName?: boolean;
+  hasPaxHeader?: boolean;
+};
+
+function setTarPathOverride(
+  pending: TarPathOverrides,
+  key: 'path' | 'linkpath',
+  value: string,
+): void {
+  // Extractors disagree on precedence when multiple records supply a name.
+  if (pending[key] !== undefined) {
+    throw tarError('<tar>', `multiple tar ${key} overrides`);
+  }
+  pending[key] = value;
+}
+
+function parsePaxPayload(
+  payload: Uint8Array,
+  headerName: string,
+  pending: TarPathOverrides | undefined,
+): void {
+  // GNU tar replaces the previous per-file header even if this one only has comments.
+  if (pending) {
+    if (pending.hasPaxHeader) {
+      throw tarError(headerName, 'multiple PAX headers for one member');
+    }
+    pending.hasPaxHeader = true;
+  }
+  // A leading BOM is part of the keyword or value, including path overrides.
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let offset = 0;
   while (offset < payload.byteLength) {
     const space = payload.indexOf(0x20, offset);
@@ -738,7 +936,6 @@ function parsePaxPayload(payload: Uint8Array): Record<string, string> {
     let key: string;
     let value: string;
     try {
-      const decoder = new TextDecoder('utf-8', { fatal: true });
       key = decoder.decode(payload.subarray(space + 1, equals));
       value = decoder.decode(payload.subarray(equals + 1, recordEnd - 1));
     } catch {
@@ -747,29 +944,58 @@ function parsePaxPayload(payload: Uint8Array): Record<string, string> {
     if (key.includes('\0') || value.includes('\0')) {
       throw tarError('<pax>', 'NUL byte in PAX record');
     }
-    values[key] = value;
+    // Some extractors skip additional blanks after the record length.
+    if (key.startsWith(' ') || key.startsWith('\t')) {
+      throw tarError('<pax>', 'invalid PAX keyword');
+    }
+    if (key === 'size' || key === 'GNU.sparse.name') {
+      throw tarError(headerName, `PAX ${key} override not allowed`);
+    }
+    if (key.startsWith('GNU.sparse.')) {
+      throw tarError(headerName, 'GNU sparse PAX records not allowed');
+    }
+    if (key === 'path' || key === 'linkpath') {
+      if (!pending) {
+        throw tarError(headerName, `global PAX ${key} override not allowed`);
+      }
+      if (payload.byteLength > MAX_PAX_OVERRIDE_HEADER_BYTES) {
+        throw tarError(
+          headerName,
+          `PAX ${key} override exceeds supported header size`,
+        );
+      }
+      setTarPathOverride(pending, key, value);
+    }
 
     offset = recordEnd;
   }
-  return values;
+}
+
+function tarOctalDigits(
+  header: Uint8Array,
+  start: number,
+  length: number,
+): string | undefined {
+  // Check every byte. A NUL can pad the end but cannot precede more digits.
+  const text = String.fromCharCode(...header.subarray(start, start + length));
+  const value = text.replace(/^ +/u, '');
+  return /^([0-7]*)[ \0]*$/u.exec(value)?.[1];
 }
 
 function parseTarOctal(
   header: Uint8Array,
   start: number,
   length: number,
+  field: 'size' | 'mode' | 'checksum' = 'size',
 ): number {
   if ((header[start] & 0x80) !== 0) {
-    throw tarError('<tar>', 'base-256 tar sizes are not supported');
+    throw tarError('<tar>', `base-256 tar ${field}s are not supported`);
   }
-  const text = readTarString(header, start, length).trim();
-  if (text.length === 0) {
-    return 0;
+  const digits = tarOctalDigits(header, start, length);
+  if (!digits) {
+    throw tarError('<tar>', `invalid octal ${field}`);
   }
-  if (!/^[0-7]+$/u.test(text)) {
-    throw tarError('<tar>', 'invalid octal size');
-  }
-  return Number.parseInt(text, 8);
+  return Number.parseInt(digits, 8);
 }
 
 function readTarString(
@@ -777,48 +1003,15 @@ function readTarString(
   start: number,
   length: number,
 ): string {
-  return trimTarString(decodeBytes(bytes.subarray(start, start + length)));
-}
-
-function trimTarString(value: string): string {
-  // Only trim NUL suffixes after the last line terminator, matching the tar
-  // parser's existing dot-without-dotAll behavior without repeated scans.
-  let end = value.length;
-  for (let index = value.length - 1; index >= 0; index -= 1) {
-    const char = value[index];
-    if (
-      char === '\n' ||
-      char === '\r' ||
-      char === '\u2028' ||
-      char === '\u2029'
-    ) {
-      break;
-    }
-    if (char === '\0') {
-      end = index;
-    }
-  }
-  return value.slice(0, end).replace(/\n$/u, '');
-}
-
-function decodeBytes(bytes: Uint8Array): string {
-  return new TextDecoder().decode(bytes);
+  const field = bytes.subarray(start, start + length);
+  const nul = field.indexOf(0);
+  const content = nul === -1 ? field : field.subarray(0, nul);
+  // Only NUL terminates the field. A leading BOM and trailing LF are literal.
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(content);
 }
 
 function joinTarName(name: string, prefix: string): string {
   return prefix ? `${prefix}/${name}` : name;
-}
-
-function blocksEqual(left: Uint8Array, right: Uint8Array): boolean {
-  if (left.byteLength !== right.byteLength) {
-    return false;
-  }
-  for (let index = 0; index < left.byteLength; index += 1) {
-    if (left[index] !== right[index]) {
-      return false;
-    }
-  }
-  return true;
 }
 
 function remoteArchivePath(providerName: string): string {

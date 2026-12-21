@@ -2979,12 +2979,14 @@ describe('remote sandbox path helpers', () => {
   test.each([
     ['safe/file.txt', 'safe/file.txt'],
     ['safe/file.txt\0\0', 'safe/file.txt'],
+    ['safe/file.txt\0\nignored', 'safe/file.txt'],
     ['safe/file.txt\n', 'safe/file.txt'],
+    ['safe/file.txt\n', 'safe/file.txt\n'],
     ['safe/line\nname.txt\0', 'safe/line\nname.txt'],
     ['safe/line\rname.txt\0', 'safe/line\rname.txt'],
     ['safe/line\u2028name.txt\0', 'safe/line\u2028name.txt'],
     ['safe/line\u2029name.txt\0', 'safe/line\u2029name.txt'],
-  ])('preserves GNU long-name trimming for %j', (content, path) => {
+  ])('checks protected GNU long names for %j against %j', (content, path) => {
     const archive = makeTarArchive([
       { name: 'long-name', type: 'L', content },
       { name: 'fallback.txt', content: 'ok' },
@@ -3295,6 +3297,369 @@ describe('remote sandbox path helpers', () => {
     },
   );
 
+  async function expectHydratedTar(archive: Uint8Array, expected: Uint8Array) {
+    const input = archive.slice().buffer;
+    const writeFile = vi.fn();
+
+    await hydrateRemoteWorkspaceTar({
+      providerName: 'FakeProvider',
+      manifest: new Manifest({ root: '/custom/workspace' }),
+      data: input,
+      io: {
+        mkdir: vi.fn(),
+        readFile: vi.fn(),
+        writeFile,
+        runCommand: async () => ({ status: 0, stdout: '/custom/workspace\n' }),
+      },
+    });
+
+    expect(writeFile).toHaveBeenCalledWith(expect.any(String), expected);
+    expect(new Uint8Array(input)).toEqual(archive);
+  }
+
+  test('clears only setuid and setgid on regular files in the uploaded tar', async () => {
+    const archiveWithModes = (first: number, second: number) =>
+      makeTarArchive([
+        { name: 'bin/', type: '5', mode: 0o3775 },
+        { name: 'pax', type: 'x', content: makePaxRecord('path', 'bin/run') },
+        { name: 'run', mode: first, content: 'executable' },
+        { name: 'data', mode: second, content: 'group writable' },
+        { name: 'ordinary', rawMode: '   0660 ', rawSize: '  0         ' },
+        { name: 'ordinary\n' },
+        { name: '\uFEFFordinary' },
+      ]);
+    await expectHydratedTar(
+      archiveWithModes(0o4755, 0o2660),
+      archiveWithModes(0o755, 0o660),
+    );
+  });
+
+  test('preserves setgid on slash directories without leaving privileged file headers', async () => {
+    const archiveWithEntries = (directoryType: '0' | '5', fileMode: number) =>
+      makeTarArchive([
+        { name: 'shared/', type: directoryType, mode: 0o2775 },
+        { name: 'pax', type: 'x', content: makePaxRecord('path', 'logs/') },
+        { name: 'fallback', type: directoryType, mode: 0o2770 },
+        { name: 'long', type: 'L', content: 'empty\0' },
+        { name: 'fallback/', mode: fileMode },
+      ]);
+    await expectHydratedTar(
+      archiveWithEntries('0', 0o6755),
+      archiveWithEntries('5', 0o755),
+    );
+  });
+
+  function paddedPaxPath(size: number): string {
+    const path = makePaxRecord('path', 'docs');
+    const length = size - path.length;
+    return path + `${length} comment=`.padEnd(length - 1, 'a') + '\n';
+  }
+
+  test('accepts multiple records in one PAX header at the size limit and resets per member', () => {
+    const archive = makeTarArchive([
+      { name: 'pax', type: 'x', content: paddedPaxPath(0xfffff) },
+      { name: 'fallback', content: 'text' },
+      { name: 'metadata', type: 'x', content: makePaxRecord('comment', 'ok') },
+      { name: 'long', type: 'L', content: 'next\0' },
+      { name: 'placeholder' },
+    ]);
+    expect(() => validateWorkspaceTarArchive(archive)).not.toThrow();
+    expect(() =>
+      validateWorkspaceTarArchive(archive, { rejectRelPaths: ['docs'] }),
+    ).toThrow('archive member overlaps protected path: docs');
+  });
+
+  test('checks compression signatures only at the start of the archive', async () => {
+    const archive = makeTarArchive([
+      { name: 'BZh9.txt' },
+      { name: 'BZh91AY&SY' },
+    ]);
+    await expectHydratedTar(archive, archive);
+  });
+
+  test('accepts a short mode in a marker-like name', async () => {
+    const archive = makeTarArchive([{ name: 'begin 64 notes\n' }]);
+    await expectHydratedTar(archive, archive);
+  });
+
+  test('preserves marker-like names outside the initial printable lines', async () => {
+    const archive = makeTarArchive([
+      { name: 'begin 644 notes' },
+      { name: 'begin-base64 644 notes\n' },
+    ]);
+    await expectHydratedTar(archive, archive);
+  });
+
+  test('accepts blank optional TAR metadata padded with spaces and NULs', async () => {
+    const archive = makeTarArchive([
+      { name: 'report.txt', rawUid: '   \0    ' },
+    ]);
+    await expectHydratedTar(archive, archive);
+  });
+
+  test('accepts a numeric first name with valid TAR metadata', async () => {
+    const archive = makeTarArchive([
+      {
+        name: '070707-report.txt',
+        rawUid: Uint8Array.of(0x80, 0, 0, 0, 1, 0, 0, 0),
+      },
+    ]);
+    await expectHydratedTar(archive, archive);
+  });
+
+  test('accepts GNU tar magic and checks the full end region at the limit', () => {
+    const archive = new Uint8Array(512 + 1024 * 1024);
+    archive.set(makeTarArchive([{ name: 'file', rawMagic: 'ustar  \0' }]));
+    expect(() => validateWorkspaceTarArchive(archive)).not.toThrow();
+
+    archive[archive.length - 1] = 1;
+    expect(() => validateWorkspaceTarArchive(archive)).toThrow(
+      /nonzero data at tar end marker/,
+    );
+  });
+
+  const repeatedPaxHeaders = makeTarArchive([
+    { name: 'pax', type: 'x', content: makePaxRecord('path', 'docs') },
+    { name: 'metadata', type: 'x', content: makePaxRecord('comment', 'ok') },
+    { name: 'fallback.txt', mode: 0o644, content: 'text' },
+  ]);
+  const corruptHeader = makeTarArchive([{ name: 'run', mode: 0o6755 }]);
+  corruptHeader[0] = 0x52;
+  const corruptOrdinaryHeader = makeTarArchive([
+    { name: 'first' },
+    { name: 'ordinary', mode: 0o644, rawSize: '00000002000' },
+    { name: 'readme', mode: 0o6755, content: 'text' },
+  ]);
+  // Corrupt the second header without changing its declared size.
+  corruptOrdinaryHeader[512] = 0x4f;
+
+  test.each([
+    {
+      reason: 'invalid octal mode',
+      archive: makeTarArchive([{ name: 'run', rawMode: '\u{0}006755\0' }]),
+    },
+    {
+      reason: 'tar mode does not fit the header field',
+      archive: makeTarArchive([{ name: 'run', rawMode: '10006755' }]),
+    },
+    {
+      reason: 'invalid octal size',
+      archive: makeTarArchive([{ name: 'data', rawSize: ' '.repeat(12) }]),
+    },
+    {
+      reason: 'invalid octal size',
+      archive: makeTarArchive([{ name: 'data', rawSize: '0\u{0}000000001\0' }]),
+    },
+    {
+      reason: 'nonzero directory size',
+      archive: makeTarArchive([
+        { name: 'docs/', type: '5', rawSize: '00000002000' },
+        { name: 'docs/readme', content: 'text' },
+      ]),
+    },
+    {
+      reason: 'nonzero directory size',
+      archive: makeTarArchive([
+        { name: 'docs/', type: '0', rawSize: '00000002000' },
+        { name: 'docs/readme', mode: 0o6755, content: 'text' },
+      ]),
+    },
+    {
+      reason: 'nonzero directory size',
+      archive: makeTarArchive([{ name: 'docs/\0\nignored', content: 'text' }]),
+    },
+    {
+      reason: 'nonzero directory size',
+      archive: makeTarArchive([
+        { name: 'long', type: 'L', content: 'docs/\0' },
+        { name: 'short', type: '\0', content: 'unexpected' },
+      ]),
+    },
+    {
+      reason: 'nonzero directory size',
+      archive: makeTarArchive([
+        { name: 'pax', type: 'x', content: makePaxRecord('path', 'docs/') },
+        { name: 'short', content: 'unexpected' },
+      ]),
+    },
+    {
+      reason: 'nonzero GNU long-name padding',
+      archive: makeTarArchive([
+        { name: 'long', type: 'L', content: 'docs/', rawSize: '00000000004' },
+        { name: 'short', content: 'text' },
+      ]),
+    },
+    {
+      reason: 'nonzero directory size',
+      archive: makeTarArchive([
+        {
+          name: 'pax',
+          type: 'x',
+          content: makePaxRecord('\uFEFFpath', 'ordinary'),
+        },
+        { name: 'docs/', content: 'text' },
+      ]),
+    },
+    {
+      reason: 'nonzero data at tar end marker',
+      archive: Buffer.concat([
+        makeTarArchive([{ name: 'first' }]).subarray(0, -512),
+        makeTarArchive([{ name: 'second', content: 'text' }]),
+      ]),
+    },
+    {
+      reason: 'nonzero data at tar end marker',
+      archive: makeTarArchive([
+        { name: '', type: 'L', content: 'long-name' },
+        { name: 'short', content: 'text' },
+      ]),
+    },
+    {
+      reason: 'duplicate archive path: run\n',
+      archive: makeTarArchive([
+        { name: 'run\n', content: 'text' },
+        { name: 'run\n/', type: '5' },
+      ]),
+    },
+    {
+      reason: 'duplicate archive path: \uFEFFrun',
+      archive: makeTarArchive([
+        { name: '\uFEFFrun', content: 'text' },
+        { name: './\uFEFFrun/', type: '5' },
+      ]),
+    },
+    {
+      reason: 'duplicate archive path: \uFEFFrun',
+      archive: makeTarArchive([
+        { name: 'pax', type: 'x', content: makePaxRecord('path', '\uFEFFrun') },
+        { name: 'fallback', content: 'text' },
+        { name: './\uFEFFrun/', type: '5' },
+      ]),
+    },
+    {
+      reason: 'multiple tar path overrides',
+      archive: makeTarArchive([
+        { name: 'pax', type: 'x', content: makePaxRecord('path', 'docs') },
+        { name: 'long', type: 'L', content: 'other\0' },
+        { name: 'placeholder', type: '5' },
+      ]),
+    },
+    {
+      reason: 'multiple tar path overrides',
+      archive: makeTarArchive([
+        {
+          name: 'pax',
+          type: 'x',
+          content:
+            makePaxRecord('path', 'docs') + makePaxRecord('path', 'other'),
+        },
+        { name: 'placeholder' },
+      ]),
+    },
+    {
+      reason: 'multiple PAX headers for one member',
+      archive: repeatedPaxHeaders,
+    },
+    {
+      reason: 'multiple PAX headers for one member',
+      archive: repeatedPaxHeaders,
+      manifest: new Manifest({
+        entries: {
+          'fallback.txt': {
+            type: 'file',
+            content: 'runtime-only',
+            ephemeral: true,
+          },
+        },
+      }),
+    },
+    {
+      reason: 'PAX path override exceeds supported header size',
+      archive: makeTarArchive([
+        { name: 'pax', type: 'x', content: paddedPaxPath(1 << 20) },
+        { name: 'placeholder', type: '5' },
+      ]),
+    },
+    {
+      reason: 'invalid tar magic',
+      archive: makeTarArchive([
+        { name: 'file', rawMagic: '', content: 'text' },
+      ]),
+    },
+    {
+      reason: 'invalid tar magic',
+      archive: makeTarArchive([{ name: 'file', rawMagic: 'ustarX' }]),
+    },
+    {
+      reason: 'invalid tar magic',
+      archive: makeTarArchive([{ name: 'file', rawMagic: 'ustar\0xx' }]),
+    },
+    {
+      reason: 'invalid octal uid',
+      archive: makeTarArchive([{ name: 'report.txt', rawUid: 'invalid' }]),
+    },
+    {
+      reason: 'compressed tar input not allowed',
+      archive: makeTarArchive([{ name: Uint8Array.of(0x1f, 0x8b, 0x08) }]),
+    },
+    {
+      reason: 'compressed tar input not allowed',
+      archive: makeTarArchive([{ name: Uint8Array.of(0x5d, 0, 0, 0x80, 0) }]),
+    },
+    // Only marker lines are needed. The members have no encoded content.
+    {
+      reason: 'encoded tar input not allowed',
+      archive: makeTarArchive([{ name: 'begin 644 notes\n' }]),
+    },
+    {
+      reason: 'encoded tar input not allowed',
+      archive: makeTarArchive([
+        { name: 'intro\r\nbegin-base64 644 notes\r\n' },
+      ]),
+    },
+    {
+      reason: 'encoded tar input not allowed',
+      archive: makeTarArchive([{ name: 'begin-base64 0644 notes\n' }]),
+    },
+    {
+      reason: 'encoded tar input not allowed',
+      archive: makeTarArchive([{ name: 'begin 00644 notes\n' }]),
+    },
+    {
+      reason: 'encoded tar input not allowed',
+      archive: makeTarArchive([{ name: 'intro\x7f\nbegin 644 notes\n' }]),
+    },
+    {
+      reason: 'tar end padding exceeds limit',
+      archive: new Uint8Array(1024 * 1024 + 512),
+    },
+    {
+      reason: 'invalid tar header checksum',
+      archive: corruptOrdinaryHeader,
+    },
+    {
+      reason: 'invalid tar header checksum',
+      archive: corruptHeader,
+    },
+  ])(
+    'rejects $reason before remote workspace I/O (case %#)',
+    async ({ archive, reason, manifest = new Manifest() }) => {
+      const writeFile = vi.fn();
+      const runCommand = vi.fn();
+
+      await expect(
+        hydrateRemoteWorkspaceTar({
+          providerName: 'FakeProvider',
+          manifest,
+          data: archive,
+          io: { mkdir: vi.fn(), readFile: vi.fn(), writeFile, runCommand },
+        }),
+      ).rejects.toMatchObject({ details: { reason } });
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(runCommand).not.toHaveBeenCalled();
+    },
+  );
+
   test('hydrates unprotected files with late and repeated tar directories', async () => {
     const archive = makeTarArchive([
       { name: 'src/index.ts', content: 'export {};' },
@@ -3463,7 +3828,12 @@ describe('remote sandbox path helpers', () => {
     expect(runCommand).not.toHaveBeenCalled();
   });
 
-  test('rejects PAX size overrides before hydration side effects', async () => {
+  test.each([
+    ['size', 'PAX size override not allowed'],
+    [' size', 'invalid PAX keyword'],
+    ['\tsize', 'invalid PAX keyword'],
+    ['GNU.sparse.realsize', 'GNU sparse PAX records not allowed'],
+  ])('rejects PAX key %j before upload', async (key, reason) => {
     const embeddedHeader = makeTarArchive([
       { name: 'logs/events.jsonl', content: '' },
     ]).subarray(0, 512);
@@ -3471,7 +3841,7 @@ describe('remote sandbox path helpers', () => {
       {
         name: 'local-pax',
         type: 'x',
-        content: makePaxRecord('size', '0'),
+        content: makePaxRecord(key, '0'),
       },
       { name: 'safe.txt', content: embeddedHeader },
     ]);
@@ -3502,9 +3872,7 @@ describe('remote sandbox path helpers', () => {
         },
       }),
     ).rejects.toMatchObject({
-      details: {
-        reason: 'PAX size override not allowed',
-      },
+      details: { reason },
     });
 
     expect(writeFile).not.toHaveBeenCalled();
