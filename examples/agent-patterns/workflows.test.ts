@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { setDefaultModelProvider, setTracingDisabled } from '@openai/agents';
 import {
   assistantMessage,
@@ -7,6 +8,7 @@ import {
 } from '@openai/agents/testing';
 import { main as runWeather } from './forcing-tool-use';
 import { generateOutline } from './llm-as-a-judge';
+import { ask } from './runnable-citations';
 
 const getModel = vi.fn();
 setDefaultModelProvider({ getModel });
@@ -93,3 +95,147 @@ it.each([
     }
   },
 );
+
+it('previews search text as it arrives and preserves citation metadata in one turn', async () => {
+  const model = new ScriptedModel([
+    [functionCall('search_documents', {}, { callId: 'search' })],
+  ]);
+  const preview: string[] = [];
+  const citation = {
+    document: 'policy.pdf',
+    page: 7,
+    metadata: { section: 'Returns' },
+  };
+  const result = await ask(
+    {
+      question: 'Am I eligible?',
+      async *stream(input) {
+        expect(input).toEqual({ question: 'Am I eligible?' });
+        yield { answer: 'Yes, ' };
+        expect(preview).toEqual(['Yes, ']);
+        yield { answer: 'within 30 days.', citations: [citation] };
+      },
+      onText: (text) => preview.push(text),
+    },
+    model,
+  );
+
+  expect(preview).toEqual(['Yes, ', 'within 30 days.']);
+  expect(result).toEqual({
+    answer: 'Yes, within 30 days.',
+    citations: [citation],
+  });
+  expect(model.calls).toHaveLength(1);
+  expect(model.calls[0].request.modelSettings).toMatchObject({
+    toolChoice: 'required',
+    parallelToolCalls: false,
+  });
+});
+
+it('propagates a search failure after a partial preview', async () => {
+  const model = new ScriptedModel([
+    [functionCall('search_documents', {}, { callId: 'search' })],
+  ]);
+  const preview: string[] = [];
+  await expect(
+    ask(
+      {
+        question: 'Am I eligible?',
+        async *stream() {
+          yield { answer: 'Partial answer' };
+          throw new Error('Retrieval timed out.');
+        },
+        onText: (text) => preview.push(text),
+      },
+      model,
+    ),
+  ).rejects.toThrow('Retrieval timed out.');
+  expect(preview).toEqual(['Partial answer']);
+});
+
+it('rejects an answer without citations', async () => {
+  const model = new ScriptedModel([
+    [functionCall('search_documents', {}, { callId: 'search' })],
+  ]);
+  await expect(
+    ask(
+      {
+        question: 'Am I eligible?',
+        async *stream() {
+          yield { answer: 'Uncited text' };
+        },
+        onText: vi.fn(),
+      },
+      model,
+    ),
+  ).rejects.toBeInstanceOf(z.ZodError);
+});
+
+it('rejects a mixed preview even when the first search has citations', async () => {
+  const model = new ScriptedModel([
+    [
+      functionCall('search_documents', {}, { callId: 'first' }),
+      functionCall('search_documents', {}, { callId: 'second' }),
+    ],
+  ]);
+  const preview: string[] = [];
+  let searches = 0;
+  await expect(
+    ask(
+      {
+        question: 'Am I eligible?',
+        async *stream() {
+          if (++searches === 1) {
+            yield {
+              answer: 'Yes',
+              citations: [{ document: 'policy.pdf', page: 7 }],
+            };
+          } else {
+            yield { answer: 'No' };
+          }
+        },
+        onText: (text) => preview.push(text),
+      },
+      model,
+    ),
+  ).rejects.toThrow('Expected exactly one search result');
+  expect(preview).toContain('Yes');
+  expect(preview).toContain('No');
+});
+
+it('requires a real search in each run regardless of model-supplied citations', async () => {
+  const fabricated = assistantMessage(
+    JSON.stringify({
+      answer: 'Fabricated answer',
+      citations: [{ document: 'fake.pdf', page: 1 }],
+    }),
+  );
+  const model = new ScriptedModel([
+    [fabricated],
+    [fabricated, functionCall('search_documents', {}, { callId: 'real' })],
+    [fabricated],
+  ]);
+  const search = {
+    question: 'Am I eligible?',
+    async *stream() {
+      yield {
+        answer: 'Real answer',
+        citations: [{ document: 'real.pdf', page: 2 }],
+      };
+    },
+    onText: vi.fn(),
+  };
+
+  await expect(ask(search, model)).rejects.toThrow(
+    'did not call the search tool',
+  );
+  expect(search.onText).not.toHaveBeenCalled();
+  await expect(ask(search, model)).resolves.toEqual({
+    answer: 'Real answer',
+    citations: [{ document: 'real.pdf', page: 2 }],
+  });
+  await expect(ask(search, model)).rejects.toThrow(
+    'did not call the search tool',
+  );
+  expect(search.onText).toHaveBeenCalledExactlyOnceWith('Real answer');
+});
