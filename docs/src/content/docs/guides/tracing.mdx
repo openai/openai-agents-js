@@ -93,15 +93,19 @@ The current trace is tracked via a [Node.js `AsyncLocalStorage`](https://nodejs.
 
 ## Creating spans
 
-You can use the various `create*Span()` methods, such as `createTaskSpan()`, `createTurnSpan()`, `createGenerationSpan()`, and `createFunctionSpan()`, to create a span. Matching helpers such as `withTaskSpan()` and `withTurnSpan()` create and manage the span lifecycle around a callback. In general, you don't need to manually create spans. A [`createCustomSpan()`](/openai-agents-js/openai/agents-core/functions/createcustomspan/) function is available for tracking custom span information.
+The SDK automatically nests new spans under the current span in the active trace. Helpers such as `withTaskSpan()` and `withTurnSpan()` manage the span lifecycle around a callback. You can also manage spans manually with `createTaskSpan()`, `createTurnSpan()`, `createGenerationSpan()`, and `createFunctionSpan()`.
 
-Spans are automatically part of the current trace, and are nested under the nearest current span, which is tracked via a [Node.js `AsyncLocalStorage`](https://nodejs.org/api/async_context.html#class-asynclocalstorage) or the respective environment polyfills.
+To record a custom span around a run, start a trace with `withTrace()` or reuse an active trace. Inside the trace, await `withCustomSpan()`. Pass an async callback as the first argument and options such as `{ data: { name: "Answer question" } }` as the second. Await `runner.run()` inside the callback so the SDK nests the run under the custom span.
+
+Without an active trace, `withCustomSpan()` rejects before the callback runs, so the run never starts. The lower-level [`createCustomSpan()`](/openai-agents-js/openai/agents-core/functions/createcustomspan/) returns a no-op span if you omit the parent and no trace is active.
 
 ## Sensitive data
 
 Certain spans may capture potentially sensitive data.
 
 The `createGenerationSpan()` stores the inputs/outputs of the LLM generation, and `createFunctionSpan()` stores the inputs/outputs of function calls. These may contain sensitive data, so you can disable capturing that data via [`RunConfig.traceIncludeSensitiveData`](/openai-agents-js/openai/agents-core/type-aliases/runconfig/#traceincludesensitivedata).
+
+Setting `traceIncludeSensitiveData` to `false` does not redact a custom span's name or any data you supply in `options.data.data`. Keep sensitive values out of both fields.
 
 ## OpenAI tracing exporter
 
