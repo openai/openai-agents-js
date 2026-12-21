@@ -179,6 +179,10 @@ The shared event names are:
 | `agent_tool_start` | `(context, tool, { toolCall })` | `(context, agent, tool, { toolCall })` |
 | `agent_tool_end` | `(context, tool, result, { toolCall })` | `(context, agent, tool, result, { toolCall })` |
 
+Listen for `agent_handoff` on the agent handing off control. When Triage hands off to Billing, Triage emits the event with Billing as `nextAgent`. The `Runner` listener receives Triage as `fromAgent` and Billing as `toAgent`.
+
+The [`onHandoff` callback](/openai-agents-js/guides/handoffs#handoff-inputs) configured with `handoff()` runs before these events.
+
 <Code
   lang="typescript"
   code={agentWithLifecycleHooks}
