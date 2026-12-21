@@ -246,8 +246,17 @@ export class OpenAIConversationsSession
   prepareHistoryItemsForPersistenceComparison(
     items: AgentInputItem[],
   ): AgentInputItem[] {
+    // Conversations lists plain user text as a single input_text part.
+    const comparable = items.map((item) =>
+      'role' in item && item.role === 'user' && typeof item.content === 'string'
+        ? {
+            ...item,
+            content: [{ type: 'input_text' as const, text: item.content }],
+          }
+        : item,
+    );
     return normalizeItemsForConversationPersistence(
-      items,
+      comparable,
     ) as unknown as AgentInputItem[];
   }
 

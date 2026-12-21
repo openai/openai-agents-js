@@ -505,16 +505,17 @@ describe('Runner.run (streaming)', () => {
     expect(result.failureStage).toBe('input_guardrail');
   });
 
-  it('drops a model diagnostic if a session error replaces the failure', async () => {
+  it('keeps the model failure and its diagnostic when saving streamed input fails', async () => {
     const session = createSessionMock();
-    const failure = new Error('write failed');
-    vi.mocked(session.addItems).mockRejectedValue(failure);
-    const model = new ScriptedModel([modelError(new Error('model failed'))]);
+    const failure = new Error('model failed');
+    vi.mocked(session.addItems).mockRejectedValue(new Error('write failed'));
+    const model = new ScriptedModel([modelError(failure)]);
     const agent = new Agent({ name: 'Session failure', model });
     const result = await run(agent, 'hi', { stream: true, session });
     await expect(result.completed).rejects.toBe(failure);
     expect(model.calls).toHaveLength(1);
-    expect(result.failureStage).toBeUndefined();
+    expect(session.addItems).toHaveBeenCalledOnce();
+    expect(result.failureStage).toBe('model');
   });
 
   it('emits a high-level run item event for streamed compaction', async () => {

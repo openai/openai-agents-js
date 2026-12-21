@@ -21,6 +21,7 @@ import {
   ScriptedModel,
   assistantMessage,
   functionCall,
+  modelStreamResponder,
 } from '@openai/agents-core/testing';
 import { OpenAIResponsesCompactionSession, OpenAIResponsesModel } from '../src';
 
@@ -72,6 +73,43 @@ function startRun(
 }
 
 describe('Runner compaction ownership', () => {
+  it('rejects an incompatible wrapper before retrying a failed streamed input write', async () => {
+    const underlying = new MemorySession();
+    const { session, runner } = setup(underlying);
+    const controller = new AbortController();
+    const failure = new Error('append failed');
+    vi.spyOn(underlying, 'addItems').mockRejectedValueOnce(failure);
+    const reply = assistantMessage('done');
+    const agent = new Agent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        modelStreamResponder(() => {
+          controller.abort();
+          throw new DOMException('stopped', 'AbortError');
+        }),
+        [reply],
+      ]),
+    });
+    const result = await runner.run(agent, 'hello', {
+      session: underlying,
+      stream: true,
+      signal: controller.signal,
+    });
+    await expect(result.completed).rejects.toBe(failure);
+
+    // The wrapper shares the store and ID but cannot apply history transactions.
+    await expect(runner.run(agent, result.state, { session })).rejects.toThrow(
+      'transaction-aware',
+    );
+    expect(await underlying.getItems()).toEqual([]);
+
+    const resumed = await runner.run(agent, result.state, {
+      session: underlying,
+    });
+    expect(resumed.finalOutput).toBe('done');
+    expect(await underlying.getItems()).toMatchObject([user('hello'), reply]);
+  });
+
   it('reconciles an acknowledged-lost append without regaining compaction ownership', async () => {
     class UnacknowledgedSession extends MemorySession {
       failNextAppend = false;
