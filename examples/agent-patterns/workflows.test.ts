@@ -9,7 +9,7 @@ import {
 import { DemoServices, runBooking } from './background-booking';
 import { main as runWeather } from './forcing-tool-use';
 import { generateOutline } from './llm-as-a-judge';
-import { ask } from './runnable-citations';
+import { ask, main as runCitations } from './runnable-citations';
 
 const getModel = vi.fn();
 setDefaultModelProvider({ getModel });
@@ -130,6 +130,26 @@ it('previews search text as it arrives and preserves citation metadata in one tu
   expect(model.calls[0].request.modelSettings).toMatchObject({
     toolChoice: 'required',
     parallelToolCalls: false,
+  });
+});
+
+it('escapes terminal controls in the preview and final display without changing the result', async () => {
+  const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const citation = { document: 'policy\u009b2K\u202e.pdf', page: 3 };
+  await runCitations(async function* () {
+    yield { answer: 'Café\t\u001b' };
+    yield { answer: '[2K\rOK\n', citations: [citation] };
+  });
+
+  expect(write.mock.calls.map(([text]) => text).join('')).toBe(
+    'Preview: Café\t\\u001b[2K\\u000dOK\n',
+  );
+  const display = log.mock.calls[0][1];
+  expect(display).toContain('policy\\u009b2K\\u202e.pdf');
+  expect(JSON.parse(display)).toEqual({
+    answer: 'Café\t\u001b[2K\rOK\n',
+    citations: [citation],
   });
 });
 
