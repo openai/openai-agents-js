@@ -1,8 +1,11 @@
 import { randomUUID } from '@openai/agents-core/_shims';
 import { Agent } from './agent';
+import { sameToolArguments, stableStringify } from './toolInvocation';
+import type { FunctionTool } from './tool';
 import { toSmartString } from './utils/smartString';
 import * as protocol from './types/protocol';
 import {
+  getMcpToolSource,
   getFunctionToolStateKeyForCall,
   getHostedMcpApprovalRequestIdentity,
   getToolCallQualifiedName,
@@ -264,6 +267,110 @@ export class RunHandoffOutputItem extends RunItemBase {
   }
 }
 
+// Keep model arguments intact for history, routing and approval fingerprints.
+function strictMcpArguments(tool: FunctionTool<any, any, any>, raw: string) {
+  const registration = getMcpToolSource(tool.invoke)?.strictInputParser;
+  if (!registration) return undefined;
+  if (!raw.includes('null')) return raw;
+  try {
+    const normalized = JSON.stringify(registration.parser(raw));
+    // Keep the original formatting when the schema did not omit any fields.
+    return normalized === JSON.stringify(JSON.parse(raw)) ? raw : normalized;
+  } catch {
+    // Invalid calls follow the runner's existing parse-error path.
+    return raw;
+  }
+}
+
+/** Give input guardrails the local MCP arguments before dispatch. */
+export function getInputGuardrailToolCall<T extends { arguments: string }>(
+  tool: FunctionTool<any, any, any>,
+  call: T,
+): T {
+  if (!tool.inputGuardrails?.length) return call;
+  const args = strictMcpArguments(tool, call.arguments);
+  // A guardrail must not rewrite the arguments reviewed by later checks or
+  // the original call, even when strict conversion omitted nothing.
+  return args === undefined
+    ? call
+    : Object.freeze({ ...call, arguments: args });
+}
+
+export function containsNullArgument(raw: string): boolean {
+  if (!raw.includes('null')) return false;
+  // A JSON reviver can exhaust the stack on input that the tool can parse.
+  const pending: unknown[] = [];
+  try {
+    pending.push(JSON.parse(raw));
+  } catch {
+    // Malformed arguments follow the normal parse-error path.
+    return false;
+  }
+  while (pending.length) {
+    const value = pending.pop();
+    if (value === null) return true;
+    if (typeof value === 'object') {
+      for (const child of Object.values(value)) pending.push(child);
+    }
+  }
+  return false;
+}
+
+const mcpApprovalArguments = new WeakMap<
+  RunToolApprovalItem,
+  // A null entry retains the raw preview for rejection only.
+  { raw: string; normalized: string } | null
+>();
+
+export function hasUnverifiedMcpArguments(item: RunToolApprovalItem) {
+  return mcpApprovalArguments.get(item) === null;
+}
+
+// The preview and the approval must stay bound to the same invocation even
+// when an application reformats a detached snapshot.
+function getMcpApprovalView(item: RunToolApprovalItem) {
+  const view = mcpApprovalArguments.get(item);
+  if (
+    view &&
+    item.rawItem.type === 'function_call' &&
+    sameToolArguments(item.rawItem.arguments, view.raw)
+  ) {
+    return view.normalized;
+  }
+}
+
+/** @internal Capture only the reviewed JSON for a null-bearing local MCP call. */
+export function getMcpApprovalArguments(
+  item: RunToolApprovalItem,
+): string | undefined {
+  const reviewed = getMcpApprovalView(item);
+  return reviewed === undefined
+    ? undefined
+    : stableStringify(JSON.parse(reviewed));
+}
+
+/** Recompute the display value from the bound runtime tool on restore. */
+export function bindMcpApprovalArguments(
+  item: RunToolApprovalItem,
+  source: FunctionTool<any, any, any> | RunToolApprovalItem | 'raw' | null,
+) {
+  if (item.rawItem.type !== 'function_call') return;
+  if (
+    source === null ||
+    (source !== 'raw' && source.type === 'tool_approval_item')
+  ) {
+    const display = source && mcpApprovalArguments.get(source);
+    if (display !== undefined) mcpApprovalArguments.set(item, display);
+    return;
+  }
+  const raw = item.rawItem.arguments;
+  if (source !== 'raw' && !getMcpToolSource(source.invoke)) return;
+  if (!containsNullArgument(raw)) return;
+  const normalized =
+    source === 'raw' ? raw : (strictMcpArguments(source, raw) ?? raw);
+  mcpApprovalArguments.set(item, { raw, normalized });
+}
+
 export class RunToolApprovalItem extends RunItemBase {
   public readonly type = 'tool_approval_item' as const;
 
@@ -298,8 +405,12 @@ export class RunToolApprovalItem extends RunItemBase {
 
   /**
    * Returns the tool arguments, including hosted MCP approval arguments, when available.
+   * When bound to a strict local MCP tool, this excludes synthetic nulls for omitted properties.
+   * The original model arguments remain available on rawItem.
    */
   get arguments(): string | undefined {
+    const display = getMcpApprovalView(this);
+    if (display !== undefined) return display;
     const args = this.rawItem.providerData?.arguments;
     if (
       typeof args === 'string' &&

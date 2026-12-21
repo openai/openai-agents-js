@@ -1,6 +1,6 @@
 {
   "formatVersion": 1,
-  "currentSchemaAtCreation": "1.27",
+  "currentSchemaAtCreation": "1.28",
   "schemas": [
     {
       "schemaVersion": "1.0",
@@ -451,8 +451,24 @@
     },
     {
       "schemaVersion": "1.27",
+      "status": "published_writer",
+      "packageVersion": "0.24.0",
+      "tag": "v0.24.0",
+      "commit": "3f3d0a6880e666a9232229eb7d3efd54d513e417",
+      "npmIntegrity": "sha512-43bAmIGy87Cz4Pi65X6ticb7RsgC8aFxSlSwiK17XRLDZGaCT6GohNLWcsCDgrORLPTwJwsCQjr4t93oYCEifw==",
+      "fixtures": [
+        {
+          "scenario": "minimal",
+          "kind": "minimal",
+          "path": "historical/v1.27-minimal.json",
+          "sha256": "f38df27eb2eca6e4bd85178cb2a690228a556475d4eab6c672b0d89abf5e449a"
+        }
+      ]
+    },
+    {
+      "schemaVersion": "1.28",
       "status": "current_unreleased",
-      "reason": "Requires agent-local approval policies when resuming opted-in MCP runs."
+      "reason": "Preserves the reviewed arguments for exact local MCP tool approvals."
     }
   ],
   "expectedNormalizedFixtures": [

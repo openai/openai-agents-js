@@ -4,13 +4,20 @@ import {
 } from './runner/cooperativeCancellation';
 import {
   FunctionTool,
+  getFunctionToolInputParser,
   tool,
   Tool,
   type FunctionToolCustomDataContext,
   type ToolCallDetails,
 } from './tool';
 import { UserError } from './errors';
-import { bindMcpTool, getMcpToolBinding } from './toolIdentity';
+import {
+  bindMcpTool,
+  getMcpToolBinding,
+  getMcpToolSource,
+  MCP_TOOL_SOURCE,
+  type McpToolSource,
+} from './toolIdentity';
 import { stableStringify } from './toolInvocation';
 import {
   MCPServerStdio as UnderlyingMCPServerStdio,
@@ -135,28 +142,16 @@ export function getMcpToolApprovalPolicy(agent?: Agent<any, any>) {
   return policy;
 }
 
-// Keep SDK provenance on the invocation function so namespace copies and
-// supported ESM/CJS composition retain the original server and definition.
-const MCP_TOOL_SOURCE = Symbol.for('openai.agents.core.mcpToolSource');
-type McpToolSource = {
-  server: MCPServer;
-  definition: MCPTool;
-  readonly binding: NonNullable<ReturnType<typeof getMcpToolBinding>>;
-};
-
 /** @internal Apply the consuming agent's policy without changing shared tools. */
 export async function applyMcpToolApprovalPolicy<TContext>(
   candidate: FunctionTool<TContext, any, any>,
   agent: Agent<any, any>,
 ): Promise<FunctionTool<TContext, any, any>> {
-  const source = Object.getOwnPropertyDescriptor(
-    candidate.invoke,
-    MCP_TOOL_SOURCE,
-  )?.value as McpToolSource | undefined;
+  const source = getMcpToolSource(candidate.invoke);
   if (!source) return candidate;
   const policy = getMcpToolApprovalPolicy(agent);
   if (!policy) return candidate;
-  const binding = getMcpToolBinding(candidate) ?? source.binding;
+  const binding = getMcpToolBinding(candidate)!;
   const invoke: typeof candidate.invoke = (context, input, details = {}) => {
     const approvalDescriptor = {
       value: source.definition,
@@ -1464,6 +1459,9 @@ export function mcpToFunctionTool(
       value: {
         server,
         definition: structuredClone(mcpTool),
+        strictInputParser: converted.strict
+          ? getFunctionToolInputParser(converted.invoke)
+          : undefined,
         get binding() {
           return getMcpToolBinding(converted)!;
         },

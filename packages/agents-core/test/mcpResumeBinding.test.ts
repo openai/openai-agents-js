@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import {
   Agent,
@@ -27,7 +27,7 @@ import {
   APPROVAL_TOOL_DEFINITION,
   type WithApprovalToolDefinition,
 } from '../src/mcpToolCache';
-import type { FunctionTool } from '../src/tool';
+import { attachClientToolSearchExecutor, type FunctionTool } from '../src/tool';
 import { getMcpToolBinding } from '../src/toolIdentity';
 import type * as protocol from '../src/types/protocol';
 
@@ -76,8 +76,12 @@ function message(): protocol.AssistantMessageItem {
   };
 }
 
-async function converted(s: MCPServer, strict = false): Promise<FunctionTool> {
-  const [t] = await getAllMcpTools({
+async function converted(
+  s: MCPServer,
+  strict = false,
+  discover = getAllMcpTools,
+): Promise<FunctionTool> {
+  const [t] = await discover({
     mcpServers: [s],
     convertSchemasToStrict: strict,
   });
@@ -114,6 +118,315 @@ async function execute(
 }
 
 describe('local MCP tool approval', () => {
+  const strictTool: MCPTool = {
+    name: 'search',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer' },
+        note: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  };
+  const raw = '{"limit":null,"note":null}';
+
+  it('shows and sends the same strict arguments with a deeply nested payload', async () => {
+    const source = server('nested', [
+      {
+        ...strictTool,
+        inputSchema: {
+          ...strictTool.inputSchema,
+          properties: {
+            ...strictTool.inputSchema.properties,
+            payload: {
+              anyOf: [
+                { type: 'integer' },
+                {
+                  type: 'object',
+                  properties: { next: { $ref: '#/properties/payload' } },
+                  required: ['next'],
+                  additionalProperties: false,
+                },
+              ],
+            },
+          },
+        },
+      },
+    ]);
+    const depth = 2500;
+    const payload = '{"next":'.repeat(depth) + '0' + '}'.repeat(depth);
+    const args = `{"payload":${payload},"limit":null,"note":null}`;
+    const current = agent(
+      [await converted(source, true)],
+      [[{ ...call(), arguments: args }]],
+    );
+    const { state } = await execute(current, 'lookup', false);
+    const [item] = state.getInterruptions();
+    const reviewed = JSON.parse(item.arguments!);
+    expect(Object.keys(reviewed)).toEqual(['payload', 'note']);
+    expect(reviewed.note).toBeNull();
+    state.approve(item);
+    await execute(current, state, false);
+    expect(source.callTool).toHaveBeenCalledOnce();
+    expect(JSON.stringify(vi.mocked(source.callTool).mock.calls[0][1])).toBe(
+      item.arguments,
+    );
+  });
+
+  it('restores a child client search approval only for the saved MCP recipient', async () => {
+    const source = server('booking', [strictTool]);
+    const other = server('replacement', [strictTool]);
+    const booking = await converted(source, true);
+    let result: FunctionTool | undefined = booking;
+    const search = attachClientToolSearchExecutor(
+      {
+        type: 'hosted_tool',
+        name: 'tool_search',
+        providerData: { type: 'tool_search', execution: 'client' },
+      },
+      () => result,
+    );
+    const child = agent(
+      [search],
+      [
+        [
+          {
+            type: 'tool_search_call',
+            id: 'search_item',
+            status: 'completed',
+            arguments: { paths: ['search'] },
+            providerData: { execution: 'client', call_id: 'search_call' },
+          },
+        ],
+        [{ ...call(), arguments: raw }],
+      ],
+    );
+    const parent = agent(
+      [child.asTool({ toolName: 'lookup', toolDescription: 'Search' })],
+      [[{ ...call('lookup', 'parent'), arguments: '{"input":"find"}' }]],
+    ).clone({ name: 'Parent' });
+    const first = await execute(parent, 'book', false);
+    expect(JSON.parse(first.interruptions[0].arguments!)).toStrictEqual({
+      note: null,
+    });
+    const pending = first.state.toString();
+    for (const replacement of [undefined, await converted(other, true)]) {
+      result = replacement;
+      const unavailable = await RunState.fromString(parent, pending);
+      const [item] = unavailable.getInterruptions();
+      expect(() => unavailable.approve(item)).toThrow(/restore/i);
+      unavailable.reject(item);
+    }
+    result = booking;
+    const changed = await RunState.fromString(parent, pending);
+    changed.approve(changed.getInterruptions()[0]);
+    result = await converted(other, true);
+    await execute(parent, changed, false);
+    expect(other.callTool).not.toHaveBeenCalled();
+    expect(source.callTool).not.toHaveBeenCalled();
+
+    result = booking;
+    const restored = await RunState.fromString(parent, pending);
+    const [item] = restored.getInterruptions();
+    expect(JSON.parse(item.arguments!)).toStrictEqual({ note: null });
+    restored.approve(item);
+    await execute(parent, restored, false);
+    expect(other.callTool).not.toHaveBeenCalled();
+    expect(source.callTool).toHaveBeenCalledOnce();
+    expect(vi.mocked(source.callTool).mock.calls[0][1]).toStrictEqual({
+      note: null,
+    });
+  });
+
+  it('uses the strict server arguments for a prefetched conditional approval', async () => {
+    const source = server('conditional', [strictTool]);
+    const lookup = await converted(source, true);
+    const policy = vi.fn(async (_context, input) => !('limit' in input));
+    lookup.needsApproval = policy;
+    const current = agent([lookup], [[{ ...call(), arguments: raw }]]).clone({
+      mcpConfig: { toolNeedsApproval: () => false },
+    });
+
+    const first = await execute(current, 'lookup', false);
+    expect(policy.mock.calls[0][1]).toStrictEqual({ note: null });
+    expect(source.callTool).not.toHaveBeenCalled();
+    first.state.approve(first.interruptions[0]);
+    await execute(current, first.state, false);
+    expect(source.callTool).toHaveBeenCalledOnce();
+    expect(vi.mocked(source.callTool).mock.calls[0][1]).toStrictEqual({
+      note: null,
+    });
+  });
+
+  it.each([true, false])(
+    'sends only the original nullable nulls when strict conversion is enabled (strict=%s)',
+    async (strict) => {
+      const source = server('live-search', [strictTool]);
+      const current = agent([], [[{ ...call(), arguments: raw }]]).clone({
+        mcpServers: [source],
+        mcpConfig: { convertSchemasToStrict: strict },
+      });
+      await execute(current, 'lookup', false);
+      expect(source.callTool).toHaveBeenCalledOnce();
+      expect(vi.mocked(source.callTool).mock.calls[0][1]).toStrictEqual(
+        strict ? { note: null } : { limit: null, note: null },
+      );
+    },
+  );
+
+  it('shows strict server arguments before and after restoring a local MCP approval', async () => {
+    const source = server('strict-approval', [strictTool]);
+    const checked: unknown[] = [];
+    source.toolInputGuardrails = [
+      defineToolInputGuardrail({
+        name: 'inspect',
+        run: async ({ toolCall }) => {
+          checked.push(JSON.parse(toolCall.arguments));
+          return ToolGuardrailFunctionOutputFactory.allow();
+        },
+      }),
+    ];
+    const current = agent([], [[{ ...call(), arguments: raw }]]).clone({
+      mcpServers: [source],
+      mcpConfig: { convertSchemasToStrict: true, toolNeedsApproval: true },
+    });
+    const first = await new Runner({ tracingDisabled: true }).run(
+      current,
+      'lookup',
+      {
+        toolExecution: { preApprovalInputGuardrails: true },
+      },
+    );
+    const expected = { note: null };
+    expect(checked).toStrictEqual([expected]);
+    expect(JSON.parse(first.interruptions[0].arguments!)).toStrictEqual(
+      expected,
+    );
+    expect(first.interruptions[0].rawItem).toMatchObject({ arguments: raw });
+    const saved = first.state.toString();
+    const changed = server('strict-approval', [
+      { ...strictTool, description: 'Changed' },
+    ]);
+    const unavailable = await RunState.fromString(
+      current.clone({ mcpServers: [changed] }),
+      saved,
+    );
+    const [unverified] = unavailable.getInterruptions();
+    expect(unverified.arguments).toBe(raw);
+    expect(() => unavailable.approve(unverified)).toThrow(/restore/i);
+    const denied = await RunState.fromString(current, saved);
+    denied.reject(denied.getInterruptions()[0]);
+    await execute(current, denied, false);
+    const restored = await RunState.fromString(current, saved);
+    const item = restored.getInterruptions()[0];
+    expect(JSON.parse(item.arguments!)).toStrictEqual(expected);
+    expect(item.rawItem).toMatchObject({ arguments: raw });
+    expect(source.callTool).not.toHaveBeenCalled();
+    restored.approve(item);
+    // Agent-level grants expire when saved and need no durable argument record.
+    expect(JSON.parse(restored.toString()).$schemaVersion).toBe('1.27');
+    const done = await execute(current, restored, true);
+    expect(checked).toStrictEqual([expected, expected]);
+    expect(source.callTool).toHaveBeenCalledOnce();
+    expect(vi.mocked(source.callTool).mock.calls[0][1]).toStrictEqual(expected);
+    const completed = await RunState.fromString(current, done.state.toString());
+    expect(
+      JSON.parse(completed.toString()).modelResponses[0].output[0].arguments,
+    ).toBe(raw);
+  });
+
+  it.each([
+    { strict: false, args: raw },
+    { strict: true, args: '{"limit":5,"note":"null"}' },
+  ])(
+    'allows approval without a schema when no null can be omitted (strict=$strict)',
+    async ({ strict, args }) => {
+      const source = server('original', [strictTool]);
+      const current = agent([], [[{ ...call(), arguments: args }]]).clone({
+        mcpServers: [source],
+        mcpConfig: { convertSchemasToStrict: strict, toolNeedsApproval: true },
+      });
+      const first = await execute(current, 'lookup', false);
+      const changed = server('original', [
+        { ...strictTool, description: 'Changed' },
+      ]);
+      const restored = await RunState.fromString(
+        current.clone({ mcpServers: [changed] }),
+        first.state.toString(),
+      );
+      const [item] = restored.getInterruptions();
+      expect(item.arguments).toBe(args);
+      restored.approve(item);
+      expect(changed.callTool).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([true, false])(
+    'keeps both strict input checks aligned with dispatch (omission=%s)',
+    async (omission) => {
+      const source = server('strict-limit', [strictTool]);
+      const checked: unknown[] = [];
+      source.toolInputGuardrails = [
+        defineToolInputGuardrail({
+          name: 'cap',
+          run: async ({ toolCall }) => {
+            Reflect.set(toolCall, 'arguments', '{"limit":10}');
+            return ToolGuardrailFunctionOutputFactory.allow();
+          },
+        }),
+        defineToolInputGuardrail({
+          name: 'inspect',
+          run: async ({ toolCall }) => {
+            checked.push(JSON.parse(toolCall.arguments));
+            return ToolGuardrailFunctionOutputFactory.allow();
+          },
+        }),
+      ];
+      const args = omission ? raw : '{"limit":1000,"note":"keep"}';
+      const current = agent([], [[{ ...call(), arguments: args }]]).clone({
+        mcpServers: [source],
+        mcpConfig: { convertSchemasToStrict: true },
+      });
+      const expected = omission
+        ? { note: null }
+        : { limit: 1000, note: 'keep' };
+      await execute(current, 'lookup', false);
+      expect(checked).toStrictEqual([expected]);
+      expect(vi.mocked(source.callTool).mock.calls[0][1]).toStrictEqual(
+        expected,
+      );
+    },
+  );
+
+  it('lets an input guardrail block a defaulted argument before local MCP dispatch', async () => {
+    const source = server('default-limit', [strictTool]);
+    source.toolInputGuardrails = [
+      defineToolInputGuardrail({
+        name: 'require-limit',
+        run: async ({ toolCall }) =>
+          'limit' in JSON.parse(toolCall.arguments)
+            ? ToolGuardrailFunctionOutputFactory.allow()
+            : ToolGuardrailFunctionOutputFactory.rejectContent(
+                'Specify a limit',
+              ),
+      }),
+    ];
+    const current = agent(
+      [],
+      [[{ ...call(), arguments: raw }], [message()]],
+    ).clone({
+      mcpServers: [source],
+      mcpConfig: { convertSchemasToStrict: true },
+    });
+    const result = await execute(current, 'lookup', false);
+    expect(source.callTool).not.toHaveBeenCalled();
+    expect(result.toolInputGuardrailResults[0].output.behavior.type).toBe(
+      'rejectContent',
+    );
+  });
+
   it.each([false, true])(
     'applies a consuming policy to prefetched tools on every call (stream=%s)',
     async (stream) => {
@@ -902,6 +1215,498 @@ describe('local MCP tool approval', () => {
     stream.state.approve(request!);
     await execute(current, stream.state, false);
     expect(booking.callTool).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { deep: false, namespaced: false, duplicate: true },
+    { deep: false, namespaced: false, duplicate: false },
+    { deep: false, namespaced: true, duplicate: false },
+    { deep: true, namespaced: true, duplicate: false },
+  ])(
+    'restores a propagated strict approval from the matching prefetched child tool (deep=$deep, namespaced=$namespaced, duplicate=$duplicate)',
+    async ({ deep, namespaced, duplicate }) => {
+      const warn = duplicate
+        ? vi.spyOn(console, 'warn').mockImplementation(() => {})
+        : undefined;
+      onTestFinished(() => {
+        warn?.mockRestore();
+      });
+      const source = server('strict-child', [strictTool]);
+      source.cacheToolsList = false;
+      const prefetch = async (server: MCPServer) => {
+        const [lookup] = await getAllMcpTools({
+          mcpServers: [server],
+          convertSchemasToStrict: true,
+        });
+        if (lookup.type !== 'function') throw new Error('Expected function');
+        if (duplicate) return [lookup, { ...lookup }];
+        return namespaced
+          ? toolNamespace({
+              name: 'catalog',
+              description: 'Catalog tools',
+              tools: [lookup],
+            })
+          : [
+              lookup,
+              {
+                ...lookup,
+                isEnabled: async ({ context }: RunContext) =>
+                  (context as { nested?: boolean })?.nested !== true,
+              },
+            ];
+      };
+      const tools = await prefetch(source);
+      const child = agent(tools, [
+        [
+          {
+            ...call(),
+            ...(namespaced && { namespace: 'catalog' }),
+            arguments: raw,
+          },
+        ],
+      ]).clone({
+        name: 'Child',
+        mcpConfig: { toolNeedsApproval: true },
+      });
+      const middle = agent(
+        [
+          child.asTool({
+            toolName: 'lookup',
+            toolDescription: 'Search',
+            runOptions: { context: { nested: true } },
+          }),
+        ],
+        [[{ ...call('lookup', 'parent'), arguments: '{"input":"find"}' }]],
+      ).clone({ name: 'Middle' });
+      const parent = deep
+        ? agent(
+            [middle.asTool({ toolName: 'book', toolDescription: 'Book' })],
+            [[{ ...call('book', 'outer'), arguments: '{"input":"find"}' }]],
+          )
+        : middle;
+      const first = await execute(parent, 'lookup', false);
+      if (warn)
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringMatching(/dispatch winner/),
+        );
+      const expected = { note: null };
+      expect(JSON.parse(first.interruptions[0].arguments!)).toStrictEqual(
+        expected,
+      );
+      const saved = first.state.toString();
+      const changed = server('strict-child', [
+        { ...strictTool, description: 'Changed' },
+      ]);
+      changed.cacheToolsList = false;
+      child.tools = await prefetch(changed);
+      const mismatched = await RunState.fromString(parent, saved);
+      expect(mismatched.getInterruptions()[0].arguments).toBe(raw);
+      expect(changed.callTool).not.toHaveBeenCalled();
+
+      child.tools = tools;
+      const restored = await RunState.fromString(parent, saved);
+      const [item] = restored.getInterruptions();
+      expect(JSON.parse(item.arguments!)).toStrictEqual(expected);
+      expect(item.agent).toBe(child);
+      expect(item.rawItem).toMatchObject({ arguments: raw });
+      expect(source.listTools).toHaveBeenCalledOnce();
+      expect(source.callTool).not.toHaveBeenCalled();
+      restored.approve(item);
+      await execute(parent, restored, false);
+      expect(source.callTool).toHaveBeenCalledOnce();
+      expect(vi.mocked(source.callTool).mock.calls[0][1]).toStrictEqual(
+        expected,
+      );
+    },
+  );
+
+  it.each([
+    { policy: 'agent', deep: false },
+    { policy: 'tool', deep: false },
+    { policy: 'tool', deep: true },
+  ])(
+    'keeps same-named children with identical calls separate (policy=$policy, deep=$deep)',
+    async ({ policy, deep }) => {
+      const servers = [
+        server('east', [strictTool]),
+        server('west', [strictTool]),
+      ];
+      const children = await Promise.all(
+        servers.map(async (source) => {
+          const tools =
+            policy === 'tool'
+              ? [await converted(source, true)]
+              : await getAllMcpTools({
+                  mcpServers: [source],
+                  convertSchemasToStrict: true,
+                });
+          return agent(tools, [[{ ...call(), arguments: raw }]]).clone({
+            name: 'Child',
+            mcpConfig: policy === 'agent' ? { toolNeedsApproval: true } : {},
+          });
+        }),
+      );
+      const middle = agent(
+        children.map((child, i) =>
+          child.asTool({
+            toolName: servers[i].name,
+            toolDescription: 'Search',
+          }),
+        ),
+        [
+          servers.map(({ name }) => ({
+            ...call(name, name),
+            arguments: '{"input":"find"}',
+          })),
+        ],
+      );
+      const parent = deep
+        ? agent(
+            [middle.asTool({ toolName: 'book', toolDescription: 'Book' })],
+            [[{ ...call('book', 'outer'), arguments: '{"input":"find"}' }]],
+          ).clone({ name: 'Outer' })
+        : middle;
+      const first = await execute(parent, 'lookup', false);
+      const expected = { note: null };
+      expect(
+        first.interruptions.map((item) => JSON.parse(item.arguments!)),
+      ).toStrictEqual([expected, expected]);
+      const restored = await RunState.fromString(
+        parent,
+        first.state.toString(),
+      );
+      const items = restored.getInterruptions();
+      expect(items.map((item) => JSON.parse(item.arguments!))).toStrictEqual([
+        expected,
+        expected,
+      ]);
+      restored.approve(items.find((item) => item.agent === children[0])!);
+      restored.reject(items.find((item) => item.agent === children[1])!);
+      const approved =
+        policy === 'tool'
+          ? await RunState.fromString(parent, JSON.stringify(restored))
+          : restored;
+      await execute(parent, approved, false);
+      expect(servers[0].callTool).toHaveBeenCalledOnce();
+      expect(vi.mocked(servers[0].callTool).mock.calls[0][1]).toStrictEqual(
+        expected,
+      );
+      expect(servers[1].callTool).not.toHaveBeenCalled();
+    },
+  );
+
+  async function prefetchedBooking(strict: boolean, discover = getAllMcpTools) {
+    const source = server('booking', [strictTool]);
+    const child = agent(
+      [await converted(source, strict, discover)],
+      [[{ ...call(), arguments: raw }]],
+    );
+    const parent = agent(
+      [child.asTool({ toolName: 'lookup', toolDescription: 'Search' })],
+      [[{ ...call('lookup', 'parent'), arguments: '{"input":"find"}' }]],
+    ).clone({ name: 'Parent' });
+    return { source, child, parent };
+  }
+
+  it.each([
+    { strict: true, resume: 'restored', separateModule: false },
+    { strict: false, resume: 'restored', separateModule: false },
+    { strict: true, resume: 'resaved', separateModule: false },
+    { strict: false, resume: 'resaved', separateModule: false },
+    { strict: true, resume: 'live', separateModule: true },
+    { strict: true, resume: 'resaved', separateModule: true },
+  ])(
+    'checks a prefetched tool approval after conversion changes (strict=$strict, resume=$resume, separateModule=$separateModule)',
+    async ({ strict, resume, separateModule }) => {
+      let discover = getAllMcpTools;
+      if (separateModule) {
+        // CommonJS discovery and an ESM runner have separate module-local registries.
+        vi.resetModules();
+        discover = (await import('../src/mcp')).getAllMcpTools;
+        expect(discover).not.toBe(getAllMcpTools);
+      }
+      const { source, child, parent } = await prefetchedBooking(
+        strict,
+        discover,
+      );
+      const first = await execute(parent, 'book', false);
+      const pending = first.state.toString();
+      expect(JSON.parse(pending).$schemaVersion).not.toBe('1.28');
+      let state =
+        resume === 'live'
+          ? first.state
+          : await RunState.fromString(parent, pending);
+      const [item] =
+        resume === 'live' ? first.interruptions : state.getInterruptions();
+      expect(JSON.parse(item.arguments!)).toStrictEqual(
+        strict ? { note: null } : JSON.parse(raw),
+      );
+      state.approve(item);
+      child.tools = [await converted(source, !strict, discover)];
+      if (resume === 'resaved') {
+        const saved = state.toString();
+        expect(JSON.parse(saved).$schemaVersion).toBe('1.28');
+        expect(() => state.toJSON()).toThrow(/toString/);
+        state = await RunState.fromString(parent, saved);
+      }
+      const result = await execute(parent, state, false);
+      expect(source.callTool).not.toHaveBeenCalled();
+      expect(result.finalOutput).toBe(
+        'An error occurred while running the tool.',
+      );
+    },
+  );
+
+  it('keeps the reviewed MCP arguments when a detached approval is reformatted', async () => {
+    const { source, child, parent } = await prefetchedBooking(true);
+    const { state } = await execute(parent, 'book', false);
+    const [item] = state.getInterruptions();
+    expect(JSON.parse(item.arguments!)).toStrictEqual({ note: null });
+    if (item.rawItem.type !== 'function_call')
+      throw new Error('Expected function call');
+    item.rawItem.arguments += ' ';
+    state.approve(item);
+    child.tools = [await converted(source, false)];
+    await execute(parent, state, false);
+    expect(source.callTool).not.toHaveBeenCalled();
+    expect(JSON.parse(item.arguments!)).toStrictEqual({ note: null });
+  });
+
+  it('executes only the reviewed arguments after reordering a restored snapshot', async () => {
+    const { source, parent } = await prefetchedBooking(true);
+    const first = await execute(parent, 'book', false);
+    const restored = await RunState.fromString(parent, first.state.toString());
+    const [item] = restored.getInterruptions();
+    if (item.rawItem.type !== 'function_call')
+      throw new Error('Expected function call');
+    item.rawItem.arguments = '{"note": null, "limit": null}';
+    expect(JSON.parse(item.arguments!)).toStrictEqual({ note: null });
+    restored.approve(item);
+    const saved = restored.toString();
+    expect(JSON.parse(saved).$schemaVersion).toBe('1.28');
+    await execute(parent, await RunState.fromString(parent, saved), false);
+    expect(source.callTool).toHaveBeenCalledOnce();
+    expect(vi.mocked(source.callTool).mock.calls[0][1]).toStrictEqual({
+      note: null,
+    });
+  });
+
+  it('does not authorize a different argument value on a detached MCP approval', async () => {
+    const source = server('booking', [strictTool]);
+    const current = agent(
+      [await converted(source, true)],
+      [[{ ...call(), arguments: raw }]],
+    );
+    const { state } = await execute(current, 'book', false);
+    const [item] = state.getInterruptions();
+    if (item.rawItem.type !== 'function_call')
+      throw new Error('Expected function call');
+    item.rawItem.arguments = '{"limit":5,"note":null}';
+    expect(JSON.parse(item.arguments!)).toStrictEqual({ limit: 5, note: null });
+    state.approve(item);
+    await expect(execute(current, state, false)).rejects.toThrow(
+      /different invocation/,
+    );
+    expect(source.callTool).not.toHaveBeenCalled();
+  });
+
+  function bookingWithNulls({
+    tools = [],
+    strict = true,
+    deep = false,
+    args = raw,
+  }: {
+    tools?: Agent['tools'];
+    strict?: boolean;
+    deep?: boolean;
+    args?: string;
+  }) {
+    const booking = server(
+      'streamable-http: https://example.test/mcp?region=east',
+      [strictTool],
+    );
+    booking.cacheToolsList = false;
+    booking.toolFilter = async ({ runContext }) =>
+      (runContext.context as { nested?: boolean })?.nested === true;
+    const child = agent(tools, [[{ ...call(), arguments: args }]]).clone({
+      name: 'Booking',
+      mcpServers: [booking],
+      mcpConfig: { convertSchemasToStrict: strict, toolNeedsApproval: true },
+    });
+    const lookup = (target: Agent, id: string, nested?: boolean) =>
+      agent(
+        [
+          target.asTool({
+            toolName: 'lookup',
+            toolDescription: 'Search',
+            runOptions: nested ? { context: { nested } } : undefined,
+          }),
+        ],
+        [[{ ...call('lookup', id), arguments: '{"input":"find"}' }]],
+      );
+    const target = deep
+      ? lookup(child, 'middle').clone({ name: 'Middle' })
+      : child;
+    const parent = lookup(target, 'parent', true);
+    return { booking, child, parent };
+  }
+
+  it.each([false, true])(
+    'restores a strict MCP approval discovered in the child context (deep=%s)',
+    async (deep) => {
+      const { booking, child, parent } = bookingWithNulls({ deep });
+      const first = await execute(parent, 'book', false);
+      const expected = { note: null };
+      expect(JSON.parse(first.interruptions[0].arguments!)).toStrictEqual(
+        expected,
+      );
+      const saved = first.state.toString();
+      expect(saved).not.toContain('region=east');
+      vi.mocked(booking.listTools).mockRejectedValue(new Error('offline'));
+      const offline = await RunState.fromString(parent, saved);
+      const [unresolved] = offline.getInterruptions();
+      expect(unresolved.arguments).toBe(raw);
+      expect(() => offline.approve(unresolved)).toThrow(/restore/i);
+      offline.reject(offline.getInterruptions()[0], { message: 'declined' });
+      vi.mocked(booking.listTools).mockResolvedValue([strictTool]);
+      const denied = await execute(parent, offline, false);
+      expect(denied.interruptions).toHaveLength(0);
+      expect(denied.finalOutput).toBe('declined');
+      expect(booking.callTool).not.toHaveBeenCalled();
+
+      vi.mocked(booking.listTools).mockResolvedValueOnce([
+        { ...strictTool, description: 'Changed' },
+      ]);
+      const changed = await RunState.fromString(parent, saved);
+      expect(changed.getInterruptions()[0].arguments).toBe(raw);
+      expect(() => changed.approve(changed.getInterruptions()[0])).toThrow(
+        /restore/i,
+      );
+
+      const restored = await RunState.fromString(parent, saved);
+      const [item] = restored.getInterruptions();
+      expect(item.agent).toBe(child);
+      expect(item.rawItem).toMatchObject({ arguments: raw });
+      expect(booking.callTool).not.toHaveBeenCalled();
+      const displayed = JSON.parse(item.arguments!);
+      restored.approve(item);
+      await execute(parent, restored, false);
+      expect(booking.callTool).toHaveBeenCalledOnce();
+      expect(vi.mocked(booking.callTool).mock.calls[0][1]).toStrictEqual(
+        expected,
+      );
+      expect(displayed).toStrictEqual(expected);
+    },
+  );
+
+  it.each(['function', 'prefetched MCP'])(
+    'discovers the enabled recipient despite a disabled %s namesake',
+    async (kind) => {
+      const other = server('other', [strictTool]);
+      const disabled =
+        kind === 'prefetched MCP'
+          ? await converted(other, true)
+          : tool({
+              name: 'search',
+              description: 'Disabled local search',
+              parameters: z.object({}),
+              execute: async () => 'unused',
+            });
+      disabled.isEnabled = async () => false;
+      const { booking, parent } = bookingWithNulls({ tools: [disabled] });
+      const first = await execute(parent, 'book', false);
+      const restored = await RunState.fromString(
+        parent,
+        first.state.toString(),
+      );
+      const [item] = restored.getInterruptions();
+      expect(JSON.parse(first.interruptions[0].arguments!)).toStrictEqual({
+        note: null,
+      });
+      expect(JSON.parse(item.arguments!)).toStrictEqual({ note: null });
+      restored.approve(item);
+      await execute(parent, restored, false);
+      expect(other.callTool).not.toHaveBeenCalled();
+      expect(booking.callTool).toHaveBeenCalledOnce();
+      expect(vi.mocked(booking.callTool).mock.calls[0][1]).toStrictEqual({
+        note: null,
+      });
+    },
+  );
+
+  it.each([true, false])(
+    'uses the current child conversion policy after restore (strict=%s)',
+    async (strict) => {
+      const { booking, child, parent } = bookingWithNulls({ strict: !strict });
+      const first = await execute(parent, 'book', false);
+      expect(JSON.parse(first.interruptions[0].arguments!)).toStrictEqual(
+        strict ? JSON.parse(raw) : { note: null },
+      );
+      const saved = first.state.toString();
+      child.mcpConfig.convertSchemasToStrict = strict;
+      const restored = await RunState.fromString(parent, saved);
+      const [item] = restored.getInterruptions();
+      const expected = strict ? { note: null } : JSON.parse(raw);
+      expect(item.rawItem).toMatchObject({ arguments: raw });
+      const displayed = JSON.parse(item.arguments!);
+      restored.approve(item);
+      await execute(parent, restored, false);
+      expect(booking.callTool).toHaveBeenCalledOnce();
+      expect(vi.mocked(booking.callTool).mock.calls[0][1]).toStrictEqual(
+        expected,
+      );
+      expect(displayed).toStrictEqual(expected);
+    },
+  );
+
+  it.each([true, false])(
+    'blocks dispatch if child conversion changes the approved arguments (strict=%s)',
+    async (strict) => {
+      const { booking, child, parent } = bookingWithNulls({ strict });
+      const first = await execute(parent, 'book', false);
+      const saved = first.state.toString();
+      const restored = await RunState.fromString(parent, saved);
+      const [item] = restored.getInterruptions();
+      expect(JSON.parse(item.arguments!)).toStrictEqual(
+        strict ? { note: null } : JSON.parse(raw),
+      );
+      restored.approve(item);
+      child.mcpConfig.convertSchemasToStrict = !strict;
+      const blocked = await execute(parent, restored, false);
+      expect(booking.callTool).not.toHaveBeenCalled();
+      expect(blocked.finalOutput).toBe(
+        'An error occurred while running the tool.',
+      );
+
+      const fresh = await RunState.fromString(parent, saved);
+      const [reviewed] = fresh.getInterruptions();
+      const expected = strict ? JSON.parse(raw) : { note: null };
+      expect(JSON.parse(reviewed.arguments!)).toStrictEqual(expected);
+      fresh.approve(reviewed);
+      await execute(parent, fresh, false);
+      expect(booking.callTool).toHaveBeenCalledOnce();
+      expect(vi.mocked(booking.callTool).mock.calls[0][1]).toStrictEqual(
+        expected,
+      );
+    },
+  );
+
+  it('allows child conversion changes that preserve the approved arguments', async () => {
+    const expected = { limit: 5, note: null };
+    const { booking, child, parent } = bookingWithNulls({
+      args: JSON.stringify(expected),
+    });
+    const first = await execute(parent, 'book', false);
+    const restored = await RunState.fromString(parent, first.state.toString());
+    const [item] = restored.getInterruptions();
+    expect(JSON.parse(item.arguments!)).toStrictEqual(expected);
+    restored.approve(item);
+    child.mcpConfig.convertSchemasToStrict = false;
+    await execute(parent, restored, false);
+    expect(booking.callTool).toHaveBeenCalledOnce();
+    expect(vi.mocked(booking.callTool).mock.calls[0][1]).toStrictEqual(
+      expected,
+    );
   });
 
   function nestedBooking(
