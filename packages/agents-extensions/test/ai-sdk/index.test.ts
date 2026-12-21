@@ -13,6 +13,7 @@ import {
   Agent,
   handoff,
   protocol,
+  retryPolicies,
   run,
   RunContext,
   Runner,
@@ -5282,6 +5283,110 @@ describe('AiSdkModel', () => {
         reason: 'Provider requested retry',
       });
     });
+
+    test.each([
+      ['openai.responses', 429, 'false', false],
+      ['openai.chat', 429, 'false', false],
+      ['openai.responses', 429, undefined, true],
+      ['openai.chat', 429, 'false, true', true],
+      ['openai.responses', 503, 'false', true],
+      ['stub', 429, 'false', true],
+    ] as const)(
+      'applies provider retry advice for %s with status %s and x-should-retry %s',
+      async (provider, statusCode, hint, retries) => {
+        const error = new APICallError({
+          message: 'Request failed',
+          url: 'https://example.invalid',
+          requestBodyValues: {},
+          statusCode,
+          responseHeaders: {
+            'retry-after-ms': '1',
+            ...(hint ? { 'x-should-retry': hint } : {}),
+          },
+        });
+        const doGenerate = vi
+          .fn()
+          .mockRejectedValueOnce(error)
+          .mockResolvedValue({
+            content: [{ type: 'text', text: 'Recovered' }],
+            finishReason: 'stop',
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            warnings: [],
+          });
+        const agent = new Agent({
+          name: 'Retry test',
+          model: aisdk(stubModel({ doGenerate }, { provider })),
+          modelSettings: {
+            retry: {
+              maxRetries: 1,
+              backoff: { initialDelayMs: 0 },
+              policy: retryPolicies.any(
+                retryPolicies.providerSuggested(),
+                retryPolicies.retryAfter(),
+                retryPolicies.httpStatus([429]),
+              ),
+            },
+          },
+        });
+        if (!retries) {
+          await expect(run(agent, 'hello')).rejects.toBe(error);
+          expect(doGenerate).toHaveBeenCalledTimes(1);
+        }
+        expect((await run(agent, 'hello')).finalOutput).toBe('Recovered');
+        expect(doGenerate).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    test.each([
+      'application/json; charset=utf-8',
+      'text/event-stream',
+      undefined,
+    ])(
+      'only treats a streaming 429 as an HTTP denial for JSON responses (%s)',
+      async (contentType) => {
+        const error = new APICallError({
+          message: 'Request failed',
+          url: 'https://example.invalid',
+          requestBodyValues: {},
+          statusCode: 429,
+          responseHeaders: {
+            'x-should-retry': 'false',
+            ...(contentType ? { 'content-type': contentType } : {}),
+          },
+        });
+        const doStream = vi
+          .fn()
+          .mockRejectedValueOnce(error)
+          .mockResolvedValue({
+            stream: partsStream([
+              { type: 'text-delta', id: 'text-1', delta: 'Recovered' },
+              { type: 'finish', finishReason: 'stop' },
+            ]),
+          });
+        const agent = new Agent({
+          name: 'Stream retry test',
+          model: aisdk(
+            stubModel({ doStream }, { provider: 'openai.responses' }),
+          ),
+          modelSettings: {
+            retry: {
+              maxRetries: 1,
+              backoff: { initialDelayMs: 0 },
+              policy: retryPolicies.providerSuggested(),
+            },
+          },
+        });
+        const result = await run(agent, 'hello', { stream: true });
+        if (contentType === 'application/json; charset=utf-8') {
+          await expect(result.completed).rejects.toBe(error);
+          expect(doStream).toHaveBeenCalledTimes(1);
+        } else {
+          await result.completed;
+          expect(result.finalOutput).toBe('Recovered');
+          expect(doStream).toHaveBeenCalledTimes(2);
+        }
+      },
+    );
 
     test('getRetryAdvice honors explicit non-retryable AI SDK errors', () => {
       const aiSdkError = new APICallError({
