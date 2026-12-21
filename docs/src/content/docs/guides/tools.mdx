@@ -289,7 +289,11 @@ When an agent runs as a tool, the Agents SDK creates a `Runner` and uses that ru
 
 You can also set `needsApproval` and `isEnabled` on the agent tool via `asTool()` options to integrate with human‑in‑the‑loop flows and conditional tool availability.
 
-Inside `customOutputExtractor`, use `result.agentToolInvocation` to inspect the current `Agent.asTool()` invocation. In that callback the result always comes from `Agent.asTool()`, so `agentToolInvocation` is always defined and exposes `toolName`, `toolCallId`, and `toolArguments`. Use `result.runContext.context` for the application context. With the default single-`input` schema, `result.runContext.toolInput` is undefined; use `result.agentToolInvocation.toolArguments` to read the invocation arguments instead. When you configure custom `parameters` or an `inputBuilder`, `result.runContext.toolInput` contains the captured structured arguments. The `agentToolInvocation` metadata is scoped to the current nested invocation and is not serialized into `RunState`.
+Inside `customOutputExtractor`, find a function tool result from the nested run by searching [`result.newItems`](/openai-agents-js/guides/results#new-items) for an item with `item.type === 'tool_call_output_item'` and `item.rawItem.type === 'function_call_result'`. Check that `item.rawItem.name` matches the tool you want. If the agent called the same tool several times, match `item.callId` to the corresponding `RunToolCallItem.callId` to select a specific call.
+
+Read the tool's return value from `item.output`, which can be a structured object. The SDK formats `item.rawItem.output` for the model. Validate the fields you need before returning a string to the manager. For example, return a forecast tool's `forecast` field if it is a string, or `"Forecast unavailable"` if no valid result matches.
+
+In `customOutputExtractor`, `result.agentToolInvocation` is always defined. Its `toolName`, `toolCallId`, and `toolArguments` describe the manager's outer `Agent.asTool()` call. Use `result.runContext.context` for the application context. With the default single-`input` schema, `result.runContext.toolInput` is undefined; use `result.agentToolInvocation.toolArguments` to read the invocation arguments instead. When you configure custom `parameters` or an `inputBuilder`, `result.runContext.toolInput` contains the captured structured arguments. The `agentToolInvocation` metadata is scoped to the current nested invocation and is not serialized into `RunState`.
 
 <Code
   lang="typescript"
