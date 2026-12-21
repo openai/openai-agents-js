@@ -353,6 +353,101 @@ describe('A2AClient', () => {
     expect(calls).toEqual([...Array(5).fill('GetTask'), 'CancelTask']);
   });
 
+  it('rejects oversized caller fields before conversion or discovery', async () => {
+    const fetch = vi.fn();
+    const client = new A2AClient({ rpcUrl, cardUrl, fetch });
+    const huge = 'a'.repeat(65537);
+    const convert = vi.spyOn(Part, 'toJSON');
+    try {
+      for (const part of [
+        Part.fromJSON({ raw: 'AAAA'.repeat(16385) }),
+        Part.fromJSON({ data: { nested: [huge] } }),
+        Part.fromJSON({ text: 'ok', metadata: { [huge]: true } }),
+      ]) {
+        await expect(
+          client.continueTask(task.id, [part]),
+        ).rejects.toMatchObject({ reason: 'request', outcomeUnknown: false });
+      }
+      expect(convert).not.toHaveBeenCalled();
+    } finally {
+      convert.mockRestore();
+    }
+    await expect(
+      client.continueTask(task.id, 'ok', { acceptedOutputModes: [huge] }),
+    ).rejects.toThrow(A2AError);
+    await expect(
+      client.refreshTask(Task.fromJSON({ ...task, id: huge })),
+    ).rejects.toThrow(A2AError);
+    await expect(
+      client.cancelTask(huge, { contextId: task.contextId }),
+    ).rejects.toThrow(A2AError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('snapshots nested content before reading a continuation context', async () => {
+    const data = { message: { text: 'original' } };
+    const modes = ['text/plain'];
+    const contextId = 'quote"\\$&';
+    const client = new A2AClient({
+      rpcUrl,
+      card,
+      fetch: async (_, init) => {
+        const req = await requestBody(init);
+        if (req.method === 'GetTask') {
+          data.message.text = 'changed';
+          modes.length = 0;
+          return envelope(req, { ...task, contextId });
+        }
+        expect(req.params.message).toMatchObject({
+          contextId,
+          parts: [{ data: { message: { text: 'original' } } }],
+        });
+        expect(req.params.configuration.acceptedOutputModes).toEqual([
+          'text/plain',
+        ]);
+        return envelope(req, { task: { ...task, contextId } });
+      },
+    });
+    await client.continueTask(task.id, [Part.fromJSON({ data })], {
+      acceptedOutputModes: modes,
+    });
+  });
+
+  it('checks exact UTF-8 size before GetTask and again with the returned context', async () => {
+    const calls: string[] = [];
+    let bytes = 0;
+    const client = new A2AClient({
+      rpcUrl,
+      card,
+      fetch: async (_, init) => {
+        const body = await new Response(init?.body).arrayBuffer();
+        const req = JSON.parse(new TextDecoder().decode(body));
+        calls.push(req.method);
+        if (req.method === 'GetTask') return envelope(req, task);
+        bytes = body.byteLength;
+        return envelope(req, { task });
+      },
+    });
+    const send = (text: string, contextId?: string) =>
+      client.continueTask(task.id, text, { messageId: 'm', contextId });
+    await send('東', task.contextId);
+    const exact = '東' + 'x'.repeat(65536 - bytes);
+    await send(exact, task.contextId);
+    expect(bytes).toBe(65536);
+    calls.length = 0;
+    await expect(send(exact + 'x', task.contextId)).rejects.toMatchObject({
+      reason: 'request',
+      outcomeUnknown: false,
+    });
+    await expect(send('東'.repeat(23000))).rejects.toThrow(A2AError);
+    expect(calls).toEqual([]);
+    await expect(send(exact + 'x')).rejects.toMatchObject({
+      reason: 'request',
+      outcomeUnknown: false,
+    });
+    expect(calls).toEqual(['GetTask']);
+  });
+
   it('rejects empty input, blank IDs and oversized UTF-8 before dispatch', async () => {
     const fetch = vi.fn();
     const client = new A2AClient({ rpcUrl, cardUrl, fetch });

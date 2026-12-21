@@ -14,6 +14,7 @@ import {
   configure,
   object,
   operate,
+  requestLimit,
   type Rpc,
 } from './transport';
 
@@ -157,11 +158,55 @@ function parseTask(value: unknown, taskId?: string, contextId?: string): Task {
   return task;
 }
 
-async function read(rpc: Rpc, taskId: string, contextId?: string) {
+function requestId(value: string) {
   requireValue(
-    id(taskId) && (contextId === undefined || id(contextId)),
+    typeof value === 'string' && value.length <= requestLimit && id(value),
     'request',
   );
+}
+
+// Count only lower bounds for fields emitted by Part.toJSON. The transport
+// accounts for escaping, UTF-8 and the full envelope.
+function checkContent(
+  content: Content,
+  modes: readonly string[] | undefined,
+  remaining: number,
+) {
+  function charge(size: number) {
+    remaining -= size;
+    requireValue(remaining >= 0, 'request');
+  }
+  function visit(value: unknown) {
+    if (typeof value === 'string') charge(value.length + 2);
+    else if (Array.isArray(value)) {
+      charge(value.length + 1);
+      for (const item of value) visit(item);
+    } else if (value && typeof value === 'object') {
+      charge(2);
+      for (const key in value) {
+        if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+        const item = (value as Record<string, unknown>)[key];
+        if (item === undefined) continue;
+        charge(key.length + 3);
+        visit(item);
+      }
+    } else charge(1);
+  }
+  if (modes) visit(modes);
+  if (typeof content === 'string') return visit(content);
+  charge(content.length * 2);
+  for (const part of content) {
+    charge((part.filename?.length ?? 0) + (part.mediaType?.length ?? 0));
+    if (part.content?.$case === 'raw')
+      charge(4 * Math.ceil(part.content.value.byteLength / 3));
+    else visit(part.content?.value);
+    if (part.metadata !== undefined) visit(part.metadata);
+  }
+}
+
+async function read(rpc: Rpc, taskId: string, contextId?: string) {
+  requestId(taskId);
+  requireValue(contextId === undefined || id(contextId), 'request');
   return parseTask(
     await rpc('GetTask', { id: taskId, historyLength: 0 }),
     taskId,
@@ -181,29 +226,42 @@ async function send(
     returnImmediately,
   } = options;
   let { contextId } = options;
-  requireValue(
-    id(messageId) && (contextId === undefined || id(contextId)),
-    'request',
+  requestId(messageId);
+  if (contextId !== undefined) requestId(contextId);
+  checkContent(
+    content,
+    acceptedOutputModes,
+    requestLimit -
+      messageId.length -
+      (contextId?.length ?? 0) -
+      (taskId?.length ?? 0),
   );
   const parts =
     typeof content === 'string'
       ? [{ text: content }]
       : content.map((part) => Part.toJSON(part));
   checkParts(parts, 'request');
-  const params = structuredClone({
+  const params = {
     message: { role: 'ROLE_USER', messageId, contextId, taskId, parts },
     configuration: { historyLength: 0, acceptedOutputModes, returnImmediately },
-  });
-  if (taskId !== undefined) {
+  };
+  async function continueInContext() {
+    if (taskId === undefined) return;
     const current = await read(rpc, taskId, contextId);
     requireValue(
       current.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED,
       'request',
     );
-    contextId = current.contextId || undefined;
-    params.message.contextId = contextId;
+    if (contextId === undefined) {
+      contextId = current.contextId || undefined;
+      return contextId;
+    }
   }
-  const result = await rpc('SendMessage', params);
+  const result = await rpc(
+    'SendMessage',
+    params,
+    taskId === undefined ? undefined : continueInContext,
+  );
   requireValue('task' in result !== 'message' in result);
   if ('task' in result) return parseTask(result.task, taskId, contextId);
   const raw = checkMessage(result.message, true, taskId, contextId);
@@ -242,7 +300,7 @@ export class A2AClient {
     options: A2ASendOptions = {},
   ): Promise<Message | Task> {
     return operate(this.#config, options.signal, ({ rpc }) => {
-      requireValue(id(taskId), 'request');
+      requestId(taskId);
       return send(rpc, content, options, taskId);
     });
   }
@@ -271,7 +329,7 @@ export class A2AClient {
     { signal, contextId }: TaskOptions = {},
   ): Promise<Task> {
     return operate(this.#config, signal, async ({ rpc }) => {
-      requireValue(id(taskId), 'request');
+      requestId(taskId);
       if (contextId !== undefined) await read(rpc, taskId, contextId);
       return parseTask(
         await rpc('CancelTask', { id: taskId }),
