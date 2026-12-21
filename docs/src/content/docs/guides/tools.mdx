@@ -9,6 +9,7 @@ import toolsHostedToolsExample from '../../../../../examples/docs/tools/hostedTo
 import localBuiltInToolsExample from '../../../../../examples/docs/tools/localBuiltInTools.ts?raw';
 import computerSafetyChecksExample from '../../../../../examples/docs/tools/computerSafetyChecks.ts?raw';
 import nonStrictSchemaTools from '../../../../../examples/docs/tools/nonStrictSchemaTools.ts?raw';
+import optionalToolParameters from '../../../../../examples/docs/tools/optionalToolParameters.ts?raw';
 import toolSearchExample from '../../../../../examples/docs/tools/toolSearch.ts?raw';
 import agentsAsToolsExample from '../../../../../examples/docs/tools/agentsAsTools.ts?raw';
 import agentsAsToolsStreamingExample from '../../../../../examples/docs/tools/agentsAsToolsStreaming.ts?raw';
@@ -174,7 +175,7 @@ You can turn **any** function into a tool with the `tool()` helper.
 | `name` | No | Defaults to the function name (e.g., `get_weather`). |
 | `description` | Yes | Clear, human-readable description shown to the LLM. |
 | `parameters` | Yes | A Zod schema, supported Standard Schema value, or raw JSON Schema object. Validation schemas automatically enable **strict** mode. |
-| `strict` | No | When `true` (default), the SDK returns a model error if the arguments don't validate. Set to `false` for fuzzy matching. |
+| `strict` | No | Ask the model to follow the schema exactly (default `true`). Set to `false` only with raw JSON Schema. |
 | `execute` | Yes | `(args, context, details) => string \| unknown \| Promise<...>` – your business logic. Non-string outputs are serialized for the model. `context` is optional `RunContext`; `details` includes metadata like `toolCall`, `resumeState`, and `signal`. |
 | `allowedCallers` | No | Responses-only non-empty list controlling whether the tool can be called directly, programmatically, or both. Use `'direct'`, `'programmatic'`, or both values. |
 | `outputSchema` | No | Responses-only schema for the tool result. A Zod schema constrains the `execute` return type and validates/transforms the runtime result; a raw JSON schema describes the wire contract only. |
@@ -214,13 +215,29 @@ If you invoke a function tool directly, use [`invokeFunctionTool`](/openai-agent
 
 #### Non‑strict JSON‑schema tools
 
-If you need the model to _guess_ invalid or partial input you can disable strict mode when using raw JSON schema:
+To disable strict mode, pass raw JSON Schema and set `strict: false`. The SDK parses the JSON and passes the result to `execute` as `unknown`. Validate the arguments before you use them.
 
 <Code
   lang="typescript"
   code={nonStrictSchemaTools}
   title="Non-strict JSON schema tools"
 />
+
+##### Optional fields with Zod 4
+
+If your API treats an omitted field differently from `null`, use one Zod object to generate the input schema and validate the arguments locally. Passing a Zod object directly to `tool()` requires strict mode. The helper below converts the object to JSON Schema so the model can omit `limit`.
+
+<Code
+  lang="typescript"
+  code={optionalToolParameters}
+  title="Validate optional arguments before calling a typed handler"
+/>
+
+TypeScript infers `limit` as `number | undefined`. The handler uses `10` for `{}` and `3` for `{"limit": 3}`. If the model supplies `null`, `"3"`, or `0` for `limit`, `execute` returns an error message without calling the handler.
+
+Use this helper only with flat `z.object()` schemas that use synchronous checks and handle unknown keys in the default way. The model can send extra keys because `additionalProperties` is `true`. Zod strips those keys before the handler runs. With `z.strictObject()` or `.catchall()`, Zod could reject arguments the tool schema allows.
+
+Check that your provider supports the generated schema and non-strict tools. The helper validates inside `execute`, after any approval checks and tool start hooks. Treat arguments in those earlier steps as untrusted.
 
 #### Deferred tool loading with tool search
 
