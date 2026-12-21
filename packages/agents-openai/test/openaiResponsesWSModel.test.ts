@@ -11,6 +11,7 @@ import OpenAI from 'openai';
 import type { ResponseStreamEvent as OpenAIResponseStreamEvent } from 'openai/resources/responses/responses';
 import {
   ModelBehaviorError,
+  type ModelRequest,
   setTraceProcessors,
   setTracingDisabled,
   type Span,
@@ -1558,6 +1559,44 @@ describe('OpenAIResponsesWSModel', () => {
     expect(error.unsafeToReplay).toBe(true);
     expect(error.responseStarted).toBe(true);
   });
+
+  it.each([false, true])(
+    'omits the rejected websocket URL from parse errors (stream=%s)',
+    async (stream) => {
+      const client = createFakeClient();
+      const model = new OpenAIResponsesWSModel(client, 'gpt-ws', {
+        websocketBaseURL: 'wss://proxy.example.test:bad/v1?key=private-query',
+      });
+      const request: ModelRequest = {
+        input: 'ping',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: false,
+      };
+
+      const error = await withTrace('test', async () => {
+        if (!stream) {
+          return model.getResponse(request);
+        }
+        for await (const _event of model.getStreamedResponse(request)) {
+          // Consume the stream until request preparation fails.
+        }
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error).toMatchObject({ code: 'ERR_INVALID_URL' });
+      expect(error).not.toHaveProperty('input');
+      expect(error).not.toHaveProperty('cause');
+      expect(String(error)).not.toContain('private-query');
+      expect(client._callApiKey).not.toHaveBeenCalled();
+      expect(TestWebSocket.instances).toHaveLength(0);
+      expect(
+        model.getRetryAdvice({ error, request, stream, attempt: 1 }),
+      ).toMatchObject({ suggested: false, replaySafety: 'safe' });
+    },
+  );
 
   it('preserves local websocket setup errors before first event', async () => {
     const fakeClient = createFakeClient();
