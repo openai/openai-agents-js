@@ -39,7 +39,7 @@ The runner then runs a loop:
    - **Final output** → return.
    - **Handoff** → switch to the new agent, keep the accumulated conversation history, go to 1.
    - **Tool calls** → execute tools, append their results to the conversation, go to 1.
-3. Throw [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) once `maxTurns` is reached, unless `maxTurns` is `null`.
+3. If another turn would exceed `maxTurns`, the runner throws [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) by default. [Check tool results](#check-tool-results-before-retrying) before you retry.
 
 <Aside type="note">
   The rule for whether the LLM output is considered as a "final output" is that
@@ -62,7 +62,7 @@ The additional options are:
 | --- | --- | --- |
 | `stream` | `false` | If `true` the call returns a `StreamedRunResult` and emits events as they arrive from the model. |
 | `context` | – | Context object forwarded to every tool / guardrail / handoff. Learn more in the [context guide](/openai-agents-js/guides/context). |
-| `maxTurns` | `10` | Safety limit – throws [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) when reached. Pass `null` to disable the limit. |
+| `maxTurns` | `10` | Maximum number of model turns per run. Pass `null` to disable the limit. |
 | `signal` | – | `AbortSignal` for cancellation. |
 | `session` | – | Session persistence implementation. See the [sessions guide](/openai-agents-js/guides/sessions). |
 | `sessionInputCallback` | – | Custom merge logic for session history and new input; runs before the model call. See [sessions](/openai-agents-js/guides/sessions). |
@@ -255,6 +255,19 @@ Keep `'preserve'` if you want the SDK to carry reasoning-item IDs through replay
 
 ## Errors and recovery
 
+### Check tool results before retrying
+
+With `maxTurns: 1`, a tool can send an email on the first turn. The agent may need another turn to confirm that action. Before you retry, check whether the tool already sent the email.
+
+When you catch `MaxTurnsExceededError`, inspect `error.state?.history`. This history can include earlier tool results from the run input. For a function tool, match the `function_call_result` to the call by `callId` and read its `output`.
+
+To inspect [new items](/openai-agents-js/guides/results#new-items) from the run, look for `RunToolCallOutputItem` instances and read their `output` field.
+
+- For a [streaming run](/openai-agents-js/guides/streaming), catch `MaxTurnsExceededError` when you iterate over the stream or await `stream.completed`. Then inspect `stream.newItems`.
+- If you use [`errorHandlers.maxTurns`](#error-handlers), inspect `runData.newItems` before returning a fallback answer.
+
+If you use a [session](/openai-agents-js/guides/sessions#inspecting-and-editing-history), call `await session.getItems()` to see what the runner saved. Do not add the same items to the session again.
+
 ### Error handlers
 
 Use `errorHandlers` to convert supported runtime errors into a final output instead of throwing. The supported keys are `maxTurns`, `modelRefusal`, and `invalidFinalOutput`.
@@ -269,7 +282,7 @@ Use `errorHandlers` to convert supported runtime errors into a final output inst
 
 The SDK throws a small set of errors you can catch:
 
-- [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) – `maxTurns` reached.
+- [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) – another turn would exceed `maxTurns`.
 - [`ModelBehaviorError`](/openai-agents-js/openai/agents-core/classes/modelbehaviorerror) – model produced invalid output (e.g. malformed JSON, unknown tool).
 - [`ModelRefusalError`](/openai-agents-js/openai/agents-core/classes/modelrefusalerror) – model refused to produce the requested output.
 - [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror) – a timed-out model request attempt remained the final failure after retry processing.
