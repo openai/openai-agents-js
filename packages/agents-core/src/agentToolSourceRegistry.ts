@@ -20,6 +20,13 @@ const agentToolSourceRegistry = new WeakMap<
 type ChildState = RunState<any, any>;
 type AgentToolHandoffConfig = {
   checksHandoffs: () => boolean;
+  resumeContext: (
+    context: RunContext<any>,
+    input: unknown,
+  ) => {
+    contextOverride?: RunContext<any>;
+    contextStrategy?: 'merge' | 'replace';
+  };
   restore: (
     serialized: string,
     context: RunContext<any>,

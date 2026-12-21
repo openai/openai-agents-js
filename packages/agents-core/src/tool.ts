@@ -66,6 +66,7 @@ import {
 import {
   FUNCTION_TOOL_NAMESPACE,
   FUNCTION_TOOL_NAMESPACE_DESCRIPTION,
+  getMcpToolSource,
   getFunctionToolLookupKeyForTool,
   getFunctionToolQualifiedName,
 } from './toolIdentity';
@@ -135,7 +136,8 @@ const FUNCTION_TOOL_OUTPUT_VALIDATOR = Symbol(
 const STATIC_FUNCTION_TOOL_APPROVAL_POLICIES = new WeakSet<
   ToolApprovalFunction<any>
 >();
-type FunctionToolInputParserRegistration = {
+/** @internal */
+export type FunctionToolInputParserRegistration = {
   parser: (input: string) => any;
   token: object;
   validationMode: 'standard' | 'other';
@@ -173,12 +175,22 @@ function parseFunctionToolInput(
   }
 }
 
+/** @internal Prefetched MCP tools retain their original parser through approval wrappers. */
+export function getFunctionToolInputParser(
+  invoke: FunctionTool<any, any, any>['invoke'],
+) {
+  return (
+    functionToolInputParsers.get(invoke) ??
+    getMcpToolSource(invoke)?.strictInputParser
+  );
+}
+
 /** Prepare input for SDK runners through the internal utilities entry point. */
 export function prepareFunctionToolInput(
   tool: Pick<FunctionTool<any, any, any>, 'invoke' | 'needsApproval'>,
   input: string,
 ): FunctionToolPreparedInput | undefined {
-  const registration = functionToolInputParsers.get(tool.invoke);
+  const registration = getFunctionToolInputParser(tool.invoke);
   if (!registration) {
     return undefined;
   }

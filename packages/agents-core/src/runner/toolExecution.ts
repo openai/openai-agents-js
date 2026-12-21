@@ -10,6 +10,7 @@ import {
 import {
   getToolInvocationFingerprint,
   registerFunctionToolInvocation,
+  stableStringify,
 } from '../toolInvocation';
 import { FunctionCallResultItem } from '../types/protocol';
 import { Agent, AgentOutputType, ToolsToFinalOutputResult } from '../agent';
@@ -55,6 +56,8 @@ import {
   RunHandoffOutputItem,
   RunItem,
   RunMessageOutputItem,
+  bindMcpApprovalArguments,
+  getInputGuardrailToolCall,
   RunToolApprovalItem,
   RunToolCallItem,
   RunToolCallOutputItem,
@@ -772,6 +775,7 @@ function buildApprovalRequestResult<TContext>(
     getFunctionToolIdentity(toolRun),
     getFunctionToolStateKey(toolRun.tool),
   );
+  bindMcpApprovalArguments(item, toolRun.tool);
   if (isMcpToolApprovalRequiredPerCall(toolRun.tool)) {
     deps.state._context._bindMcpApprovalRequest(item);
   }
@@ -1185,9 +1189,12 @@ async function handleFunctionApproval<TContext>(
         guardrails: toolRun.tool.inputGuardrails,
         context: state._context,
         agent,
-        toolCall: getFunctionToolCallbackToolCall(
-          toolRun.toolCall,
-          redactedBeforeGuardrails,
+        toolCall: getInputGuardrailToolCall(
+          toolRun.tool,
+          getFunctionToolCallbackToolCall(
+            toolRun.toolCall,
+            redactedBeforeGuardrails,
+          ),
         ),
         onResult: (result) => {
           guardrailResults.push(result);
@@ -1284,6 +1291,22 @@ async function runApprovedFunctionTool<TContext>(
   onInvalidOutputFailure?: (failure: InvalidToolOutputFailure) => void,
 ): Promise<FunctionToolResult<TContext>> {
   const { agent, runner, state, agentToolParentRunConfig, signal } = deps;
+  const approvedArguments = toolRun.mcpToolBinding
+    ? state._context._approvedMcpArguments(agent, toolRun.toolCall.callId)
+    : undefined;
+  if (approvedArguments !== undefined && !invalidInputFailure) {
+    // Compare the effective input, since the raw call and recipient can both
+    // remain unchanged when a child rebuilds its tools on resume.
+    const effective = preparedInput?.result.success
+      ? preparedInput.result.value
+      : JSON.parse(toolRun.toolCall.arguments);
+    if (approvedArguments !== stableStringify(effective)) {
+      throw new UserError(
+        'The approved MCP tool arguments have changed. Restore the saved run and review the new arguments before approving.',
+        state,
+      );
+    }
+  }
   const toolName = getFunctionToolIdentity(toolRun);
   const stateKeys = getFunctionToolPendingStateKeys(toolRun);
   return withTracedFunctionTool(deps, toolRun, async (span, traceToolName) => {
@@ -1350,9 +1373,12 @@ async function runApprovedFunctionTool<TContext>(
           guardrails: toolRun.tool.inputGuardrails,
           context: state._context,
           agent,
-          toolCall: getFunctionToolCallbackToolCall(
-            toolRun.toolCall,
-            redactedBeforeInputGuardrails,
+          toolCall: getInputGuardrailToolCall(
+            toolRun.tool,
+            getFunctionToolCallbackToolCall(
+              toolRun.toolCall,
+              redactedBeforeInputGuardrails,
+            ),
           ),
           onResult: (result) => {
             inputGuardrailResults.push(result);

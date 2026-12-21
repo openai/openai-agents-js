@@ -6,7 +6,6 @@ import type { InputGuardrail, OutputGuardrail } from './guardrail';
 import { AgentHooks } from './lifecycle';
 import {
   getAllMcpTools,
-  applyMcpToolApprovalPolicy,
   type MCPServer,
   type MCPToolApprovalPolicy,
   type MCPToolErrorFunction,
@@ -27,7 +26,6 @@ import {
   type ToolApprovalFunction,
   type ToolCallDetails,
   type ToolExecuteArgument,
-  type ToolEnabledFunction,
   type ToolInputParametersStrict,
 } from './tool';
 import type {
@@ -43,6 +41,7 @@ import { getHandoff, type Handoff } from './handoff';
 import { StreamRunOptions, RunConfig, Runner } from './run';
 import { RunState } from './runState';
 import { getPublicAgent } from './agentToolConfiguration';
+import { getEnabledAgentTools } from './agentToolEnablement';
 import { selectModel } from './runner/modelSettings';
 import { toFunctionToolName } from './utils/tools';
 import { getOutputText } from './utils/messages';
@@ -419,6 +418,10 @@ export interface AgentConfiguration<
      * policy, server connections and accounts. Then approve one call at a time
      * and pass that state directly to the runner. Restoring a saved run keeps
      * rejections but requires fresh approval for pending local MCP calls.
+     * If strict conversion changes the approved arguments before execution,
+     * the SDK blocks the call. Restore the pending run again and review the
+     * updated arguments before approving.
+     *
      * A parent rejection stops the matching call under every nested resume
      * strategy. Use the default merge strategy to pass approvals to a child
      * with its own context.
@@ -910,20 +913,28 @@ export class Agent<
             : runContextBase;
       return runContext;
     };
+    const resumeContext = (
+      context: RunContext<TContext> | undefined,
+      runContext: RunContext<TContext>,
+    ) => {
+      const contextStrategy = resumeState?.contextStrategy ?? 'merge';
+      if (contextStrategy === 'preferSerialized') return {};
+      if (contextStrategy === 'merge' && context && runContext !== context) {
+        runContext._mergeApprovalState(context);
+      }
+      return { contextOverride: runContext, contextStrategy };
+    };
     const restore = async (
       serialized: string,
       context: RunContext<TContext> | undefined,
       runContext: RunContext<TContext>,
       prepared?: RunState<TContext, TAgent>,
     ) => {
-      const contextStrategy = resumeState?.contextStrategy ?? 'merge';
-      if (contextStrategy === 'preferSerialized') {
+      const { contextStrategy } = resumeContext(context, runContext);
+      if (!contextStrategy) {
         return (
           prepared ?? RunState.fromString<TContext, TAgent>(this, serialized)
         );
-      }
-      if (contextStrategy === 'merge' && context && runContext !== context) {
-        runContext._mergeApprovalState(context);
       }
       if (prepared) {
         // Publish approval changes only when this invocation actually starts.
@@ -1184,6 +1195,11 @@ export class Agent<
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,
+      resumeContext: (context, input) =>
+        resumeContext(
+          context,
+          resolveContext(context, input)._cloneForRunStateDeserialization(),
+        ),
       restore: (serialized, context, input) =>
         restore(
           serialized,
@@ -1283,33 +1299,11 @@ export class Agent<
     tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
     const mcpTools = await this.getMcpTools(runContext, tracingParent);
-    const enabledTools: Tool<TContext>[] = [];
-
-    for (const candidate of [...this.tools]) {
-      checkCancellation(runContext);
-      if (candidate.type === 'function') {
-        const maybeIsEnabled = (
-          candidate as { isEnabled?: ToolEnabledFunction<TContext> | boolean }
-        ).isEnabled;
-
-        const enabled =
-          typeof maybeIsEnabled === 'function'
-            ? await maybeIsEnabled(runContext, getPublicAgent(this))
-            : typeof maybeIsEnabled === 'boolean'
-              ? maybeIsEnabled
-              : true;
-        if (!enabled) {
-          continue;
-        }
-      }
-      checkCancellation(runContext);
-      enabledTools.push(
-        candidate.type === 'function'
-          ? await applyMcpToolApprovalPolicy(candidate, this)
-          : candidate,
-      );
-    }
-
+    const enabledTools = await getEnabledAgentTools(
+      this,
+      runContext,
+      this.tools,
+    );
     return [...mcpTools, ...enabledTools];
   }
 

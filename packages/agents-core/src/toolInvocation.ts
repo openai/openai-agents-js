@@ -289,6 +289,15 @@ function getInvocationPayload(toolCall: ApprovalCapableToolCall): unknown {
   }
 }
 
+/** @internal Compare detached arguments using the same JSON identity as approval fingerprints. */
+export function sameToolArguments(left: string, right: string): boolean {
+  return (
+    left === right ||
+    stableStringify(normalizeJsonString(left)) ===
+      stableStringify(normalizeJsonString(right))
+  );
+}
+
 function normalizeJsonString(value: string): unknown {
   try {
     return { format: 'json', value: JSON.parse(encodeJsonNumbers(value)) };

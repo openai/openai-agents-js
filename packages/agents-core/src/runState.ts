@@ -7,6 +7,7 @@ import {
 import { z } from 'zod';
 import { randomUUID } from '@openai/agents-core/_shims';
 import { Agent, type ToolUseBehavior } from './agent';
+import { getEnabledAgentTools } from './agentToolEnablement';
 import type { Handoff } from './handoff';
 import {
   getAgentToolHandoffConfig,
@@ -21,6 +22,8 @@ import {
   RunMessageOutputItem,
   RunInputItem,
   RunItem,
+  bindMcpApprovalArguments,
+  containsNullArgument,
   RunToolApprovalItem,
   RunToolCallItem,
   RunToolCallOutputItem,
@@ -92,6 +95,7 @@ import {
   hasDynamicFunctionToolApprovalPolicy,
   Tool,
 } from './tool';
+import { getMcpServerExternalName } from './mcpLogging';
 import { getMcpToolApprovalPolicy } from './mcp';
 import type { AgentToolInvocation } from './agentToolInvocation';
 import {
@@ -106,6 +110,8 @@ import {
   getFunctionToolStateKeys,
   FUNCTION_TOOL_NAMESPACE,
   getMcpToolBinding,
+  getMcpToolSource,
+  type McpToolBinding,
   isMcpToolApprovalRequiredPerCall,
   matchesFunctionToolRecipient,
   getHostedMcpApprovalRequestIdentity,
@@ -221,8 +227,9 @@ import {
  * - 1.25: Distinguishes callback-facing JSON values from display-only tool outputs on approval resume.
  * - 1.26: Preserves exact approval decisions independently of tool defaults.
  * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
+ * - 1.28: Binds durable local MCP tool approvals to the reviewed arguments.
  */
-export const CURRENT_SCHEMA_VERSION = '1.27' as const;
+export const CURRENT_SCHEMA_VERSION = '1.28' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
   '1.0',
   '1.1',
@@ -251,6 +258,7 @@ export const SUPPORTED_SCHEMA_VERSIONS = [
   '1.24',
   '1.25',
   '1.26',
+  '1.27',
   CURRENT_SCHEMA_VERSION,
 ] as const;
 type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
@@ -260,7 +268,7 @@ type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
 type CompatibleRunStateJSON = Omit<
   z.infer<typeof SerializedRunState>,
   '$schemaVersion' | 'mcpApprovalAgents' | 'requiresHandoffInputGuardrails'
-> & { $schemaVersion: Exclude<SupportedSchemaVersion, '1.27'> };
+> & { $schemaVersion: Exclude<SupportedSchemaVersion, '1.27' | '1.28'> };
 const $schemaVersion = z.enum(SUPPORTED_SCHEMA_VERSIONS);
 
 function schemaVersionSupportsV118State(
@@ -298,8 +306,12 @@ function schemaVersionSupportsV124State(
     schemaVersion === '1.24' ||
     schemaVersion === '1.25' ||
     schemaVersion === '1.26' ||
-    schemaVersion === CURRENT_SCHEMA_VERSION
+    schemaVersionSupportsV127State(schemaVersion)
   );
+}
+
+function schemaVersionSupportsV127State(version: unknown): boolean {
+  return version === '1.27' || version === CURRENT_SCHEMA_VERSION;
 }
 
 function schemaVersionSupportsV116State(
@@ -2107,6 +2119,7 @@ const functionApprovalContextSchema = z.object({
       z.object({
         agentIdentity: z.string(),
         invocations: z.record(z.string(), z.string()),
+        approvedMcpArguments: z.record(z.string(), z.string()).optional(),
         approvals: z.record(z.string(), approvalRecordSchema),
       }),
     )
@@ -2132,19 +2145,7 @@ export const SerializedRunState = z.object({
     usage: usageSchema,
     approvals: z.record(z.string(), approvalRecordSchema),
     hostedMcpApprovals: z.record(z.string(), approvalRecordSchema).optional(),
-    functionApprovals: functionApprovalsSchema.optional(),
-    legacyFunctionApprovals: z
-      .record(z.string(), approvalRecordSchema)
-      .optional(),
-    approvalInvocations: z
-      .array(
-        z.object({
-          agentIdentity: z.string(),
-          invocations: z.record(z.string(), z.string()),
-          approvals: z.record(z.string(), approvalRecordSchema),
-        }),
-      )
-      .optional(),
+    ...functionApprovalContextSchema.shape,
     context: z.record(z.string(), z.any()),
     toolInput: z.any().optional(),
   }),
@@ -2239,7 +2240,7 @@ function readChildSnapshot(serialized: string) {
 // when it actually contains a handoff guardrail requirement.
 function hasHandoffRequirement(serialized: string): boolean {
   const child = readChildSnapshot(serialized);
-  if (child?.$schemaVersion !== CURRENT_SCHEMA_VERSION) return false;
+  if (!schemaVersionSupportsV127State(child?.$schemaVersion)) return false;
   const { requiresHandoffInputGuardrails, pendingAgentToolRuns } =
     handoffRequirement.parse(child);
   return (
@@ -2567,12 +2568,14 @@ function cloneInterruptionSnapshot(
     );
   }
 
-  return new RunToolApprovalItem(
+  const snapshot = new RunToolApprovalItem(
     rawItem,
     interruption.agent,
     interruption.toolName,
     interruption.functionToolStateKey,
   );
+  bindMcpApprovalArguments(snapshot, interruption);
+  return snapshot;
 }
 
 function containsSharedArrayBuffer(value: unknown): boolean {
@@ -2721,7 +2724,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const checks: (() => void)[] = [];
     for (const [key, serialized] of this._pendingAgentToolRuns) {
       const snapshot = readChildSnapshot(serialized);
-      if (snapshot?.$schemaVersion !== CURRENT_SCHEMA_VERSION) continue;
+      if (!schemaVersionSupportsV127State(snapshot?.$schemaVersion)) continue;
       const child = handoffRequirement.parse(snapshot);
       const nested = Object.values(child.pendingAgentToolRuns).some(
         hasHandoffRequirement,
@@ -2730,8 +2733,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       const run = functions?.find(({ tool, toolCall }) => {
         const owner = getFunctionToolStateKey(tool);
         return (
-          owner &&
-          this.getPendingAgentToolRunKey(owner, toolCall.callId) === key
+          owner && getPendingAgentToolRunKey(owner, toolCall.callId) === key
         );
       });
       const config = run && getAgentToolHandoffConfig(run.tool);
@@ -3636,15 +3638,11 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     return found;
   }
 
-  private getPendingAgentToolRunKey(toolName: string, callId: string): string {
-    return `${toolName}:${callId}`;
-  }
-
   private resolvePendingAgentToolRunKey(
     toolName: string,
     callId: string,
   ): string {
-    const key = this.getPendingAgentToolRunKey(toolName, callId);
+    const key = getPendingAgentToolRunKey(toolName, callId);
     return this._pendingAgentToolRunAliases.get(key) ?? key;
   }
 
@@ -3669,7 +3667,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const canonicalKey = this.resolvePendingAgentToolRunKey(toolName, callId);
     this._pendingAgentToolRuns.set(canonicalKey, serializedState);
     for (const alias of aliases) {
-      const aliasKey = this.getPendingAgentToolRunKey(alias, callId);
+      const aliasKey = getPendingAgentToolRunKey(alias, callId);
       if (aliasKey === canonicalKey) {
         continue;
       }
@@ -3679,7 +3677,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   }
 
   clearPendingAgentToolRun(toolName: string, callId: string) {
-    const requestedKey = this.getPendingAgentToolRunKey(toolName, callId);
+    const requestedKey = getPendingAgentToolRunKey(toolName, callId);
     const canonicalKey = this.resolvePendingAgentToolRunKey(toolName, callId);
     this._pendingAgentToolRuns.delete(canonicalKey);
     this._pendingAgentToolRuns.delete(requestedKey);
@@ -3699,6 +3697,13 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    *
    * By default it will only approve the current tool call. To allow the tool to be used multiple
    * times throughout the run, set the `alwaysApprove` option to `true`.
+   *
+   * A restored strict MCP request with unverified null arguments can only be rejected.
+   * The SDK blocks execution if strict conversion changes the reviewed arguments.
+   * Save tool-level approvals with null arguments using state.toString() or
+   * JSON.stringify(state). Resuming those checkpoints requires a reader for
+   * schema 1.28 or later.
+   * Restore the run again with the original tool available before approving it.
    *
    * @param approvalItem - The tool call approval item to approve.
    * @param options - Options for the approval.
@@ -3754,7 +3759,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       return this.#serialize();
     }
     const snapshot = this.#serialize(options);
-    if (snapshot.$schemaVersion === '1.27') {
+    if (schemaVersionSupportsV127State(snapshot.$schemaVersion)) {
       throw new UserError(
         'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals or handoff input guardrails.',
       );
@@ -4072,11 +4077,16 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
           ).data,
       ),
     );
-    if (state.requiresHandoffInputGuardrails) return state;
     if (
-      mcpApprovalAgents.length ||
+      state.context.approvalInvocations?.some(
+        (entry) => entry.approvedMcpArguments,
+      ) ||
       nestedVersions.has(CURRENT_SCHEMA_VERSION)
-    ) {
+    )
+      return state;
+    state.$schemaVersion = '1.27';
+    if (state.requiresHandoffInputGuardrails) return state;
+    if (mcpApprovalAgents.length || nestedVersions.has('1.27')) {
       state.mcpApprovalAgents ??= [];
       return state;
     }
@@ -4224,7 +4234,7 @@ async function buildRunStateFromString<
     hasOwnProperty(jsonResult, 'currentTurnSessionWriteCompactedItemCount');
   if (
     hasOwnProperty(jsonResult, 'requiresHandoffInputGuardrails') &&
-    (currentSchemaVersion !== CURRENT_SCHEMA_VERSION ||
+    (!schemaVersionSupportsV127State(currentSchemaVersion) ||
       jsonResult.requiresHandoffInputGuardrails !== true)
   ) {
     throw new UserError(
@@ -4235,7 +4245,7 @@ async function buildRunStateFromString<
   if (
     currentSchemaVersion !== '1.25' &&
     currentSchemaVersion !== '1.26' &&
-    currentSchemaVersion !== CURRENT_SCHEMA_VERSION &&
+    !schemaVersionSupportsV127State(currentSchemaVersion) &&
     stateJson.generatedItems.some(
       (item) =>
         item.type === 'tool_call_output_item' &&
@@ -4247,7 +4257,7 @@ async function buildRunStateFromString<
     );
   if (
     currentSchemaVersion !== '1.26' &&
-    currentSchemaVersion !== CURRENT_SCHEMA_VERSION &&
+    !schemaVersionSupportsV127State(currentSchemaVersion) &&
     hasIndependentApprovalDefaults(stateJson.context)
   ) {
     throw new UserError(
@@ -5656,6 +5666,17 @@ type DeferredFunctionCallExpectation = {
   resolvedRoutedToolKey: string;
 };
 
+// JSON preserves the namespace on the call, but drops the tool's symbol.
+// Bare calls still need the serialized tool to distinguish deferred tools.
+function getSerializedFunctionToolStateKey(
+  call: protocol.FunctionCallItem,
+  tool: unknown,
+): string | undefined {
+  return getToolCallNamespace(call)
+    ? getFunctionToolStateKeyForCall(call)
+    : getFunctionToolStateKey(tool);
+}
+
 function assertUnambiguousFunctionCallIds<
   TContext,
   TAgent extends Agent<any, any>,
@@ -5710,9 +5731,10 @@ function assertUnambiguousFunctionCallIds<
       if (!rawRoutedToolKey) {
         continue;
       }
-      const serializedToolStateKey = getToolCallNamespace(toolCall)
-        ? rawRoutedToolKey
-        : getFunctionToolStateKey(functionCall.tool);
+      const serializedToolStateKey = getSerializedFunctionToolStateKey(
+        toolCall,
+        functionCall.tool,
+      );
       const resolvedRoutedToolKey = serializedToolStateKey
         ? getFunctionToolStateKeyForResolvedCall(
             toolCall,
@@ -6416,11 +6438,13 @@ function restoreCurrentResponseInterruptionOwnership(
   });
 }
 
-async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
-  initialAgent: TAgent,
+// Child approval previews need the same isolated context as resume, without
+// rebuilding traces, replaying tool searches or publishing approval state.
+function restoreRunContext<TContext>(
+  initialAgent: Agent<any, any>,
   stateJson: z.infer<typeof SerializedRunState>,
-  options: RunStateContextOverrideOptions<TContext> = {},
-): Promise<RunState<TContext, TAgent>> {
+  options: RunStateContextOverrideOptions<TContext>,
+) {
   const schemaVersion = stateJson.$schemaVersion as SupportedSchemaVersion;
   const serializedApprovals = stateJson.context.approvals;
   if (
@@ -6440,8 +6464,25 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   const agentMap = schemaVersionSupportsAgentIdentity(schemaVersion)
     ? buildAgentIdentityMap(initialAgent).byIdentity
     : buildAgentMap(initialAgent);
-  if (
-    (schemaVersion === CURRENT_SCHEMA_VERSION) !==
+  const hasReviewedArguments = stateJson.context.approvalInvocations?.some(
+    (entry) => entry.approvedMcpArguments !== undefined,
+  );
+  if (schemaVersion === CURRENT_SCHEMA_VERSION) {
+    if (
+      !hasReviewedArguments &&
+      !Object.values(stateJson.pendingAgentToolRuns).some(
+        (child) =>
+          readChildSnapshot(child)?.$schemaVersion === CURRENT_SCHEMA_VERSION,
+      )
+    ) {
+      throw new UserError(
+        'RunState schema 1.28 requires approved MCP arguments or a child with that requirement.',
+      );
+    }
+  } else if (hasReviewedArguments) {
+    throw new UserError('Approved MCP arguments require RunState schema 1.28.');
+  } else if (
+    (schemaVersion === '1.27') !==
     (stateJson.mcpApprovalAgents !== undefined ||
       stateJson.requiresHandoffInputGuardrails === true)
   ) {
@@ -6593,6 +6634,32 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     context.usage = new Usage(stateJson.context.usage);
   }
 
+  return {
+    schemaVersion,
+    agentMap,
+    context,
+    savedMcpCalls,
+    generatedItems,
+    shouldRestoreSerializedContext,
+    deferredLegacyApprovalContext,
+  };
+}
+
+async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
+  initialAgent: TAgent,
+  stateJson: z.infer<typeof SerializedRunState>,
+  options: RunStateContextOverrideOptions<TContext> = {},
+): Promise<RunState<TContext, TAgent>> {
+  const { contextOverride, contextStrategy = 'merge' } = options;
+  const {
+    schemaVersion,
+    agentMap,
+    context,
+    savedMcpCalls,
+    generatedItems,
+    shouldRestoreSerializedContext,
+    deferredLegacyApprovalContext,
+  } = restoreRunContext(initialAgent, stateJson, options);
   //
   // Find the current agent from the initial agent
   //
@@ -6833,9 +6900,9 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         );
       }
     }
-    rebindInterruptionFunctionToolStateKeys(
+    await rebindInterruptionFunctionToolStateKeys(
       interruptions,
-      state._lastProcessedResponse,
+      stateJson.lastProcessedResponse,
       state._currentAgent,
       state,
       schemaVersion,
@@ -7683,13 +7750,14 @@ function resolveLegacyHostedMcpApproval(
   return undefined;
 }
 
-function rebindInterruptionFunctionToolStateKeys<TContext>(
+async function rebindInterruptionFunctionToolStateKeys<TContext>(
   interruptions: RunToolApprovalItem[],
-  processedResponse: ProcessedResponse<TContext> | undefined,
+  serialized: z.infer<typeof serializedProcessedResponseSchema> | undefined,
   processedAgent: Agent<any, any>,
   state: RunState<TContext, Agent<any, any>>,
   schemaVersion: SupportedSchemaVersion,
-): void {
+): Promise<void> {
+  const processedResponse = state._lastProcessedResponse;
   if (!processedResponse) {
     for (const interruption of interruptions) {
       if (
@@ -7711,22 +7779,173 @@ function rebindInterruptionFunctionToolStateKeys<TContext>(
   }
 
   const functionsByCallId = new Map(
-    processedResponse.functions.map((functionCall) => [
+    processedResponse.functions.map((functionCall, index) => [
       functionCall.toolCall.callId,
-      functionCall,
+      { run: functionCall, saved: serialized?.functions[index] },
     ]),
   );
+  const pendingRuns = getPendingAgentToolRuns(state);
+  const childTools = new Map<string, Tool<any>[]>();
+  const childSearches = new Map<
+    string,
+    RunStateCapabilitySnapshot<any> | null
+  >();
+
+  async function resolveChildApprovalTool(
+    agent: Agent<any, any>,
+    call: protocol.FunctionCallItem,
+    key: string,
+  ) {
+    const pending = findPendingMcpRecipients(
+      state._pendingAgentToolRuns.values(),
+      state._context,
+      agent,
+      call,
+      key,
+    );
+    if (!pending.length) return;
+    const isCandidate = (tool: Tool<any>): tool is FunctionTool<any> =>
+      tool.type === 'function' && getFunctionToolStateKey(tool) === key;
+    const configured = agent.tools.filter(isCandidate);
+    const customSearch = agent.tools.some(getClientToolSearchExecutor);
+    if (
+      !pending.some((match) => match.strict) &&
+      !agent.mcpConfig.convertSchemasToStrict &&
+      !customSearch &&
+      !configured.some(
+        (tool) => getMcpToolSource(tool.invoke)?.strictInputParser,
+      )
+    )
+      return 'raw' as const;
+
+    // Names and call IDs can repeat in sibling runs. Resolve each invocation
+    // against its own agent graph before deciding whether the owner is unique.
+    const owners = pending.flatMap(({ recipient, path }) => {
+      const run = pendingRuns.get(path[0]);
+      const owner = run && restoreChildApprovalContext(state, run, path);
+      if (owner && owner.agent !== agent) return [];
+      return [{ recipient, owner, path }];
+    });
+    if (!owners.length) return;
+    const [{ recipient, owner, path }] = owners;
+    if (owners.length !== 1 || !owner) return null;
+    const { context, generatedItems } = owner;
+    const leaf = path[path.length - 1];
+
+    // The saved binding identifies the recipient, but strict conversion is local
+    // configuration. Use the enabled tool's current parser in either direction.
+    const { serverIndex, serverName, approvalDefinitionHash } = recipient;
+    const server =
+      serverIndex === null ? undefined : agent.mcpServers[serverIndex];
+    const discover =
+      state._context._mcpApprovalCalls(agent)?.has(call.callId) &&
+      approvalDefinitionHash &&
+      server &&
+      getMcpServerExternalName(server.name) === serverName;
+    try {
+      if (
+        customSearch &&
+        generatedItems.some(
+          (item) =>
+            item instanceof RunToolSearchOutputItem &&
+            item.agent === agent &&
+            getToolSearchExecution(item.rawItem) !== 'server' &&
+            getSerializedRuntimeToolKeys(item.rawItem).has(key),
+        )
+      ) {
+        // Replay the child's search history once, preserving call-specific
+        // routing even when a later search replaced the same tool name.
+        if (!childSearches.has(leaf)) {
+          childSearches.set(leaf, null);
+          const preview = new RunState(
+            context,
+            '',
+            agent,
+            owner.child.maxTurns,
+          );
+          preview._generatedItems = generatedItems.filter(
+            (item) => 'agent' in item && item.agent === agent,
+          );
+          preview._currentStep = owner.child.currentStep;
+          const snapshots = await rehydrateToolSearchRuntimeTools(preview, {
+            agentMap: owner.agentMap,
+            schemaVersion: owner.schemaVersion,
+            serializedProcessedResponse: owner.child.lastProcessedResponse,
+          });
+          childSearches.set(leaf, snapshots.get(agent) ?? null);
+        }
+        const snapshot = childSearches.get(leaf);
+        const tool =
+          snapshot &&
+          (snapshot.functionToolsByCallId.get(call.callId) ??
+            resolveFunctionToolCall(call, snapshot.functionMap));
+        return tool &&
+          isCandidate(tool) &&
+          matchesFunctionToolRecipient(recipient, tool)
+          ? tool
+          : null;
+      }
+      let tools: Tool<any>[];
+      if (discover) {
+        // Share discovery only within this restore and this child invocation.
+        tools = childTools.get(leaf) ?? (await agent.getAllTools(context));
+        childTools.set(leaf, tools);
+      } else {
+        // Prefetched tools do not require listing unrelated MCP servers.
+        tools = await getEnabledAgentTools(agent, context, configured);
+      }
+      // Choose the dispatch winner before checking its saved recipient. A
+      // shadowed tool must never supply the parser for the winning call.
+      const visible = resolveModelVisibleToolNameCollisions(
+        tools.filter(isCandidate),
+        [],
+        'warn',
+      );
+      const winner = visible.tools.find(isCandidate);
+      return winner && matchesFunctionToolRecipient(recipient, winner)
+        ? winner
+        : null;
+    } catch {
+      // Unavailable tools must not prevent restoring or rejecting the request.
+      return null;
+    }
+  }
+
   for (const interruption of interruptions) {
     if (interruption.rawItem.type !== 'function_call') {
       continue;
     }
     let stateKey: string | undefined;
     if (interruption.agent === processedAgent) {
-      const run = functionsByCallId.get(interruption.rawItem.callId);
+      const { run, saved } =
+        functionsByCallId.get(interruption.rawItem.callId) ?? {};
       stateKey = getFunctionToolStateKey(run?.tool);
+      if (
+        run &&
+        matchesFunctionToolRecipient(run.mcpToolBinding ?? null, run.tool)
+      ) {
+        bindMcpApprovalArguments(interruption, run.tool);
+      } else if (
+        saved &&
+        savedMcpRecipient(saved) &&
+        containsNullArgument(interruption.rawItem.arguments)
+      ) {
+        bindMcpApprovalArguments(
+          interruption,
+          saved.tool?.strict === true ||
+            processedAgent.mcpConfig.convertSchemasToStrict
+            ? null
+            : 'raw',
+        );
+      }
     } else {
+      const directChildren = [...pendingRuns]
+        .filter(
+          ([, run]) => getAgentToolSourceAgent(run.tool) === interruption.agent,
+        )
+        .map(([serialized]) => serialized);
       stateKey = findNestedInterruptionFunctionToolStateKey(
-        state,
+        directChildren,
         interruption,
       );
       if (schemaVersionSupportsV116State(schemaVersion)) {
@@ -7747,6 +7966,15 @@ function rebindInterruptionFunctionToolStateKeys<TContext>(
           );
         }
       }
+      const { agent, rawItem } = interruption;
+      const key =
+        stateKey ??
+        interruption.functionToolStateKey ??
+        getFunctionToolStateKeyForCall(rawItem);
+      if (key && containsNullArgument(rawItem.arguments)) {
+        const tool = await resolveChildApprovalTool(agent, rawItem, key);
+        if (tool !== undefined) bindMcpApprovalArguments(interruption, tool);
+      }
     }
     if (stateKey) {
       interruption.functionToolStateKey = stateKey;
@@ -7754,17 +7982,170 @@ function rebindInterruptionFunctionToolStateKeys<TContext>(
   }
 }
 
-function findNestedInterruptionFunctionToolStateKey<TContext>(
-  state: RunState<TContext, Agent<any, any>>,
-  interruption: RunToolApprovalItem,
-): string | undefined {
-  if (interruption.rawItem.type !== 'function_call') {
-    return undefined;
-  }
+function savedMcpRecipient(
+  run: z.infer<typeof serializedProcessedResponseSchema>['functions'][number],
+) {
+  return run.mcpToolBinding !== 'unknown' ? run.mcpToolBinding : undefined;
+}
 
-  const serializedPendingStates = new Set<string>();
+function getPendingAgentToolRunKey(toolName: string, callId: string): string {
+  return `${toolName}:${callId}`;
+}
+
+function restoreChildApprovalContext<TContext>(
+  state: RunState<TContext, Agent<any, any>>,
+  run: ToolRunFunction<TContext>,
+  path: string[],
+) {
+  try {
+    // Follow the matched invocations without resuming unrelated tools or searches.
+    let context: RunContext<any> = state._context;
+    let { tool, toolCall } = run;
+    for (const [index, serialized] of path.entries()) {
+      const source = getAgentToolSourceAgent(tool);
+      const config = getAgentToolHandoffConfig(tool);
+      if (!source || !config) return;
+      const child = SerializedRunState.parse(readChildSnapshot(serialized));
+      const retained =
+        index === 0
+          ? state._retainedFunctionToolInput(state._currentAgent, run)
+          : undefined;
+      const input =
+        retained ?? prepareFunctionToolInput(tool, toolCall.arguments);
+      if (input && !input.result.success) return;
+      const restored = restoreRunContext(
+        source,
+        child,
+        config.resumeContext(
+          context,
+          input?.result.success ? input.result.value : undefined,
+        ),
+      );
+      context = restored.context;
+      const current = resolveSerializedAgent(
+        child.currentAgent,
+        restored.agentMap,
+      );
+      const next = path[index + 1];
+      if (!next) return { agent: current, child, ...restored };
+
+      const calls = child.lastProcessedResponse?.functions.filter(
+        ({ toolCall, tool }) => {
+          const key = getSerializedFunctionToolStateKey(toolCall, tool);
+          if (!key) return false;
+          const id = getPendingAgentToolRunKey(key, toolCall.callId);
+          return (
+            child.pendingAgentToolRuns[
+              child.pendingAgentToolRunAliases[id] ?? id
+            ] === next
+          );
+        },
+      );
+      if (calls?.length !== 1) return;
+      const [call] = calls;
+      const key = getSerializedFunctionToolStateKey(call.toolCall, call.tool);
+      const candidates = current.tools.filter(
+        (candidate): candidate is FunctionTool<any> =>
+          candidate.type === 'function' &&
+          getFunctionToolStateKey(candidate) === key &&
+          !!getAgentToolSourceAgent(candidate),
+      );
+      if (candidates.length !== 1) return;
+      tool = candidates[0];
+      toolCall = call.toolCall;
+    }
+  } catch {
+    // Leave unresolvable paths unverified. Resume still checks the live recipient.
+    return;
+  }
+}
+
+// Inspect only the fields needed for display. A pending snapshot cannot
+// supply a parser or change the routing key used for approval.
+const pendingMcpApproval = SerializedRunState.pick({
+  mcpApprovalAgents: true,
+  currentAgent: true,
+  currentStep: true,
+  pendingAgentToolRuns: true,
+}).extend({
+  lastProcessedResponse: serializedProcessedResponseSchema.pick({
+    functions: true,
+  }),
+});
+
+type PendingMcpRecipient = {
+  recipient: McpToolBinding;
+  strict: boolean;
+  path: string[];
+};
+
+function findPendingMcpRecipients(
+  pendingStates: Iterable<string>,
+  context: RunContext<any>,
+  agent: Agent<any, any>,
+  call: protocol.FunctionCallItem,
+  key: string,
+): PendingMcpRecipient[] {
+  const binding = context._mcpApprovalCalls(agent)?.get(call.callId)?.binding;
+  const pending = Array.from(pendingStates, (serialized) => [serialized]);
+  const matches: PendingMcpRecipient[] = [];
+  while (pending.length) {
+    const path = pending.pop()!;
+    const serialized = path[path.length - 1];
+    const child = pendingMcpApproval.safeParse(readChildSnapshot(serialized));
+    if (!child.success) continue;
+    const {
+      currentAgent,
+      currentStep,
+      pendingAgentToolRuns,
+      lastProcessedResponse,
+    } = child.data;
+    if (
+      currentStep?.type !== 'next_step_interruption' ||
+      !Array.isArray(currentStep.data.interruptions) ||
+      !currentStep.data.interruptions.some(
+        (item) =>
+          item?.type === 'tool_approval_item' &&
+          item.agent?.name === agent.name &&
+          item.rawItem?.type === 'function_call' &&
+          item.rawItem.callId === call.callId &&
+          item.rawItem.arguments === call.arguments &&
+          getFunctionToolStateKeyForCall(item.rawItem) ===
+            getFunctionToolStateKeyForCall(call),
+      )
+    )
+      continue;
+    for (const nested of Object.values(pendingAgentToolRuns))
+      pending.push([...path, nested]);
+    if (currentAgent.name !== agent.name) continue;
+    // Sibling agents can share a name and call ID. The per-call binding
+    // follows the approval across snapshots with different agent identities.
+    const owner = currentAgent.identity ?? currentAgent.name;
+    const savedCall = child.data.mcpApprovalAgents
+      ?.find(({ agentIdentity }) => agentIdentity === owner)
+      ?.calls.find(([id]) => id === call.callId);
+    if (savedCall?.[1] !== binding) continue;
+    for (const run of lastProcessedResponse.functions) {
+      if (
+        run.toolCall?.callId !== call.callId ||
+        run.toolCall.arguments !== call.arguments ||
+        getSerializedFunctionToolStateKey(run.toolCall, run.tool) !== key
+      )
+        continue;
+      const recipient = savedMcpRecipient(run);
+      if (recipient)
+        matches.push({ recipient, strict: run.tool?.strict === true, path });
+    }
+  }
+  return matches;
+}
+
+function getPendingAgentToolRuns<TContext>(
+  state: RunState<TContext, Agent<any, any>>,
+) {
+  const serializedPendingStates = new Map<string, ToolRunFunction<TContext>>();
   for (const functionCall of state._lastProcessedResponse?.functions ?? []) {
-    if (getAgentToolSourceAgent(functionCall.tool) !== interruption.agent) {
+    if (!getAgentToolSourceAgent(functionCall.tool)) {
       continue;
     }
     const stateKeys = getFunctionToolStateKeys(
@@ -7777,9 +8158,19 @@ function findNestedInterruptionFunctionToolStateKey<TContext>(
         functionCall.toolCall.callId,
       );
       if (serializedState) {
-        serializedPendingStates.add(serializedState);
+        serializedPendingStates.set(serializedState, functionCall);
       }
     }
+  }
+  return serializedPendingStates;
+}
+
+function findNestedInterruptionFunctionToolStateKey(
+  serializedPendingStates: Iterable<string>,
+  interruption: RunToolApprovalItem,
+): string | undefined {
+  if (interruption.rawItem.type !== 'function_call') {
+    return undefined;
   }
 
   const resolvedStateKeys = new Set<string>();

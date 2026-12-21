@@ -129,6 +129,7 @@ describe('historical RunState compatibility corpus', () => {
       '1.24',
       '1.25',
       '1.26',
+      '1.27',
     ]);
     expect(
       manifest.schemas
@@ -139,7 +140,7 @@ describe('historical RunState compatibility corpus', () => {
       manifest.schemas
         .filter((entry) => entry.status === 'current_unreleased')
         .map((entry) => entry.schemaVersion),
-    ).toEqual(['1.27']);
+    ).toEqual(['1.28']);
   });
 
   it('pins every fixture to immutable bytes and complete writer provenance', () => {
@@ -185,6 +186,9 @@ describe('historical RunState compatibility corpus', () => {
       const historical = JSON.parse(bytes) as Record<string, unknown>;
       const agent = new Agent({
         name: 'HistoricalAgent',
+        ...(source.schemaVersion === '1.27'
+          ? { mcpConfig: { toolNeedsApproval: true } }
+          : {}),
         ...(source.schemaVersion === '1.25'
           ? {
               tools: [
@@ -225,7 +229,12 @@ describe('historical RunState compatibility corpus', () => {
           readJson('expected/v1.0-normalized-current.json'),
         );
       }
-      if (source.schemaVersion === '1.26') {
+      if (source.schemaVersion === '1.27') {
+        expect(firstRewrite.$schemaVersion).toBe('1.27');
+        expect(firstRewrite.mcpApprovalAgents).toEqual(
+          historical.mcpApprovalAgents,
+        );
+      } else if (source.schemaVersion === '1.26') {
         expect(firstRewrite.$schemaVersion).toBe('1.26');
         expect(firstRewrite.context).toEqual(historical.context);
       } else if (source.schemaVersion === '1.25') {
@@ -376,7 +385,7 @@ describe('historical RunState compatibility corpus', () => {
     parent._pendingAgentToolRuns.set('child', child.toString());
     const legacyVersion: Exclude<
       (typeof SUPPORTED_SCHEMA_VERSIONS)[number],
-      '1.27'
+      '1.27' | '1.28'
     > = parent.toJSON().$schemaVersion;
     expect(legacyVersion).toBe('1.23');
     child.usage.inputTokensDetails = [{ provider: 'rich' }];
