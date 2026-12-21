@@ -7241,6 +7241,13 @@ function serializeProcessedResponse<TContext>(
       ...action,
       applyPatch: serializedNativeTool(action, action.applyPatch),
     })),
+    // Resume looks up the current tool by name. Its live computer can belong to another run.
+    computerActions: processedResponse.computerActions.map(
+      ({ toolCall, computer }) => ({
+        toolCall,
+        computer: { type: computer.type, name: computer.name },
+      }),
+    ),
     newItems: processedResponse.newItems.map((item) =>
       serializeRunItem(item, agentIdentityKeys),
     ),

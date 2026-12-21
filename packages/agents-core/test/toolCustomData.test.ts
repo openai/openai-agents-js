@@ -314,7 +314,7 @@ describe('tool output customData', () => {
       agent,
       [{ toolCall, computer }],
       new Runner({ tracingDisabled: true }),
-      new RunContext(),
+      { _context: new RunContext() },
     );
 
     expect(item).toBeInstanceOf(RunToolCallOutputItem);

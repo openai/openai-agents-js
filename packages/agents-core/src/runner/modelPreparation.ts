@@ -3,12 +3,17 @@ import {
   joinPreparation,
 } from '../runner/cooperativeCancellation';
 import { Agent, AgentOutputType } from '../agent';
-import type { Computer } from '../computer';
 import { UserError } from '../errors';
 import { Handoff } from '../handoff';
 import logger from '../logger';
 import type { RunState } from '../runState';
-import { ComputerTool, Tool, resolveComputer } from '../tool';
+import {
+  ComputerTool,
+  Tool,
+  computerToolForRun,
+  initComputerOnce,
+  resolveComputer,
+} from '../tool';
 import {
   getFunctionToolNamespace,
   getFunctionToolQualifiedName,
@@ -21,11 +26,6 @@ import {
 } from './toolSearch';
 import { AgentArtifacts, ProcessedResponse } from './types';
 import type { ToolNameCollisionPolicy } from './runConfig';
-
-const computerInitPromisesByRunState = new WeakMap<
-  RunState<any, any>,
-  WeakMap<Computer, Promise<void>>
->();
 
 // Recovery intent is owned by a live run and its public source Agent, never by
 // serialized processing metadata or a prepared capability clone.
@@ -45,43 +45,6 @@ export function trackDeferredToolRecovery(
     deferredToolRecoveryAgents.set(state, sourceAgent);
   } else {
     deferredToolRecoveryAgents.delete(state);
-  }
-}
-
-function getComputerInitMap(
-  state: RunState<any, any>,
-): WeakMap<Computer, Promise<void>> {
-  let initMap = computerInitPromisesByRunState.get(state);
-  if (!initMap) {
-    initMap = new WeakMap();
-    computerInitPromisesByRunState.set(state, initMap);
-  }
-  return initMap;
-}
-
-async function initComputerOnce(
-  computer: Computer,
-  state: RunState<any, any>,
-): Promise<void> {
-  if (typeof computer.initRun !== 'function') {
-    return;
-  }
-  const initMap = getComputerInitMap(state);
-  const existing = initMap.get(computer);
-  if (existing) {
-    await existing;
-    return;
-  }
-  const initPromise = (async () => {
-    checkCancellation(state._context);
-    await computer.initRun?.(state._context);
-  })();
-  initMap.set(computer, initPromise);
-  try {
-    await initPromise;
-  } catch (error) {
-    initMap.delete(computer);
-    throw error;
   }
 }
 
@@ -128,7 +91,7 @@ export async function prepareAgentArtifacts<
   }
   validateClientToolSearchSupport(capabilities.tools);
   checkCancellation(state._context);
-  await warmUpComputerTools(capabilities.tools, state._context);
+  await warmUpComputerTools(capabilities.tools, state);
   checkCancellation(state._context);
   await initializeComputerTools(capabilities.tools, state);
   state.setCurrentAgentSpan(
@@ -150,14 +113,7 @@ export async function prepareAgentArtifacts<
       capabilities.tools.map(async (tool) =>
         serializeTool(
           tool.type === 'computer'
-            ? {
-                ...tool,
-                // Another run may replace tool.computer while preparation awaits.
-                computer: await resolveComputer({
-                  tool,
-                  runContext: state._context,
-                }),
-              }
+            ? await computerToolForRun(tool, state)
             : tool,
         ),
       ),
@@ -383,7 +339,7 @@ function formatToolKinds(kinds: readonly ModelVisibleToolKind[]): string {
 
 async function warmUpComputerTools<TContext>(
   tools: Tool<TContext>[],
-  runContext: RunState<TContext, Agent<TContext, AgentOutputType>>['_context'],
+  state: RunState<TContext, Agent<TContext, AgentOutputType>>,
 ): Promise<void> {
   const computerTools = tools.filter(
     (tool) => tool.type === 'computer',
@@ -394,9 +350,9 @@ async function warmUpComputerTools<TContext>(
   }
 
   await joinPreparation(
-    runContext,
+    state._context,
     computerTools.map(async (tool) => {
-      await resolveComputer({ tool, runContext });
+      await resolveComputer({ tool, state });
     }),
   );
 }
@@ -416,10 +372,7 @@ async function initializeComputerTools<TContext>(
   await joinPreparation(
     state._context,
     computerTools.map(async (tool) => {
-      const computer = await resolveComputer({
-        tool,
-        runContext: state._context,
-      });
+      const computer = await resolveComputer({ tool, state });
       checkCancellation(state._context);
       await initComputerOnce(computer, state);
     }),

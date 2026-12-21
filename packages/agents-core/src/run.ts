@@ -3,6 +3,7 @@ import {
   checkCancellation,
   cooperativeSignal,
 } from './runner/cooperativeCancellation';
+import { startAgentToolComputers } from './tool';
 import { getAgentToolStreamBuffer } from './runner/agentToolStream';
 import { Agent, AgentOutputType } from './agent';
 import { RunAgentUpdatedStreamEvent } from './events';
@@ -1359,6 +1360,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ? DEFAULT_MAX_TURNS
               : options.maxTurns,
           );
+      startAgentToolComputers(this, state);
       if (options.runHandoffInputGuardrails)
         state._requiresHandoffInputGuardrails = true;
       bindSessionCompactionState(state, sessionCompaction);
@@ -3734,6 +3736,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ? DEFAULT_MAX_TURNS
               : options.maxTurns,
           );
+      startAgentToolComputers(this, state);
       if (options.runHandoffInputGuardrails)
         state._requiresHandoffInputGuardrails = true;
       bindSessionCompactionState(state, sessionCompaction);

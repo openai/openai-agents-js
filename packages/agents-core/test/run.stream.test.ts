@@ -31,8 +31,10 @@ import {
   RunState,
   hostedMcpTool,
   shellTool,
+  computerTool,
 } from '../src';
 import {
+  FakeComputer,
   ScriptedModelProvider,
   TEST_MODEL_FUNCTION_CALL,
   fakeModelMessage,
@@ -2165,7 +2167,13 @@ describe('Runner.run (streaming)', () => {
         })(),
       ),
     ]);
+    const dispose = vi.fn();
     const nestedAgent = new Agent({
+      tools: [
+        computerTool({
+          computer: { create: () => new FakeComputer(), dispose },
+        }),
+      ],
       name: 'NestedStreamingAgent',
       model: nestedModel,
     });
@@ -2215,6 +2223,7 @@ describe('Runner.run (streaming)', () => {
 
     expect(resumed.finalOutput).toBe('done');
     expect(model.callCount).toBe(2);
+    expect(dispose).toHaveBeenCalledTimes(1);
   });
 
   it('preserves a nested agent output committed during cancellation', async () => {
