@@ -425,21 +425,96 @@ describe('Runner.run (streaming)', () => {
         message: `Model did not produce a final response! Stream ended before response_done (event_count=${events.length}, last_event_type=${lastType}).`,
         state: result.state,
       });
+      expect(result.failureStage).toBe('model');
     },
   );
 
-  it('exposes model error to the consumer', async () => {
+  it('identifies a model failure without replacing the error', async () => {
+    const error = Object.freeze(new Error('Scripted stream failure'));
     const agent = new Agent({
       name: 'StreamError',
-      model: new ScriptedModel([
-        modelError(new Error('Scripted stream failure')),
-      ]),
+      model: new ScriptedModel([modelError(error)]),
     });
 
     const result = await run(agent, 'hi', { stream: true });
-    await expect(result.completed).rejects.toThrow('Scripted stream failure');
+    await expect(result.completed).rejects.toBe(error);
+    expect(result.error).toBe(error);
+    expect(result.failureStage).toBe('model');
+    await expect(result[Symbol.asyncIterator]().next()).rejects.toBe(error);
+    expect(result.state.toString()).not.toContain('failureStage');
+  });
 
-    expect((result.error as Error).message).toBe('Scripted stream failure');
+  it('attributes a shared exception to the operation in each run', async () => {
+    const guardrail = {
+      name: 'Unavailable check',
+      execute: async () => {
+        throw new Error('check failed');
+      },
+    };
+    const guarded = await run(
+      new Agent({
+        name: 'Guarded',
+        model: new ScriptedModel([[fakeModelMessage('candidate')]]),
+        outputGuardrails: [guardrail],
+      }),
+      'hi',
+      { stream: true },
+    );
+    await expect(guarded.completed).rejects.toBeInstanceOf(
+      GuardrailExecutionError,
+    );
+
+    const model = new ScriptedModel([modelError(guarded.error)]);
+    const other = await run(new Agent({ name: 'Other', model }), 'hi', {
+      stream: true,
+    });
+    await expect(other.completed).rejects.toBe(guarded.error);
+    expect(other.failureStage).toBe('model');
+    expect(guarded.failureStage).toBe('output_guardrail');
+  });
+
+  it('reports the parallel input error selected over a model failure', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const failure = new Error('input check failed');
+    const agent = new Agent({
+      name: 'Competing failures',
+      model: new ScriptedModel([
+        modelError(new Error('model failed'), () => {
+          release();
+          return {};
+        }),
+      ]),
+      inputGuardrails: [
+        {
+          name: 'Parallel check',
+          execute: async () => {
+            await gate;
+            throw failure;
+          },
+        },
+      ],
+    });
+    const result = await run(agent, 'hi', { stream: true });
+    await expect(result.completed).rejects.toMatchObject({
+      name: 'GuardrailExecutionError',
+      error: failure,
+    });
+    expect(result.failureStage).toBe('input_guardrail');
+  });
+
+  it('drops a model diagnostic if a session error replaces the failure', async () => {
+    const session = createSessionMock();
+    const failure = new Error('write failed');
+    vi.mocked(session.addItems).mockRejectedValue(failure);
+    const model = new ScriptedModel([modelError(new Error('model failed'))]);
+    const agent = new Agent({ name: 'Session failure', model });
+    const result = await run(agent, 'hi', { stream: true, session });
+    await expect(result.completed).rejects.toBe(failure);
+    expect(model.calls).toHaveLength(1);
+    expect(result.failureStage).toBeUndefined();
   });
 
   it('emits a high-level run item event for streamed compaction', async () => {
@@ -1449,6 +1524,7 @@ describe('Runner.run (streaming)', () => {
     expect(elapsed).toBeLessThan(250);
     expect(result.cancelled).toBe(true);
     expect(result.error).toBe(null);
+    expect(result.failureStage).toBeUndefined();
   });
 
   it('waits for the background run loop after cancellation', async () => {
@@ -3819,6 +3895,7 @@ describe('Runner.run (streaming)', () => {
     });
 
     await expect(result.completed).rejects.toThrow('compaction failed');
+    expect(result.failureStage).toBeUndefined();
     expect(session.addItems).toHaveBeenCalledTimes(1);
     const persistedItems = vi.mocked(session.addItems).mock.calls[0][0];
     expect(
@@ -3966,6 +4043,7 @@ describe('Runner.run (streaming)', () => {
     await expect(result.completed).rejects.toBeInstanceOf(
       InputGuardrailTripwireTriggered,
     );
+    expect(result.failureStage).toBe('input_guardrail');
 
     expect(saveInputSpy).not.toHaveBeenCalled();
     expect(saveResultSpy).not.toHaveBeenCalled();
@@ -4195,6 +4273,7 @@ describe('Runner.run (streaming)', () => {
     await expect(result.completed).rejects.toBeInstanceOf(
       OutputGuardrailTripwireTriggered,
     );
+    expect(result.failureStage).toBe('output_guardrail');
 
     expect(saveInputSpy).not.toHaveBeenCalled();
     expect(saveResultSpy).toHaveBeenCalledTimes(1);
@@ -4246,6 +4325,7 @@ describe('Runner.run (streaming)', () => {
 
     await guardrailStarted;
     expect(result.finalOutput).toBeUndefined();
+    expect(result.failureStage).toBeUndefined();
     expect(warnSpy).toHaveBeenCalledWith(
       'Accessed finalOutput before agent run is completed.',
     );
@@ -4253,6 +4333,7 @@ describe('Runner.run (streaming)', () => {
     releaseGuardrail();
     await result.completed;
     expect(result.finalOutput).toBe('guarded candidate');
+    expect(result.failureStage).toBeUndefined();
 
     warnSpy.mockRestore();
   });
