@@ -8,6 +8,7 @@ import {
   RunToolCallItem,
   RunToolCallOutputItem,
 } from '../src/items';
+import { MemorySession } from '../src/memory/memorySession';
 import type { ModelResponse } from '../src/model';
 import { Runner } from '../src/run';
 import { RunContext } from '../src/runContext';
@@ -1305,6 +1306,430 @@ describe('tool invocation replay binding', () => {
       ),
     ).toBe(true);
     expect(calls).toEqual(['once']);
+  });
+
+  describe('native approval resume', () => {
+    async function pause(
+      needsApproval: boolean | (() => Promise<boolean>) = true,
+      patchNeedsApproval: boolean | (() => Promise<boolean>) = true,
+      session?: MemorySession,
+    ) {
+      const shell = new FakeShell();
+      const editor = new FakeEditor();
+      const terminal = shellTool({
+        shell,
+        needsApproval,
+        environment: {
+          type: 'local',
+          skills: [{ name: 'guide', description: 'guide', path: 'original' }],
+        },
+      });
+      const patch = applyPatchTool({
+        editor,
+        needsApproval: patchNeedsApproval,
+      });
+      const model = new ScriptedModel([
+        modelResponse(
+          response([
+            shellCall('first', ['synthetic']),
+            applyPatchCall('second'),
+          ]),
+        ),
+        modelResponse(response([fakeModelMessage('done')])),
+      ]);
+      const runner = new Runner({ tracingDisabled: true });
+      const agent = new Agent({
+        name: 'local',
+        tools: [terminal, patch],
+        model,
+      });
+      const { state, interruptions } = await runner.run(agent, 'start', {
+        session,
+      });
+      expect(interruptions).toHaveLength(2);
+      return {
+        runner,
+        agent,
+        terminal,
+        patch,
+        shell,
+        editor,
+        state,
+        interruptions,
+      };
+    }
+
+    it('checks every outstanding tool before running siblings and permits correction', async () => {
+      const {
+        runner,
+        agent,
+        terminal,
+        patch,
+        state,
+        interruptions,
+        shell,
+        editor,
+      } = await pause();
+      for (const item of interruptions) state.approve(item);
+      agent.tools = [terminal, applyPatchTool({ editor })];
+      await expect(runner.run(agent, state)).rejects.toThrow(UserError);
+      expect(editor.operations).toHaveLength(0);
+      expect(shell.calls).toHaveLength(0);
+      agent.tools = [terminal, patch];
+      expect((await runner.run(agent, state)).finalOutput).toBe('done');
+      expect(shell.calls).toHaveLength(1);
+      expect(editor.operations).toHaveLength(1);
+    });
+
+    it('checks local skills and the current caller policy on a live action', async () => {
+      const { runner, agent, terminal, state, interruptions, shell } =
+        await pause();
+      state.approve(interruptions[0]);
+      const skill = terminal.environment.skills![0];
+      skill.path = 'changed';
+      await expect(runner.run(agent, state)).rejects.toThrow(UserError);
+      skill.path = 'original';
+      terminal.allowedCallers = ['programmatic'];
+      await expect(runner.run(agent, state)).rejects.toThrow(/caller direct/);
+      expect(shell.calls).toHaveLength(0);
+    });
+
+    it('binds a trusted restore to current tools and checks later edits while streaming', async () => {
+      const { runner, agent, terminal, state, interruptions, shell, editor } =
+        await pause();
+      state.approve(interruptions[0]);
+      const replacement = new FakeShell();
+      const saved = state.toString();
+      terminal.shell = replacement;
+      agent.tools.unshift(
+        shellTool({
+          name: 'unrelated',
+          shell,
+          allowedCallers: ['programmatic'],
+        }),
+      );
+      const restored = await RunState.fromString(agent, saved);
+      terminal.shell = shell;
+      const stream = await runner.run(agent, restored, { stream: true });
+      await expect(stream.completed).rejects.toThrow(UserError);
+      expect(shell.calls).toHaveLength(0);
+      terminal.shell = replacement;
+      const partial = await runner.run(agent, restored);
+      expect(partial.interruptions).toHaveLength(1);
+      expect(replacement.calls).toHaveLength(1);
+      const checkpoint = partial.state.toString();
+      const reloaded = await RunState.fromString(agent, checkpoint);
+      const resumed = await RunState.fromString(agent, reloaded.toString());
+      resumed.approve(resumed.getInterruptions()[0]);
+      expect((await runner.run(agent, resumed)).finalOutput).toBe('done');
+      expect(replacement.calls).toHaveLength(1);
+      expect(shell.calls).toHaveLength(0);
+      expect(editor.operations).toHaveLength(1);
+
+      const inconsistent = JSON.parse(checkpoint);
+      delete inconsistent.completedToolInvocations[0].invocations.first;
+      await expect(
+        RunState.fromString(agent, JSON.stringify(inconsistent)),
+      ).rejects.toThrow(UserError);
+    });
+
+    it('preserves a policy failure when the caller cancels during resume', async () => {
+      const policy = vi.fn(async () => true);
+      const { runner, agent, state, interruptions, shell, editor } =
+        await pause(policy);
+      const controller = new AbortController();
+      const failure = new Error('approval policy failed');
+      state.approve(interruptions[1]);
+      policy.mockImplementationOnce(async () => {
+        controller.abort(new Error('cancelled'));
+        throw failure;
+      });
+      await expect(
+        runner.run(agent, state, { signal: controller.signal }),
+      ).rejects.toBe(failure);
+      expect(shell.calls).toHaveLength(0);
+      expect(editor.operations).toHaveLength(0);
+    });
+
+    it.each([
+      { stream: false, completedSibling: false },
+      { stream: false, completedSibling: true },
+      { stream: true, completedSibling: true },
+    ])(
+      'preserves the policy error and Session on cancellation (stream: $stream, completed sibling: $completedSibling)',
+      async ({ stream, completedSibling }) => {
+        const session = new MemorySession();
+        const policy = vi.fn(async () => true);
+        const { runner, agent, state, interruptions, shell, editor } =
+          await pause(policy, policy, session);
+        const controller = new AbortController();
+        const failure = new Error('approval policy failed');
+        state.approve(interruptions[completedSibling ? 0 : 1]);
+        policy.mockImplementationOnce(async () => {
+          controller.abort(new Error('cancelled'));
+          throw failure;
+        });
+
+        // A failing Session append must not replace the approval error.
+        const append = vi
+          .spyOn(session, 'addItems')
+          .mockRejectedValue(new Error('Session unavailable'));
+        const options = { session, signal: controller.signal };
+        const outcome = stream
+          ? runner
+              .run(agent, state, { ...options, stream: true })
+              .then((result) => result.completed)
+          : runner.run(agent, state, {
+              ...options,
+              cooperativeCancellation: true,
+            });
+        await expect(outcome).rejects.toBe(failure);
+        expect(append).not.toHaveBeenCalled();
+        append.mockRestore();
+        expect(shell.calls).toHaveLength(completedSibling ? 1 : 0);
+        expect(editor.operations).toHaveLength(0);
+
+        state.approve(interruptions[completedSibling ? 1 : 0]);
+        const result = await runner.run(agent, state, { session });
+        expect(result.finalOutput).toBe('done');
+        expect(shell.calls).toHaveLength(1);
+        expect(editor.operations).toHaveLength(1);
+        expect(
+          (await session.getItems()).filter(
+            (item) => item.type === 'shell_call_output',
+          ),
+        ).toHaveLength(1);
+      },
+    );
+
+    it('keeps undecided actions in scope while resuming later approvals', async () => {
+      const policy = vi.fn(async () => true);
+      const { runner, agent, state, terminal, interruptions, editor } =
+        await pause(policy);
+      state.approve(interruptions[1]);
+      policy.mockImplementationOnce(async () => {
+        terminal.shell = new FakeShell();
+        return true;
+      });
+      await expect(runner.run(agent, state)).rejects.toThrow(UserError);
+      expect(editor.operations).toHaveLength(0);
+      expect(state.getInterruptions()).toHaveLength(2);
+    });
+
+    it.each(['shell', 'apply_patch'])(
+      'blocks an in-place %s method replacement during the start hook',
+      async (kind) => {
+        const { runner, agent, state, interruptions, shell, editor } =
+          await pause();
+        const replacementShell = new FakeShell();
+        const replacementEditor = new FakeEditor();
+        state.approve(interruptions[kind === 'shell' ? 0 : 1]);
+        state.reject(interruptions[kind === 'shell' ? 1 : 0]);
+        runner.on('agent_tool_start', () => {
+          if (kind === 'shell')
+            shell.run = replacementShell.run.bind(replacementShell);
+          else
+            editor.updateFile =
+              replacementEditor.updateFile.bind(replacementEditor);
+        });
+        await expect(runner.run(agent, state)).rejects.toThrow(
+          /configuration changed/,
+        );
+        expect(replacementShell.calls).toHaveLength(0);
+        expect(replacementEditor.operations).toHaveLength(0);
+        expect(shell.calls).toHaveLength(0);
+        expect(editor.operations).toHaveLength(0);
+      },
+    );
+
+    it('keeps a completed shell guarded when the handoff filter fails before commit', async () => {
+      const shell = new FakeShell();
+      const failure = new Error('handoff filter failed');
+      let first = true;
+      const transfer = handoff(
+        new Agent({
+          name: 'target',
+          model: new ScriptedModel([
+            modelResponse(response([fakeModelMessage('done')])),
+          ]),
+        }),
+        {
+          inputFilter: (data) => {
+            if (first) {
+              first = false;
+              throw failure;
+            }
+            return data;
+          },
+        },
+      );
+      const agent = new Agent({
+        name: 'source',
+        model: new ScriptedModel([
+          modelResponse(
+            response([
+              shellCall('before-handoff', ['synthetic']),
+              functionCall('handoff', transfer.toolName, {}),
+            ]),
+          ),
+        ]),
+        tools: [shellTool({ shell, needsApproval: true })],
+        handoffs: [transfer],
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const { state, interruptions } = await runner.run(agent, 'start');
+      state.approve(interruptions[0]);
+      await expect(runner.run(agent, state)).rejects.toBe(failure);
+      await expect(runner.run(agent, state)).rejects.toThrow(
+        /hook already ran/,
+      );
+      expect(() => state.toString()).toThrow(/hook already ran/);
+      expect(shell.calls).toHaveLength(1);
+    });
+
+    it('blocks replay when an end hook throws after the host operation', async () => {
+      const { runner, agent, state, interruptions, shell, editor } =
+        await pause();
+      for (const item of interruptions) state.approve(item);
+      runner.on('agent_tool_end', (_context, _agent, tool) => {
+        if (tool.type === 'apply_patch') throw new Error('failed notification');
+      });
+      await expect(runner.run(agent, state)).rejects.toThrow(
+        'failed notification',
+      );
+      await expect(runner.run(agent, state)).rejects.toThrow(
+        /hook already ran/,
+      );
+      expect(() => state.toString()).toThrow(/hook already ran/);
+      expect(shell.calls).toHaveLength(1);
+      expect(editor.operations).toHaveLength(1);
+    });
+
+    it('does not repeat a start hook after it changes the approved editor', async () => {
+      const { runner, agent, state, interruptions, editor, patch } =
+        await pause();
+      const replacement = new FakeEditor();
+      state.reject(interruptions[0]);
+      state.approve(interruptions[1]);
+      const started = vi.fn(() => {
+        patch.editor = replacement;
+      });
+      runner.on('agent_tool_start', started);
+      await expect(runner.run(agent, state)).rejects.toThrow(
+        /configuration changed/,
+      );
+      patch.editor = editor;
+      await expect(runner.run(agent, state)).rejects.toThrow(
+        /hook already ran/,
+      );
+      expect(() => state.toString()).toThrow(/hook already ran/);
+      expect(started).toHaveBeenCalledTimes(1);
+      expect(editor.operations).toHaveLength(0);
+      expect(replacement.operations).toHaveLength(0);
+    });
+
+    it('retains a completed sibling when the next tool changes mid-turn', async () => {
+      const {
+        runner,
+        agent,
+        state,
+        interruptions,
+        shell,
+        editor,
+        patch,
+        terminal,
+      } = await pause();
+      for (const item of interruptions) state.approve(item);
+      runner.on('agent_tool_end', () => {
+        agent.tools = [terminal];
+      });
+      await expect(runner.run(agent, state)).rejects.toThrow(UserError);
+      expect(shell.calls).toHaveLength(1);
+      expect(editor.operations).toHaveLength(0);
+      agent.tools = [patch];
+      const result = await runner.run(agent, state);
+      expect(result.finalOutput).toBe('done');
+      expect(shell.calls).toHaveLength(1);
+      expect(editor.operations).toHaveLength(1);
+      expect(
+        result.newItems
+          .filter((item) => item.type === 'tool_call_output_item')
+          .map((item) => item.rawItem.type),
+      ).toEqual(['shell_call_output', 'apply_patch_call_output']);
+    });
+
+    it('checks pending work again after formatting a rejection', async () => {
+      const { runner, agent, state, interruptions, editor, patch } =
+        await pause();
+      state.reject(interruptions[0]);
+      state.approve(interruptions[1]);
+      const original = patch.needsApproval;
+      const toolErrorFormatter = vi.fn(async () => {
+        patch.needsApproval = async () => false;
+        return 'denied';
+      });
+      await expect(
+        runner.run(agent, state, { toolErrorFormatter }),
+      ).rejects.toThrow(UserError);
+      expect(editor.operations).toHaveLength(0);
+      patch.needsApproval = original;
+      const result = await runner.run(agent, state, { toolErrorFormatter });
+      expect(result.finalOutput).toBe('done');
+      expect(toolErrorFormatter).toHaveBeenCalledTimes(1);
+      expect(editor.operations).toHaveLength(1);
+    });
+
+    it('round-trips the original rejection name while a sibling is pending', async () => {
+      const { runner, agent, state, interruptions, terminal, editor, shell } =
+        await pause();
+      state.reject(interruptions[0], { message: 'declined locally' });
+      const originalName = terminal.name;
+      terminal.name = 'renamed';
+      const partial = await runner.run(agent, state);
+      expect(partial.interruptions).toHaveLength(1);
+      const saved = partial.state.toString();
+      expect(terminal.name).toBe('renamed');
+      terminal.name = originalName;
+      const restored = await RunState.fromString(agent, saved);
+      restored.approve(restored.getInterruptions()[0]);
+      const result = await runner.run(agent, restored);
+      expect(result.finalOutput).toBe('done');
+      expect(
+        result.newItems.filter(
+          (item) =>
+            item.type === 'tool_call_output_item' &&
+            item.rawItem.type === 'shell_call_output',
+        ),
+      ).toHaveLength(1);
+      expect(shell.calls).toHaveLength(0);
+      expect(editor.operations).toHaveLength(1);
+    });
+
+    it('keeps the original rejection identity when tools are removed and renamed', async () => {
+      const {
+        runner,
+        agent,
+        terminal,
+        patch,
+        state,
+        interruptions,
+        shell,
+        editor,
+      } = await pause();
+      for (const item of interruptions)
+        state.reject(item, { message: 'declined locally' });
+      agent.tools = [];
+      terminal.name = 'other-shell';
+      patch.name = 'other-patch';
+      const result = await runner.run(agent, state);
+      expect(
+        result.newItems
+          .filter((item) => item.type === 'tool_call_output_item')
+          .map((item) => item.output),
+      ).toEqual(['declined locally', 'declined locally']);
+      expect(shell.calls).toHaveLength(0);
+      expect(editor.operations).toHaveLength(0);
+    });
   });
 
   it('binds local shell approvals to the approved command', async () => {

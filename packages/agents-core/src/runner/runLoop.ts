@@ -1,3 +1,4 @@
+import { finishCommittedNativeActions } from './nativeToolBinding';
 import { checkCancellation } from './cooperativeCancellation';
 import { randomUUID } from '@openai/agents-core/_shims';
 import {
@@ -193,6 +194,7 @@ export async function resumeAcceptedModelResponse<
 }
 
 export type InterruptedTurnOutcome = {
+  resumeFailure?: SingleStepResult['resumeFailure'];
   nextStep: SingleStepResult['nextStep'];
   action: 'return_interruption' | 'rerun_turn' | 'advance_step';
   resumedSideEffects: boolean;
@@ -304,6 +306,7 @@ export async function resumeInterruptedTurn<
     state._currentAgent,
     state,
     state._lastProcessedResponse!,
+    true,
   );
   // A rejection also produces a tool result that must survive the next pause or failure.
   const hasLocalToolDecision = state.getInterruptions().some((item) => {
@@ -404,6 +407,7 @@ export async function resumeInterruptedTurn<
     resetTurnPersistence: false,
     onStepItems: unfilteredHandoffInput ? undefined : onStepItems,
   });
+  finishCommittedNativeActions(state);
 
   if (turnResult.nextStep.type === 'next_step_run_again') {
     // Approval resolution completes the previous model turn. Persist that fact
@@ -444,6 +448,7 @@ export async function resumeInterruptedTurn<
     return {
       nextStep: turnResult.nextStep,
       action: 'return_interruption',
+      resumeFailure: turnResult.resumeFailure,
       resumedSideEffects,
     };
   }
@@ -473,6 +478,7 @@ export function handleInterruptedOutcome<
 
   switch (outcome.action) {
     case 'return_interruption':
+      if (outcome.resumeFailure) throw outcome.resumeFailure.error;
       state._currentStep = outcome.nextStep;
       return { shouldReturn: true, shouldContinue: false };
     case 'rerun_turn':

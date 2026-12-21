@@ -1,3 +1,7 @@
+import {
+  nativeActionName,
+  startResumedNativeAction,
+} from './nativeToolBinding';
 import { cooperativeSignal } from './cooperativeCancellation';
 import {
   FunctionToolApprovalInputError,
@@ -2202,6 +2206,7 @@ export async function executeShellActions(
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
+  validateResume?: (starting?: ToolRunShell | ToolRunApplyPatch) => void,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2220,20 +2225,17 @@ export async function executeShellActions(
       continue;
     }
     const toolCallKey = getToolCallKey(toolCall) ?? toolCall.callId;
-    if (!shellTool.shell) {
+    if (!shellTool.shell && !validateResume) {
       _logger.warn(
         `Skipping shell action for tool "${shellTool.name}" because no local shell implementation is configured.`,
       );
       continue;
     }
-    const approvalItem = new RunToolApprovalItem(
-      toolCall,
-      agent,
-      shellTool.name,
-    );
+    const approvalName = nativeActionName(action);
+    const approvalItem = new RunToolApprovalItem(toolCall, agent, approvalName);
     const approvalDecision = await handleToolApprovalDecision({
       runContext,
-      toolName: shellTool.name,
+      toolName: approvalName,
       approvalItem,
       needsApproval: () =>
         shellTool.needsApproval(runContext, toolCall.action, toolCallKey),
@@ -2245,7 +2247,7 @@ export async function executeShellActions(
           runContext,
           toolType: 'shell',
           approvalItem,
-          toolName: shellTool.name,
+          toolName: approvalName,
           callId: toolCallKey,
           toolErrorFormatter,
         });
@@ -2280,8 +2282,8 @@ export async function executeShellActions(
           span.spanData.input = JSON.stringify(toolCall.action);
         }
 
-        if (
-          !startLocalAction(
+        const start = () =>
+          startLocalAction(
             runner,
             runContext,
             agent,
@@ -2289,7 +2291,11 @@ export async function executeShellActions(
             toolCall,
             signal,
             span,
-          )
+          );
+        if (
+          !(validateResume
+            ? startResumedNativeAction(action, validateResume, start)
+            : start())
         ) {
           return buildCancellationItem();
         }
@@ -2299,7 +2305,7 @@ export async function executeShellActions(
         let maxOutputLength: number | undefined;
 
         try {
-          const shellResult = await shellTool.shell.run(toolCall.action);
+          const shellResult = await shellTool.shell!.run(toolCall.action);
           shellOutputs = shellResult.output ?? [];
 
           if (shellResult.providerData) {
@@ -2379,6 +2385,7 @@ export async function executeApplyPatchOperations(
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
+  validateResume?: (starting?: ToolRunShell | ToolRunApplyPatch) => void,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2398,14 +2405,11 @@ export async function executeApplyPatchOperations(
     }
     const toolCallKey = getToolCallKey(toolCall) ?? toolCall.callId;
     const editorContext = { runContext, toolCallId: toolCallKey };
-    const approvalItem = new RunToolApprovalItem(
-      toolCall,
-      agent,
-      applyPatchTool.name,
-    );
+    const approvalName = nativeActionName(action);
+    const approvalItem = new RunToolApprovalItem(toolCall, agent, approvalName);
     const approvalDecision = await handleToolApprovalDecision({
       runContext,
-      toolName: applyPatchTool.name,
+      toolName: approvalName,
       approvalItem,
       needsApproval: () =>
         applyPatchTool.needsApproval(
@@ -2421,7 +2425,7 @@ export async function executeApplyPatchOperations(
           runContext,
           toolType: 'apply_patch',
           approvalItem,
-          toolName: applyPatchTool.name,
+          toolName: approvalName,
           callId: toolCallKey,
           toolErrorFormatter,
         });
@@ -2452,8 +2456,11 @@ export async function executeApplyPatchOperations(
           span.spanData.input = JSON.stringify(toolCall.operation);
         }
 
-        if (
-          !startLocalAction(
+        const extractor = validateResume
+          ? applyPatchTool.customDataExtractor
+          : undefined;
+        const start = () =>
+          startLocalAction(
             runner,
             runContext,
             agent,
@@ -2461,7 +2468,11 @@ export async function executeApplyPatchOperations(
             toolCall,
             signal,
             span,
-          )
+          );
+        if (
+          !(validateResume
+            ? startResumedNativeAction(action, validateResume, start)
+            : start())
         ) {
           return buildCancellationItem();
         }
@@ -2534,7 +2545,7 @@ export async function executeApplyPatchOperations(
         }
 
         const customData = await maybeExtractToolOutputCustomData(
-          applyPatchTool.customDataExtractor,
+          validateResume ? extractor : applyPatchTool.customDataExtractor,
           {
             runContext,
             tool: applyPatchTool,

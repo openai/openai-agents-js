@@ -24,6 +24,7 @@ type HandleHostedMcpApprovalsParams<TContext> = {
   state: RunState<TContext, Agent<TContext, any>>;
   functionResults: FunctionToolResult<TContext>[];
   appendIfNew: (item: RunItem) => void;
+  deferDecisions?: boolean;
   resolveApproval?: ResolveApproval;
   resolveRejectionMessage?: ResolveRejectionMessage;
 };
@@ -43,6 +44,7 @@ export async function handleHostedMcpApprovals<TContext>({
   state,
   functionResults,
   appendIfNew,
+  deferDecisions,
   resolveApproval,
   resolveRejectionMessage,
 }: HandleHostedMcpApprovalsParams<TContext>): Promise<HandleHostedMcpApprovalsResult> {
@@ -67,7 +69,7 @@ export async function handleHostedMcpApprovals<TContext>({
     const approvalRequestId = approvalIdentity?.requestId;
 
     const approvalDecision =
-      typeof resolveApproval === 'function'
+      !deferDecisions && typeof resolveApproval === 'function'
         ? resolveApproval(rawItem)
         : undefined;
 
@@ -101,7 +103,7 @@ export async function handleHostedMcpApprovals<TContext>({
       continue;
     }
 
-    if (toolData?.on_approval && approvalRequestId) {
+    if (!deferDecisions && toolData?.on_approval && approvalRequestId) {
       const approvalResult = await toolData.on_approval(
         state._context,
         approvalRequest.requestItem,

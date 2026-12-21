@@ -9557,6 +9557,225 @@ describe('sandbox runner integration', () => {
     expect(client.closeCalls).toEqual(['session-1', 'session-1']);
   });
 
+  it.each([
+    'live',
+    'restored',
+    'replaced',
+    'shadowed',
+    'reapproved',
+    'provided',
+  ])(
+    'native approval resume checks the prepared workspace (%s)',
+    async (mode) => {
+      const workspaces: (string | undefined)[] = [];
+      // Capture the bound scope without executing any commands on the session.
+      class WorkspaceShell extends Capability {
+        readonly type = 'workspace_shell';
+        tools() {
+          return [
+            shellTool({
+              needsApproval: true,
+              shell: {
+                run: async () => {
+                  workspaces.push(this._workspaceScope?.cwd);
+                  return { output: [] };
+                },
+              },
+            }),
+          ];
+        }
+      }
+      const client =
+        new CwdAwareClosedHandleSerializedResumeFakeSandboxClient();
+      const reapprove = mode === 'reapproved' || mode === 'provided';
+      const sandbox =
+        mode === 'provided'
+          ? {
+              session: client.makeSession({
+                manifest: new Manifest({ root: '/workspace' }),
+                sessionId: 'provided-session',
+              }),
+            }
+          : { client };
+      const agent = new SandboxAgent({
+        name: 'workspace',
+        model: new RecordingModel([
+          modelResponse({
+            output: (reapprove ? ['workspace', 'second'] : ['workspace']).map(
+              (callId) => ({
+                type: 'shell_call' as const,
+                callId,
+                status: 'completed' as const,
+                action: { commands: ['synthetic'] },
+              }),
+            ),
+            usage: new Usage(),
+          }),
+          modelResponse({
+            output: [fakeModelMessage('done')],
+            usage: new Usage(),
+          }),
+        ]),
+        capabilities: [new WorkspaceShell()],
+        defaultManifest: new Manifest({ root: '/workspace' }),
+      });
+      const first = await run(agent, 'start', {
+        sandbox: { ...sandbox, cwd: 'before' },
+      });
+      first.state.approve(first.interruptions[0]);
+      if (reapprove) {
+        const second = first.interruptions[1];
+        first.state.reject(second);
+        agent.on('agent_tool_end', (context) => context.approveTool(second));
+        await expect(
+          run(agent, first.state, { sandbox: { ...sandbox, cwd: 'after' } }),
+        ).rejects.toThrow(/approved after workspace preparation/);
+        expect(workspaces).toEqual(['after']);
+        const retry = await run(agent, first.state, {
+          sandbox: { ...sandbox, cwd: 'after' },
+        });
+        expect(retry.finalOutput).toBe('done');
+        expect(workspaces).toEqual(['after', 'after']);
+        return;
+      }
+      if (mode === 'replaced' || mode === 'shadowed') {
+        if (mode === 'shadowed') {
+          class OtherShell extends Capability {
+            readonly type = 'other_shell';
+            tools() {
+              return [
+                shellTool({
+                  name: 'other',
+                  allowedCallers: ['programmatic'],
+                  shell: new FakeShell(),
+                }),
+              ];
+            }
+          }
+          agent.capabilities.unshift(new OtherShell());
+        } else {
+          agent.capabilities = [new WorkspaceShell()];
+        }
+        await expect(
+          run(agent, first.state, { sandbox: { client, cwd: 'after' } }),
+        ).rejects.toThrow(
+          mode === 'shadowed'
+            ? /caller direct/
+            : /different sandbox capability/,
+        );
+        expect(workspaces).toEqual([]);
+        return;
+      }
+      const state =
+        mode === 'restored'
+          ? await RunState.fromString<undefined, typeof agent>(
+              agent,
+              first.state.toString(),
+            )
+          : first.state;
+      const resumed = await run(agent, state, {
+        sandbox: { client, cwd: 'after' },
+      });
+      expect(resumed.finalOutput).toBe('done');
+      expect(workspaces).toEqual(['after']);
+    },
+  );
+
+  it.each(['live', 'restored', 'provided', 'allowed', 'late'])(
+    'native approval resume checks the prepared application recipient (%s)',
+    async (mode) => {
+      const client =
+        new CwdAwareClosedHandleSerializedResumeFakeSandboxClient();
+      const session =
+        mode === 'provided'
+          ? client.makeSession({
+              manifest: new Manifest({ root: '/workspace' }),
+              sessionId: 'provided-session',
+            })
+          : undefined;
+      const shell = new FakeShell();
+      const agent = new SandboxAgent({
+        name: 'workspace',
+        model: new RecordingModel([
+          modelResponse({
+            output: [
+              {
+                type: 'shell_call',
+                callId: 'app',
+                status: 'completed',
+                action: { commands: ['synthetic'] },
+              },
+            ],
+            usage: new Usage(),
+          }),
+          modelResponse({
+            output: [fakeModelMessage('done')],
+            usage: new Usage(),
+          }),
+        ]),
+        capabilities: [filesystem()],
+        tools: [shellTool({ shell, needsApproval: true })],
+        defaultManifest: new Manifest({ root: '/workspace' }),
+      });
+      const first = await run(agent, 'start', {
+        sandbox: session ? { session } : { client, cwd: 'before' },
+      });
+      first.state.approve(first.interruptions[0]);
+      if (mode !== 'live') {
+        const prepared = new FakeShell();
+        class WorkspaceShell extends Capability {
+          readonly type = 'workspace_shell';
+          tools() {
+            return [
+              shellTool({
+                shell: prepared,
+                allowedCallers:
+                  mode === 'allowed' ? ['direct'] : ['programmatic'],
+              }),
+            ];
+          }
+        }
+        if (mode === 'late') {
+          agent.on('agent_tool_start', () => {
+            agent.capabilities.push(new WorkspaceShell());
+          });
+        } else {
+          agent.capabilities.push(new WorkspaceShell());
+        }
+        const restored = await RunState.fromString(
+          agent,
+          first.state.toString(),
+        );
+        const resumed = run(agent, restored, {
+          sandbox: session
+            ? { session }
+            : {
+                client,
+                sessionState: {
+                  manifest: new Manifest({ root: '/workspace' }),
+                  sessionId: 'explicit-session',
+                },
+              },
+        });
+        if (mode === 'allowed') {
+          expect((await resumed).finalOutput).toBe('done');
+          expect(prepared.calls).toHaveLength(1);
+        } else {
+          await expect(resumed).rejects.toThrow(
+            mode === 'late' ? /configuration changed/ : /caller direct/,
+          );
+          expect(prepared.calls).toHaveLength(0);
+        }
+      } else {
+        agent.tools = [shellTool({ shell })];
+        await expect(
+          run(agent, first.state, { sandbox: { client, cwd: 'after' } }),
+        ).rejects.toThrow(/configuration changed/);
+      }
+      expect(shell.calls).toHaveLength(0);
+    },
+  );
+
   it('rebinds an approved shell call to explicit session state', async () => {
     class SessionRecordingClient extends ClientEnvironmentPreparingFakeSandboxClient {
       readonly execSessionIds: string[] = [];
