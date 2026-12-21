@@ -13,6 +13,8 @@
 // ----------------------------------------------------------------------------------
 
 import fs from 'fs/promises';
+import { createReadStream } from 'node:fs';
+import { buffer } from 'node:stream/consumers';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -842,34 +844,34 @@ function normalizeSourceFileArg(fileArg: string): string {
   return fileArg;
 }
 
+function isMarkdownPage(filePath: string): boolean {
+  return filePath.endsWith('.md') || filePath.endsWith('.mdx');
+}
+
 function shouldSkipFile(filePath: string): boolean {
   const rel = path.relative(sourceDir, filePath);
   const isLocalizedDoc = Object.keys(languages).some((code) =>
     rel.startsWith(`${code}/`),
   );
-  if (
-    isLocalizedDoc ||
-    (!filePath.endsWith('.md') && !filePath.endsWith('.mdx'))
-  ) {
-    return true;
-  }
-  return false;
+  return isLocalizedDoc || !isMarkdownPage(filePath);
 }
 
 async function addMarkdownFilesFromDir(
   dir: string,
   filePaths: string[],
+  mode: TranslateMode,
 ): Promise<void> {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
     const entryPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await addMarkdownFilesFromDir(entryPath, filePaths);
-    } else if (
-      entry.isFile() &&
-      (entry.name.endsWith('.md') || entry.name.endsWith('.mdx'))
+    // Let the model check validate every page, including non-regular entries.
+    if (
+      (entry.isFile() || mode === 'check-models') &&
+      isMarkdownPage(entry.name)
     ) {
       filePaths.push(entryPath);
+    } else if (entry.isDirectory()) {
+      await addMarkdownFilesFromDir(entryPath, filePaths, mode);
     }
   }
 }
@@ -885,11 +887,62 @@ function modelReferences(markdown: string): Map<string, number> {
   return counts;
 }
 
-async function changedModelIds(
+// Limit the offline check only. Publishing and translation need complete pages.
+const MODEL_CHECK_MAX_BYTES = 1024 * 1024;
+
+async function modelCheckStat(directory: string, filePath: string) {
+  let current = directory;
+  try {
+    let stat;
+    const parts = path.relative(directory, filePath).split(path.sep);
+    for (const part of ['', ...parts]) {
+      current = path.join(current, part);
+      stat = await fs.lstat(current);
+      if (stat.isSymbolicLink()) {
+        throw new Error(
+          `Unexpected symlink in documentation path: ${encodeURI(current)}`,
+        );
+      }
+    }
+    return stat;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+async function readModelCheckPage(
+  directory: string,
+  filePath: string,
+  kind: 'source' | 'translation',
+) {
+  const stat = await modelCheckStat(directory, filePath);
+  if (!stat) {
+    if (kind === 'translation') return undefined;
+    throw new Error(`Missing documentation source: ${encodeURI(filePath)}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(
+      `Expected a regular documentation file: ${encodeURI(filePath)}`,
+    );
+  }
+  const page = await buffer(
+    createReadStream(filePath, { end: MODEL_CHECK_MAX_BYTES }),
+  );
+  // The stream's end offset is inclusive, so one extra byte detects overflow.
+  if (page.length > MODEL_CHECK_MAX_BYTES) {
+    const label = encodeURI(path.relative(directory, filePath));
+    console.warn(
+      `::warning::Skipping model check for ${label}. Page exceeds 1 MiB.`,
+    );
+    return undefined;
+  }
+  return page.toString('utf8');
+}
+
+function changedModelIds(
   expected: Map<string, number>,
-  targetPath: string,
-): Promise<string[] | undefined> {
-  const current = await readExistingFile(targetPath);
+  current: string | undefined,
+): string[] | undefined {
   if (current === undefined) return undefined;
   const actual = modelReferences(current);
   return [...new Set([...expected.keys(), ...actual.keys()])].filter(
@@ -903,17 +956,25 @@ export async function translateSingleSourceFile(
   { mode, resume }: { mode: TranslateMode; resume: boolean },
 ): Promise<void> {
   const rel = path.relative(directory, filePath);
-  const expected =
-    mode === 'full'
-      ? undefined
-      : modelReferences(await fs.readFile(filePath, 'utf8'));
+  let expected: Map<string, number> | undefined;
+  if (mode === 'check-models') {
+    const source = await readModelCheckPage(directory, filePath, 'source');
+    if (source !== undefined) expected = modelReferences(source);
+  } else if (mode === 'only-changes') {
+    expected = modelReferences(await fs.readFile(filePath, 'utf8'));
+  }
   const sourceTimestamp =
     mode === 'only-changes' ? gitLastCommitTimestamp(directory, filePath) : 0;
   const refreshPaths: string[] = [];
   for (const langCode of Object.keys(languages)) {
     const targetPath = path.join(directory, langCode, rel);
     if (mode === 'check-models') {
-      const changed = expected && (await changedModelIds(expected, targetPath));
+      const current = await readModelCheckPage(
+        directory,
+        targetPath,
+        'translation',
+      );
+      const changed = expected && changedModelIds(expected, current);
       if (changed?.length) {
         const label = encodeURI(path.relative(directory, targetPath));
         console.warn(
@@ -944,7 +1005,8 @@ export async function translateSingleSourceFile(
       expected &&
       sourceTimestamp &&
       gitLastCommitTimestamp(directory, targetPath) >= sourceTimestamp &&
-      (await changedModelIds(expected, targetPath))?.length === 0
+      changedModelIds(expected, await readExistingFile(targetPath))?.length ===
+        0
     ) {
       console.log(`Skipping translation of ${targetPath}: up-to-date.`);
       refreshPaths.push(targetPath);
@@ -1046,6 +1108,10 @@ async function main() {
   const filePaths: string[] = [];
   const requestedArgs: string[] = [...fileArgs];
 
+  if (mode === 'check-models') {
+    await modelCheckStat(REPO_ROOT, sourceDir);
+  }
+
   if (fileListPath) {
     const fileListContents = await fs.readFile(fileListPath, 'utf8');
     for (const line of fileListContents.split(/\r?\n/)) {
@@ -1060,14 +1126,20 @@ async function main() {
     for (const arg of requestedArgs) {
       const normalizedArg = normalizeSourceFileArg(arg);
       const fullPath = path.join(sourceDir, normalizedArg);
-      const stat = await fs.stat(fullPath).catch(() => null);
+      const stat =
+        mode === 'check-models'
+          ? await modelCheckStat(sourceDir, fullPath)
+          : await fs.stat(fullPath).catch(() => null);
       if (!stat) {
         console.warn(`Warning: File ${fullPath} does not exist; skipping.`);
         continue;
       }
-      if (stat.isDirectory()) {
-        await addMarkdownFilesFromDir(fullPath, filePaths);
-      } else if (stat.isFile()) {
+      if (
+        stat.isDirectory() &&
+        (mode !== 'check-models' || !isMarkdownPage(fullPath))
+      ) {
+        await addMarkdownFilesFromDir(fullPath, filePaths, mode);
+      } else if (stat.isFile() || mode === 'check-models') {
         filePaths.push(fullPath);
       }
     }
@@ -1081,7 +1153,9 @@ async function main() {
     // pages under docs/src/content/docs/openai English-only.
     async function collectFiles() {
       for (const dir of ['guides', 'extensions']) {
-        await addMarkdownFilesFromDir(path.join(sourceDir, dir), filePaths);
+        const directory = path.join(sourceDir, dir);
+        if (mode === 'check-models') await modelCheckStat(sourceDir, directory);
+        await addMarkdownFilesFromDir(directory, filePaths, mode);
       }
     }
     await collectFiles();

@@ -965,6 +965,90 @@ test('resumes each locale independently and leaves local changes untouched', asy
   }
 });
 
+test.each(['source', 'translation'])(
+  'skips the oversized %s without comparing a partial page',
+  async (oversized) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'model-size-'));
+    const source = path.join(root, 'guide.mdx');
+    const target = path.join(root, 'ja', 'guide.mdx');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await fs.mkdir(path.dirname(target));
+      const limit = 1024 * 1024;
+      await fs.writeFile(source, 'gpt-5'.padStart(limit));
+      await fs.writeFile(target, 'gpt-4');
+      const check = () =>
+        translateSingleSourceFile(root, source, {
+          mode: 'check-models',
+          resume: false,
+        });
+      await check();
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        expect.stringMatching(/Model drift.*gpt-5, gpt-4/),
+      );
+      warn.mockClear();
+      const page = oversized === 'source' ? source : target;
+      await fs.writeFile(page, 'é'.repeat(limit / 2) + ' ');
+      await check();
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        `::warning::Skipping model check for ${encodeURI(path.relative(root, page))}. Page exceeds 1 MiB.`,
+      );
+    } finally {
+      warn.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each(['docs', 'docs/guide.md', 'docs/ja', 'docs/ja/guide.md'])(
+  'rejects a symlink at %s during the offline model check',
+  async (link) => {
+    const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'model-path-'));
+    const root = path.join(temp, 'docs');
+    const source = path.join(root, 'guide.md');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const linkedPath = path.join(temp, link);
+      await fs.mkdir(path.dirname(linkedPath), { recursive: true });
+      if (link.startsWith('docs/ja')) {
+        // An oversized source must not bypass validation of its translations.
+        await fs.writeFile(source, Buffer.alloc(1024 * 1024 + 1));
+      }
+      await fs.symlink(
+        path.join(temp, 'missing'),
+        linkedPath,
+        link.endsWith('.md') ? 'file' : 'dir',
+      );
+      await expect(
+        translateSingleSourceFile(root, source, {
+          mode: 'check-models',
+          resume: false,
+        }),
+      ).rejects.toThrow(/symlink/);
+    } finally {
+      warn.mockRestore();
+      await fs.rm(temp, { recursive: true, force: true });
+    }
+  },
+);
+
+test('rejects missing sources and non-regular pages during the offline model check', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'model-source-'));
+  const source = path.join(root, 'guide.md');
+  const check = () =>
+    translateSingleSourceFile(root, source, {
+      mode: 'check-models',
+      resume: false,
+    });
+  try {
+    await expect(check()).rejects.toThrow(/Missing documentation source/);
+    await fs.mkdir(source);
+    await expect(check()).rejects.toThrow(/regular documentation file/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test('reports drift offline and refreshes only the mismatched locale at equal timestamps', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'model-drift-'));
   const source = path.join(root, 'models.mdx');
