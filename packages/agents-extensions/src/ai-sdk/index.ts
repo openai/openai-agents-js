@@ -833,7 +833,10 @@ export type AiSdkModelOptions = {
   transformOutputText?: AiSdkOutputTextTransform;
 };
 
-function hasOpenAIRetryStop(provider: string, error: unknown): boolean {
+function hasOpenAIRetryStop(
+  provider: string,
+  { error, stream }: ModelRetryAdviceRequest,
+): boolean {
   if (
     (provider !== 'openai.responses' && provider !== 'openai.chat') ||
     !isRecord(error) ||
@@ -843,10 +846,23 @@ function hasOpenAIRetryStop(provider: string, error: unknown): boolean {
   ) {
     return false;
   }
-  const hints = Object.keys(error.responseHeaders).filter(
-    (name) => name.toLowerCase() === 'x-should-retry',
-  );
-  return hints.length === 1 && error.responseHeaders[hints[0]] === 'false';
+  const headers = Object.entries(error.responseHeaders);
+  const singleHeader = (name: string) => {
+    const matches = headers.filter(([key]) => key.toLowerCase() === name);
+    return matches.length === 1 ? matches[0][1] : undefined;
+  };
+  if (singleHeader('x-should-retry') !== 'false') {
+    return false;
+  }
+  // Early SSE errors can report statusCode 429 with the headers of a 200.
+  if (stream) {
+    const type = singleHeader('content-type');
+    return (
+      typeof type === 'string' &&
+      /^application\/json(?:\s*;[^,]*)?$/i.test(type)
+    );
+  }
+  return true;
 }
 
 /**
@@ -901,7 +917,7 @@ export class AiSdkModel implements Model {
     if (isRetryable === true) {
       return {
         // The AI SDK marks HTTP 429 retryable even when OpenAI says to stop.
-        suggested: !hasOpenAIRetryStop(this.#model.provider, error),
+        suggested: !hasOpenAIRetryStop(this.#model.provider, args),
         reason: error instanceof Error ? error.message : undefined,
       };
     }

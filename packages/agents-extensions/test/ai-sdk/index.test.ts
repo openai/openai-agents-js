@@ -5337,6 +5337,57 @@ describe('AiSdkModel', () => {
       },
     );
 
+    test.each([
+      'application/json; charset=utf-8',
+      'text/event-stream',
+      undefined,
+    ])(
+      'only treats a streaming 429 as an HTTP denial for JSON responses (%s)',
+      async (contentType) => {
+        const error = new APICallError({
+          message: 'Request failed',
+          url: 'https://example.invalid',
+          requestBodyValues: {},
+          statusCode: 429,
+          responseHeaders: {
+            'x-should-retry': 'false',
+            ...(contentType ? { 'content-type': contentType } : {}),
+          },
+        });
+        const doStream = vi
+          .fn()
+          .mockRejectedValueOnce(error)
+          .mockResolvedValue({
+            stream: partsStream([
+              { type: 'text-delta', id: 'text-1', delta: 'Recovered' },
+              { type: 'finish', finishReason: 'stop' },
+            ]),
+          });
+        const agent = new Agent({
+          name: 'Stream retry test',
+          model: aisdk(
+            stubModel({ doStream }, { provider: 'openai.responses' }),
+          ),
+          modelSettings: {
+            retry: {
+              maxRetries: 1,
+              backoff: { initialDelayMs: 0 },
+              policy: retryPolicies.providerSuggested(),
+            },
+          },
+        });
+        const result = await run(agent, 'hello', { stream: true });
+        if (contentType === 'application/json; charset=utf-8') {
+          await expect(result.completed).rejects.toBe(error);
+          expect(doStream).toHaveBeenCalledTimes(1);
+        } else {
+          await result.completed;
+          expect(result.finalOutput).toBe('Recovered');
+          expect(doStream).toHaveBeenCalledTimes(2);
+        }
+      },
+    );
+
     test('getRetryAdvice honors explicit non-retryable AI SDK errors', () => {
       const aiSdkError = new APICallError({
         isRetryable: false,
