@@ -4,6 +4,7 @@ import { Agent } from '../src/agent';
 import { ModelBehaviorError, UserError } from '../src/errors';
 import { handoff } from '../src/handoff';
 import {
+  type RunItem,
   RunToolApprovalItem,
   RunToolCallItem,
   RunToolCallOutputItem,
@@ -20,6 +21,7 @@ import {
   shellTool,
   tool,
 } from '../src/tool';
+import * as toolInvocation from '../src/toolInvocation';
 import {
   getToolInvocationApproval,
   getToolInvocationFingerprint,
@@ -792,6 +794,49 @@ describe('tool invocation replay binding', () => {
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
+  it('limits call ID lookups when committing and restoring a batch of distinct calls', async () => {
+    const executed: number[] = [];
+    const echo = tool({
+      name: 'echo',
+      description: 'Echo a number.',
+      parameters: z.object({ value: z.number() }),
+      needsApproval: async (_, { value }) => value === -1,
+      execute: async ({ value }) => {
+        executed.push(value);
+        return String(value);
+      },
+    });
+    const values = Array.from({ length: 32 }, (_, i) => i);
+    const batch = values.map((value) =>
+      functionCall('echo-' + value, echo.name, { value }),
+    );
+    const model = new ScriptedModel([
+      modelResponse(batch),
+      modelResponse([functionCall('pause', echo.name, { value: -1 })]),
+      modelResponse(batch),
+      modelResponse([fakeModelMessage('done')]),
+    ]);
+    const agent = new Agent({ name: 'Batch', model, tools: [echo] });
+    const runner = new Runner();
+
+    // Count identity reads across the public operations to avoid timing assertions.
+    // Allow several passes, but a full scan per completion exceeds this budget.
+    const ids = vi.spyOn(toolInvocation, 'getToolInvocationCallId');
+    try {
+      const paused = await runner.run(agent, 'start');
+      expect([...executed].sort((a, b) => a - b)).toEqual(values);
+      const saved = paused.state.toString();
+      const restored = await RunState.fromString(agent, saved);
+      expect(ids.mock.calls.length).toBeLessThan(16 * batch.length);
+      restored.approve(restored.getInterruptions()[0]);
+      const result = await runner.run(agent, restored);
+      expect(result.finalOutput).toBe('done');
+      expect([...executed].sort((a, b) => a - b)).toEqual([-1, ...values]);
+    } finally {
+      ids.mockRestore();
+    }
+  });
+
   it.each([undefined, '1.17'] as const)(
     'preserves committed replay suppression through %s RunState serialization',
     async (legacySchemaVersion) => {
@@ -1010,6 +1055,33 @@ describe('tool invocation replay binding', () => {
     await expect(
       RunState.fromString(agent, JSON.stringify(serialized)),
     ).rejects.toThrow(UserError);
+  });
+
+  it('checks every output sharing a call ID even when the saved evidence is valid', async () => {
+    const echo = tool({
+      name: 'echo',
+      description: 'Echo a value.',
+      parameters: z.object({}),
+      execute: async () => 'done',
+    });
+    const model = new ScriptedModel([
+      modelResponse([functionCall('echo-1', echo.name, {})]),
+      modelResponse([fakeModelMessage('done')]),
+    ]);
+    const agent = new Agent({ name: 'Echo', model, tools: [echo] });
+    const result = await new Runner().run(agent, 'start');
+    const saved = JSON.parse(result.state.toString());
+    const output = saved.generatedItems.find(
+      (item: RunItem) => item.type === 'tool_call_output_item',
+    );
+    // Keep the original evidence and place a conflicting result between valid ones.
+    saved.generatedItems.push(
+      { ...output, rawItem: { ...output.rawItem, name: 'different_tool' } },
+      output,
+    );
+    await expect(
+      RunState.fromString(agent, JSON.stringify(saved)),
+    ).rejects.toThrow(/generated item history conflicts/);
   });
 
   it('rejects a hosted MCP completion with changed caller ownership', async () => {
