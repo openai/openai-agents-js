@@ -20,9 +20,15 @@ export type TransportError = {
  * Event representing an attempted tool call by the model on the transport layer.
  */
 export type TransportToolCallEvent = {
+  /**
+   * The pending history item's `itemId`. Adapters that use
+   * `OpenAIRealtimeBase.sendFunctionCallOutput()` must set this field to
+   * complete the history item, even when it equals `callId`.
+   */
   id?: string;
   type: 'function_call';
   name: string;
+  /** The function call ID used to route the output to the model. */
   callId: string;
   arguments: string;
   previousItemId?: string;
