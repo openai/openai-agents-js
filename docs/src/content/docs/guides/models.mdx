@@ -120,6 +120,12 @@ The SDK treats an unsuccessful terminal state as a response that may already hav
 
 An unsuccessful response does not become a successful `ModelResponse`, is not appended to `rawResponses` or session history, and does not execute output items from that response. Streaming consumers can still inspect the original terminal event through the raw model event stream before `result.completed` rejects. Do not treat partial terminal output as replayable history or final output.
 
+#### Responses background mode
+
+For [background mode](https://developers.openai.com/api/docs/guides/background), use the Responses API directly and save the response ID. `OpenAIResponsesModel` forwards `background: true` from `modelSettings.providerData.extraBody`, but the runner does not poll for completion. If a non-streaming request returns `queued` or `in_progress` without a final message, the runner can start another model turn and submit a new request, duplicating work.
+
+If you already started a background response, check its status before resubmitting. `result.lastResponseId` can be `undefined` or refer to a later turn. Once you know the ID of the response you want to check, call `await client.responses.retrieve(responseId)` with your OpenAI client. While the status is `queued` or `in_progress`, wait and check the same ID again. Retrieving a response does not resume the agent run.
+
 #### Chat Completions truncation
 
 For Chat Completions, `finish_reason: 'length'` means that the provider stopped generating because it reached a token or context limit. When the choice contains useful text, refusal, audio, reasoning, or a function call, the SDK preserves that partial assistant payload. When the truncated choice contains none of those payloads, the SDK raises `ModelBehaviorError` in both streaming and non-streaming runs instead of treating an empty choice as a successful response.
