@@ -2607,7 +2607,23 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
   #prepareWebSocketURL(
     extraQuery: Record<string, unknown> | undefined,
   ): string {
-    const baseURL = new URL(this.#websocketBaseURL ?? this._client.baseURL);
+    const endpoint = this.#websocketBaseURL ?? this._client.baseURL;
+    let baseURL: URL;
+    try {
+      baseURL = new URL(endpoint);
+    } catch (error) {
+      // Node can attach the full endpoint to the parser error's input property.
+      const invalidURL = new TypeError('Invalid Responses websocket base URL.');
+      if (
+        error instanceof TypeError &&
+        'code' in error &&
+        error.code === 'ERR_INVALID_URL'
+      ) {
+        Object.assign(invalidURL, { code: error.code });
+      }
+      throw invalidURL;
+    }
+
     const explicitBaseQuery =
       typeof this.#websocketBaseURL === 'string'
         ? new URLSearchParams(baseURL.search)
