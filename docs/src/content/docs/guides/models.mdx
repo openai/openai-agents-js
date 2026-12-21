@@ -287,7 +287,11 @@ Explicit breakpoints are supported on GPT-5.6 and later models. The supported co
 
 ### Model retries
 
-Retries are runtime-only and opt-in. The SDK does not retry model requests unless you configure `modelSettings.retry` and your policy returns a retry decision.
+To enable runner retries, set a `policy` and a positive `maxRetries` in `modelSettings.retry`. The policy applies only at runtime. The runner retries a failed model call only when the policy and the [safety checks](#safety-boundaries) allow it.
+
+By default, the [OpenAI TypeScript client](https://github.com/openai/openai-node#retries) retries some HTTP requests after errors such as a rate limit (HTTP 429). On the first attempt of each model call, the client can retry before the runner sees the error. Client retries do not count toward `modelSettings.retry.maxRetries`. When the runner retries the call, the built-in Responses and Chat Completions models disable client retries for that attempt.
+
+Setting `modelSettings.retry.maxRetries` to `0` disables only runner retries. To disable HTTP retries from the first attempt, set `maxRetries: 0` on the OpenAI client. Pass that client to `OpenAIProvider` through the `openAIClient` option.
 
 <Code lang="typescript" code={retryExample} title="Opt in to model retries" />
 
@@ -295,7 +299,7 @@ Retries are runtime-only and opt-in. The SDK does not retry model requests unles
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `maxRetries` | `number` | Number of retry attempts allowed after the initial request. |
+| `maxRetries` | `number` | Maximum number of times the runner can retry a model call after the first attempt. |
 | `backoff` | `{ initialDelayMs?, maxDelayMs?, multiplier?, jitter? }` | Default delay strategy when the policy retries without returning `delayMs`. `backoff.maxDelayMs` caps this computed backoff delay only; it does not cap explicit `delayMs` values returned by a policy or retry-after hints. |
 | `policy` | `RetryPolicy` | Callback that decides whether to retry. This function is runtime-only and is not serialized into persisted run state. |
 
