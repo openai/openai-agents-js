@@ -28,7 +28,7 @@ export type OpenAIProviderOptions = {
   useResponses?: boolean;
   useResponsesWebSocket?: boolean;
   /**
-   * When false, Chat Completions models warn and ignore Responses-only
+   * When false, Chat Completions models warn and ignore unsupported
    * features such as previousResponseId, conversationId, and prompt. When true,
    * they raise UserError instead.
    */

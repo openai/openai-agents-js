@@ -340,11 +340,14 @@ export interface AgentConfiguration<
       ) => Promise<string> | string);
 
   /**
-   * The prompt template to use for the agent (OpenAI Responses API only).
+   * A saved prompt reference for providers that support it. A function receives
+   * the run context and the agent and must return a prompt reference.
    *
-   * Can either be a prompt template object, or a function that returns a prompt
-   * template object. If a function is provided, it will be called with the run
-   * context and the agent instance. It must return a prompt template object.
+   * OpenAI's Responses API rejects `prompt` with `saved_prompts_deprecated`.
+   * To [migrate](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object),
+   * remove `prompt` and fill in the template variables in code. Set trusted
+   * `instructions`, `model`, `tools` and `modelSettings` on the agent.
+   * Pass the input to `run()`, preserving message roles and order.
    */
   prompt?:
     | Prompt
