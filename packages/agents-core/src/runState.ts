@@ -1113,6 +1113,19 @@ function isRecoveredHandoffEvidence(
   );
 }
 
+function getCompletionCallId(
+  item: RunToolCallItem | RunToolApprovalItem | RunHandoffCallItem,
+): string | undefined {
+  if (item instanceof RunHandoffCallItem) return item.rawItem.callId;
+  const call = item.rawItem;
+  if (call.type === 'program') return undefined;
+  if (call.type === 'hosted_tool_call') {
+    const providerData = call.providerData as { id?: unknown } | undefined;
+    if (typeof providerData?.id === 'string') return providerData.id;
+  }
+  return getToolInvocationCallId(call);
+}
+
 function validateToolInvocationCompletionEvidence(
   agent: Agent<any, any>,
   callId: string,
@@ -1122,13 +1135,11 @@ function validateToolInvocationCompletionEvidence(
   const toolName = getToolInvocationNameFromFingerprint(evidence.fingerprint);
   let toolCall: LocalToolCall | protocol.HostedToolCallItem;
   let expectedToolName: string | undefined;
-  let evidenceCallId: string | undefined;
   let correlated = false;
 
   if (callItem instanceof RunHandoffCallItem) {
     toolCall = callItem.rawItem;
     expectedToolName = getHandoffToolInvocationName(toolCall.name);
-    evidenceCallId = toolCall.callId;
     correlated =
       callItem.agent === agent &&
       ((outputItem instanceof RunHandoffOutputItem &&
@@ -1147,7 +1158,7 @@ function validateToolInvocationCompletionEvidence(
     if (rawToolCall.type === 'hosted_tool_call') {
       toolCall = rawToolCall;
       const providerData = toolCall.providerData as
-        { id?: unknown; name?: unknown } | undefined;
+        { name?: unknown } | undefined;
       const hostedToolName =
         typeof providerData?.name === 'string'
           ? providerData.name
@@ -1157,10 +1168,6 @@ function validateToolInvocationCompletionEvidence(
       expectedToolName = hostedToolName
         ? getHostedMcpApprovalToolName(hostedToolName, toolCall)
         : undefined;
-      evidenceCallId =
-        typeof providerData?.id === 'string'
-          ? providerData.id
-          : getToolInvocationCallId(toolCall);
       const outputProviderData =
         outputItem instanceof RunToolCallItem &&
         outputItem.rawItem.type === 'hosted_tool_call'
@@ -1203,7 +1210,6 @@ function validateToolInvocationCompletionEvidence(
           : callItem instanceof RunToolApprovalItem
             ? callItem.name
             : toolName;
-      evidenceCallId = getToolInvocationCallId(toolCall);
       correlated =
         callItem.agent === agent &&
         outputItem instanceof RunToolCallOutputItem &&
@@ -1225,7 +1231,7 @@ function validateToolInvocationCompletionEvidence(
     !toolName ||
     !expectedToolName ||
     expectedToolName !== toolName ||
-    evidenceCallId !== callId ||
+    getCompletionCallId(callItem) !== callId ||
     getToolInvocationFingerprint(toolName, toolCall) !== evidence.fingerprint ||
     !correlated
   ) {
@@ -1291,23 +1297,68 @@ function getCompletionOutputCallId(
   return undefined;
 }
 
+type CompletionItems = { calls: RunItem[]; outputs: RunItem[] };
+
+// Keep every candidate in history order. The validator still decides which
+// call matches an output, including when approvals share the same call ID.
+function indexCompletionItems(
+  items: readonly RunItem[],
+  operation: 'commit' | 'history',
+) {
+  const index = new Map<Agent<any, any>, Map<string, CompletionItems>>();
+  function group(agent: Agent<any, any>, callId: string): CompletionItems {
+    const byId = getAgentInvocationMap(index, agent);
+    let entry = byId.get(callId);
+    if (!entry) {
+      entry = { calls: [], outputs: [] };
+      byId.set(callId, entry);
+    }
+    return entry;
+  }
+
+  for (const item of items) {
+    if (
+      item instanceof RunToolCallItem ||
+      item instanceof RunToolApprovalItem ||
+      item instanceof RunHandoffCallItem
+    ) {
+      const callId = getCompletionCallId(item);
+      if (callId !== undefined) group(item.agent, callId).calls.push(item);
+    }
+    if (operation === 'commit') continue;
+    // Hosted MCP approval responses are themselves RunToolCallItems.
+    if (
+      item instanceof RunToolCallItem ||
+      item instanceof RunToolCallOutputItem ||
+      item instanceof RunHandoffOutputItem
+    ) {
+      const agent =
+        item instanceof RunHandoffOutputItem ? item.sourceAgent : item.agent;
+      const callId = getCompletionOutputCallId(item, agent);
+      if (callId !== undefined) group(agent, callId).outputs.push(item);
+    }
+  }
+  return index;
+}
+
 function validateGeneratedHistoryForCompletionEvidence(
-  generatedItems: readonly RunItem[],
+  index: ReturnType<typeof indexCompletionItems>,
   agent: Agent<any, any>,
   callId: string,
   evidence: ToolInvocationCompletionEvidence,
 ): void {
-  const outputItems = generatedItems.filter(
-    (item) => getCompletionOutputCallId(item, agent) === callId,
-  );
-  for (const outputItem of outputItems) {
+  const group = index.get(agent)?.get(callId);
+  if (!group?.outputs.length) return;
+  // A handoff filter may have removed the original call from history.
+  const candidates = [evidence.items[0], ...group.calls];
+  for (const outputItem of group.outputs) {
     if (
       !findToolInvocationCompletionEvidence(
         agent,
         callId,
         evidence.fingerprint,
         outputItem,
-        [evidence.items[0], ...generatedItems],
+        candidates,
       )
     ) {
       throw new UserError(
@@ -1322,6 +1373,7 @@ function validateCurrentCompletedToolInvocations(
   generatedItems: readonly RunItem[],
   schemaVersion: SupportedSchemaVersion,
 ): void {
+  const historyIndex = indexCompletionItems(generatedItems, 'history');
   const serializedCompleted = state._completedToolInvocations;
   const evidenceCompleted = new Map<Agent<any, any>, Map<string, string>>();
   for (const [agent, invocations] of state._completedToolInvocationEvidence) {
@@ -1335,7 +1387,7 @@ function validateCurrentCompletedToolInvocations(
         );
       }
       validateGeneratedHistoryForCompletionEvidence(
-        generatedItems,
+        historyIndex,
         agent,
         callId,
         evidence,
@@ -3165,7 +3217,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * @internal
    */
   _commitToolInvocations(items: readonly RunItem[]): void {
-    const evidenceCandidates = [...this._generatedItems, ...items];
+    let index: ReturnType<typeof indexCompletionItems> | undefined;
     const commit = (
       agent: Agent<any, any>,
       callId: string,
@@ -3175,6 +3227,11 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       if (fingerprint === undefined) {
         return;
       }
+      index ??= indexCompletionItems(
+        [...this._generatedItems, ...items],
+        'commit',
+      );
+      const evidenceCandidates = index.get(agent)?.get(callId)?.calls ?? [];
       const evidence = findToolInvocationCompletionEvidence(
         agent,
         callId,
@@ -3834,12 +3891,13 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       }
     }
     let hasRecoveredHandoff = false;
+    const historyIndex = indexCompletionItems(this._generatedItems, 'history');
     for (const [agent, invocations] of completedToolInvocationEvidence) {
       const completedByAgent = completedToolInvocations.get(agent);
       for (const [callId, evidence] of invocations) {
         hasRecoveredHandoff ||= isRecoveredHandoffEvidence(evidence);
         validateGeneratedHistoryForCompletionEvidence(
-          this._generatedItems,
+          historyIndex,
           agent,
           callId,
           evidence,
