@@ -197,7 +197,11 @@ If one guardrail fails to execute, results from sibling guardrails that complete
 
 ### Usage
 
-Token usage is aggregated in `result.state.usage`, which tracks request counts and token totals for the run. The same usage object is also available through `result.runContext.usage`. For streaming runs this data updates as responses arrive.
+`result.state.usage` tracks request counts and token totals for the run. `result.runContext.usage` exposes the same object. Use `usage.requestUsageEntries` for a per-request breakdown when available.
+
+During streaming, the SDK updates usage as it processes each `response_done` event. If the stream disconnects before that event and the model reports no usage for the failed request, both the totals and `requestUsageEntries` can omit that request. If a later read fails after the SDK processes the event, the recorded usage remains available even when `result.completed` rejects.
+
+When the runner records usage for a successful retry, `usage.requests` includes earlier failed attempts. For each earlier attempt that reported no usage, `requestUsageEntries` shows zero tokens. In this case, the actual token count is unknown.
 
 A completed streamed or non-streamed Chat Completions call counts as one request even when the provider omits its usage object. In that case, token totals remain zero because the provider did not report them.
 
