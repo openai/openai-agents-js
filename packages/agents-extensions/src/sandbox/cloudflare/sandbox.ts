@@ -37,7 +37,7 @@ import {
 import {
   assertTarWorkspacePersistence,
   createEmptyWorkspaceTarArchive,
-  toWorkspaceArchiveBytes,
+  prepareWorkspaceTarForHydration,
   validateWorkspaceTarArchive,
   workspaceTarProtectedPaths,
 } from '../shared/archive';
@@ -682,8 +682,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
     assertTarWorkspacePersistence('CloudflareSandboxClient', 'tar');
-    const archive = toWorkspaceArchiveBytes(data);
-    validateWorkspaceTarArchive(archive, {
+    const archive = prepareWorkspaceTarForHydration(data, {
       allowExternalSymlinkTargets: false,
       rejectRelPaths: workspaceTarProtectedPaths(this.state.manifest),
       archiveLimits:
@@ -698,7 +697,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         headers: {
           'Content-Type': 'application/octet-stream',
         },
-        body: toArrayBuffer(archive),
+        body: archive.buffer,
       },
     );
     if (!response.ok) {

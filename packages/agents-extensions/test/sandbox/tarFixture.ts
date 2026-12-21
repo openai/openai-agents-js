@@ -1,9 +1,13 @@
 export type TarFixtureEntry = {
-  name: string;
-  type?: '0' | '1' | '2' | '3' | '5' | 'g' | 'L' | 'x';
+  name: string | Uint8Array;
+  type?: '\0' | '0' | '1' | '2' | '3' | '5' | 'g' | 'L' | 'x';
   content?: string | Uint8Array;
   linkName?: string;
   mode?: number;
+  rawMode?: string;
+  rawUid?: string | Uint8Array;
+  rawSize?: string;
+  rawMagic?: string;
 };
 
 const BLOCK_SIZE = 512;
@@ -39,10 +43,10 @@ export function makePaxRecord(key: string, value: string): string {
 function makeTarHeader(entry: TarFixtureEntry, size: number): Uint8Array {
   const header = new Uint8Array(BLOCK_SIZE);
   writeField(header, 0, 100, entry.name);
-  writeField(header, 100, 8, toOctal(entry.mode ?? 0o644, 7));
-  writeField(header, 108, 8, '0000000');
+  writeField(header, 100, 8, entry.rawMode ?? toOctal(entry.mode ?? 0o644, 7));
+  writeField(header, 108, 8, entry.rawUid ?? '0000000');
   writeField(header, 116, 8, '0000000');
-  writeField(header, 124, 12, toOctal(size, 11));
+  writeField(header, 124, 12, entry.rawSize ?? toOctal(size, 11));
   writeField(header, 136, 12, '00000000000');
   for (let index = 148; index < 156; index += 1) {
     header[index] = 0x20;
@@ -51,8 +55,12 @@ function makeTarHeader(entry: TarFixtureEntry, size: number): Uint8Array {
   if (entry.linkName) {
     writeField(header, 157, 100, entry.linkName);
   }
-  writeField(header, 257, 6, 'ustar');
-  writeField(header, 263, 2, '00');
+  if (entry.rawMagic !== undefined) {
+    writeField(header, 257, 8, entry.rawMagic);
+  } else {
+    writeField(header, 257, 6, 'ustar');
+    writeField(header, 263, 2, '00');
+  }
 
   const checksum = header.reduce((sum, value) => sum + value, 0);
   writeField(header, 148, 8, `${toOctal(checksum, 6)}\0 `);
@@ -63,9 +71,10 @@ function writeField(
   target: Uint8Array,
   offset: number,
   length: number,
-  value: string,
+  value: string | Uint8Array,
 ): void {
-  const bytes = new TextEncoder().encode(value);
+  const bytes =
+    typeof value === 'string' ? new TextEncoder().encode(value) : value;
   target.set(bytes.subarray(0, length), offset);
 }
 
