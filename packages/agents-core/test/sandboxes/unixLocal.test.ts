@@ -1623,6 +1623,27 @@ describe('UnixLocalSandboxClient', () => {
     );
   });
 
+  it('leaves the file unchanged when a later hunk is ambiguous before a bare marker', async () => {
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const original = 'group\na\nsetup\nb\nother\na\ngroup\na\n';
+    const session = await client.create(
+      new Manifest({
+        entries: { 'groups.txt': { type: 'file', content: original } },
+      }),
+    );
+
+    await expect(
+      session.createEditor().updateFile({
+        type: 'update_file',
+        path: 'groups.txt',
+        diff: '@@ setup\n-b\n+B\n@@ group\n@@\n-a\n+A\n',
+      }),
+    ).rejects.toThrow('Ambiguous anchor');
+    await expect(
+      readFile(join(session.state.workspaceRootPath, 'groups.txt'), 'utf8'),
+    ).resolves.toBe(original);
+  });
+
   it('rejects hostPath before applying a manifest delta', async () => {
     const client = new UnixLocalSandboxClient({
       workspaceBaseDir: rootDir,

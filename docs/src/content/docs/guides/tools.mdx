@@ -197,9 +197,21 @@ Use `isEnabled` for request-scoped capability visibility, environment-specific a
 
 Supported Standard Schema parameters are converted to JSON Schema for the model and validated locally before `execute` runs. The validation output type, including library transforms and defaults, becomes the inferred `execute` argument type. See [Schema validation](/openai-agents-js/guides/schemas) for a Valibot example and current limitations.
 
+#### Return a local image on demand
+
+To share a local image with the model without hosting it publicly, have your application select a trusted image and encode it as a Base64 data URL (for example, `data:image/png;base64,...` for a PNG). When the model calls the tool, return a `ToolOutputImage` from `execute` with `type` set to `'image'` and `image` set to the data URL. The OpenAI Responses adapter includes the image in the tool result sent to the model.
+
 #### SDK-only custom data
 
 Use `customDataExtractor` when your application needs renderer hints, internal IDs, or other JSON-compatible metadata next to a tool result. The callback receives the run context, tool definition, model tool call, parsed input, output, and a cloned raw output item. Returned data is stored on `RunToolCallOutputItem.customData` and in `RunState`, but it is excluded from `history` and model replay.
+
+#### Save a confirmed booking in the background
+
+The runner waits for an async function tool to finish. To tell the user a meeting is booked before the database write completes, have the tool wait for calendar confirmation and submit a save job to a queue. A worker can write the booking later.
+
+In the [background booking example](https://github.com/openai/openai-agents-js/blob/main/examples/agent-patterns/background-booking.ts), the queue accepts the job but the tool times out waiting for acknowledgement. The app replies with the booking tool's result and retries only the save job. The worker uses the calendar ID and event ID as a unique key so both deliveries update the same row.
+
+In production, persist the approved details and a stable request ID before calling the calendar. Reuse that ID across tool calls if the calendar enforces idempotency. After a crash, [check the calendar before retrying](/openai-agents-js/guides/running-agents#exceptions) and queue any confirmed events that still need saving.
 
 #### Function tool timeouts
 
@@ -289,7 +301,11 @@ When an agent runs as a tool, the Agents SDK creates a `Runner` and uses that ru
 
 You can also set `needsApproval` and `isEnabled` on the agent tool via `asTool()` options to integrate with human‑in‑the‑loop flows and conditional tool availability.
 
-Inside `customOutputExtractor`, use `result.agentToolInvocation` to inspect the current `Agent.asTool()` invocation. In that callback the result always comes from `Agent.asTool()`, so `agentToolInvocation` is always defined and exposes `toolName`, `toolCallId`, and `toolArguments`. Use `result.runContext.context` for the application context. With the default single-`input` schema, `result.runContext.toolInput` is undefined; use `result.agentToolInvocation.toolArguments` to read the invocation arguments instead. When you configure custom `parameters` or an `inputBuilder`, `result.runContext.toolInput` contains the captured structured arguments. The `agentToolInvocation` metadata is scoped to the current nested invocation and is not serialized into `RunState`.
+Inside `customOutputExtractor`, find a function tool result from the nested run by searching [`result.newItems`](/openai-agents-js/guides/results#new-items) for an item with `item.type === 'tool_call_output_item'` and `item.rawItem.type === 'function_call_result'`. Check that `item.rawItem.name` matches the tool you want. If the agent called the same tool several times, match `item.callId` to the corresponding `RunToolCallItem.callId` to select a specific call.
+
+Read the tool's return value from `item.output`, which can be a structured object. The SDK formats `item.rawItem.output` for the model. Validate the fields you need before returning a string to the manager. For example, return a forecast tool's `forecast` field if it is a string, or `"Forecast unavailable"` if no valid result matches.
+
+In `customOutputExtractor`, `result.agentToolInvocation` is always defined. Its `toolName`, `toolCallId`, and `toolArguments` describe the manager's outer `Agent.asTool()` call. Use `result.runContext.context` for the application context. With the default single-`input` schema, `result.runContext.toolInput` is undefined; use `result.agentToolInvocation.toolArguments` to read the invocation arguments instead. When you configure custom `parameters` or an `inputBuilder`, `result.runContext.toolInput` contains the captured structured arguments. The `agentToolInvocation` metadata is scoped to the current nested invocation and is not serialized into `RunState`.
 
 <Code
   lang="typescript"

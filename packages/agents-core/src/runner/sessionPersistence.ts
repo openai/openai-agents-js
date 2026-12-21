@@ -523,17 +523,11 @@ function getPendingStorageAppend(
   );
 }
 
-function promotePreparedSessionWrite(
+function sessionAppendEvidence(
   session: Session,
-  state: RunState<any, any>,
   storedItems: AgentInputItem[],
+  appendItems: AgentInputItem[],
 ) {
-  const pending = state._pendingSessionWrite;
-  if (pending?.phase !== 'prepared') {
-    throw new UserError('Prepared Session write state is missing.');
-  }
-  assertPendingSessionWriteOwnership(state, pending);
-  const appendItems = getPendingStorageAppend(session, state, pending);
   const beforeItems = getComparablePendingWriteItems(session, storedItems);
   const comparableAppendItems = getComparablePendingWriteItems(
     session,
@@ -558,11 +552,24 @@ function promotePreparedSessionWrite(
       'Session history changed before a prepared resumed write could be completed safely.',
     );
   }
+  return { beforeItems, comparableAppendItems };
+}
+
+function promotePreparedSessionWrite(
+  session: Session,
+  state: RunState<any, any>,
+  storedItems: AgentInputItem[],
+) {
+  const pending = state._pendingSessionWrite;
+  if (pending?.phase !== 'prepared') {
+    throw new UserError('Prepared Session write state is missing.');
+  }
+  assertPendingSessionWriteOwnership(state, pending);
+  const appendItems = getPendingStorageAppend(session, state, pending);
   const appendReady: Extract<PendingSessionWrite, { phase: 'append_ready' }> = {
     ...pending,
     phase: 'append_ready',
-    beforeItems,
-    comparableAppendItems,
+    ...sessionAppendEvidence(session, storedItems, appendItems),
   };
   state._pendingSessionWrite = structuredClone(appendReady);
   assertPendingSessionWriteOwnership(state, appendReady);
@@ -709,6 +716,120 @@ function assertTerminalRange(
   };
 }
 
+function needsSessionAppend(
+  currentItems: AgentInputItem[],
+  {
+    beforeItems,
+    comparableAppendItems,
+  }: ReturnType<typeof sessionAppendEvidence>,
+): boolean {
+  if (sessionItemArraysMatch(currentItems, beforeItems)) return true;
+  if (
+    sessionItemArraysMatch(currentItems, [
+      ...beforeItems,
+      ...comparableAppendItems,
+    ])
+  )
+    return false;
+  throw new UserError(
+    'Session history changed while a resumed write was unacknowledged and cannot be reconciled safely.',
+  );
+}
+
+function comparableStoredItems(
+  session: Session,
+  storedItems: AgentInputItem[],
+) {
+  const currentItems = getComparablePendingWriteItems(session, storedItems);
+  if (currentItems.length !== storedItems.length) {
+    throw new UserError(
+      'Session persistence comparison must preserve stored item boundaries.',
+    );
+  }
+  return currentItems;
+}
+
+// Only the original live state can authorize recovery of an input-only append.
+// A null entry blocks unsafe retries without retaining unverifiable input.
+const pendingStreamInputs = new WeakMap<
+  RunState<any, any>,
+  {
+    sessionId: string;
+    items: AgentInputItem[];
+    evidence: ReturnType<typeof sessionAppendEvidence>;
+  } | null
+>();
+
+export function hasPendingStreamInput(state: RunState<any, any>): boolean {
+  return pendingStreamInputs.has(state);
+}
+
+export function canResumeStreamInput(state: RunState<any, any>): boolean {
+  return pendingStreamInputs.get(state) !== null;
+}
+
+function assertPendingWriteSessionCapability(
+  session: Session,
+  state: RunState<any, any>,
+): void {
+  if (
+    state._currentTurnSessionHistoryTransactionSessionId !== undefined &&
+    !isSessionHistoryTransactionAwareSession(session)
+  ) {
+    throw new UserError(
+      'A pending transaction-aware Session write requires the same transaction-aware local Session to resume safely.',
+    );
+  }
+}
+
+async function reconcileStreamInput(
+  state: RunState<any, any>,
+  session: Session | undefined,
+  serverManagesConversation: boolean,
+): Promise<void> {
+  const pending = pendingStreamInputs.get(state);
+  if (pending === undefined) return;
+  if (pending === null) {
+    throw new UserError(
+      'Cannot verify Session history before the failed streamed input write.',
+    );
+  }
+  if (
+    !session ||
+    serverManagesConversation ||
+    (await session.getSessionId()) !== pending.sessionId
+  ) {
+    throw new UserError(
+      'A pending streamed input requires the same local Session to resume safely.',
+    );
+  }
+  assertPendingWriteSessionCapability(session, state);
+  checkCancellation(state._context);
+  const storedItems = await getSessionItems(session, state._context);
+  const currentItems = comparableStoredItems(session, storedItems);
+  if (
+    !sessionItemArraysMatch(
+      getComparablePendingWriteItems(session, pending.items),
+      pending.evidence.comparableAppendItems,
+    )
+  ) {
+    throw new UserError(
+      'Session persistence comparison changed while streamed input was pending.',
+    );
+  }
+  if (needsSessionAppend(currentItems, pending.evidence)) {
+    checkCancellation(state._context);
+    await addSessionItems(
+      session,
+      structuredClone(pending.items),
+      state._context,
+      getSessionCompactionState(session, state),
+    );
+  }
+  markSessionHistoryTransactionInputPersisted(state);
+  pendingStreamInputs.delete(state);
+}
+
 export async function reconcilePendingSessionWriteBeforeRun(
   session: Session | undefined,
   state: RunState<any, any>,
@@ -718,7 +839,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
   },
 ): Promise<boolean> {
   const pending = state._pendingSessionWrite;
-  if (pending === undefined) {
+  if (pending === undefined && !hasPendingStreamInput(state)) {
     return false;
   }
   if (
@@ -734,6 +855,14 @@ export async function reconcilePendingSessionWriteBeforeRun(
       ? undefined
       : acquireResumedSessionWriteOperation(state);
   try {
+    if (!pending) {
+      await reconcileStreamInput(
+        state,
+        session,
+        options.serverManagesConversation,
+      );
+      return false;
+    }
     assertPendingSessionWriteOwnership(state, pending);
     if (options.serverManagesConversation || session === undefined) {
       throw new UserError(
@@ -756,14 +885,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
         'Session persistence policy changed while a resumed write was pending.',
       );
     }
-    if (
-      state._currentTurnSessionHistoryTransactionSessionId !== undefined &&
-      !isSessionHistoryTransactionAwareSession(session)
-    ) {
-      throw new UserError(
-        'A pending transaction-aware Session write requires the same transaction-aware local Session to resume safely.',
-      );
-    }
+    assertPendingWriteSessionCapability(session, state);
     let prepared: ReturnType<typeof promotePreparedSessionWrite> | undefined;
     if (pending.phase === 'append_ready') {
       const appendItems = getPendingStorageAppend(session, state, pending);
@@ -795,31 +917,10 @@ export async function reconcilePendingSessionWriteBeforeRun(
 
     checkCancellation(state._context);
     const storedItems = await getSessionItems(session, state._context);
-    const currentItems = getComparablePendingWriteItems(session, storedItems);
-    if (currentItems.length !== storedItems.length) {
-      throw new UserError(
-        'Session persistence comparison must preserve stored item boundaries.',
-      );
-    }
+    const currentItems = comparableStoredItems(session, storedItems);
     const { appendReady, appendItems } =
       prepared ?? promotePreparedSessionWrite(session, state, storedItems);
-    const expectedAfterItems = [
-      ...appendReady.beforeItems,
-      ...appendReady.comparableAppendItems,
-    ];
-    const needsAppend = sessionItemArraysMatch(
-      currentItems,
-      appendReady.beforeItems,
-    );
-    if (
-      !needsAppend &&
-      !sessionItemArraysMatch(currentItems, expectedAfterItems)
-    ) {
-      throw new UserError(
-        'Session history changed while a resumed write was unacknowledged and cannot be reconciled safely.',
-      );
-    }
-
+    const needsAppend = needsSessionAppend(currentItems, appendReady);
     const range = restoredTerminalRange(state, pending);
     let verifiedSelection;
     if (range) {
@@ -1313,7 +1414,7 @@ export type SessionPersistenceTracker = {
   getItemsForPersistence: () => AgentInputItem[] | undefined;
   buildPersistInputOnce: (
     serverManagesConversation: boolean,
-  ) => (() => Promise<void>) | undefined;
+  ) => ((state?: RunState<any, any>) => Promise<void>) | undefined;
 };
 
 export function createSessionPersistenceTracker(options: {
@@ -1461,7 +1562,7 @@ export function createSessionPersistenceTracker(options: {
         return undefined;
       }
       const persistInput = this.persistInput ?? saveStreamInputToSession;
-      return async () => {
+      return async (state?: RunState<any, any>) => {
         if (this.persistedInput) {
           return;
         }
@@ -1470,12 +1571,13 @@ export function createSessionPersistenceTracker(options: {
           return;
         }
         this.persistedInput = true;
-        if (options.compactionState) {
+        if (state || options.compactionState) {
           await persistInput(
             this.session,
             itemsToPersist,
             this.runContext,
             options.compactionState,
+            state,
           );
         } else {
           await persistInput(this.session, itemsToPersist, this.runContext);
@@ -1948,6 +2050,7 @@ export async function saveStreamInputToSession(
   sessionInputItems: AgentInputItem[] | undefined,
   runContext?: RunContext<any>,
   compactionState?: SessionCompactionState,
+  state?: RunState<any, any>,
 ): Promise<void> {
   if (!session) {
     return;
@@ -1969,7 +2072,38 @@ export async function saveStreamInputToSession(
     return;
   }
   checkCancellation(runContext);
-  await addSessionItems(session, sanitizedInput, runContext, compactionState);
+  if (!state) {
+    await addSessionItems(session, sanitizedInput, runContext, compactionState);
+    return;
+  }
+  // A rejected addItems may already have committed. Capture the history before
+  // the attempt, without making a successful write depend on an extra read.
+  let sessionId = '';
+  let evidence: ReturnType<typeof sessionAppendEvidence> | undefined;
+  try {
+    sessionId = await session.getSessionId();
+    checkCancellation(runContext);
+    evidence = sessionAppendEvidence(
+      session,
+      await getSessionItems(session, runContext),
+      sanitizedInput,
+    );
+  } catch {
+    // Without a baseline a rejected write cannot be retried safely.
+  }
+  const items = structuredClone(sanitizedInput);
+  try {
+    checkCancellation(runContext);
+    await addSessionItems(session, sanitizedInput, runContext, compactionState);
+  } catch (error) {
+    // Cancellation can still arrive during cleanup. Reconcile the append only
+    // if the caller resumes this state, regardless of when the stream stops.
+    pendingStreamInputs.set(
+      state,
+      sessionId && evidence ? { sessionId, items, evidence } : null,
+    );
+    throw error;
+  }
 }
 
 export async function saveStreamResultToSession(

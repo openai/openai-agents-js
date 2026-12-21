@@ -1018,7 +1018,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     );
     expect(items).toHaveLength(1);
     expect((items[0] as any).output).toBe('data:image/png;base64,img');
@@ -1045,7 +1045,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'CancelledComputer' }),
       [{ toolCall: call, computer }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
       undefined,
       undefined,
       controller.signal,
@@ -1120,7 +1120,7 @@ describe('executeComputerActions', () => {
             agent,
             [{ toolCall: call, computer }],
             runner,
-            new RunContext(),
+            { _context: new RunContext() },
             undefined,
             formatter,
             signal,
@@ -1185,7 +1185,7 @@ describe('executeComputerActions', () => {
           agent,
           [{ toolCall: call, computer }],
           new Runner(),
-          runContext,
+          { _context: runContext },
           undefined,
           formatter,
           signal,
@@ -1263,7 +1263,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'BatchedComputerApproval' }),
       [{ toolCall: call, computer }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     ).finally(() => {
       settled = true;
     });
@@ -1312,7 +1312,7 @@ describe('executeComputerActions', () => {
         new Agent({ name: 'Comp' }),
         [{ toolCall: call, computer: tool }],
         runner,
-        new RunContext(),
+        { _context: new RunContext() },
       ),
     ).rejects.toThrow(/customDataExtractor must return JSON-compatible data/);
 
@@ -1369,7 +1369,7 @@ describe('executeComputerActions', () => {
             new Agent({ name: 'ComputerCustomDataCancellation' }),
             [{ toolCall: call, computer }],
             runner,
-            new RunContext(),
+            { _context: new RunContext() },
             undefined,
             undefined,
             signal,
@@ -1436,7 +1436,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     );
 
     expect((call as any).sdkOnly).toBeUndefined();
@@ -1484,7 +1484,7 @@ describe('executeComputerActions', () => {
           new Agent({ name: 'Comp' }),
           [{ toolCall: call, computer }],
           new Runner({ tracingDisabled: false }),
-          new RunContext(),
+          { _context: new RunContext() },
         ),
       );
 
@@ -1521,7 +1521,7 @@ describe('executeComputerActions', () => {
           new Agent({ name: 'Comp' }),
           [{ toolCall: call, computer }],
           new Runner({ tracingDisabled: false }),
-          new RunContext(),
+          { _context: new RunContext() },
           mockLogger,
         ),
       );
@@ -1570,7 +1570,7 @@ describe('executeComputerActions', () => {
             tracingDisabled: false,
             traceIncludeSensitiveData: false,
           }),
-          new RunContext(),
+          { _context: new RunContext() },
           mockLogger,
         ),
       );
@@ -1725,7 +1725,7 @@ describe('executeComputerActions', () => {
             tracingDisabled: true,
             traceIncludeSensitiveData: false,
           }),
-          new RunContext(),
+          { _context: new RunContext() },
           mockLogger,
         ),
       ),
@@ -1767,7 +1767,7 @@ describe('executeComputerActions', () => {
             tracingDisabled: false,
             traceIncludeSensitiveData: false,
           }),
-          new RunContext(),
+          { _context: new RunContext() },
         ),
       );
 
@@ -1816,7 +1816,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     );
 
     expect(invocations).toEqual(['move', 'click', 'screenshot']);
@@ -1861,7 +1861,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     );
 
     expect(invocations).toEqual(['click', 'screenshot']);
@@ -1905,7 +1905,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     );
 
     expect(invocations).toEqual(['click', 'screenshot']);
@@ -1969,7 +1969,7 @@ describe('executeComputerActions', () => {
         agent,
         [{ toolCall: call, computer }],
         runner,
-        runContext,
+        { _context: runContext },
         undefined,
         undefined,
         controller.signal,
@@ -2042,7 +2042,7 @@ describe('executeComputerActions', () => {
         agent,
         [{ toolCall: call, computer }],
         runner,
-        runContext,
+        { _context: runContext },
         undefined,
         undefined,
         controller.signal,
@@ -2111,7 +2111,7 @@ describe('executeComputerActions', () => {
         agent,
         [{ toolCall: call, computer }],
         runner,
-        runContext,
+        { _context: runContext },
         undefined,
         undefined,
         controller.signal,
@@ -2173,7 +2173,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     );
 
     expect(items).toHaveLength(1);
@@ -2216,7 +2216,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     );
 
     expect(items).toHaveLength(1);
@@ -2262,7 +2262,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      runContext,
+      { _context: runContext },
     );
     expect(clickContext).toBe(runContext);
     expect(screenshotContext).toBe(runContext);
@@ -2294,7 +2294,7 @@ describe('executeComputerActions', () => {
       new Agent({ name: 'Comp' }),
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      new RunContext(),
+      { _context: new RunContext() },
     );
     expect(items).toHaveLength(1);
     expect(items[0]).toBeInstanceOf(ToolApprovalItem);
@@ -2331,7 +2331,7 @@ describe('executeComputerActions', () => {
       agent,
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      runContext,
+      { _context: runContext },
     );
 
     expect(items).toHaveLength(2);
@@ -2383,7 +2383,7 @@ describe('executeComputerActions', () => {
       agent,
       [{ toolCall: call, computer: tool }],
       runner,
-      runContext,
+      { _context: runContext },
       undefined,
       runner.config.toolErrorFormatter,
     );
@@ -2430,7 +2430,7 @@ describe('executeComputerActions', () => {
       agent,
       [{ toolCall: call, computer: tool }],
       new Runner(),
-      runContext,
+      { _context: runContext },
     );
     expect(items).toHaveLength(1);
     expect(items[0]).toBeInstanceOf(ToolCallOutputItem);
@@ -2716,7 +2716,7 @@ describe('empty execution helpers', () => {
       executeFunctionToolCalls(agent, [], runner, state),
     );
     const comp = await withTrace('test', () =>
-      executeComputerActions(agent, [], runner, state._context),
+      executeComputerActions(agent, [], runner, state),
     );
 
     expect(fn).toEqual([]);
@@ -7561,7 +7561,7 @@ describe('executeShellActions', () => {
       const nestedRunResult = new RunResult(nestedState);
 
       vi.spyOn(t, 'invoke').mockImplementation(async (_ctx, _args, details) => {
-        saveAgentToolRunResult(details?.toolCall, nestedRunResult);
+        saveAgentToolRunResult(details, nestedRunResult);
         return 'ok';
       });
 
@@ -10068,12 +10068,9 @@ describe('executeShellActions', () => {
       }));
 
       const result = await withTrace('test', () =>
-        executeComputerActions(
-          new Agent({ name: 'C' }),
-          calls,
-          new Runner(),
-          new RunContext(),
-        ),
+        executeComputerActions(new Agent({ name: 'C' }), calls, new Runner(), {
+          _context: new RunContext(),
+        }),
       );
 
       expect(result).toHaveLength(actions.length);
@@ -10105,7 +10102,7 @@ describe('executeShellActions', () => {
           new Agent({ name: 'C' }),
           [call],
           new Runner(),
-          new RunContext(),
+          { _context: new RunContext() },
           mockLogger,
         ),
       );
@@ -10148,12 +10145,9 @@ describe('executeShellActions', () => {
       };
 
       const [result] = await withTrace('test', () =>
-        executeComputerActions(
-          new Agent({ name: 'C' }),
-          [call],
-          new Runner(),
-          new RunContext(),
-        ),
+        executeComputerActions(new Agent({ name: 'C' }), [call], new Runner(), {
+          _context: new RunContext(),
+        }),
       );
 
       const rawItem = result.rawItem as protocol.ComputerCallResultItem;
@@ -10198,12 +10192,9 @@ describe('executeShellActions', () => {
       };
 
       const [result] = await withTrace('test', () =>
-        executeComputerActions(
-          new Agent({ name: 'C' }),
-          [call],
-          new Runner(),
-          new RunContext(),
-        ),
+        executeComputerActions(new Agent({ name: 'C' }), [call], new Runner(), {
+          _context: new RunContext(),
+        }),
       );
 
       const rawItem = result.rawItem as protocol.ComputerCallResultItem;
@@ -10241,7 +10232,7 @@ describe('executeShellActions', () => {
         new Agent({ name: 'C' }),
         [{ toolCall, computer: tool }],
         runner,
-        new RunContext(),
+        { _context: new RunContext() },
         undefined,
         formatter,
         controller.signal,
@@ -10285,7 +10276,7 @@ describe('executeShellActions', () => {
             new Agent({ name: 'C' }),
             [{ toolCall, computer: tool }],
             new Runner({ tracingDisabled: true }),
-            new RunContext(),
+            { _context: new RunContext() },
           );
           expect(comp.screenshot).toHaveBeenCalledTimes(1);
           expect(result.rawItem).toMatchObject({
@@ -10320,12 +10311,9 @@ describe('executeShellActions', () => {
       };
 
       const [result] = await withTrace('test', () =>
-        executeComputerActions(
-          new Agent({ name: 'C' }),
-          [call],
-          new Runner(),
-          new RunContext(),
-        ),
+        executeComputerActions(new Agent({ name: 'C' }), [call], new Runner(), {
+          _context: new RunContext(),
+        }),
       );
 
       const rawItem = result.rawItem as protocol.ComputerCallResultItem;

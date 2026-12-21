@@ -833,6 +833,38 @@ export type AiSdkModelOptions = {
   transformOutputText?: AiSdkOutputTextTransform;
 };
 
+function hasOpenAIRetryStop(
+  provider: string,
+  { error, stream }: ModelRetryAdviceRequest,
+): boolean {
+  if (
+    (provider !== 'openai.responses' && provider !== 'openai.chat') ||
+    !isRecord(error) ||
+    error.name !== 'AI_APICallError' ||
+    error.statusCode !== 429 ||
+    !isRecord(error.responseHeaders)
+  ) {
+    return false;
+  }
+  const headers = Object.entries(error.responseHeaders);
+  const singleHeader = (name: string) => {
+    const matches = headers.filter(([key]) => key.toLowerCase() === name);
+    return matches.length === 1 ? matches[0][1] : undefined;
+  };
+  if (singleHeader('x-should-retry') !== 'false') {
+    return false;
+  }
+  // Early SSE errors can report statusCode 429 with the headers of a 200.
+  if (stream) {
+    const type = singleHeader('content-type');
+    return (
+      typeof type === 'string' &&
+      /^application\/json(?:\s*;[^,]*)?$/i.test(type)
+    );
+  }
+  return true;
+}
+
 /**
  * Wraps a model from the AI SDK that adheres to the LanguageModel v2, v3, or v4
  * specification to be used as a model in the OpenAI Agents SDK.
@@ -884,7 +916,8 @@ export class AiSdkModel implements Model {
 
     if (isRetryable === true) {
       return {
-        suggested: true,
+        // The AI SDK marks HTTP 429 retryable even when OpenAI says to stop.
+        suggested: !hasOpenAIRetryStop(this.#model.provider, args),
         reason: error instanceof Error ? error.message : undefined,
       };
     }

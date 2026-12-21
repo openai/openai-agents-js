@@ -65,9 +65,10 @@ export type AgentHookEvents<
    */
   agent_end: [context: RunContext<TContext>, output: string];
   /**
-   * @param context - The context of the run
-   * @param agent - The agent that is handing off
-   * @param nextAgent - The next agent to run
+   * The agent handing off control emits this event.
+   *
+   * @param context - The context of the run.
+   * @param nextAgent - The agent receiving control.
    */
   agent_handoff: [context: RunContext<TContext>, nextAgent: Agent<any, any>];
   /**

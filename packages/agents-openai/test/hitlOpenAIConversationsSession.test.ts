@@ -12,7 +12,12 @@ import {
   setDefaultModelProvider,
   tool,
 } from '@openai/agents-core';
-import { ScriptedModel, modelResponder } from '@openai/agents-core/testing';
+import {
+  ScriptedModel,
+  assistantMessage,
+  modelError,
+  modelResponder,
+} from '@openai/agents-core/testing';
 
 import { OpenAIConversationsSession } from '../src';
 
@@ -95,6 +100,59 @@ describe('OpenAIConversationsSession HITL scenario', () => {
     };
     setDefaultModelProvider(provider);
   });
+
+  it.each([
+    { input: 'hello' },
+    { input: [{ role: 'user' as const, content: 'hello' }] },
+  ])(
+    'resumes after Conversations stored $input but lost the acknowledgement',
+    async ({ input }) => {
+      const history: Array<Record<string, unknown>> = [];
+      const create = vi.fn(
+        async (_id: string, { items }: { items: typeof history }) => {
+          for (const item of items) {
+            if (item.role === 'user') {
+              // Conversations lists a plain user string as a text part.
+              history.push({
+                id: 'msg_user',
+                type: 'message',
+                role: 'user',
+                content: [{ type: 'input_text', text: item.content }],
+              });
+              throw new Error('Acknowledgement lost');
+            }
+            history.push(item);
+          }
+        },
+      );
+      const session = new OpenAIConversationsSession({
+        conversationId: 'conv-stream',
+        client: {
+          conversations: { items: { create, list: () => history.slice() } },
+        } as any,
+      });
+      const failure = new Error('stream failed');
+      const agent = new Agent({
+        name: 'Worker',
+        model: new ScriptedModel([
+          modelError(failure),
+          [assistantMessage('done')],
+        ]),
+      });
+      const result = await run(agent, input, { session, stream: true });
+      await expect(result.completed).rejects.toBe(failure);
+      expect(create.mock.calls[0]?.[1].items).toMatchObject([
+        { role: 'user', content: 'hello' },
+      ]);
+
+      const resumed = await run(agent, result.state, { session });
+      expect(resumed.finalOutput).toBe('done');
+      expect(await session.getItems()).toMatchObject([
+        { role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+        { role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+      ]);
+    },
+  );
 
   it('recovers the selected file URL after a conversation append loses its acknowledgement', async () => {
     const url = 'https://example.com/report.pdf';

@@ -20,6 +20,8 @@ pnpm docs:translate
 
 Run `pnpm docs:translate -- --mode check-models` to compare model IDs and their counts in existing translations without API calls or file changes. The docs build runs this check and warns about mismatches. It ignores heading metadata. Verify meaning and links separately.
 
+The check requires regular files and rejects symbolic links in page paths. It warns and skips comparisons involving an English page or translation larger than 1 MiB. This size limit applies only to the model check. Larger pages can still be translated and published.
+
 To resume an interrupted run, repeat the same command with `--resume`. For example, after a default run, use
 
 ```bash

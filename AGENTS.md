@@ -6,13 +6,13 @@
 
 Read and follow [CONTRIBUTING.md#security](CONTRIBUTING.md#security) for credentials, diagnostics, dependencies, sensitive-change review, CI isolation, and release integrity; use [SECURITY.md](SECURITY.md) for scope and private vulnerability reporting. Public PR/review instructions do not authorize disclosure of undisclosed vulnerabilities or sensitive evidence.
 
-- Never print real credentials or customer data. Preserve redaction and tracing opt-outs; check affected success, error, streaming, retry, and resume paths.
+- For changes affecting data reaching logs, errors or telemetry, use the [focused diagnostic review](.agents/skills/sensitive-logging-audit/SKILL.md#focused-diagnostic-review). Never print real credentials or customer data. Preserve redaction and tracing opt-outs; check affected success, error, streaming, retry, and resume paths.
 - Do not invent dependency cooldowns or infer runtime exploitability from an alert’s presence or absence.
 - Record reviewed revision, coverage limits, checks, and unresolved findings. Documentation or completed scans do not prove configured controls, resolved findings, or compliance. Keep unverified controls and unapproved exceptions unresolved; do not turn proposed response targets into promised deadlines.
 
 ### Mandatory Skill Usage
 
-Read the applicable `.agents/skills/<name>/SKILL.md` and only its needed references. These triggers authorize skill use unless manual invocation is explicitly required. User instructions and approved scope override skill defaults, subject to permissions; do not repeat granted approvals.
+Read the applicable `.agents/skills/<name>/SKILL.md` and only its needed references. These triggers authorize skill use unless manual invocation is explicitly required. Automatic routing grants no Git or external authority. User instructions and approved scope override skill defaults, subject to permissions; do not repeat granted approvals.
 
 | Skill | Trigger and requirements |
 | --- | --- |
@@ -23,9 +23,9 @@ Read the applicable `.agents/skills/<name>/SKILL.md` and only its needed referen
 | `openai-knowledge` | External evidence for OpenAI API/platform behavior. Use local code for SDK-owned behavior; do not repeat unchanged external research for local details. |
 | `pr-draft-summary` | After review, changeset validation, and verification: local draft for runtime, tests, examples, build/test changes, or behavior-impacting docs, including uncommitted work. |
 
-- Planning/investigation/report-only work skips implementation review. Repo-meta uses applicable skill validation; changed decision-making guidance requires realistic scenarios and an independent pass.
+- Planning/investigation/report-only work skips implementation review. For repo-meta work, run applicable focused checks such as `pnpm test:repo-skills` for skill helpers. Changes to decision-making guidance also require realistic scenarios and an independent pass. Mixed changes retain all applicable gates.
 - Docs-only/repo-meta skips the final SDK stack unless build/test behavior changes or the user requests it.
-- Automatic drafts exclude repo-meta, non-behavioral docs, conversation-only work, and user opt-outs. Explicit draft requests override exclusions; drafts authorize no Git mutation.
+- Skip automatic drafts for repo-meta or editorial work alone and conversation-only tasks. Explicit draft requests and `implementation-kickoff` include a draft. Honor explicit opt-outs. Drafts authorize no Git mutation.
 - Continue authorized fixes, review, verification, and handoff. Stop only for unresolved scope/contracts, missing authority, or external blockers; cite the blocking skill instruction and missing decision. Never ask for generic continuation or mutate GitHub.
 
 ### Documentation Change Verification Tiers
@@ -60,7 +60,9 @@ Use the repository translator, not independent localized rewrites. CI builds/che
 
 ### Git Worktree and Branch Safety
 
-Use the selected checkout and branch, including its dependency tree, without re-requesting permission. Creating or switching branches/worktrees requires explicit authorization for that action in this conversation; implementation/review/test requests and skill recommendations do not provide it. If isolation is needed, explain why and obtain approval first.
+Use the selected checkout and branch, including its dependency tree, without re-requesting permission. Creating or switching branches/worktrees requires explicit authorization for that action in this conversation; implementation/review/test requests and skill recommendations do not provide it. If isolation is needed and approval is missing, explain why and obtain approval first.
+
+A direct user request to implement with [implementation-kickoff](.agents/skills/implementation-kickoff/SKILL.md#non-negotiable-boundaries) explicitly approves its listed local Git steps for that task through handoff. Reuse this approval on resumption. Mentioning, reviewing or editing the skill grants no such authority. Respect narrower user limits and separate host permissions.
 
 ### pnpm Safety
 
@@ -85,7 +87,7 @@ Before extending a fix for a second distinct case, compare the decision, its own
 
 ### ExecPlans
 
-When writing complex features or significant refactors, use an ExecPlan (as described in PLANS.md) from design to implementation. Store each ExecPlan file under `plans/` with a descriptive name, and create the directory if it does not exist. Call out compatibility risk only when the plan changes behavior shipped in the latest release tag or a released/otherwise supported durable format. Do not treat branch-local interface churn or unreleased post-tag changes on `main` as breaking by default; prefer direct replacement over compatibility layers in those cases. Confirm the approach when changes could impact package consumers or durable external data that is already supported outside the current branch.
+When writing complex features or significant refactors, use an ExecPlan (as described in PLANS.md) from design to implementation. Store each ExecPlan file under `plans/` with a descriptive name, and create the directory if it does not exist. Call out compatibility risk only when the plan changes behavior shipped in the latest release tag or a released/otherwise supported durable format. Do not treat branch-local interface churn or unreleased post-tag changes on `main` as breaking by default; prefer direct replacement over compatibility layers in those cases. Confirm unresolved decisions affecting supported released behavior or durable external data before implementation. Reuse explicit decisions already made for this scope.
 
 ## Code Review Rules
 

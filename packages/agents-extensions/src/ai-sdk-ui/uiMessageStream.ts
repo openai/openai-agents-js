@@ -133,7 +133,7 @@ function parseJsonArgs(raw: string): unknown {
   }
 }
 
-function parseMcpApprovalArgs(raw: string): unknown {
+function parseMcpArgs(raw: string): unknown {
   try {
     let exact = true;
     const args = JSON.parse(
@@ -177,19 +177,25 @@ function extractToolInput(
   }
 
   const request = getHostedMcpApprovalRequestIdentity(raw);
+  const call =
+    raw.type === 'hosted_tool_call' && raw.providerData?.type === 'mcp_call'
+      ? raw.providerData
+      : undefined;
+  const mcpToolName = request?.toolName ?? call?.name;
+  const serverLabel = request?.serverLabel ?? call?.server_label;
   if (
-    request?.toolName &&
-    request.serverLabel &&
+    typeof mcpToolName === 'string' &&
+    typeof serverLabel === 'string' &&
     typeof raw.providerData?.arguments === 'string'
   ) {
     return {
-      toolCallId: request.requestId ?? toolCallId,
-      toolName: request.toolName,
+      toolCallId: request?.requestId ?? toolCallId,
+      toolName: mcpToolName,
       // Chat dispatches client tools as soon as their input is available.
       providerExecuted: true,
       input: {
-        serverLabel: request.serverLabel,
-        arguments: parseMcpApprovalArgs(raw.providerData.arguments),
+        serverLabel,
+        arguments: parseMcpArgs(raw.providerData.arguments),
       },
     };
   }
@@ -238,18 +244,42 @@ function extractToolSearchInput(
 
 function extractHostedToolOutput(
   item: RunToolCallItem,
-  toolCallId?: string,
-): ToolOutputPayload | null {
-  const raw = item.rawItem as any;
+  toolCallId: string,
+): Extract<
+  UIMessageChunk,
+  { type: 'tool-output-available' | 'tool-output-error' }
+> | null {
+  const raw = item.rawItem;
   if (raw.type !== 'hosted_tool_call') {
     return null;
+  }
+  const call =
+    raw.providerData?.type === 'mcp_call' ? raw.providerData : undefined;
+  if (call && (call.error != null || call.status === 'failed')) {
+    // Tool execution errors can contain arbitrary server content instead of a message.
+    const message =
+      typeof call.error === 'string' ? call.error : call.error?.message;
+    return {
+      type: 'tool-output-error',
+      toolCallId,
+      errorText:
+        typeof message === 'string' && message.trim()
+          ? message
+          : 'Hosted MCP tool call failed.',
+      providerExecuted: true,
+      dynamic: true,
+    };
   }
   if (raw.status !== 'completed' || typeof raw.output === 'undefined') {
     return null;
   }
-  const toolName = resolveToolName(raw);
-  const resolvedToolCallId = toolCallId ?? resolveToolCallId(raw, toolName);
-  return { toolCallId: resolvedToolCallId, output: raw.output };
+  return {
+    type: 'tool-output-available',
+    toolCallId,
+    output: raw.output,
+    dynamic: true,
+    ...(call && { providerExecuted: true }),
+  };
 }
 
 function extractToolOutput(
@@ -580,22 +610,21 @@ async function* buildUiMessageStream(
 
       if (event.name === 'tool_called') {
         yield* ensureMessageStart();
-        const payload = extractToolInput(event.item as RunToolCallItem);
+        const item = event.item as RunToolCallItem;
+        const payload = extractToolInput(item);
         if (payload) {
           yield* emitToolInput(payload);
-        }
-        const hostedOutput = extractHostedToolOutput(
-          event.item as RunToolCallItem,
-          payload?.toolCallId,
-        );
-        if (hostedOutput && !emittedToolOutputs.has(hostedOutput.toolCallId)) {
-          emittedToolOutputs.add(hostedOutput.toolCallId);
-          yield {
-            type: 'tool-output-available',
-            toolCallId: hostedOutput.toolCallId,
-            output: hostedOutput.output,
-            dynamic: true,
-          };
+          const hostedOutput = extractHostedToolOutput(
+            item,
+            payload.toolCallId,
+          );
+          if (
+            hostedOutput &&
+            !emittedToolOutputs.has(hostedOutput.toolCallId)
+          ) {
+            emittedToolOutputs.add(hostedOutput.toolCallId);
+            yield hostedOutput;
+          }
         }
       }
 

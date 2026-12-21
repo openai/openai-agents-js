@@ -17,6 +17,8 @@ import {
 import { RuntimeEventEmitter } from '@openai/agents-core/_shims';
 import { isZodObject, toSmartString } from '@openai/agents-core/utils';
 import {
+  bindMcpApprovalArguments,
+  getInputGuardrailToolCall,
   getFunctionToolApprovalInput,
   prepareFunctionToolInput,
   setFunctionToolPreparedInput,
@@ -1347,7 +1349,7 @@ export class RealtimeSession<
             guardrails: tool.inputGuardrails,
             context: this.#context,
             agent,
-            toolCall: toolCall as any,
+            toolCall: getInputGuardrailToolCall(tool, toolCall) as any,
           });
           if (!this.#isCurrentRealtimeInvocation(invocation)) {
             return;
@@ -1373,6 +1375,7 @@ export class RealtimeSession<
           { ...trustedToolCall },
           agent,
         );
+        bindMcpApprovalArguments(approvalItem, tool);
         const perCallApproval = bindMcpApprovalRequests(
           this.#context,
           trustedApprovalItem,
@@ -1430,7 +1433,7 @@ export class RealtimeSession<
       guardrails: tool.inputGuardrails,
       context: this.#context,
       agent,
-      toolCall: toolCall as any,
+      toolCall: getInputGuardrailToolCall(tool, toolCall) as any,
     });
     if (!this.#isCurrentRealtimeInvocation(invocation)) {
       return;

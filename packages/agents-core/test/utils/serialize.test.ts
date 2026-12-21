@@ -84,7 +84,7 @@ describe('serialize utilities', () => {
       }),
     };
     expect(() => serializeTool(t)).toThrow(
-      /resolveComputer\(\{ tool, runContext \}\)/,
+      /Use Runner\.run or provide a computer instance directly/,
     );
   });
 

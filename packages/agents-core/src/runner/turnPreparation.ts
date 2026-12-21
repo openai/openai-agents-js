@@ -32,6 +32,7 @@ import type { ProcessedResponse } from './types';
 type GuardrailHandlers = {
   onParallelPromise?: (promise: Promise<InputGuardrailResult[]>) => void;
   onParallelError?: (error: unknown) => void;
+  onBlockingError?: (error: unknown) => void;
   onParallelTripwire?: () => void;
 };
 
@@ -369,6 +370,7 @@ export async function checkHandoffInput(
   tracker: GuardrailTracker,
   serverConversationTracker?: ServerConversationTracker,
   signal?: AbortSignal,
+  onErrorObserved?: (error: unknown) => void,
 ): Promise<void> {
   // Staged input has a separate admission check that can still be running.
   await tracker.awaitCompletion();
@@ -390,7 +392,7 @@ export async function checkHandoffInput(
       ...check,
       run: (args) => check.run({ ...args, input: structuredClone(input) }),
     }));
-    await runInputGuardrails(state, checks, { input });
+    await runInputGuardrails(state, checks, { input, onErrorObserved });
   } finally {
     state._checkingHandoffInput = false;
   }
@@ -440,7 +442,9 @@ async function runInputGuardrailsForTurn<
   const runGroup = (group: InputGuardrailDefinition[], parallel = false) => {
     const options = {
       input,
-      onErrorObserved: parallel ? handlers.onParallelError : undefined,
+      onErrorObserved: parallel
+        ? handlers.onParallelError
+        : handlers.onBlockingError,
       onTripwireObserved: parallel ? handlers.onParallelTripwire : undefined,
     };
     if (!prefix || !Array.isArray(input))

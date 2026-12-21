@@ -1,3 +1,4 @@
+import { nativeActionName, validateNativeAction } from './nativeToolBinding';
 import { getLocalCompactionPairKey } from './toolResultCorrelation';
 import { z } from 'zod';
 import { Agent } from '../agent';
@@ -208,6 +209,7 @@ export function preflightToolInvocations<TContext>(
   agent: Agent<TContext, any>,
   state: RunState<TContext, Agent<TContext, any>>,
   processedResponse: ProcessedResponse<TContext>,
+  resuming = false,
 ): Set<ApprovalCapableToolCall> {
   const suppressed = new Set<ApprovalCapableToolCall>();
   const seen = new Map<string, string>();
@@ -264,11 +266,14 @@ export function preflightToolInvocations<TContext>(
   for (const run of processedResponse.computerActions ?? []) {
     observe(run.computer.name, run.toolCall);
   }
-  for (const run of processedResponse.shellActions ?? []) {
-    observe(run.shell.name, run.toolCall);
-  }
-  for (const run of processedResponse.applyPatchActions ?? []) {
-    observe(run.applyPatch.name, run.toolCall);
+  for (const run of [
+    ...(processedResponse.shellActions ?? []),
+    ...(processedResponse.applyPatchActions ?? []),
+  ]) {
+    const observation = observe(nativeActionName(run), run.toolCall);
+    if (resuming && !observation?.shouldSuppress) {
+      validateNativeAction(run, agent, state._context);
+    }
   }
   const claimedHostedMcpItems = new Set<ApprovalCapableToolCall>();
   for (const run of processedResponse.mcpApprovalRequests ?? []) {
@@ -869,34 +874,76 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
   state: RunState<TContext, Agent<TContext, any>>;
   toolErrorFormatter?: ToolErrorFormatter;
   signal?: AbortSignal;
+  onResumeFailure?: (error: unknown) => void;
 }): Promise<RunItem[]> {
   const results: RunItem[] = [];
-  for (const action of orderShellAndApplyPatchActions(
+  const ordered = orderShellAndApplyPatchActions(
     args.sourceItems,
     args.shellActions,
     args.applyPatchActions,
-  )) {
-    const items =
-      action.type === 'shell'
-        ? await executeShellActions(
+  );
+  const pending = args.onResumeFailure ? new Set(ordered) : undefined;
+  const validate = pending
+    ? (starting?: ToolRunShell | ToolRunApplyPatch) => {
+        for (const { action } of pending) {
+          validateNativeAction(
+            action,
             args.agent,
-            [action.action],
-            args.runner,
             args.state._context,
-            undefined,
-            args.toolErrorFormatter,
-            args.signal,
-          )
-        : await executeApplyPatchOperations(
-            args.agent,
-            [action.action],
-            args.runner,
-            args.state._context,
-            undefined,
-            args.toolErrorFormatter,
-            args.signal,
+            action === starting,
           );
-    results.push(...items);
+        }
+      }
+    : undefined;
+  for (const action of ordered) {
+    try {
+      if (!args.signal?.aborted) validate?.();
+      const items =
+        action.type === 'shell'
+          ? await executeShellActions(
+              args.agent,
+              [action.action],
+              args.runner,
+              args.state._context,
+              undefined,
+              args.toolErrorFormatter,
+              args.signal,
+              validate,
+            )
+          : await executeApplyPatchOperations(
+              args.agent,
+              [action.action],
+              args.runner,
+              args.state._context,
+              undefined,
+              args.toolErrorFormatter,
+              args.signal,
+              validate,
+            );
+      results.push(...items);
+      if (
+        pending &&
+        items.some((item) => item.type === 'tool_call_output_item')
+      ) {
+        pending.delete(action);
+      }
+    } catch (error) {
+      if (!pending || !args.onResumeFailure) throw error;
+      // Keep the remaining approvals alongside any completed sibling outputs.
+      args.onResumeFailure(error);
+      for (const { action: remaining } of ordered.slice(
+        ordered.indexOf(action),
+      )) {
+        results.push(
+          new RunToolApprovalItem(
+            remaining.toolCall,
+            args.agent,
+            nativeActionName(remaining),
+          ),
+        );
+      }
+      break;
+    }
   }
   return results;
 }
@@ -1047,6 +1094,7 @@ export async function resolveInterruptedTurn<TContext>(
     agent,
     state,
     processedResponse as ProcessedResponse<TContext>,
+    true,
   );
   const handoffRuns = processedResponse.handoffs.filter(
     (run) => !suppressedToolCalls.has(run.toolCall),
@@ -1211,40 +1259,59 @@ export async function resolveInterruptedTurn<TContext>(
   );
 
   // Computer actions may require approval; only pending approved actions are executed on resume.
-  const computerResults =
-    pendingComputerActions.length > 0
-      ? await executeComputerActions(
-          agent,
-          pendingComputerActions,
-          runner,
-          state._context,
-          undefined,
-          toolErrorFormatter,
-          signal,
-        )
-      : [];
+  let resumeFailure: { error: unknown } | undefined;
+  let localResults: RunItem[] = [];
+  if (pendingComputerActions.length > 0) {
+    try {
+      localResults = await executeComputerActions(
+        agent,
+        pendingComputerActions,
+        runner,
+        state,
+        undefined,
+        toolErrorFormatter,
+        signal,
+      );
+    } catch (error) {
+      // Commit completed siblings through the same partial step as native failures.
+      // The computer and the following local actions still need their approvals.
+      resumeFailure = { error };
+      localResults = pendingApprovalItems.filter(
+        (item) =>
+          item.agent === agent &&
+          (item.rawItem.type === 'computer_call' ||
+            item.rawItem.type === 'shell_call' ||
+            item.rawItem.type === 'apply_patch_call'),
+      );
+    }
+  }
 
-  const shellAndApplyPatchResults =
-    shellRuns.length > 0 || applyPatchRuns.length > 0
-      ? await executeShellAndApplyPatchActionsInOrder({
-          agent,
-          sourceItems: originalPreStepItems,
-          shellActions: shellRuns,
-          applyPatchActions: applyPatchRuns,
-          runner,
-          state,
-          toolErrorFormatter,
-          signal,
-        })
-      : [];
-  const pendingFunctionToolsNotFound = filterPendingActions(
-    (processedResponse.functionToolsNotFound ?? []).filter(
-      (run) => !suppressedToolCalls.has(run.toolCall),
-    ),
-    {
-      completedCallIds: completedFunctionCallIds,
-    },
-  );
+  if (!resumeFailure && (shellRuns.length > 0 || applyPatchRuns.length > 0)) {
+    const nativeResults = await executeShellAndApplyPatchActionsInOrder({
+      agent,
+      sourceItems: originalPreStepItems,
+      shellActions: shellRuns,
+      onResumeFailure: (error) => {
+        resumeFailure = { error };
+      },
+      applyPatchActions: applyPatchRuns,
+      runner,
+      state,
+      toolErrorFormatter,
+      signal,
+    });
+    localResults.push(...nativeResults);
+  }
+  const pendingFunctionToolsNotFound = resumeFailure
+    ? []
+    : filterPendingActions(
+        (processedResponse.functionToolsNotFound ?? []).filter(
+          (run) => !suppressedToolCalls.has(run.toolCall),
+        ),
+        {
+          completedCallIds: completedFunctionCallIds,
+        },
+      );
   const toolNotFoundResults = await buildToolNotFoundOutputItems(
     agent,
     state,
@@ -1285,7 +1352,7 @@ export async function resolveInterruptedTurn<TContext>(
     const key = getLocalCompactionPairKey(item.rawItem);
     if (key) approvals.set(key, item._compactionApprovalId);
   }
-  for (const result of [...computerResults, ...shellAndApplyPatchResults]) {
+  for (const result of localResults) {
     if (result.type === 'tool_call_output_item') {
       const key = getLocalCompactionPairKey(result.rawItem);
       const id = key && approvals.get(key);
@@ -1294,12 +1361,16 @@ export async function resolveInterruptedTurn<TContext>(
     appendIfNew(result);
   }
 
-  const additionalInterruptions = collectInterruptions(
-    [],
-    [...computerResults, ...shellAndApplyPatchResults],
-  );
+  const additionalInterruptions = collectInterruptions([], localResults);
 
+  if (resumeFailure) {
+    for (const approval of additionalInterruptions) {
+      const identity = getApprovalIdentity(approval);
+      if (identity) addApprovalIdentity(pendingApprovalIdentities, identity);
+    }
+  }
   const hostedMcpApprovals = await handleHostedMcpApprovals({
+    deferDecisions: Boolean(resumeFailure),
     requests: (processedResponse.mcpApprovalRequests ?? []).filter(
       (run) => !suppressedToolCalls.has(run.requestItem.rawItem),
     ),
@@ -1377,6 +1448,21 @@ export async function resolveInterruptedTurn<TContext>(
     state.rewindTurnPersistence(removedApprovalCount);
   }
 
+  if (resumeFailure) {
+    const pending = collectInterruptions(
+      functionResults,
+      additionalInterruptions,
+    );
+    const partial = new SingleStepResult(
+      originalInput,
+      newResponse,
+      preStepItems,
+      newItems,
+      toolInterruptionStep(state, functionResults, pending),
+    );
+    partial.resumeFailure = resumeFailure;
+    return partial;
+  }
   const handoffStep = await resolveHandoffAfterTools({
     agent,
     originalInput,
@@ -1540,7 +1626,7 @@ export async function resolveTurnAfterModelResponse<
         (run) => !suppressedToolCalls.has(run.toolCall),
       ),
       runner,
-      state._context,
+      state,
       undefined,
       toolErrorFormatter,
       executionSignal,

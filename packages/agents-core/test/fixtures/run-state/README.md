@@ -18,6 +18,8 @@ Expect schema `1.26` for a checkpoint with `defaultDecision` in any tool approva
 
 Schema `1.27` supports per-call local MCP approvals and handoff input guardrails independently. Check `requiresHandoffInputGuardrails` on each run, since a parent can require the newer reader solely because of a pending child. Save these checkpoints with `state.toString()` or `JSON.stringify(state)`. Earlier readers cannot resume them.
 
+Schema `1.28` preserves the arguments reviewed for an exact local MCP tool approval when the original input contains nulls. The `v0.24.0` writer fixture covers schema `1.27`. Use `state.toString()` or `JSON.stringify(state)` to save a run that requires either reader. Upgrade workers before sharing schema `1.28` checkpoints. An agent's `mcpConfig.toolNeedsApproval` policy still requires fresh approval after restoration and does not by itself require schema `1.28`.
+
 ## Regeneration
 
 Regeneration is an explicit maintainer action and does not make OpenAI API calls. Remove any ambient API credential and generate candidates outside the checked-in corpus:

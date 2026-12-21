@@ -120,6 +120,12 @@ The SDK treats an unsuccessful terminal state as a response that may already hav
 
 An unsuccessful response does not become a successful `ModelResponse`, is not appended to `rawResponses` or session history, and does not execute output items from that response. Streaming consumers can still inspect the original terminal event through the raw model event stream before `result.completed` rejects. Do not treat partial terminal output as replayable history or final output.
 
+#### Responses background mode
+
+For [background mode](https://developers.openai.com/api/docs/guides/background), use the Responses API directly and save the response ID. `OpenAIResponsesModel` forwards `background: true` from `modelSettings.providerData.extraBody`, but the runner does not poll for completion. If a non-streaming request returns `queued` or `in_progress` without a final message, the runner can start another model turn and submit a new request, duplicating work.
+
+If you already started a background response, check its status before resubmitting. `result.lastResponseId` can be `undefined` or refer to a later turn. Once you know the ID of the response you want to check, call `await client.responses.retrieve(responseId)` with your OpenAI client. While the status is `queued` or `in_progress`, wait and check the same ID again. Retrieving a response does not resume the agent run.
+
 #### Chat Completions truncation
 
 For Chat Completions, `finish_reason: 'length'` means that the provider stopped generating because it reached a token or context limit. When the choice contains useful text, refusal, audio, reasoning, or a function call, the SDK preserves that partial assistant payload. When the truncated choice contains none of those payloads, the SDK raises `ModelBehaviorError` in both streaming and non-streaming runs instead of treating an empty choice as a successful response.
@@ -287,7 +293,11 @@ Explicit breakpoints are supported on GPT-5.6 and later models. The supported co
 
 ### Model retries
 
-Retries are runtime-only and opt-in. The SDK does not retry model requests unless you configure `modelSettings.retry` and your policy returns a retry decision.
+To enable runner retries, set a `policy` and a positive `maxRetries` in `modelSettings.retry`. The policy applies only at runtime. The runner retries a failed model call only when the policy and the [safety checks](#safety-boundaries) allow it.
+
+By default, the [OpenAI TypeScript client](https://github.com/openai/openai-node#retries) retries some HTTP requests after errors such as a rate limit (HTTP 429). On the first attempt of each model call, the client can retry before the runner sees the error. Client retries do not count toward `modelSettings.retry.maxRetries`. When the runner retries the call, the built-in Responses and Chat Completions models disable client retries for that attempt.
+
+Setting `modelSettings.retry.maxRetries` to `0` disables only runner retries. To disable HTTP retries from the first attempt, set `maxRetries: 0` on the OpenAI client. Pass that client to `OpenAIProvider` through the `openAIClient` option.
 
 <Code lang="typescript" code={retryExample} title="Opt in to model retries" />
 
@@ -295,7 +305,7 @@ Retries are runtime-only and opt-in. The SDK does not retry model requests unles
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `maxRetries` | `number` | Number of retry attempts allowed after the initial request. |
+| `maxRetries` | `number` | Maximum number of times the runner can retry a model call after the first attempt. |
 | `backoff` | `{ initialDelayMs?, maxDelayMs?, multiplier?, jitter? }` | Default delay strategy when the policy retries without returning `delayMs`. `backoff.maxDelayMs` caps this computed backoff delay only; it does not cap explicit `delayMs` values returned by a policy or retry-after hints. |
 | `policy` | `RetryPolicy` | Callback that decides whether to retry. This function is runtime-only and is not serialized into persisted run state. |
 

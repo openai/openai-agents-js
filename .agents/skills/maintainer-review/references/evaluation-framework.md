@@ -163,7 +163,7 @@ Do not use implementation correctness, bounded remaining work, CI status, or con
 
 Keep issue severity separate from `Patch risk`. A patch-induced regression, compatibility break, listener/resource leak, or maintenance hazard does not make the underlying issue more severe.
 
-When a PR exposes an ambiguous semantic boundary, decide whether that boundary belongs to maintainers before drafting requests. If the choice affects SDK contract, compatibility, persistence, error semantics, public API meaning, or cross-path behavior, the review should pick one direction or explicitly block on maintainer input. Do not delegate that choice to the contributor as "either X or Y"; ask for the chosen behavior and the tests or docs needed to lock it down.
+When a PR exposes an ambiguous semantic boundary, decide whether that boundary belongs to maintainers before drafting requests. If the choice affects SDK contract, compatibility, persistence, error semantics, public API meaning, or cross-path behavior, the review should pick one direction or explicitly block on maintainer input. Do not delegate that choice to the contributor as "either X or Y"; state the chosen behavior and required coverage in the internal recommendation. Apply the [audience rules](#maintainer-comments) before drafting requests.
 
 ## Documentation Threshold
 
@@ -245,7 +245,8 @@ Require an explicit issue link, same reproduction, same violated invariant, or m
 | Tests | Base failure reproduced and approaches distinguished? |
 | Compatibility | Released APIs, packages, state, protocols, providers, runtimes? |
 | Complexity | Permanent branches, abstractions, configuration, coupling? |
-| Readiness | Mergeable now or bounded focused work? |
+| Eligibility | Is the author a confirmed repository collaborator? |
+| Readiness | For eligible, technically merge-worthy submissions only, what remains before integration? |
 | Reuse | Exact tests or ideas worth transferring? |
 
 Choose one portfolio action:
@@ -262,7 +263,13 @@ Do not issue independent approvals for overlapping candidates. State the action 
 
 Write drafts in English. Produce one when recommending closure, more evidence, focused changes, superseding, or choosing among competing PRs.
 
-Keep it polite, direct, complete, and usually 60-160 words in one to three short paragraphs:
+Apply the [contribution policy](../../../../CONTRIBUTING.md#contribution-policy) before choosing a template. Never invite a PR or promise implementation, review, acceptance, merge or a timeline.
+
+- For issue reporters and external or unknown PR authors, describe worthwhile work as something maintainers could consider. Ask only for decision-relevant evidence such as the affected version and a small sanitized reproduction. Do not assign code, tests, docs or PR revisions. When asked about submitting a PR or responding to an ineligible submission, explain the collaborator limit and point to an issue if needed. Do not assume unknown authors are ineligible or ask for a duplicate issue.
+- Request concrete blocking changes only on a confirmed collaborator's existing PR. Prior contributions alone do not establish collaborator status.
+- Follow [SECURITY.md](../../../../SECURITY.md) privately for suspected vulnerabilities. Never solicit public reproduction details.
+
+Keep the reply polite and direct. In one to three short paragraphs:
 
 1. Acknowledge the contribution/report.
 2. State the decision with decisive technical evidence.
@@ -280,14 +287,26 @@ Before returning the draft, normalize any same-repository URL or qualified refer
 
 Perform an action-delta pass after the paste-readiness pass:
 
-- Map every imperative sentence to a concrete difference between the current remote head and the desired state.
+- Check that each request is allowed for this audience and addresses missing evidence or a concrete gap in the current remote head.
 - Remove requests for behavior, tests, documentation, or scope that the current head already satisfies or that the recommendation does not require.
 - Do not use change-request language for `Merge-worthy as-is`.
 - Keep portfolio comparisons out of a contributor-facing draft unless that target is being closed or redirected as a duplicate or superseded implementation.
 
 Do not include internal severity labels, speculate about authorship/intent, repeat the full review, or soften the requested action until it is unclear.
 
-Do not ask contributors to choose maintainer-owned semantics. If two implementations are technically possible but one changes the SDK contract, decide the contract in the review and make the comment actionable. Use a short rationale such as "This keeps the new handler scoped to the existing raise site" or "This makes the handler name match all invalid final messages", then request the exact code and tests for that decision.
+Keep maintainer-owned choices out of requests for evidence. For an eligible change request, specify the chosen behavior and its rationale.
+
+### Issue with a demonstrated need
+
+```text
+Thanks for the report. I can see how <trigger> leads to <consequence>. The maintainers could consider <specific change> so that <desired outcome>.
+```
+
+### Non-collaborator PR with a demonstrated need
+
+```text
+Thanks for tracking this down. We currently accept pull requests only from repository collaborators, so I am closing this PR. The maintainers could consider <specific change> to address <impact>.
+```
 
 ### Close
 
@@ -297,15 +316,13 @@ Thanks for taking the time to investigate this. I traced the reported case throu
 I am going to close this <issue/PR>. If you can provide <specific reproduction or evidence that would change the decision>, we can revisit the underlying problem with that narrower scope.
 ```
 
-### Request Changes
+### Request changes on a confirmed collaborator PR
 
 ```text
-Thanks for the contribution. The underlying issue is valid, and this approach is directionally reasonable. Before we can merge it, please address the following points: <bounded required changes>.
-
-These changes are needed because <contract, lifecycle, compatibility, or test reason>. Once they are covered with a regression test that fails on the base and passes on the updated branch, the PR should be ready for another review.
+Thanks for the fix. Please <specific blocking correction> because <caller-visible consequence>. Please cover <missing regression case> in a test.
 ```
 
-Adapt these templates to evidence. Do not use them as filler.
+Adapt each example to verified evidence. Omit inapplicable requests and replace or remove sample references.
 
 ### Existing Capability or Better Alternative
 
@@ -375,7 +392,7 @@ Use `Maintainer decision` for a concluded review. Use `Preliminary assessment` w
 
 - Need status: <Demonstrated / Plausible but unproven / Already covered / Unsupported>
 - Code recommendation: <code disposition>
-- Repository readiness: <one allowed status; only when useful for a merge-worthy recommendation>
+- Repository readiness: <only for a confirmed collaborator PR when useful for a merge-worthy recommendation>
 
 ## Evidence
 
@@ -404,7 +421,7 @@ Use `Maintainer decision` for a concluded review. Use `Preliminary assessment` w
 
 ## Recommendation
 
-<Merge, focused changes, simpler replacement, or close.>
+<Apply eligibility separately from technical fit. State the maintainer action.>
 
 ## Maintainer comment draft
 
@@ -420,13 +437,13 @@ Use `Maintainer decision` for a concluded review. Use `Preliminary assessment` w
 
 ## Open PR comparison
 
-| PR   | Approach | Correctness | Tests | Compatibility/complexity | Readiness |
-| ---- | -------- | ----------- | ----- | ------------------------ | --------- |
-| #... | ...      | ...         | ...   | ...                      | ...       |
+| PR | Approach | Correctness | Tests | Compatibility/complexity | Eligibility | Readiness |
+| --- | --- | --- | --- | --- | --- | --- |
+| #... | ... | ... | ... | ... | ... | ... |
 
 ## Recommendation
 
-<Select one, request focused changes, combine exact pieces, replace all, or merge none.> <State the action for every other active candidate.>
+<Choose the implementation path and apply the contribution policy to each submission.> <State the action for every other active candidate.>
 
 ## Maintainer comment drafts
 

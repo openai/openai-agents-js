@@ -24,11 +24,17 @@ There are two ways to disable tracing in server environments:
 
 ## Export loop lifecycle
 
-In supported server runtimes, traces are exported on a regular interval. In some runtimes, including Cloudflare Workers, the automatic export loop is unavailable even though tracing itself is still enabled. In those environments you should call `getGlobalTraceProvider().forceFlush()` as part of your request lifecycle to export queued traces before the runtime is torn down.
+The default `BatchTraceProcessor` in `@openai/agents` queues each trace when it starts and each span when it ends. The processor can export a trace and its spans in different batches.
+
+In supported server runtimes, the processor exports batches periodically or sooner if the queue exceeds its size threshold. Long-running workers can usually rely on this background export.
+
+To flush at the end of a job, wait for `run()` and any surrounding `withTrace()` call to finish. For streaming runs, also await `stream.completed`. Then call `await getGlobalTraceProvider().forceFlush()`. The flush excludes spans that are still open.
+
+The default processor attempts to export the items queued when you call `forceFlush()`. The call waits for those attempts and any exports already in progress to finish. The promise can resolve even if delivery fails. If a span is missing, check the SDK logs for export errors or serialization warnings.
 
 This guidance does not apply to browsers because tracing is disabled there by default.
 
-For example, in a Cloudflare Worker, you should wrap your code into a `try/catch/finally` block and use `forceFlush()` with `waitUntil` to ensure that traces are exported before the worker exits.
+In Cloudflare Workers, tracing is enabled by default, but the automatic export loop is unavailable. In the request handler, pass the promise from `forceFlush()` to `ctx.waitUntil()` in a `finally` block. This gives the exporter time to finish even if the request fails.
 
 <Code
   lang="typescript"
@@ -93,15 +99,19 @@ The current trace is tracked via a [Node.js `AsyncLocalStorage`](https://nodejs.
 
 ## Creating spans
 
-You can use the various `create*Span()` methods, such as `createTaskSpan()`, `createTurnSpan()`, `createGenerationSpan()`, and `createFunctionSpan()`, to create a span. Matching helpers such as `withTaskSpan()` and `withTurnSpan()` create and manage the span lifecycle around a callback. In general, you don't need to manually create spans. A [`createCustomSpan()`](/openai-agents-js/openai/agents-core/functions/createcustomspan/) function is available for tracking custom span information.
+The SDK automatically nests new spans under the current span in the active trace. Helpers such as `withTaskSpan()` and `withTurnSpan()` manage the span lifecycle around a callback. You can also manage spans manually with `createTaskSpan()`, `createTurnSpan()`, `createGenerationSpan()`, and `createFunctionSpan()`.
 
-Spans are automatically part of the current trace, and are nested under the nearest current span, which is tracked via a [Node.js `AsyncLocalStorage`](https://nodejs.org/api/async_context.html#class-asynclocalstorage) or the respective environment polyfills.
+To record a custom span around a run, start a trace with `withTrace()` or reuse an active trace. Inside the trace, await `withCustomSpan()`. Pass an async callback as the first argument and options such as `{ data: { name: "Answer question" } }` as the second. Await `runner.run()` inside the callback so the SDK nests the run under the custom span.
+
+Without an active trace, `withCustomSpan()` rejects before the callback runs, so the run never starts. The lower-level [`createCustomSpan()`](/openai-agents-js/openai/agents-core/functions/createcustomspan/) returns a no-op span if you omit the parent and no trace is active.
 
 ## Sensitive data
 
 Certain spans may capture potentially sensitive data.
 
 The `createGenerationSpan()` stores the inputs/outputs of the LLM generation, and `createFunctionSpan()` stores the inputs/outputs of function calls. These may contain sensitive data, so you can disable capturing that data via [`RunConfig.traceIncludeSensitiveData`](/openai-agents-js/openai/agents-core/type-aliases/runconfig/#traceincludesensitivedata).
+
+Setting `traceIncludeSensitiveData` to `false` does not redact a custom span's name or any data you supply in `options.data.data`. Keep sensitive values out of both fields.
 
 ## OpenAI tracing exporter
 

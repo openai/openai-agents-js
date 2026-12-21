@@ -1,7 +1,11 @@
 import { randomUUID } from '@openai/agents-core/_shims';
 import type { Agent } from './agent';
 import { ModelBehaviorError, UserError } from './errors';
-import { RunToolApprovalItem } from './items';
+import {
+  getMcpApprovalArguments,
+  hasUnverifiedMcpArguments,
+  RunToolApprovalItem,
+} from './items';
 import logger from './logger';
 import {
   getFunctionToolLookupKey,
@@ -73,9 +77,16 @@ type SerializedFunctionApprovals = Array<{
   approvals: Record<string, ApprovalRecord>;
 }>;
 
+type ApprovalInvocation = Readonly<{
+  fingerprint: string;
+  // Strict conversion can change without changing the raw invocation or recipient.
+  mcpArguments?: string;
+}>;
+
 type SerializedApprovalInvocations = Array<{
   agentIdentity: string;
   invocations: Record<string, string>;
+  approvedMcpArguments?: Record<string, string>;
   approvals: Record<string, ApprovalRecord>;
 }>;
 
@@ -290,7 +301,7 @@ export class RunContext<TContext = UnknownContext> {
   /**
    * Canonical invocation fingerprints for per-call approval decisions.
    */
-  #approvalInvocations: Map<Agent<any, any>, Map<string, string>>;
+  #approvalInvocations: Map<Agent<any, any>, Map<string, ApprovalInvocation>>;
 
   /**
    * Non-function per-call decisions scoped to the public agent that owns them.
@@ -438,12 +449,19 @@ export class RunContext<TContext = UnknownContext> {
     for (const {
       agentIdentity,
       invocations: byCallId,
+      approvedMcpArguments,
       approvals,
     } of invocations) {
       const agent = agentsByIdentity.get(agentIdentity)!;
+      const reviewed = new Map(Object.entries(approvedMcpArguments ?? {}));
       this.#mergeAgentApprovalInvocations(
         agent,
-        new Map(Object.entries(byCallId)),
+        new Map(
+          Object.entries(byCallId).map(([id, fingerprint]) => [
+            id,
+            { fingerprint, mcpArguments: reviewed.get(id) },
+          ]),
+        ),
       );
       for (const [toolName, incoming] of Object.entries(approvals)) {
         this.#setToolApprovalRecord(agent, toolName, incoming);
@@ -498,10 +516,12 @@ export class RunContext<TContext = UnknownContext> {
         : {}),
     });
     if (decision !== undefined) {
-      agentInvocations.set(
-        callId,
-        getToolInvocationFingerprint(toolName, approvalItem.rawItem),
-      );
+      agentInvocations.set(callId, {
+        fingerprint: getToolInvocationFingerprint(
+          toolName,
+          approvalItem.rawItem,
+        ),
+      });
       if (approvalItem.rawItem.type !== 'function_call') {
         this.#copyPerCallToolApproval(approvalItem.agent, toolName, callId);
       }
@@ -607,7 +627,7 @@ export class RunContext<TContext = UnknownContext> {
       const decided = new Set<string>();
       // Revoke only the exact invocation owned by this connection.
       const expire = (id: string, fingerprint: string) => {
-        if (invocations?.get(id) === fingerprint) {
+        if (invocations?.get(id)?.fingerprint === fingerprint) {
           invocations.delete(id);
           decided.add(id);
         }
@@ -691,7 +711,7 @@ export class RunContext<TContext = UnknownContext> {
   ): void {
     const approvedFingerprint = this.#approvalInvocations
       .get(agent)
-      ?.get(callId);
+      ?.get(callId)?.fingerprint;
     if (
       approvedFingerprint !== undefined &&
       approvedFingerprint !== fingerprint
@@ -751,11 +771,15 @@ export class RunContext<TContext = UnknownContext> {
         agent,
         toolName,
         callId,
-        this.#approvalInvocations.get(agent)?.get(callId) === fingerprint,
+        this.#approvalInvocations.get(agent)?.get(callId)?.fingerprint ===
+          fingerprint,
       );
     }
     const entries = this.#getToolApprovalEntries(toolName, agent);
-    if (this.#approvalInvocations.get(agent)?.get(callId) === fingerprint) {
+    if (
+      this.#approvalInvocations.get(agent)?.get(callId)?.fingerprint ===
+      fingerprint
+    ) {
       const exactDecision = this.#resolveExactApprovalEntries(entries, callId);
       if (exactDecision !== undefined) {
         return { decision: exactDecision, entries, exact: true };
@@ -1283,7 +1307,9 @@ export class RunContext<TContext = UnknownContext> {
         ...this.#toolApprovalsByAgent.keys(),
       ]);
       for (const agent of approvalAgents) {
-        const invocations = this.#approvalInvocations.get(agent) ?? new Map();
+        const invocations =
+          this.#approvalInvocations.get(agent) ??
+          new Map<string, ApprovalInvocation>();
         const approvalsByTool =
           this.#toolApprovalsByAgent.get(agent) ?? new Map();
         const agentIdentity = agentIdentityKeys.get(agent);
@@ -1291,9 +1317,23 @@ export class RunContext<TContext = UnknownContext> {
           agentIdentity &&
           (invocations.size > 0 || approvalsByTool.size > 0)
         ) {
+          // Agent policy grants expire on restore. Only tool-level approvals
+          // can authorize execution after another checkpoint.
+          const calls = this._mcpApprovalCalls(agent);
+          const reviewed = new Map<string, string>();
+          const fingerprints = new Map<string, string>();
+          for (const [id, invocation] of invocations) {
+            fingerprints.set(id, invocation.fingerprint);
+            if (invocation.mcpArguments !== undefined && !calls?.has(id)) {
+              reviewed.set(id, invocation.mcpArguments);
+            }
+          }
           approvalInvocations.push({
             agentIdentity,
-            invocations: Object.fromEntries(invocations),
+            invocations: Object.fromEntries(fingerprints),
+            ...(reviewed.size
+              ? { approvedMcpArguments: Object.fromEntries(reviewed) }
+              : {}),
             approvals: Object.fromEntries(approvalsByTool),
           });
         }
@@ -1583,6 +1623,11 @@ export class RunContext<TContext = UnknownContext> {
       approvalItem,
       alwaysApprove,
     );
+    if (hasUnverifiedMcpArguments(approvalItem)) {
+      throw new UserError(
+        'Cannot verify the strict MCP tool arguments. Restore the run when the original tool is available, or reject this request.',
+      );
+    }
     const isFunctionCall = approvalItem.rawItem.type === 'function_call';
     const approvals = isFunctionCall
       ? this.#getFunctionApprovalMap(approvalItem.agent)
@@ -1595,7 +1640,11 @@ export class RunContext<TContext = UnknownContext> {
       approvals,
     );
     const callId = this.#getCallId(approvalItem);
-    this.#bindApprovalInvocation(toolName, approvalItem);
+    this.#bindApprovalInvocation(
+      toolName,
+      approvalItem,
+      getMcpApprovalArguments(approvalItem),
+    );
     if (alwaysApprove) {
       const entry = normalizeApprovalRecord(
         approvals.get(approvalKey) ?? { approved: [], rejected: [] },
@@ -1744,40 +1793,72 @@ export class RunContext<TContext = UnknownContext> {
     approvals.set(approvalKey, approvalEntry);
   }
 
+  /** @internal Only the exact invocation can constrain a local MCP dispatch. */
+  _approvedMcpArguments(
+    agent: Agent<any, any>,
+    callId: string,
+  ): string | undefined {
+    return this.#approvalInvocations.get(agent)?.get(callId)?.mcpArguments;
+  }
+
   #bindApprovalInvocation(
     toolName: string,
     approvalItem: RunToolApprovalItem,
+    mcpArguments?: string,
   ): void {
     const { callId, fingerprint } = this._validateToolInvocation(
       approvalItem.agent,
       toolName,
       approvalItem.rawItem,
     );
-    this.#getApprovalInvocations(approvalItem.agent).set(callId, fingerprint);
+    this.#getApprovalInvocations(approvalItem.agent).set(callId, {
+      fingerprint,
+      mcpArguments,
+    });
   }
 
-  #getApprovalInvocations(agent: Agent<any, any>): Map<string, string> {
+  #getApprovalInvocations(
+    agent: Agent<any, any>,
+  ): Map<string, ApprovalInvocation> {
     const existing = this.#approvalInvocations.get(agent);
     if (existing) {
       return existing;
     }
-    const invocations = new Map<string, string>();
+    const invocations = new Map<string, ApprovalInvocation>();
     this.#approvalInvocations.set(agent, invocations);
     return invocations;
   }
 
   #mergeAgentApprovalInvocations(
     agent: Agent<any, any>,
-    incoming: ReadonlyMap<string, string>,
+    incoming: ReadonlyMap<string, ApprovalInvocation>,
   ): void {
-    for (const [callId, fingerprint] of incoming) {
-      this._validateAgentApprovalInvocation(agent, callId, fingerprint);
-      this.#getApprovalInvocations(agent).set(callId, fingerprint);
+    for (const [callId, invocation] of incoming) {
+      this._validateAgentApprovalInvocation(
+        agent,
+        callId,
+        invocation.fingerprint,
+      );
+      const current = this.#getApprovalInvocations(agent);
+      const reviewed = current.get(callId)?.mcpArguments;
+      if (
+        reviewed !== undefined &&
+        invocation.mcpArguments !== undefined &&
+        reviewed !== invocation.mcpArguments
+      ) {
+        throw new UserError(
+          'Conflicting approved MCP arguments for the same invocation.',
+        );
+      }
+      if (reviewed === undefined) current.set(callId, invocation);
     }
   }
 
   #mergeLiveApprovalInvocations(
-    incoming: ReadonlyMap<Agent<any, any>, ReadonlyMap<string, string>>,
+    incoming: ReadonlyMap<
+      Agent<any, any>,
+      ReadonlyMap<string, ApprovalInvocation>
+    >,
   ): void {
     for (const [agent, invocations] of incoming) {
       this.#mergeAgentApprovalInvocations(agent, invocations);

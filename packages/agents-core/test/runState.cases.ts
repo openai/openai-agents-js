@@ -5697,7 +5697,7 @@ export function registerRunStateToolSearchTests(): void {
       ).toBe('runtime');
     });
 
-    it.each([CURRENT_SCHEMA_VERSION, '1.26', '1.15'] as const)(
+    it.each(['1.27', '1.26', '1.15'] as const)(
       'round trips a deferred runtime tool selected by a legacy bare call in schema %s',
       async (schemaVersion) => {
         const deferredLookup = tool({
@@ -5915,7 +5915,7 @@ export function registerRunStateToolSearchTests(): void {
       ).toBe('deferred');
     });
 
-    it.each([CURRENT_SCHEMA_VERSION, '1.26', '1.15'] as const)(
+    it.each(['1.27', '1.26', '1.15'] as const)(
       'rejects a configured deferred bare fallback hidden by a handoff in schema %s',
       async (schemaVersion) => {
         const deferredLookup = tool({

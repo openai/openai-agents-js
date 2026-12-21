@@ -214,6 +214,8 @@ Constructor options:
 | `timeout` | `number` | Timeout in milliseconds for each tool call (default `60000`). |
 | `logger` | `Logger` | Custom logger. |
 
+In a local MCP server's `customDataExtractor` callback, read `context.toolOutput` (typed as `unknown`) to inspect the output after any output guardrails run. When `useStructuredContent` is enabled and a non-error result includes `structuredContent`, the SDK serializes that object to a JSON string. Otherwise, the SDK uses the first block if `content` has exactly one block, or the full array in all other cases. You can also read the original `structuredContent` object from `context.structuredContent` and the result's `_meta` from `context.resultMeta` when available.
+
 ## Managing MCP server lifecycle
 
 When you work with multiple MCP servers, you can use `connectMcpServers` to connect them together, track failures, and close them in one place. The helper returns an `MCPServers` instance with `active`, `failed`, and `errors` collections so you can pass only healthy servers to your agent.

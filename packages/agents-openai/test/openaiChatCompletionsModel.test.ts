@@ -650,9 +650,8 @@ describe('OpenAIChatCompletionsModel', () => {
     await withTrace('t', () => model.getResponse(req));
 
     expect(warnSpy).toHaveBeenCalledTimes(1);
-    expect(warnSpy.mock.calls[0]?.[0]).toContain(
-      'Reusable prompts are only supported by the Responses API',
-    );
+    expect(warnSpy.mock.calls[0]?.[0]).toContain('saved_prompts_deprecated');
+    expect(warnSpy.mock.calls[0]?.[0]).toContain('Remove `prompt`');
     expect(
       client.chat.completions.create.mock.calls[0]?.[0],
     ).not.toHaveProperty('prompt');
@@ -676,7 +675,7 @@ describe('OpenAIChatCompletionsModel', () => {
     };
 
     await expect(withTrace('t', () => model.getResponse(req))).rejects.toThrow(
-      'Reusable prompts',
+      /Reusable prompts.*saved_prompts_deprecated/,
     );
     expect(client.chat.completions.create).not.toHaveBeenCalled();
   });
@@ -3021,7 +3020,7 @@ describe('OpenAIChatCompletionsModel', () => {
     expect(warnSpy.mock.calls[0]?.[0]).toContain(
       'server-managed conversation state',
     );
-    expect(warnSpy.mock.calls[1]?.[0]).toContain('Reusable prompts');
+    expect(warnSpy.mock.calls[1]?.[0]).toContain('saved_prompts_deprecated');
     expect(
       client.chat.completions.create.mock.calls[0]?.[0],
     ).not.toHaveProperty('prompt');

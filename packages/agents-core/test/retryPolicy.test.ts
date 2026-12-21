@@ -1363,6 +1363,37 @@ describe('retry policies', () => {
     }
   });
 
+  it('leaves a provider cancellation unclassified', async () => {
+    const failure = new Error('request cancelled');
+    const model = new ScriptedModel([
+      modelError(failure, { normalized: { isAbort: true } }),
+    ]);
+    const result = await run(new Agent({ name: 'Cancelled', model }), 'hi', {
+      stream: true,
+    });
+    await expect(result.completed).rejects.toBe(failure);
+    expect(result.failureStage).toBeUndefined();
+  });
+
+  it('leaves a failed retry policy unclassified', async () => {
+    const failure = new Error('policy failed');
+    const agent = new Agent({
+      name: 'Policy failure',
+      model: new ScriptedModel([modelError(new Error('try again'))]),
+      modelSettings: {
+        retry: {
+          maxRetries: 1,
+          policy: () => {
+            throw failure;
+          },
+        },
+      },
+    });
+    const result = await run(agent, 'hello', { stream: true });
+    await expect(result.completed).rejects.toBe(failure);
+    expect(result.failureStage).toBeUndefined();
+  });
+
   it('preserves known usage when a safe streaming retry succeeds', async () => {
     const terminalError = new Error('retryable provider failure');
     attachModelFailureUsage(terminalError, responseUsage(3, 4));
@@ -1387,6 +1418,7 @@ describe('retry policies', () => {
     );
 
     await result.completed;
+    expect(result.failureStage).toBeUndefined();
     expect(result.state.usage).toMatchObject({
       requests: 2,
       inputTokens: 4,

@@ -563,7 +563,10 @@ function functionCall(name, callId, args = '{}') {
 }
 
 const outputs = {};
-const minimalAgent = new sdk.Agent({ name: 'HistoricalAgent' });
+const minimalAgent = new sdk.Agent({
+  name: 'HistoricalAgent',
+  ...(schemaVersion === '1.27' ? { mcpConfig: { toolNeedsApproval: true } } : {}),
+});
 let minimalState = new sdk.RunState(
   new sdk.RunContext({ fixture: 'minimal' }),
   'hello',

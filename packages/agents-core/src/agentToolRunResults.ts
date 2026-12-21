@@ -1,34 +1,47 @@
 import type { Agent } from './agent';
 import type { RunResult, StreamedRunResult } from './result';
-import type * as protocol from './types/protocol';
+import type { ComputerScope, ToolCallDetails } from './tool';
 
 type AnyAgentRunResult =
-  | RunResult<any, Agent<any, any>>
-  | StreamedRunResult<any, Agent<any, any>>;
+  RunResult<any, Agent<any, any>> | StreamedRunResult<any, Agent<any, any>>;
 
-// Per-process, ephemeral map linking a function tool call to its nested
-// agent run result within the same run; entry is removed after consumption.
-const agentToolRunResults = new WeakMap<
-  protocol.FunctionCallItem,
-  AnyAgentRunResult
->();
+// A retry may reuse the model call object. The invocation details are fresh
+// and their descriptors survive the timeout and input preparation wrappers.
+const agentToolRun = Symbol('agentToolRun');
 
-export function saveAgentToolRunResult(
-  toolCall: protocol.FunctionCallItem | undefined,
-  runResult: AnyAgentRunResult,
-): void {
-  if (toolCall) {
-    agentToolRunResults.set(toolCall, runResult);
-  }
+export type AgentToolRun = {
+  result?: AnyAgentRunResult;
+  /** @internal */
+  resume?: () => ComputerScope | undefined;
+  /** @internal */
+  interrupted?: ComputerScope;
+  closed: boolean;
+};
+
+export function bindAgentToolRun(details: ToolCallDetails): AgentToolRun {
+  const run: AgentToolRun = { closed: false };
+  Object.defineProperty(details, agentToolRun, { value: run });
+  return run;
 }
 
-export function consumeAgentToolRunResult(
-  toolCall: protocol.FunctionCallItem,
-): AnyAgentRunResult | undefined {
-  const runResult = agentToolRunResults.get(toolCall);
-  if (runResult) {
-    agentToolRunResults.delete(toolCall);
-  }
+export function getAgentToolRun(details?: ToolCallDetails) {
+  return (
+    details as (ToolCallDetails & { [agentToolRun]?: AgentToolRun }) | undefined
+  )?.[agentToolRun];
+}
 
-  return runResult;
+// Keep any interrupted scope until the parent's finally can dispose it.
+export function closeAgentToolRun(run: AgentToolRun | undefined) {
+  if (!run) return;
+  run.closed = true;
+  run.result = undefined;
+  run.resume = undefined;
+}
+
+export function saveAgentToolRunResult(
+  details: ToolCallDetails | undefined,
+  result: AnyAgentRunResult,
+): void {
+  const run = getAgentToolRun(details);
+  if (run && !run.closed) run.result = result;
 }

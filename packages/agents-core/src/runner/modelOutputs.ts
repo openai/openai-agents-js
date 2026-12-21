@@ -1,3 +1,4 @@
+import { bindNativeAction, selectNativeTool } from './nativeToolBinding';
 import { Agent } from '../agent';
 import { ModelBehaviorError } from '../errors';
 import { Handoff } from '../handoff';
@@ -18,12 +19,10 @@ import { ModelResponse } from '../model';
 import { RunState } from '../runState';
 import type { AgentInputItem } from '../types';
 import {
-  ApplyPatchTool,
   ComputerTool,
   FunctionTool,
   HostedMCPTool,
   HostedTool,
-  ShellTool,
   Tool,
   type ToolAllowedCaller,
   getClientToolSearchExecutor,
@@ -732,10 +731,8 @@ export function processModelResponse<TContext>(
   const computerTool = tools.find(
     (t): t is ComputerTool<TContext, any> => t.type === 'computer',
   );
-  const shellTool = tools.find((t): t is ShellTool => t.type === 'shell');
-  const applyPatchTool = tools.find(
-    (t): t is ApplyPatchTool => t.type === 'apply_patch',
-  );
+  const shellTool = selectNativeTool(tools, 'shell');
+  const applyPatchTool = selectNativeTool(tools, 'apply_patch');
   const mcpToolMap = new Map(
     tools
       .filter((t) => t.type === 'hosted_tool' && t.providerData?.type === 'mcp')
@@ -930,10 +927,9 @@ export function processModelResponse<TContext>(
         throw new ModelBehaviorError(message);
       }
 
-      runShellActions.push({
-        toolCall: output,
-        shell: resolvedShellTool,
-      });
+      runShellActions.push(
+        bindNativeAction({ toolCall: output, shell: resolvedShellTool }, agent),
+      );
     } else if (output.type === 'shell_call_output') {
       items.push(new RunToolCallOutputItem(output, agent, output.output));
       if (hasPendingShellOutputStatus(output)) {
@@ -950,10 +946,11 @@ export function processModelResponse<TContext>(
         items,
         toolsUsed,
         actions: runApplyPatchActions,
-        buildAction: (resolvedTool) => ({
-          toolCall: output,
-          applyPatch: resolvedTool,
-        }),
+        buildAction: (resolvedTool) =>
+          bindNativeAction(
+            { toolCall: output, applyPatch: resolvedTool },
+            agent,
+          ),
       });
     }
     /*
@@ -1129,10 +1126,8 @@ export async function processModelResponseAsync<TContext>(
   const computerTool = tools.find(
     (t): t is ComputerTool<TContext, any> => t.type === 'computer',
   );
-  const shellTool = tools.find((t): t is ShellTool => t.type === 'shell');
-  const applyPatchTool = tools.find(
-    (t): t is ApplyPatchTool => t.type === 'apply_patch',
-  );
+  const shellTool = selectNativeTool(tools, 'shell');
+  const applyPatchTool = selectNativeTool(tools, 'apply_patch');
   const mcpToolMap = new Map(
     tools
       .filter((t) => t.type === 'hosted_tool' && t.providerData?.type === 'mcp')
@@ -1349,10 +1344,9 @@ export async function processModelResponseAsync<TContext>(
         throw new ModelBehaviorError(message);
       }
 
-      runShellActions.push({
-        toolCall: output,
-        shell: resolvedShellTool,
-      });
+      runShellActions.push(
+        bindNativeAction({ toolCall: output, shell: resolvedShellTool }, agent),
+      );
     } else if (output.type === 'shell_call_output') {
       items.push(new RunToolCallOutputItem(output, agent, output.output));
       if (hasPendingShellOutputStatus(output)) {
@@ -1369,10 +1363,11 @@ export async function processModelResponseAsync<TContext>(
         items,
         toolsUsed,
         actions: runApplyPatchActions,
-        buildAction: (resolvedTool) => ({
-          toolCall: output,
-          applyPatch: resolvedTool,
-        }),
+        buildAction: (resolvedTool) =>
+          bindNativeAction(
+            { toolCall: output, applyPatch: resolvedTool },
+            agent,
+          ),
       });
     }
 
