@@ -17,7 +17,11 @@ import {
   setAgentToolParentRunConfigOnDetails,
   setToolCallParentSpanOnDetails,
 } from '../agentToolRunConfig';
-import { consumeAgentToolRunResult } from '../agentToolRunResults';
+import {
+  bindAgentToolRun,
+  closeAgentToolRun,
+  type AgentToolRun,
+} from '../agentToolRunResults';
 import {
   preparedAgentToolResumes,
   preparedAgentToolState,
@@ -77,6 +81,10 @@ import {
   hasInspectableFunctionToolArguments,
   setFunctionToolPreparedInput,
   validateFunctionToolOutput,
+  finishAgentToolRun,
+  takeChildComputers,
+  computerToolForRun,
+  initComputerOnce,
   resolveComputer,
   Tool,
 } from '../tool';
@@ -1306,6 +1314,8 @@ async function runApprovedFunctionTool<TContext>(
     let invocationPending = false;
     let cancellationFinalizationAttempted = false;
     let committedOutputOnFailure = false;
+    let agentToolRun: AgentToolRun | undefined;
+    let checkpointSaved = false;
     const buildSiblingCancellationResult = () => {
       if (toolStarted) {
         toolStarted = false;
@@ -1474,6 +1484,11 @@ async function runApprovedFunctionTool<TContext>(
             value: prepared.state,
           });
         }
+        agentToolRun = bindAgentToolRun(toolDetails);
+        if (resumeState) {
+          agentToolRun.resume = () =>
+            takeChildComputers(state, toolRun.toolCall.callId);
+        }
         setToolUsageRecorder(toolDetails, getRunStateUsageRecorder(state));
         setAgentToolParentRunConfigOnDetails(
           toolDetails,
@@ -1600,7 +1615,7 @@ async function runApprovedFunctionTool<TContext>(
         executionStatus,
       );
 
-      const nestedRunResult = consumeAgentToolRunResult(toolRun.toolCall) as
+      const nestedRunResult = agentToolRun?.result as
         RunResult<TContext, Agent<TContext, any>> | undefined;
       const nestedInterruptions = nestedRunResult?.interruptions;
       let saveNestedCheckpoint: (() => void) | undefined;
@@ -1608,13 +1623,15 @@ async function runApprovedFunctionTool<TContext>(
         const checkpoint = nestedRunResult.state._serializeForCheckpoint();
         const [stateKey, ...aliases] =
           stateKeys.length > 0 ? stateKeys : [toolName];
-        saveNestedCheckpoint = () =>
+        saveNestedCheckpoint = () => {
           state.setPendingAgentToolRun(
             stateKey,
             toolRun.toolCall.callId,
             JSON.stringify(checkpoint),
             aliases,
           );
+          checkpointSaved = true;
+        };
         if (
           checkpoint.generatedItems.some(
             (item) =>
@@ -1756,6 +1773,19 @@ async function runApprovedFunctionTool<TContext>(
         throw invalidInputFailure.error;
       }
       throw error;
+    } finally {
+      if (agentToolRun) {
+        closeAgentToolRun(agentToolRun);
+        if (agentToolRun.interrupted) {
+          await finishAgentToolRun(
+            state,
+            toolRun.toolCall.callId,
+            agentToolRun.interrupted,
+            checkpointSaved,
+          );
+          agentToolRun.interrupted = undefined;
+        }
+      }
     }
   });
 }
@@ -2594,17 +2624,18 @@ export async function executeComputerActions(
   agent: Agent<any, any>,
   actions: ToolRunComputer[],
   runner: Runner,
-  runContext: RunContext,
+  state: Pick<RunState<any, any>, '_context'>,
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
   onFatalFailure?: (error?: unknown) => void,
 ): Promise<RunItem[]> {
+  const runContext = state._context;
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
   for (const action of actions) {
     const toolCall = action.toolCall;
-    const computerTool = action.computer;
+    const definition = action.computer;
     if (signal?.aborted) {
       results.push(buildComputerCancellationItem(agent, toolCall));
       continue;
@@ -2619,7 +2650,7 @@ export async function executeComputerActions(
         runContext,
         toolType: 'computer',
         approvalItem,
-        toolName: computerTool.name,
+        toolName: definition.name,
         callId: toolCall.callId,
         toolErrorFormatter,
       });
@@ -2649,13 +2680,13 @@ export async function executeComputerActions(
     const approvalItem = new RunToolApprovalItem(
       toolCall,
       agent,
-      computerTool.name,
+      definition.name,
     );
-    const needsApprovalCandidate = (computerTool as { needsApproval?: unknown })
+    const needsApprovalCandidate = (definition as { needsApproval?: unknown })
       .needsApproval;
     const approvalDecision = await handleToolApprovalDecision({
       runContext,
-      toolName: computerTool.name,
+      toolName: definition.name,
       approvalItem,
       needsApproval: async () => {
         if (typeof needsApprovalCandidate !== 'function') {
@@ -2736,6 +2767,7 @@ export async function executeComputerActions(
             typeof traceInput === 'undefined' ? '' : JSON.stringify(traceInput);
         }
 
+        const computerTool = await computerToolForRun(definition, state);
         if (signal?.aborted) {
           markToolSpanCancelled(span);
           return buildComputerCancellationItem(agent, toolCall);
@@ -2771,7 +2803,7 @@ export async function executeComputerActions(
                   runContext,
                   toolCall,
                   pendingSafetyChecks,
-                  onSafetyCheck: computerTool.onSafetyCheck,
+                  onSafetyCheck: definition.onSafetyCheck,
                 })
               : undefined;
         } catch (error) {
@@ -2816,16 +2848,33 @@ export async function executeComputerActions(
           ];
         }
 
-        // Run the action and get screenshot.
+        // Restored approvals can run before model preparation. A setup failure
+        // must leave the action pending instead of producing an empty screenshot.
+        let computer: Computer;
+        try {
+          computer = await resolveComputer({ tool: definition, state });
+          if (computerTool !== definition) computerTool.computer = computer;
+          if (!signal?.aborted) await initComputerOnce(computer, state);
+        } catch (error) {
+          if (signal?.aborted) return buildStartedCancellationItem();
+          try {
+            emitToolEnd(
+              runner,
+              runContext,
+              agent,
+              computerTool,
+              REDACTED_TOOL_ERROR_MESSAGE,
+              toolCall,
+            );
+          } catch {
+            // A failing end hook must not mask the setup failure.
+          }
+          throw error;
+        }
+        if (signal?.aborted) return buildStartedCancellationItem();
+
         let output: string;
         try {
-          const computer = await resolveComputer({
-            tool: computerTool,
-            runContext,
-          });
-          if (signal?.aborted) {
-            return buildStartedCancellationItem();
-          }
           const actionResult = await _runComputerActionAndScreenshot(
             computer,
             toolCall,
@@ -2882,7 +2931,7 @@ export async function executeComputerActions(
         let customDataError: unknown;
         try {
           customData = await maybeExtractToolOutputCustomData(
-            computerTool.customDataExtractor,
+            definition.customDataExtractor,
             {
               runContext,
               tool: computerTool,

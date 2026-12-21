@@ -1259,36 +1259,49 @@ export async function resolveInterruptedTurn<TContext>(
   );
 
   // Computer actions may require approval; only pending approved actions are executed on resume.
-  const computerResults =
-    pendingComputerActions.length > 0
-      ? await executeComputerActions(
-          agent,
-          pendingComputerActions,
-          runner,
-          state._context,
-          undefined,
-          toolErrorFormatter,
-          signal,
-        )
-      : [];
-
   let resumeFailure: { error: unknown } | undefined;
-  const shellAndApplyPatchResults =
-    shellRuns.length > 0 || applyPatchRuns.length > 0
-      ? await executeShellAndApplyPatchActionsInOrder({
-          agent,
-          sourceItems: originalPreStepItems,
-          shellActions: shellRuns,
-          onResumeFailure: (error) => {
-            resumeFailure = { error };
-          },
-          applyPatchActions: applyPatchRuns,
-          runner,
-          state,
-          toolErrorFormatter,
-          signal,
-        })
-      : [];
+  let localResults: RunItem[] = [];
+  if (pendingComputerActions.length > 0) {
+    try {
+      localResults = await executeComputerActions(
+        agent,
+        pendingComputerActions,
+        runner,
+        state,
+        undefined,
+        toolErrorFormatter,
+        signal,
+      );
+    } catch (error) {
+      // Commit completed siblings through the same partial step as native failures.
+      // The computer and the following local actions still need their approvals.
+      resumeFailure = { error };
+      localResults = pendingApprovalItems.filter(
+        (item) =>
+          item.agent === agent &&
+          (item.rawItem.type === 'computer_call' ||
+            item.rawItem.type === 'shell_call' ||
+            item.rawItem.type === 'apply_patch_call'),
+      );
+    }
+  }
+
+  if (!resumeFailure && (shellRuns.length > 0 || applyPatchRuns.length > 0)) {
+    const nativeResults = await executeShellAndApplyPatchActionsInOrder({
+      agent,
+      sourceItems: originalPreStepItems,
+      shellActions: shellRuns,
+      onResumeFailure: (error) => {
+        resumeFailure = { error };
+      },
+      applyPatchActions: applyPatchRuns,
+      runner,
+      state,
+      toolErrorFormatter,
+      signal,
+    });
+    localResults.push(...nativeResults);
+  }
   const pendingFunctionToolsNotFound = resumeFailure
     ? []
     : filterPendingActions(
@@ -1339,7 +1352,7 @@ export async function resolveInterruptedTurn<TContext>(
     const key = getLocalCompactionPairKey(item.rawItem);
     if (key) approvals.set(key, item._compactionApprovalId);
   }
-  for (const result of [...computerResults, ...shellAndApplyPatchResults]) {
+  for (const result of localResults) {
     if (result.type === 'tool_call_output_item') {
       const key = getLocalCompactionPairKey(result.rawItem);
       const id = key && approvals.get(key);
@@ -1348,10 +1361,7 @@ export async function resolveInterruptedTurn<TContext>(
     appendIfNew(result);
   }
 
-  const additionalInterruptions = collectInterruptions(
-    [],
-    [...computerResults, ...shellAndApplyPatchResults],
-  );
+  const additionalInterruptions = collectInterruptions([], localResults);
 
   if (resumeFailure) {
     for (const approval of additionalInterruptions) {
@@ -1616,7 +1626,7 @@ export async function resolveTurnAfterModelResponse<
         (run) => !suppressedToolCalls.has(run.toolCall),
       ),
       runner,
-      state._context,
+      state,
       undefined,
       toolErrorFormatter,
       executionSignal,

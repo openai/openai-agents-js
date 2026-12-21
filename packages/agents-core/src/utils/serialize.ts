@@ -72,7 +72,7 @@ export function serializeTool(tool: Tool<any>): SerializedTool {
     // When a computer is created lazily via an initializer, serializeTool can be called before initialization (e.g., manual serialize without running the agent).
     if (!isComputerInstance(tool.computer)) {
       throw new UserError(
-        'Computer tool is not initialized for serialization. Call resolveComputer({ tool, runContext }) first (for example, when building a model payload outside Runner.run).',
+        'Computer tool is not initialized for serialization. Use Runner.run or provide a computer instance directly.',
       );
     }
     return {

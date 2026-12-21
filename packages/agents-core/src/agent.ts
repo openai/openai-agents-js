@@ -19,6 +19,7 @@ import {
 } from './defaultModel';
 import { RunContext } from './runContext';
 import {
+  trackAgentToolComputers,
   type FunctionTool,
   type FunctionToolResult,
   tool,
@@ -1040,6 +1041,8 @@ export class Agent<
           context: runContext,
           ...(combinedSignal ? { signal: combinedSignal } : {}),
         };
+        const finishComputers = trackAgentToolComputers(runner, details);
+        let interrupted = false;
         try {
           const result = shouldStream
             ? await runner.run(this, runInput, {
@@ -1154,15 +1157,15 @@ export class Agent<
               : (normalizedRawOutputText ?? finalOutputText ?? '');
           }
 
-          if (details?.toolCall) {
-            saveAgentToolRunResult(
-              details.toolCall,
-              completedResultWithAgentToolInvocation,
-            );
-          }
+          saveAgentToolRunResult(
+            details,
+            completedResultWithAgentToolInvocation,
+          );
+          interrupted = (completedResult.interruptions?.length ?? 0) > 0;
           return outputText;
         } finally {
           cleanupSignalListeners();
+          await finishComputers(interrupted);
         }
       },
     });

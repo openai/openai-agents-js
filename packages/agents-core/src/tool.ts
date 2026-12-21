@@ -1,5 +1,9 @@
-import { cooperativeSignal } from './runner/cooperativeCancellation';
+import {
+  checkCancellation,
+  cooperativeSignal,
+} from './runner/cooperativeCancellation';
 import type { Agent } from './agent';
+import { closeAgentToolRun, getAgentToolRun } from './agentToolRunResults';
 import type { MCPTool } from './mcpShared';
 import type { Computer } from './computer';
 import type { Shell, ShellAction } from './shell';
@@ -20,7 +24,8 @@ import {
   isSiblingCancellationSignal,
 } from './utils/abortSignals';
 import { RunContext } from './runContext';
-import type { RunConfig } from './run';
+import type { RunConfig, Runner } from './run';
+import type { RunState } from './runState';
 import type { RunResult } from './result';
 import { ToolTimeoutError, UserError } from './errors';
 import {
@@ -773,27 +778,137 @@ export function computerTool<
   return tool;
 }
 
-type ResolvedComputer<Context> = {
+type ResolvedComputer = {
   computer: Computer;
-  dispose?: ComputerDispose<Context, Computer>;
+  dispose?: () => void | Promise<void>;
 };
 
+// Parallel agent tools can share the same RunContext. The live run owns the
+// computers, including any child runs suspended for approval.
+type ComputerRun<Context> = Pick<RunState<Context, any>, '_context'>;
 type AnyComputerTool = ComputerTool<any, Computer>;
+/** @internal */
+export type ComputerScope = {
+  computers: Map<AnyComputerTool, Promise<ResolvedComputer>>;
+  children: Map<string, ComputerScope>;
+  initialized: WeakMap<Computer, Promise<void>>;
+};
 
-// Keeps per-tool cache of computer instances keyed by RunContext so each run gets its own instance.
-const computerCache = new WeakMap<
-  AnyComputerTool,
-  WeakMap<RunContext<any>, ResolvedComputer<any>>
+const computerScopes = new WeakMap<ComputerRun<any>, ComputerScope>();
+
+function computerScope(state: ComputerRun<any>): ComputerScope {
+  let scope = computerScopes.get(state);
+  if (!scope) {
+    scope = {
+      computers: new Map(),
+      children: new Map(),
+      initialized: new WeakMap(),
+    };
+    computerScopes.set(state, scope);
+  }
+  return scope;
+}
+
+/** @internal */
+export async function initComputerOnce(
+  computer: Computer,
+  state: ComputerRun<any>,
+): Promise<void> {
+  if (typeof computer.initRun !== 'function') {
+    return;
+  }
+  const initMap = computerScope(state).initialized;
+  const existing = initMap.get(computer);
+  if (existing) {
+    await existing;
+    return;
+  }
+  const initPromise = (async () => {
+    checkCancellation(state._context);
+    await computer.initRun?.(state._context);
+  })();
+  initMap.set(computer, initPromise);
+  try {
+    await initPromise;
+  } catch (error) {
+    initMap.delete(computer);
+    throw error;
+  }
+}
+
+// Agent.asTool uses a fresh Runner per invocation and reconstructs a child
+// RunState even on a live resume. Attach at state creation because a runner
+// can preserve an interruption and reject before returning its result.
+const agentToolStarts = new WeakMap<
+  Runner,
+  (state: ComputerRun<any>) => void
 >();
-// Tracks the initializer so we do not overwrite the callable on the tool when we memoize the resolved instance.
+
+/** @internal */
+export function takeChildComputers(parent: ComputerRun<any>, callId: string) {
+  const children = computerScopes.get(parent)?.children;
+  const scope = children?.get(callId);
+  children?.delete(callId);
+  return scope;
+}
+
+/** @internal */
+export async function finishAgentToolRun(
+  parent: ComputerRun<any>,
+  callId: string,
+  scope: ComputerScope,
+  checkpointSaved: boolean,
+) {
+  if (checkpointSaved) {
+    computerScope(parent).children.set(callId, scope);
+  } else {
+    await disposeComputerScope(scope);
+  }
+}
+
+/** @internal */
+export function startAgentToolComputers(
+  runner: Runner,
+  state: ComputerRun<any>,
+) {
+  const start = agentToolStarts.get(runner);
+  if (start) {
+    agentToolStarts.delete(runner);
+    start(state);
+  }
+}
+
+/** @internal */
+export function trackAgentToolComputers(
+  runner: Runner,
+  details?: ToolCallDetails,
+) {
+  const link = getAgentToolRun(details);
+  let child: ComputerRun<any> | undefined;
+  agentToolStarts.set(runner, (state) => {
+    child = state;
+    const scope = link?.resume?.();
+    if (scope) computerScopes.set(state, scope);
+  });
+
+  return async (interrupted: boolean) => {
+    if (!child) return;
+    const scope = computerScopes.get(child);
+    if (!scope) return;
+    computerScopes.delete(child);
+    // A timed-out invocation can finish after the parent has stopped listening.
+    if (interrupted && link && !link.closed) {
+      link.interrupted = scope;
+    } else {
+      await disposeComputerScope(scope);
+    }
+  };
+}
+
+// Preserve the initializer when the resolved instance is exposed on the tool.
 const computerInitializerMap = new WeakMap<
   AnyComputerTool,
   ComputerInitializer<any, any>
->();
-// Allows cleanup routines to find all resolved computer instances for a given run context.
-const computersByRunContext = new WeakMap<
-  RunContext<any>,
-  Map<AnyComputerTool, ResolvedComputer<any>>
 >();
 
 function getComputerInitializer<Context>(
@@ -813,118 +928,107 @@ function getComputerInitializer<Context>(
   return undefined;
 }
 
-function trackResolvedComputer<Context>(
-  tool: ComputerTool<Context, any>,
-  runContext: RunContext<Context>,
-  resolved: ResolvedComputer<Context>,
+/** @internal */
+export async function computerToolForRun(
+  tool: AnyComputerTool,
+  state: ComputerRun<any>,
 ) {
-  let resolvedByRun = computersByRunContext.get(runContext);
-  if (!resolvedByRun) {
-    resolvedByRun = new Map();
-    computersByRunContext.set(runContext, resolvedByRun);
-  }
-  resolvedByRun.set(tool as AnyComputerTool, resolved);
+  const initializer = getComputerInitializer(tool);
+  if (!initializer) return tool;
+  // A restored action may still require a safety check before acquisition.
+  const pending = computerScopes.get(state)?.computers.get(tool);
+  // Read class accessors on the configured instance. The per-run computer
+  // must be an own data property, independent of any inherited setter.
+  return {
+    type: tool.type,
+    name: tool.name,
+    computer: pending ? (await pending).computer : initializer,
+    needsApproval: tool.needsApproval,
+    onSafetyCheck: tool.onSafetyCheck,
+    customDataExtractor: tool.customDataExtractor,
+  } satisfies AnyComputerTool;
 }
 
-/**
- * Returns a computer instance for the provided run context. Caches per run to avoid sharing across runs.
- * @internal
- */
+/** @internal */
 export async function resolveComputer<
   Context,
   TComputer extends Computer = Computer,
 >(args: {
   tool: ComputerTool<Context, TComputer>;
-  runContext: RunContext<Context>;
+  state: ComputerRun<Context>;
 }): Promise<TComputer> {
-  const { tool, runContext } = args;
-  // Cache instances per RunContext so a single Computer is not shared across simultaneous runs.
-  const toolKey = tool as AnyComputerTool;
-  let perContext = computerCache.get(toolKey);
-  if (!perContext) {
-    perContext = new WeakMap();
-    computerCache.set(toolKey, perContext);
+  const { tool, state } = args;
+  const { computers } = computerScope(state);
+  const key = tool as AnyComputerTool;
+  let pending = computers.get(key);
+  if (!pending) {
+    pending = createComputer(tool, state._context).catch((error) => {
+      computers.delete(key);
+      throw error;
+    });
+    computers.set(key, pending);
   }
+  return (await pending).computer as TComputer;
+}
 
-  const cached = perContext.get(runContext);
-  if (cached) {
-    trackResolvedComputer(tool, runContext, cached);
-    return cached.computer as TComputer;
-  }
-
-  const initializerConfig = getComputerInitializer(tool);
-  const lifecycle =
-    initializerConfig && isComputerProvider(initializerConfig)
-      ? initializerConfig
-      : isComputerProvider(tool.computer)
-        ? (tool.computer as ComputerProvider<Context, any>)
-        : undefined;
-  const initializer =
-    typeof initializerConfig === 'function'
-      ? initializerConfig
-      : (lifecycle?.create ??
-        (typeof tool.computer === 'function'
-          ? (tool.computer as ComputerCreate<Context, TComputer>)
-          : undefined));
-  const disposer = lifecycle?.dispose;
-
-  const computer =
-    initializer && typeof initializer === 'function'
-      ? await initializer({ runContext })
-      : (tool.computer as Computer);
-
+async function createComputer<Context>(
+  tool: ComputerTool<Context, any>,
+  runContext: RunContext<Context>,
+): Promise<ResolvedComputer> {
+  const initializer = getComputerInitializer(tool);
+  const { create, dispose } =
+    typeof initializer === 'function'
+      ? { create: initializer, dispose: undefined }
+      : (initializer ?? {});
+  const computer = create
+    ? await create({ runContext })
+    : (tool.computer as Computer);
   if (!computer) {
     throw new UserError(
       'The computer tool did not provide a computer instance.',
     );
   }
 
-  const resolved: ResolvedComputer<Context> = {
+  tool.computer = computer;
+  return {
     computer,
-    dispose: disposer,
+    dispose: dispose && (() => dispose({ runContext, computer })),
   };
-  perContext.set(runContext, resolved);
-  trackResolvedComputer(tool, runContext, resolved);
-  tool.computer = computer as ComputerConfig<Context, TComputer>;
-  return computer as TComputer;
 }
 
-/**
- * Disposes any computer instances created for the provided run context.
- * @internal
- */
-export async function disposeResolvedComputers<Context>({
-  runContext,
-}: {
-  runContext: RunContext<Context>;
-}): Promise<void> {
-  const resolvedByRun = computersByRunContext.get(runContext);
-  if (!resolvedByRun) {
-    return;
+/** @internal */
+export async function disposeResolvedComputers<Context>(
+  state: ComputerRun<Context>,
+): Promise<void> {
+  const scope = computerScopes.get(state);
+  if (!scope) return;
+  // A failed model preparation can be retried with the same live state.
+  // Detach acquired resources but keep successful setup for static computers.
+  computerScopes.set(state, {
+    computers: new Map(),
+    children: new Map(),
+    initialized: scope.initialized,
+  });
+  await disposeComputerScope(scope);
+}
+
+async function disposeComputerScope({
+  computers,
+  children,
+}: ComputerScope): Promise<void> {
+  for (const child of children.values()) {
+    await disposeComputerScope(child);
   }
-  computersByRunContext.delete(runContext);
-
-  const disposers: Array<() => Promise<void>> = [];
-
-  for (const [tool, resolved] of resolvedByRun.entries()) {
-    const perContext = computerCache.get(tool);
-    perContext?.delete(runContext);
-
-    const storedInitializer = getComputerInitializer(tool);
-    if (storedInitializer) {
-      tool.computer = storedInitializer;
+  for (const [tool, pending] of computers) {
+    // A sibling can fail while preparation is still acquiring this computer.
+    const resolved = await pending.catch(() => undefined);
+    if (!resolved) continue;
+    const initializer = computerInitializerMap.get(tool);
+    if (initializer && tool.computer === resolved.computer) {
+      tool.computer = initializer;
     }
-
-    if (resolved.dispose) {
-      disposers.push(async () => {
-        await resolved.dispose?.({ runContext, computer: resolved.computer });
-      });
-    }
-  }
-
-  for (const dispose of disposers) {
     try {
-      await dispose();
+      await resolved.dispose?.();
     } catch (error) {
       logToolActionWarning(
         logger,
@@ -2178,6 +2282,8 @@ async function invokeFunctionToolWithTimeout<
       new Promise<never>((_, reject) => {
         timeoutId = setTimeout(() => {
           timeoutTriggered = true;
+          // A late child cannot publish an approval while the timeout handler runs.
+          closeAgentToolRun(getAgentToolRun(details));
           reject(timeoutError);
           timeoutController.abort(timeoutError);
         }, timeoutMs);

@@ -98,7 +98,7 @@ export async function finalizeSandboxRuntime<TContext>(args: {
 
   if (!preserveSessionsForInterruption) {
     try {
-      await disposeResolvedComputers({ runContext: state._context });
+      await disposeResolvedComputers(state);
     } catch (error) {
       logToolActionWarning(
         logger,
