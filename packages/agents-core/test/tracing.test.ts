@@ -53,6 +53,9 @@ import {
   dispatchSpanStart,
   dispatchTrace,
   addTraceProcessor,
+  supportsTraceProcessorManagement,
+  getTraceProcessors,
+  removeTraceProcessor,
   setTraceProcessors,
   setTracingDisabled,
   setTracingIdGenerator,
@@ -423,6 +426,25 @@ describe('Trace & Span lifecycle', () => {
       delete globalHolder[symbol];
     } else {
       globalHolder[symbol] = original;
+    }
+  });
+
+  it('reports an older global provider before an integration registers', () => {
+    const legacy = { registerProcessor: vi.fn(), setProcessors: vi.fn() };
+    vi.stubGlobal(Symbol.for('openai.agents.core.traceProvider'), legacy);
+    try {
+      const processor = new TestProcessor();
+      const guidance = /upgrade.*@openai\/agents-core.*same version/i;
+      expect(supportsTraceProcessorManagement()).toBe(false);
+      expect(getTraceProcessors).toThrow(guidance);
+      expect(() => removeTraceProcessor(processor)).toThrow(guidance);
+      expect(legacy.registerProcessor).not.toHaveBeenCalled();
+      expect(legacy.setProcessors).not.toHaveBeenCalled();
+
+      addTraceProcessor(processor);
+      expect(legacy.registerProcessor).toHaveBeenCalledWith(processor);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 
@@ -887,6 +909,24 @@ describe('Runner tracing configuration', () => {
       ).toEqual(['after']);
     },
   );
+
+  it('preserves pending call IDs on a miss and stops them on removal', async () => {
+    const observer = new CallIdProcessor();
+    const other = new TestProcessor();
+    setTraceProcessors([observer]);
+    observer.onSpanStart = async (span) => {
+      if (span.spanData.type === 'function') removeTraceProcessor(other);
+    };
+
+    const runner = new Runner();
+    await runner.run(lookupAgent('missing'), 'go');
+    addTraceProcessor(other);
+    await runner.run(lookupAgent('removed'), 'go');
+    await runner.run(lookupAgent('next'), 'go');
+    expect(
+      observer.onFunctionToolCallId.mock.calls.map(([, id]) => id),
+    ).toEqual(['missing', 'next']);
+  });
 
   it('does not start a tool cancelled during the notification', async () => {
     const controller = new AbortController();
@@ -2377,6 +2417,78 @@ describe('completed trace dispatch helpers', () => {
     expect(processor.tracesEnded).toHaveLength(0);
     expect(processor.spansStarted).toHaveLength(0);
     expect(processor.spansEnded).toHaveLength(0);
+  });
+
+  it('keeps an ordered snapshot of registrations across additions and replacements', () => {
+    const first = new TestProcessor();
+    const second = new TestProcessor();
+    setTraceProcessors([first, second, first]);
+    expect(supportsTraceProcessorManagement()).toBe(true);
+    const snapshot = getTraceProcessors();
+
+    addTraceProcessor(second);
+    expect(getTraceProcessors()).toHaveLength(4);
+    setTraceProcessors([]);
+    expect(getTraceProcessors()).toHaveLength(0);
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    expect(snapshot).toHaveLength(3);
+    expect(snapshot[0]).toBe(first);
+    expect(snapshot[1]).toBe(second);
+    expect(snapshot[2]).toBe(first);
+  });
+
+  it('detaches every registration of one instance and leaves cleanup to its owner', async () => {
+    const first = new TestProcessor();
+    const owned = new TestProcessor();
+    const last = new TestProcessor();
+    const survivorShutdown = vi.spyOn(first, 'shutdown');
+    const survivorFlush = vi.spyOn(first, 'forceFlush');
+    const shutdown = vi.spyOn(owned, 'shutdown');
+    const flush = vi.spyOn(owned, 'forceFlush');
+    setTraceProcessors([first, owned, last, owned]);
+    const snapshot = getTraceProcessors();
+
+    removeTraceProcessor(owned);
+    removeTraceProcessor(owned);
+    expect(snapshot).toHaveLength(4);
+    const remaining = getTraceProcessors();
+    expect(remaining).toHaveLength(2);
+    expect(remaining[0]).toBe(first);
+    expect(remaining[1]).toBe(last);
+
+    expect(survivorShutdown).not.toHaveBeenCalled();
+    await getGlobalTraceProvider().forceFlush();
+    expect(survivorFlush).toHaveBeenCalledOnce();
+    setTraceProcessors([]);
+    expect(survivorShutdown).toHaveBeenCalledOnce();
+    expect(flush).not.toHaveBeenCalled();
+    expect(shutdown).not.toHaveBeenCalled();
+  });
+
+  it('finishes the current event in order and uses the new list for the next event', async () => {
+    const events: string[] = [];
+    const first = new TestProcessor();
+    const later = new TestProcessor();
+    first.onTraceStart = async () => {
+      events.push('first start');
+      await Promise.resolve();
+      removeTraceProcessor(later);
+    };
+    later.onTraceStart = async () => {
+      events.push('later start');
+    };
+    first.onTraceEnd = async () => {
+      events.push('first end');
+    };
+    later.onTraceEnd = async () => {
+      events.push('later end');
+    };
+    setTracingDisabled(false);
+    setTraceProcessors([first, later]);
+
+    await dispatchTrace(new Trace({ name: 'remove during start' }));
+    expect(events).toEqual(['first start', 'later start', 'first end']);
+    expect(getTraceProcessors()).toEqual([first]);
   });
 
   it('dispatches completed traces and spans through global helpers', async () => {
