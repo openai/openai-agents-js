@@ -333,15 +333,7 @@ function resolveDefaultCodexApiKey(options?: CodexOptions): string | undefined {
     return options.apiKey;
   }
 
-  const envOverride = options?.env;
-  if (envOverride?.CODEX_API_KEY) {
-    return envOverride.CODEX_API_KEY;
-  }
-  if (envOverride?.OPENAI_API_KEY) {
-    return envOverride.OPENAI_API_KEY;
-  }
-
-  const env = loadEnv();
+  const env = options?.env ?? loadEnv();
   if (env.CODEX_API_KEY) {
     return env.CODEX_API_KEY;
   }
