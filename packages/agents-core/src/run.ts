@@ -2490,6 +2490,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
 
     let sentInputToModel = false;
     let streamInputPersisted = false;
+    const recordInputFailure = (error: unknown) =>
+      result._recordFailure(error, 'input_guardrail');
     let guardrailTracker = createGuardrailTracker();
     const persistStreamInputIfNeeded = async () => {
       if (streamInputPersisted || !ensureStreamInputPersisted) {
@@ -2676,6 +2678,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         await finalizeOutputGuardrails({
           state: result.state,
           runnerOutputGuardrails: this.outputGuardrailDefs,
+          onGuardrailFailure: (error) =>
+            result._recordFailure(error, 'output_guardrail'),
           output: currentStep.output,
           redactedOutput: OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
           guardedTerminalToolOutput: hasTerminalToolOutputSource(result.state),
@@ -2995,9 +2999,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             guardrailHandlers: {
               onParallelPromise: guardrailTracker.setPromise,
               onParallelTripwire: guardrailTracker.markTripwireTriggered,
-              onParallelError: (err) => {
-                guardrailTracker.setError(err);
-              },
+              onParallelError: guardrailTracker.setError,
+              onBlockingError: recordInputFailure,
             },
             emitAgentStart: (context, agent, inputItems) => {
               this.emit('agent_start', context, agent, inputItems);
@@ -3062,6 +3065,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             guardrailTracker,
             serverConversationTracker,
             sessionInputUpdate,
+            recordInputFailure,
           );
           captureSessionHistoryTransactionInputItems(
             options.session,
@@ -3284,6 +3288,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, result.state, recordUsage),
+                onStreamFailure: (error) =>
+                  result._recordFailure(error, 'model'),
                 canRetry: guardrailTracker.canRetry,
                 onModelTimeout: () => {
                   timedOutModelCallFailed = true;
@@ -3396,10 +3402,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 (schema) => schema.shape.type.value === lastStreamEventType,
               )?.shape.type.value ??
               (streamEventCount > 0 ? 'unknown' : 'none');
-            throw new ModelBehaviorError(
+            const error = new ModelBehaviorError(
               `Model did not produce a final response! Stream ended before response_done (event_count=${streamEventCount}, last_event_type=${lastEventKind}).`,
               result.state,
             );
+            result._recordFailure(error, 'model');
+            throw error;
           }
 
           result.state._lastTurnResponse = finalResponse;
@@ -3561,6 +3569,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const error = guardrailTracker.failed
         ? guardrailTracker.error
         : caughtError;
+      // A parallel check can take precedence over a failed model request.
+      if (guardrailTracker.failed) {
+        recordInputFailure(error);
+      }
       const restoredPendingTurn = rollbackUnstartedTurn(
         result.state,
         turnPendingModelRequest,
@@ -3852,6 +3864,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       sourceItems: (AgentInputItem | undefined)[],
       filteredItems?: AgentInputItem[],
     ) => void,
+    onHandoffInputError?: (error: unknown) => void,
   ): Promise<PreparedModelCall<TContext>> {
     const { model, explicitlyModelSet, resolvedModelName } =
       await this.#resolveModelForAgent(executionAgent);
@@ -3957,6 +3970,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         guardrailTracker,
         serverConversationTracker,
         options.signal,
+        onHandoffInputError,
       );
     }
 

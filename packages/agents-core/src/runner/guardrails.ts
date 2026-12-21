@@ -441,6 +441,7 @@ export async function finalizeOutputGuardrails<
   persistBlockedOutput?: () => Promise<void>;
   persistUnblockedFailure?: () => Promise<void>;
   onBlockedOutput?: () => void;
+  onGuardrailFailure?: (error: unknown) => void;
   releaseBlockedOutputPersistence: (state: RunState<TContext, TAgent>) => void;
 }): Promise<void> {
   const {
@@ -562,6 +563,12 @@ export async function finalizeOutputGuardrails<
             persistenceError;
         }
       }
+    }
+    if (
+      guardrailError instanceof OutputGuardrailTripwireTriggered ||
+      guardrailError instanceof GuardrailExecutionError
+    ) {
+      options.onGuardrailFailure?.(guardrailError);
     }
     throw guardrailError;
   }

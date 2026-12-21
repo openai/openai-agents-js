@@ -132,12 +132,14 @@ describe.each([false, true])(
           runHandoffInputGuardrails: true,
           callModelInputFilter: () => ({ input: [] }),
         };
-        const pending = stream
-          ? run(source, 'start', { ...options, stream: true }).then(
-              (r) => r.completed,
-            )
+        const result = stream
+          ? await run(source, 'start', { ...options, stream: true })
+          : undefined;
+        const pending = result
+          ? result.completed
           : run(source, 'start', options);
         const error = await pending.catch((e) => e);
+        if (result) expect(result.failureStage).toBe('input_guardrail');
         expect(error).toBeInstanceOf(
           failure === 'throw'
             ? GuardrailExecutionError

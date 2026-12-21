@@ -82,6 +82,7 @@ type ModelRetryHandlers = {
   canRetry?: () => boolean;
   onModelFailureUsage?: (usage: Usage) => void;
   onModelTimeout?: () => void;
+  onStreamFailure?: (error: unknown) => void;
   onPossiblyAcceptedRequestFailure?: () => void;
 };
 
@@ -1449,6 +1450,19 @@ export async function* getStreamedResponseWithRetry(
         if (!decision.retry) {
           markTimedOutFailure();
           markPossiblyAcceptedFailure();
+          if (handlers.onStreamFailure) {
+            try {
+              if (
+                error instanceof ModelTimeoutError ||
+                (!providerAdvice?.normalized?.isAbort &&
+                  !isAbortLikeError(error))
+              ) {
+                handlers.onStreamFailure(error);
+              }
+            } catch {
+              // Inspecting a provider error for diagnostics must never replace it.
+            }
+          }
           throw error;
         }
 
