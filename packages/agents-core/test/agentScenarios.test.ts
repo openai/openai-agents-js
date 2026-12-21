@@ -2783,6 +2783,97 @@ describe('Agent scenarios (examples and docs patterns)', () => {
     );
   });
 
+  it('sends only pending patch results and hosted MCP approvals after serialized resume', async () => {
+    const deleteFile = vi.fn(async () => ({ status: 'completed' as const }));
+    const onApproval = vi.fn(async () => ({ approve: true }));
+    const gate = tool({
+      name: 'gate',
+      description: 'Pause for approval.',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute: async () => 'approved',
+    });
+    const calls = (id: string) => [
+      applyPatchCall({ type: 'delete_file', path: id }, `patch-${id}`),
+      hostedMcpApprovalRequest(
+        `request-${id}`,
+        'records',
+        'lookup',
+        `item-${id}`,
+      ),
+    ];
+    const model = new ScriptedModel([
+      calls('first'),
+      [...calls('second'), functionToolCall(gate.name, '{}', 'gate-call')],
+      [textMessage('done')],
+    ]);
+    const agent = new Agent({
+      name: 'reviewer',
+      model,
+      tools: [
+        applyPatchTool({
+          editor: {
+            createFile: async () => {},
+            updateFile: async () => {},
+            deleteFile,
+          },
+        }),
+        hostedMcpTool({
+          serverLabel: 'records',
+          serverUrl: 'https://records.example/mcp',
+          requireApproval: 'always',
+          onApproval,
+        }),
+        gate,
+      ],
+    });
+
+    const paused = await run(agent, 'start', { conversationId: 'conv-resume' });
+    expect(model.calls).toHaveLength(2);
+    expect(deleteFile).toHaveBeenCalledTimes(2);
+    expect(onApproval).toHaveBeenCalledTimes(2);
+    expect(model.calls[1].request.input).toEqual([
+      {
+        type: 'apply_patch_call_output',
+        callId: 'patch-first',
+        status: 'completed',
+      },
+      expect.objectContaining({
+        type: 'hosted_tool_call',
+        name: 'mcp_approval_response',
+        providerData: { approval_request_id: 'request-first', approve: true },
+      }),
+    ]);
+
+    const state = await RunState.fromString(agent, paused.state.toString());
+    const interruptions = state.getInterruptions();
+    expect(interruptions).toHaveLength(1);
+    state.approve(interruptions[0]);
+    const resumed = await run(agent, state);
+
+    expect(resumed.finalOutput).toBe('done');
+    expect(deleteFile).toHaveBeenCalledTimes(2);
+    expect(onApproval).toHaveBeenCalledTimes(2);
+    expect(model.calls).toHaveLength(3);
+    expect(model.calls[2].request.conversationId).toBe('conv-resume');
+    expect(model.calls[2].request.input).toEqual([
+      {
+        type: 'apply_patch_call_output',
+        callId: 'patch-second',
+        status: 'completed',
+      },
+      expect.objectContaining({
+        type: 'hosted_tool_call',
+        name: 'mcp_approval_response',
+        providerData: { approval_request_id: 'request-second', approve: true },
+      }),
+      expect.objectContaining({
+        type: 'function_call_result',
+        callId: 'gate-call',
+      }),
+    ]);
+  });
+
   it('cancels streaming mid-output when consumer aborts', async () => {
     const model = new RecordingModel([
       textMessage('Chunk1 '),
