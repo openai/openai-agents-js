@@ -1,5 +1,30 @@
 # @openai/agents-openai
 
+## 0.25.0
+
+### Patch Changes
+
+- 6f259ac: fix(openai): Explain how to replace saved prompts in agent configuration and Chat Completions diagnostics.
+- 58f8a2a: fix(openai): reject cancelled Responses before running tools or requesting another turn (#2985)
+- fe98198: fix(openai): omit rejected Responses WebSocket URLs from parse errors (openai/openai-agents-python#6691)
+- e6ecda0: fix(agents-core): preserve streamed run failures during cleanup and reconcile failed input appends on live resume, including plain text in Conversations (openai/openai-agents-python#6831, openai/openai-agents-python#6775, openai/openai-agents-python#6771)
+- c632812: fix(openai): preserve computer calls and screenshots across Conversations session turns (#2968)
+- f207890: fix: improve tool tracing, session cleanup, and approval handling across SDKs
+- Updated dependencies [4ee7865]
+- Updated dependencies [6f259ac]
+- Updated dependencies [e5a3a6e]
+- Updated dependencies [ffa3a8a]
+- Updated dependencies [943aca0]
+- Updated dependencies [825a3d9]
+- Updated dependencies [e6ecda0]
+- Updated dependencies [89b6170]
+- Updated dependencies [dd57782]
+- Updated dependencies [f207890]
+- Updated dependencies [d0a1dfd]
+- Updated dependencies [ffb0c77]
+- Updated dependencies [3ec770d]
+  - @openai/agents-core@0.25.0
+
 ## 0.24.0
 
 ### Patch Changes

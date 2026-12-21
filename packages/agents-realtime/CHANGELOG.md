@@ -1,5 +1,39 @@
 # @openai/agents-realtime
 
+## 0.25.0
+
+### Patch Changes
+
+- bfb48c0: fix(realtime): isolate default audio settings and output modalities so editing a session payload cannot change other sessions (#2983).
+- 825a3d9: fix(mcp): Align strict local MCP approvals and input guardrails with dispatch while preserving explicit nulls. Reject unverifiable requests or restore again to review them. The SDK blocks changed arguments after approval. Upgrade workers before sharing RunState 1.28 checkpoints for tool-level approvals with null arguments and save them with state.toString() or JSON.stringify(state) (openai/openai-agents-python#6830).
+- 1a68a6d: fix(realtime): preserve the active agent and tool dispatch when reading the initial session config (#2981)
+- c8ed47d: fix(realtime): Ignore object key order when comparing history items so retained audio and MCP items no longer block unrelated deletions.
+- 87a8069: fix(realtime): prevent duplicate ScriptedRealtimeTransport.once() calls during nested emissions (#2977)
+- 75866e9: fix(realtime): preserve video track state when muting or unmuting WebRTC audio (#2986)
+- f207890: fix: improve tool tracing, session cleanup, and approval handling across SDKs
+- 03071a0: fix(realtime): Honor the model passed to `RealtimeSession.connect()` for one connection and restore the configured model on reconnect (#2978).
+- 8b07745: fix(realtime): Reject reordering existing history items before sending any changes (#2982).
+- 363a4d0: fix(realtime): keep tool dispatch consistent after handoff listener errors, skip MCP follow-ups after close, and allow reconnecting when a WebRTC data channel closes (#3016, #3013, #3018)
+- 47deca2: fix(realtime): Avoid duplicate creates when a history update repeats a pending message correction (#2988).
+- f4bd1bc: fix(realtime): prevent a preview voice from overriding the next connection (#3015)
+- 050ca5b: fix(realtime): cancel the active WebRTC response when an `agent_start` listener interrupts synchronously (#3014)
+- 313f59a: fix(realtime): Keep the active agent and tool dispatch consistent when session updates fail or overlap (#2984, #2987).
+- a84924c: docs(realtime): document the item and call IDs custom transports need for tool results (#3017)
+- Updated dependencies [4ee7865]
+- Updated dependencies [6f259ac]
+- Updated dependencies [e5a3a6e]
+- Updated dependencies [ffa3a8a]
+- Updated dependencies [943aca0]
+- Updated dependencies [825a3d9]
+- Updated dependencies [e6ecda0]
+- Updated dependencies [89b6170]
+- Updated dependencies [dd57782]
+- Updated dependencies [f207890]
+- Updated dependencies [d0a1dfd]
+- Updated dependencies [ffb0c77]
+- Updated dependencies [3ec770d]
+  - @openai/agents-core@0.25.0
+
 ## 0.24.0
 
 ### Patch Changes
