@@ -1,5 +1,30 @@
 # @openai/agents-extensions
 
+## 0.25.0
+
+### Patch Changes
+
+- d8b2b10: fix(a2a): reject oversized requests before copying content or reading a continuation task (openai/openai-agents-python#6784)
+- 294cada: fix(codex): Respect explicit `codexOptions.env` values, including `{}`, when resolving API keys in `codexTool()` (openai/openai-agents-python#6685).
+- 81bcee5: fix(ai-sdk): honor `x-should-retry: false` when OpenAI Responses or Chat Completions returns HTTP 429 and the agent follows provider retry advice
+- f207890: fix: improve tool tracing, session cleanup, and approval handling across SDKs
+- 23004bd: feat(extensions): expose local agents as A2A tasks with progress, cancellation and private approval resumption
+- f1f51ac: fix: show hosted MCP tool names, arguments, and failures in AI SDK UI without dispatching client tools (#3035)
+- Updated dependencies [4ee7865]
+- Updated dependencies [6f259ac]
+- Updated dependencies [e5a3a6e]
+- Updated dependencies [ffa3a8a]
+- Updated dependencies [943aca0]
+- Updated dependencies [825a3d9]
+- Updated dependencies [e6ecda0]
+- Updated dependencies [89b6170]
+- Updated dependencies [dd57782]
+- Updated dependencies [f207890]
+- Updated dependencies [d0a1dfd]
+- Updated dependencies [ffb0c77]
+- Updated dependencies [3ec770d]
+  - @openai/agents-core@0.25.0
+
 ## 0.24.0
 
 ### Minor Changes

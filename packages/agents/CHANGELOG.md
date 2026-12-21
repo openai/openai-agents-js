@@ -1,5 +1,44 @@
 # @openai/agents
 
+## 0.25.0
+
+### Patch Changes
+
+- 89b6170: feat(tracing): Let integrations inspect registered trace processors and remove their own instances without shutting them down, following openai/openai-agents-python#6688. Use `supportsTraceProcessorManagement()` before registering if an older SDK may have installed the global provider.
+- f207890: fix: improve tool tracing, session cleanup, and approval handling across SDKs
+- Updated dependencies [4ee7865]
+- Updated dependencies [6f259ac]
+- Updated dependencies [58f8a2a]
+- Updated dependencies [fe98198]
+- Updated dependencies [bfb48c0]
+- Updated dependencies [e5a3a6e]
+- Updated dependencies [ffa3a8a]
+- Updated dependencies [943aca0]
+- Updated dependencies [825a3d9]
+- Updated dependencies [e6ecda0]
+- Updated dependencies [1a68a6d]
+- Updated dependencies [89b6170]
+- Updated dependencies [c632812]
+- Updated dependencies [dd57782]
+- Updated dependencies [c8ed47d]
+- Updated dependencies [87a8069]
+- Updated dependencies [75866e9]
+- Updated dependencies [f207890]
+- Updated dependencies [03071a0]
+- Updated dependencies [8b07745]
+- Updated dependencies [363a4d0]
+- Updated dependencies [47deca2]
+- Updated dependencies [f4bd1bc]
+- Updated dependencies [050ca5b]
+- Updated dependencies [d0a1dfd]
+- Updated dependencies [313f59a]
+- Updated dependencies [a84924c]
+- Updated dependencies [ffb0c77]
+- Updated dependencies [3ec770d]
+  - @openai/agents-core@0.25.0
+  - @openai/agents-openai@0.25.0
+  - @openai/agents-realtime@0.25.0
+
 ## 0.24.0
 
 ### Patch Changes
