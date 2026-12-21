@@ -43,6 +43,12 @@ The `finalOutput` property contains the final output of the last agent that ran.
 - The inferred validation output type — if the agent has a supported Standard Schema value defined as its output type. The output is parsed and validated synchronously against this schema.
 - `undefined` — if the agent did not produce an output (for example stopped before it could produce an output)
 
+By default, the SDK sends function tool results back to the model for another turn. If [`toolUseBehavior`](/openai-agents-js/guides/agents#forcing-tool-use) ends the run directly, the SDK skips that turn. With `'stop_on_first_tool'`, the SDK converts the first tool result to a string. With `stopAtToolNames`, the SDK converts the first matching result to a string. For example, if a calculator returns `42`, the default text output is `"42"`.
+
+The SDK still applies `outputType` when you read `finalOutput`. For structured output, make sure the tool result converts to JSON that matches the schema. If the tool returns a plain-text error, reading `finalOutput` can throw even after the run completes.
+
+If you configure [output guardrails](/openai-agents-js/guides/guardrails#output-guardrails), the SDK also applies `outputType` before calling them. A parsing or validation error can cause the run to fail before the guardrails execute.
+
 For a [streamed run](#streamed-results), await `stream.completed` and check for cancellation or pending approvals before you read `finalOutput`. A run that pauses for approval can end without a final output.
 
 If you are using handoffs with different output types, you should use the `Agent.create()` method instead of the `new Agent()` constructor to create your agents.
