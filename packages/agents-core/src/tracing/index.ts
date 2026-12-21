@@ -68,6 +68,26 @@ export function addTraceProcessor(processor: TracingProcessor): void {
 }
 
 /**
+ * Return a frozen snapshot of trace processors in registration order, including
+ * duplicates. The processors themselves are shared with the provider.
+ */
+export function getTraceProcessors(): readonly TracingProcessor[] {
+  return getGlobalTraceProvider().getProcessors();
+}
+
+/**
+ * Remove all registrations of this exact instance. Missing processors are ignored.
+ * Remove between traces. An event already in progress can still reach the processor,
+ * and later events, including matching end events, use the updated registrations.
+ * A change also stops pending tool call ID notifications for the current span.
+ * The owner is responsible for flushing and shutting down the processor after
+ * its work finishes.
+ */
+export function removeTraceProcessor(processor: TracingProcessor): void {
+  getGlobalTraceProvider().removeProcessor(processor);
+}
+
+/**
  * Set the list of processors. This will replace any existing processors.
  *
  * @param processors - The list of processors to set.

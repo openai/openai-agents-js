@@ -25,6 +25,11 @@ describe('index.ts', () => {
     expect(agent).toBeDefined();
     expect(agent.name).toEqual('TestAgent');
     expect(typeof AgentsCore.setSensitiveDataLoggingEnabled).toBe('function');
+    expect(typeof AgentsCore.getTraceProcessors).toBe('function');
+    expectTypeOf(AgentsCore.getTraceProcessors).returns.toEqualTypeOf<
+      readonly AgentsCore.TracingProcessor[]
+    >();
+    expect(typeof AgentsCore.removeTraceProcessor).toBe('function');
     expect(typeof AgentsCore.RunCompactionItem).toBe('function');
     expect(typeof AgentsCore.RunInputItem).toBe('function');
     expect(typeof AgentsCore.isSessionHistoryTransactionAwareSession).toBe(

@@ -22,6 +22,11 @@ describe('Exports', () => {
     const agent = new Agents.Agent({ name: 'Test' });
     expect(agent.name).toBe('Test');
     expect(typeof Agents.setSensitiveDataLoggingEnabled).toBe('function');
+    expect(typeof Agents.getTraceProcessors).toBe('function');
+    expectTypeOf(Agents.getTraceProcessors).returns.toEqualTypeOf<
+      readonly Agents.TracingProcessor[]
+    >();
+    expect(typeof Agents.removeTraceProcessor).toBe('function');
     expect(typeof Agents.RunCompactionItem).toBe('function');
     expect(typeof Agents.RunInputItem).toBe('function');
     expect(typeof Agents.isSessionHistoryTransactionAwareSession).toBe(
