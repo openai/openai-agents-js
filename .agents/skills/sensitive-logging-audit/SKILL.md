@@ -18,6 +18,14 @@ The two logger flags have a narrow contract:
 
 They are not general "hide every caller-configurable string" flags. Agent names, tool names, model names, session IDs, call IDs, trace/span IDs, response IDs, counts, byte lengths, durations, enum values, booleans, status codes, and similar operational metadata are not sensitive under this contract merely because an application can choose their values. Treat one of these as sensitive only when concrete source tracing proves that the field carries or is derived from actual model/tool input or output, or when a separate documented policy explicitly covers it.
 
+## Focused diagnostic review
+
+For implementation review, use this section only. Follow changed data or a newly reachable failure through callers, aliases and wrappers to diagnostics, including unchanged logging calls. Distinguish intentional output from diagnostic copies. For model and tool data, check `dontLogModelData` and `dontLogToolData` in `packages/agents-core/src/config.ts` and the helpers in `packages/agents-core/src/logger.ts`. For mixed data, either flag requires redaction. Verify that redaction precedes formatting or inspecting sensitive values.
+
+Check what the logger, handler or exporter actually receives. A fixed message can still pass sensitive data through extra arguments, an error's `cause` or stack, a URL or structured metadata. Check the applicable policy separately for exceptions, warnings and telemetry. Use the relevant [validation cases](references/redaction-validation.md#required-validation-matrix) to assess caller tests, including diagnostic mode and fallback or cleanup. Report supported exposure paths and material uncertainty in the assigned review.
+
+This read-only check requires no inventory, global scan or additional report. Use the full workflow below for a dedicated audit.
+
 ## Workflow
 
 ### 1. Establish the baseline

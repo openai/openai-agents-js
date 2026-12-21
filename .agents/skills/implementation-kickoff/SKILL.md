@@ -5,12 +5,12 @@ description: Carry implementation through an isolated worktree and local handoff
 
 # Implementation Kickoff
 
-Use this skill as the explicit transition from an agreed implementation scope to isolated execution. Keep the user's original checkout and existing branches unchanged, and finish with a clean local branch that is ready for the user to push.
+Use this skill when the user directly requests implementation with it. Keep the user's original checkout and existing branches unchanged, and finish with a clean local branch that is ready for the user to push.
 
 ## Non-negotiable boundaries
 
-- Treat explicit invocation of this skill as authorization to fetch, create one dedicated worktree, rebase or replay task-owned changes, create the final local branch, stage task-owned files, and create one local commit. It never authorizes push, pull-request creation, or any GitHub mutation.
-- Do not start during an investigation-only phase or before a required user approval. Finish planning and any required implementation scope contract first.
+- Explicit user invocation satisfies the [local Git approval rule](../../../AGENTS.md#git-worktree-and-branch-safety) for fetching, creating and entering one dedicated worktree, rebasing or replaying task-owned changes, creating and switching to the final local branch, staging shipped files and creating one local commit. Record this once in the task notes and reuse it across pauses, review fixes and base refreshes. Never push, open a PR or mutate GitHub.
+- A clear implementation request needs no separate plan sign-off. Plan and establish the scope contract first. Honor narrower limits, investigation-only requests, unresolved consequential choices and separate host or execution permissions. Ask only about specific missing decisions or authority.
 - Use read-only GitHub access when remote PR evidence is required.
 - Preserve unrelated and user-owned changes. Do not remove an existing worktree or rewrite an existing branch to make room for this workflow.
 
@@ -18,7 +18,7 @@ Use this skill as the explicit transition from an agreed implementation scope to
 
 Record the original requirement, success criteria, intended target (`origin/main` unless the user states otherwise), task-owned paths, compatibility boundary, intentionally unsupported cases, and required repository skills. For a multi-step task, create and maintain the repository's required ExecPlan. An ExecPlan, review packet, ledger, trace, or temporary report is operational-only by default even when repository policy requires creating it; do not add it to the shipped-path manifest unless the original requirement or repository policy explicitly makes that exact path a committed deliverable.
 
-If the current directory is a worktree previously created for this same task in the current conversation, resume it. Otherwise, continue from the user's current checkout only long enough to create a new worktree.
+On resumption, check task notes and `git worktree list` even when starting in the original checkout. Verify the recorded worktree against the repository, base and task state, then continue there from the last completed step. If the recorded tree is missing or ownership is unclear, resolve the discrepancy before creating or modifying anything. Use section 2 only for a task without a worktree.
 
 ## 2. Create a detached worktree from current main
 
@@ -27,7 +27,7 @@ If the current directory is a worktree previously created for this same task in 
 3. Record the fetched `origin/main` commit.
 4. Choose a unique task-oriented path under the configured Codex worktree root. Check both the filesystem and `git worktree list`; never reuse or delete a collision.
 5. Run `git worktree add --detach <worktree> origin/main` and perform all subsequent implementation work there.
-6. Confirm the new worktree is detached at the recorded commit and initially clean.
+6. Confirm the new worktree is detached at the recorded commit and initially clean. Record its absolute path and base in the task notes.
 
 Do not create the final branch yet. A detached worktree makes the eventual `$pr-draft-summary` branch suggestion authoritative and prevents temporary naming from becoming accidental output.
 
@@ -64,13 +64,13 @@ Record this observed `origin/main` commit as the final-base candidate. Do not ca
 
 ## 5. Complete final review and verification
 
-Run applicable completion gates against the complete task-owned diff on the final-base candidate. Apply formatting and safe hook-equivalent normalization before review, including generated-file provenance checks where relevant. Use `$implementation-final-review` to select lightweight, ordinary, or high-risk review; supply all task-owned untracked file contents as well as tracked changes. Only high-risk review requires `review_state.py --complete-diff-output <complete.diff>` and the strict packet/ledger protocol. Follow the selected procedure's evidence and invalidation rules.
+Run applicable completion gates against the complete task-owned diff on the final-base candidate. Apply formatting and safe hook-equivalent normalization before review, including generated-file provenance checks where relevant. For repo-meta alone, follow the [focused validation and independent review rules](../../../AGENTS.md#mandatory-skill-usage). Otherwise use `$implementation-final-review` to select the review tier. Include task-owned untracked file contents and tracked changes. Only high-risk review requires `review_state.py --complete-diff-output <complete.diff>` and the strict packet/ledger protocol. Follow the selected procedure's evidence and invalidation rules.
 
-After clean review, run `$changeset-validation` when packages or changesets changed and `$code-change-verification` whenever its SDK eligibility rules apply. Lightweight review does not waive an otherwise required SDK stack. Repo-meta work uses its applicable skill and focused checks. Do not create the branch or commit while required review, verification, or evidence remains incomplete.
+After clean review, run `$changeset-validation` when packages or changesets changed and `$code-change-verification` whenever its SDK eligibility rules apply. Lightweight review does not waive an otherwise required SDK stack. Do not create the branch or commit while required review, verification, or evidence remains incomplete.
 
 ## 6. Generate the complete PR handoff
 
-Invoke `$pr-draft-summary` only after review and every applicable final repository gate apply to the final content. Give it a self-contained packet containing the original requirement, implementation scope contract, important decisions and intent, complete changed-path inventory including untracked files, final diff and statistics, compatibility notes, issue references, and takeover provenance.
+Invoke `$pr-draft-summary` only after review and every applicable final repository gate apply to the final content, including for repo-meta work. If the user opts out of a draft, retain the branch suggestion and commit title internally and omit the draft from the response. Give it a self-contained packet containing the original requirement, implementation scope contract, important decisions and intent, complete changed-path inventory including untracked files, final diff and statistics, compatibility notes, issue references, any Python/TypeScript alignment source (repository, PR and merge evidence), and takeover provenance. Carry this evidence forward on regeneration.
 
 The worktree is intentionally detached. Tell `$pr-draft-summary` to treat the current branch value `HEAD` as "no branch yet" and require a concrete unused branch-name suggestion; never accept `HEAD` as the suggestion. The description must explain the complete final change and its motivation, not only the last review fix.
 
@@ -97,7 +97,7 @@ Run `python3 .agents/skills/implementation-kickoff/scripts/validate_handoff.py -
 
 Independently confirm that the committed diff has the reviewed content fingerprint when final review supplied one. The validator checks Git topology and repository cleanliness; it does not replace semantic review or fingerprint verification.
 
-Leave the worktree in place. Report the worktree path, final observed base commit, branch, commit SHA and subject, verification results, review status, PR title and description, and whether takeover provenance was included. Treat the worktree path and validator output as local diagnostics: never include them in the PR title, PR description, or other copy-ready external text. State explicitly that nothing was pushed and no pull request was created.
+Leave the worktree in place. Report the worktree path, final observed base commit, branch, commit SHA and subject, verification results, review status and whether takeover provenance was included. Include the PR title and description unless the user opted out. Treat the worktree path and validator output as local diagnostics: never include them in the PR title, PR description, or other copy-ready external text. State explicitly that nothing was pushed and no pull request was created.
 
 ## Failure behavior
 

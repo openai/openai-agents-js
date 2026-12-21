@@ -21,13 +21,21 @@ A one-line condition fix is at least ordinary. Public annotations and schema-gen
 
 Planning, investigation, and report-only tasks do not start this implementation workflow. Repo-meta work uses the applicable skill's focused validation. When implementing changes to decision-making guidance, perform realistic scenario checks and an independent pass rather than an SDK runtime review packet. Report-only assessments may inspect existing review/scenario evidence; they do not automatically commission another implementation review. Editorial documentation follows the repository's documentation verification tiers.
 
+## Challenge the change within the assigned review
+
+Include these instructions in ordinary and high-risk briefs. Use the existing pass, scope and evidence format. Preserve all required coverage.
+
+- Independently identify the strongest assumption behind the change from surrounding source. Work back from a caller-visible effect to the decision that controls it. Look beyond the supplied tests and inventory for a supported producer, consumer or exit they missed.
+- Vary one relevant condition in a supported example. Compare the expected effect with the patch and a healthy control. For an adapter or dependency, check the supported variant most likely to differ from the test double. For example, cancellation can arrive after a promise settles but before its result is consumed. Follow the same operation through the next read, retry or cleanup where the difference would surface. Check whether the assertions could still pass with the wrong outcome. A source trace can suffice.
+- When changes alter data reaching diagnostics, exception handling or telemetry, include the [focused diagnostic review](../sensitive-logging-audit/SKILL.md#focused-diagnostic-review) in the assigned review. Include unchanged sinks reached with new data. Use high-risk review for changes to sensitive-data handling. This check alone needs no separate audit or reviewer.
+
 ## Ordinary independent review
 
 ### Prepare once
 
 Finish affected tests and any formatting or safe hook-equivalent normalization that can change the task diff. Reuse successful focused checks for unchanged content. For JS test files or directories, use `pnpm exec vitest run <path>`. Do not start broad final verification until review is clean.
 
-Give one reviewer the original request, a short scope contract, target/base/head identifiers, task-owned paths, complete diff including new-file contents, relevant architecture references, and exact focused-check commands and results. Record the reviewed content in a saved diff plus new-file snapshots or a content fingerprint, so later comparison can establish what was reviewed. Keep temporary evidence outside shipped deliverables. `scripts/review_state.py` is available when useful, but the strict JSON packet, component ledger, evidence IDs, and verification receipts are not required for ordinary review.
+Give one reviewer the [challenge instructions](#challenge-the-change-within-the-assigned-review), original request, a short scope contract, target/base/head identifiers, task-owned paths, complete diff including new-file contents, relevant architecture references, and exact focused-check commands and results. Record the reviewed content in a saved diff plus new-file snapshots or a content fingerprint, so later comparison can establish what was reviewed. Keep temporary evidence outside shipped deliverables. `scripts/review_state.py` is available when useful, but the strict JSON packet, component ledger, evidence IDs, and verification receipts are not required for ordinary review.
 
 ### Review and resolve
 
@@ -43,7 +51,7 @@ Preserve a compact count and unresolved-root summary in existing task notes acro
 
 ### Preserve evidence through completion
 
-Compare final task content with the recorded reviewed content. Changed behavior, expectations, contracts, or dependencies requires affected independent re-review. A demonstrably spelling/comment/formatting-only delta can retain prior review after self-check; do not extend that exemption to executable rewrites, public annotations, or behavioral prose. Committing or staging identical content does not invalidate review. A changed base requires checking the upstream delta and integration; if relevant source or tooling changed, or impact is uncertain, obtain affected re-review. Retain review only with recorded evidence of unchanged task behavior and unaffected dependencies.
+Compare final task content with the recorded reviewed content. Changes to behavior, expectations, contracts, or dependencies require affected independent re-review. A demonstrably spelling/comment/formatting-only delta can retain prior review after self-check; do not extend that exemption to executable rewrites, public annotations, or behavioral prose. Committing or staging identical content does not invalidate review. A changed base requires checking the upstream delta and integration; if relevant source or tooling changed, or impact is uncertain, obtain affected re-review. Retain review only with recorded evidence of unchanged task behavior and unaffected dependencies.
 
 Run `$changeset-validation` when packages or changesets changed. Run every applicable final verification gate on the final content, using `$code-change-verification` for eligible SDK changes and documentation tiers for docs. A lighter review does not waive SDK checks. Preserving review after a formatting-only edit does not grant final-stack credit for changed content; follow the verification skill's final-content requirements. Report completion only when review and verification apply to the delivered state, then run `$pr-draft-summary` when required. If an independent reviewer is unavailable, report the missing review explicitly; self-review cannot satisfy the ordinary or high-risk gate.
 
