@@ -137,6 +137,13 @@ For the full setup, read [Voice Agents on Twilio](/openai-agents-js/extensions/t
 
 If you want to use a different speech-to-speech API or have your own custom transport mechanism, you can implement the `RealtimeTransportLayer` interface and emit the `RealtimeTransportEventTypes` events yourself.
 
+If your adapter inherits `sendFunctionCallOutput()` from `OpenAIRealtimeWebSocket` or another `OpenAIRealtimeBase` subclass, supply both IDs when you emit a `function_call` event.
+
+- Set `id` to the `itemId` you sent in the pending `item_update` event. The transport uses this ID to mark the call as `completed` in `session.history` and store the output.
+- Set `callId` to the function call ID. The transport sends it as `call_id` in the `function_call_output` item.
+
+If your gateway uses one identifier for both purposes, set both fields to that value. Although `TransportToolCallEvent` marks `id` as optional, omitting it can leave the history item `in_progress` after the transport sends the output. This applies to both automatic and manually approved calls.
+
 ## Access raw Realtime events when you need them
 
 If you want more direct access to the underlying Realtime API, you have two options.

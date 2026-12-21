@@ -9,7 +9,12 @@ import {
   expectTypeOf,
 } from 'vitest';
 import type { MessageEvent as WebSocketMessageEvent } from 'ws';
-import type { RealtimeClientMessage, RealtimeSessionConfig } from '../src';
+import type {
+  RealtimeClientMessage,
+  RealtimeSessionConfig,
+  RealtimeSessionEventTypes,
+} from '../src';
+import { waitForEvent } from './realtimeSessionTestUtils';
 import {
   DEFAULT_OPENAI_REALTIME_SESSION_CONFIG,
   OpenAIRealtimeBase,
@@ -736,6 +741,67 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(base.events[1]).toEqual({ type: 'response.create' });
     expect(updates.length).toBe(1);
   });
+
+  it.each([false, true])(
+    'completes the pending history item and routes output by call ID (needsApproval=%s)',
+    async (needsApproval) => {
+      // Exercise the real output and history updates that scripted transports omit.
+      const transport = new TestBase();
+      const call = createToolCall();
+      const lookup = tool({
+        name: call.name,
+        description: 'Look up an order',
+        parameters: z.object({}),
+        needsApproval,
+        execute: () => 'done',
+      });
+      const agent = new RealtimeAgent({ name: 'Support', tools: [lookup] });
+      const session = new RealtimeSession(agent, { transport });
+
+      try {
+        await session.connect({ apiKey: 'synthetic' });
+        transport.emit('item_update', {
+          type: call.type,
+          itemId: call.id,
+          name: call.name,
+          arguments: call.arguments,
+          status: 'in_progress',
+          output: null,
+        });
+        expect(session.history).toMatchObject([
+          { itemId: call.id, status: 'in_progress', output: null },
+        ]);
+
+        const approval = needsApproval
+          ? waitForEvent<RealtimeSessionEventTypes['tool_approval_requested']>(
+              session,
+              'tool_approval_requested',
+            )
+          : undefined;
+        const updated = waitForEvent(session, 'history_updated');
+        transport.emit('function_call', call);
+        if (approval) {
+          const [, , request] = await approval;
+          await session.approve(request.approvalItem);
+        }
+        await updated;
+
+        expect(session.history).toMatchObject([
+          { itemId: call.id, status: 'completed', output: 'done' },
+        ]);
+        expect(transport.events).toContainEqual({
+          type: 'conversation.item.create',
+          item: {
+            type: 'function_call_output',
+            call_id: call.callId,
+            output: 'done',
+          },
+        });
+      } finally {
+        session.close();
+      }
+    },
+  );
 
   it('sendFunctionCallOutput logs errors when tool call parsing fails', () => {
     const base = new TestBase();
