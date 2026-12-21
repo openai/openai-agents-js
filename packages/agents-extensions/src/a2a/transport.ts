@@ -202,10 +202,21 @@ async function readResponse(response: Response, signal: AbortSignal) {
   }
 }
 
+export const requestLimit = 65536;
+
+function encodeRequest(json: string) {
+  if (json.length <= requestLimit) {
+    const bytes = new TextEncoder().encode(json);
+    if (bytes.byteLength <= requestLimit) return bytes;
+  }
+  throw new A2AError('request', false);
+}
+
 type Method = 'SendMessage' | 'GetTask' | 'CancelTask';
 export type Rpc = (
   method: Method,
   params: unknown,
+  beforeSend?: () => Promise<string | undefined>,
 ) => Promise<Record<string, unknown>>;
 
 /** One deadline and dispatch boundary per public call, including all preliminary reads. */
@@ -279,12 +290,24 @@ export async function operate<T>(
     checkCardEntries(raw);
     return checkCard(AgentCard.fromJSON(raw), config.rpcUrl);
   }
-  async function rpc(method: Method, params: unknown) {
+  const rpc: Rpc = async (method, params, beforeSend) => {
     const id = crypto.randomUUID();
-    const body = new TextEncoder().encode(
-      JSON.stringify({ jsonrpc: '2.0', method, id, params }),
-    );
-    if (body.byteLength > 65536) throw new A2AError('request', false);
+    // Snapshot the complete request before any discovery or continuation read.
+    const json = JSON.stringify({ jsonrpc: '2.0', method, id, params });
+    let body = encodeRequest(json);
+    if (beforeSend) {
+      const context = await beforeSend();
+      if (context !== undefined) {
+        if (context.length > requestLimit) throw new A2AError('request', false);
+        // The first message key belongs to SendMessage, ahead of all caller data.
+        body = encodeRequest(
+          json.replace(
+            '"message":{',
+            (prefix) => prefix + '"contextId":' + JSON.stringify(context) + ',',
+          ),
+        );
+      }
+    }
     if (!config.card) await discover();
     const reply = await request(body, method !== 'GetTask');
     if (
@@ -298,7 +321,7 @@ export async function operate<T>(
       throw new A2AError('remote', false);
     }
     return object(reply.result);
-  }
+  };
   let interrupt: () => void = () => {};
   try {
     check();
