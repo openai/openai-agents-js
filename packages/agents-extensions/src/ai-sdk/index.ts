@@ -833,6 +833,22 @@ export type AiSdkModelOptions = {
   transformOutputText?: AiSdkOutputTextTransform;
 };
 
+function hasOpenAIRetryStop(provider: string, error: unknown): boolean {
+  if (
+    (provider !== 'openai.responses' && provider !== 'openai.chat') ||
+    !isRecord(error) ||
+    error.name !== 'AI_APICallError' ||
+    error.statusCode !== 429 ||
+    !isRecord(error.responseHeaders)
+  ) {
+    return false;
+  }
+  const hints = Object.keys(error.responseHeaders).filter(
+    (name) => name.toLowerCase() === 'x-should-retry',
+  );
+  return hints.length === 1 && error.responseHeaders[hints[0]] === 'false';
+}
+
 /**
  * Wraps a model from the AI SDK that adheres to the LanguageModel v2, v3, or v4
  * specification to be used as a model in the OpenAI Agents SDK.
@@ -884,7 +900,8 @@ export class AiSdkModel implements Model {
 
     if (isRetryable === true) {
       return {
-        suggested: true,
+        // The AI SDK marks HTTP 429 retryable even when OpenAI says to stop.
+        suggested: !hasOpenAIRetryStop(this.#model.provider, error),
         reason: error instanceof Error ? error.message : undefined,
       };
     }
