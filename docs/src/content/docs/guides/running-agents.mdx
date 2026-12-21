@@ -123,8 +123,8 @@ There are four common ways to carry state into the next turn:
 
 | Strategy | Where state lives | Best for | What you pass on the next turn |
 | --- | --- | --- | --- |
-| `result.history` | Your app memory | Small chat loops, full manual control, any provider | `result.history` |
-| `session` | Your storage + the SDK | Persistent chat state, resumable runs, custom stores | The same `session` instance (or a store-backed one) |
+| `result.history` | Your app memory | Small chat loops where you choose which history to send, with any provider | `result.history` plus the new user message |
+| `session` | Your storage + the SDK | Persistent chat state, resumable runs, custom stores | Only the new user message and the same `session` (or another instance that loads the same history) |
 | `conversationId` | OpenAI Conversations API | Shared server-side state across workers/services | The same `conversationId` plus only the new user turn |
 | `previousResponseId` | OpenAI Responses API only | The simplest server-managed continuation without creating a conversation | `result.lastResponseId` plus only the new user turn |
 
@@ -143,6 +143,13 @@ Each call to `runner.run()` (or `run()` utility) represents one **turn** in your
 />
 
 See [the chat example](https://github.com/openai/openai-agents-js/tree/main/examples/basic/chat.ts) for an interactive version.
+
+A completed tool call records what the agent requested. If the user changes a value later, leave the original tool arguments unchanged.
+
+For example, a tool displays an order form with a quantity of 1. The user changes the quantity to 3 and submits the form. Pass the update as a new user message, such as "I changed the quantity to 3."
+
+- If you manage history yourself, create an array with the items from `result.history` followed by the new message. Pass that array to `run()`.
+- If you use a [session](/openai-agents-js/guides/sessions), pass only the new message to `run()` with the same `session`. By default, the runner adds the stored history before the new message.
 
 #### Server-managed conversations
 
