@@ -88,7 +88,16 @@ async function* demoStream() {
   };
 }
 
-async function main() {
+// Escape controls only for display. The caller still receives the original text.
+function terminalText(text: string) {
+  return text.replace(/[\p{Cc}\p{Bidi_Control}]/gu, (char) =>
+    char === '\n' || char === '\t'
+      ? char
+      : `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
+export async function main(stream: Search['stream'] = demoStream) {
   const model = new ScriptedModel([
     [functionCall('search_documents', {}, { callId: 'search' })],
   ]);
@@ -97,12 +106,12 @@ async function main() {
     const result = await ask(
       {
         question: 'What is the refund policy?',
-        stream: demoStream,
-        onText: (text) => process.stdout.write(text),
+        stream,
+        onText: (text) => process.stdout.write(terminalText(text)),
       },
       model,
     );
-    console.log('\nFinal result:', JSON.stringify(result));
+    console.log('\nFinal result:', terminalText(JSON.stringify(result)));
   } catch {
     console.error(
       '\nDiscard the preview. Search did not return a valid cited answer.',
