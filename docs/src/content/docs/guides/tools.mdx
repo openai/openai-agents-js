@@ -197,6 +197,10 @@ Use `isEnabled` for request-scoped capability visibility, environment-specific a
 
 Supported Standard Schema parameters are converted to JSON Schema for the model and validated locally before `execute` runs. The validation output type, including library transforms and defaults, becomes the inferred `execute` argument type. See [Schema validation](/openai-agents-js/guides/schemas) for a Valibot example and current limitations.
 
+#### Return a local image on demand
+
+To share a local image with the model without hosting it publicly, have your application select a trusted image and encode it as a Base64 data URL (for example, `data:image/png;base64,...` for a PNG). When the model calls the tool, return a `ToolOutputImage` from `execute` with `type` set to `'image'` and `image` set to the data URL. The OpenAI Responses adapter includes the image in the tool result sent to the model.
+
 #### SDK-only custom data
 
 Use `customDataExtractor` when your application needs renderer hints, internal IDs, or other JSON-compatible metadata next to a tool result. The callback receives the run context, tool definition, model tool call, parsed input, output, and a cloned raw output item. Returned data is stored on `RunToolCallOutputItem.customData` and in `RunState`, but it is excluded from `history` and model replay.
