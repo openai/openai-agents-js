@@ -1,7 +1,10 @@
+import { Runner } from '@openai/agents-core';
+import { ScriptedModel, assistantMessage } from '@openai/agents-core/testing';
 import { checkGcsFuseSetup } from './blaxelGcsFuseFixture';
 import { makeTarArchive } from './tarFixture';
 import {
   Manifest,
+  SandboxAgent,
   SandboxMountError,
   SandboxWorkspaceArchiveReadError,
   SandboxWorkspaceReadNotFoundError,
@@ -2942,7 +2945,1338 @@ describe('BlaxelSandboxClient', () => {
     expect(driveMountMock).not.toHaveBeenCalled();
   });
 
+  function driveManifest(driveReadOnly: boolean) {
+    return new Manifest({
+      entries: {
+        drive: new BlaxelDriveMount({
+          driveName: 'agent-drive',
+          driveReadOnly,
+        }),
+      },
+    });
+  }
+
+  test.each([true, false])(
+    'rejects explicit drive mount failure with driveReadOnly=%s',
+    async (readOnly) => {
+      driveMountMock.mockResolvedValueOnce({ success: false, readOnly: false });
+      const client = new BlaxelSandboxClient();
+      await expect(client.create(driveManifest(readOnly))).rejects.toThrow(
+        'Blaxel drive mount failed',
+      );
+      expect(driveMountMock).toHaveBeenCalledOnce();
+      expect(driveUnmountMock).not.toHaveBeenCalled();
+      expect(deleteMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  function reuseSandboxWithDrives(mounts: (typeof existingDrive)[]) {
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    const { sandbox, list } = sandboxWithDrives(mounts);
+    getMock.mockResolvedValue(sandbox);
+    return list;
+  }
+
+  function sandboxWithDrives(mounts: (typeof existingDrive)[]) {
+    // The SDK exposes list and takes a single mount request object.
+    const active = new Map(mounts.map((mount) => [mount.mountPath, mount]));
+    const list = vi.fn<() => Promise<unknown[]>>(async () => [
+      ...active.values(),
+    ]);
+    const sandbox = makeSandbox({
+      drives: {
+        list,
+        async mount(request: typeof existingDrive) {
+          const result = await driveMountMock(request);
+          if (result?.success !== false && !active.has(request.mountPath)) {
+            active.set(request.mountPath, {
+              ...request,
+              readOnly: result?.readOnly ?? request.readOnly,
+            });
+          }
+          return result;
+        },
+        async unmount(path: string) {
+          const result = await driveUnmountMock(path);
+          if (result?.success !== false) active.delete(path);
+          return result;
+        },
+      },
+    });
+    return { sandbox, list, active };
+  }
+
+  const existingDrive = {
+    mountPath: '/workspace/first',
+    driveName: 'first',
+    drivePath: '/',
+    readOnly: false,
+  };
+
+  test('rejects shared drive mounts when the provider cannot list targets', async () => {
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    await expect(client.create(driveManifest(true))).rejects.toThrow(
+      'Cannot verify existing Blaxel drives',
+    );
+    expect(driveMountMock).not.toHaveBeenCalled();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+  });
+
+  test('only the first live client acquires a shared drive during identical concurrent mounts', async () => {
+    const list = reuseSandboxWithDrives([]);
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    const first = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    const second = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    let finish!: () => void;
+    driveMountMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ success: true, readOnly: false });
+      }),
+    );
+    const acquiring = first.applyManifest(driveManifest(false));
+    await vi.waitFor(() => expect(driveMountMock).toHaveBeenCalledOnce());
+    const borrowing = second.applyManifest(driveManifest(false));
+    // Give the second client a turn while the first mount is still pending.
+    await new Promise((resolve) => setImmediate(resolve));
+    finish();
+    await Promise.all([acquiring, borrowing]);
+    await second.close();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    expect(await list()).toMatchObject([
+      { mountPath: '/workspace/drive', readOnly: false },
+    ]);
+    expect(driveMountMock).toHaveBeenCalledOnce();
+    await first.close();
+    expect(await list()).toEqual([]);
+  });
+
+  test('rejects an echoed read-only mode when an external writable mount wins', async () => {
+    // An independent process mounts between our empty preflight and the SDK response.
+    const peer = {
+      ...existingDrive,
+      mountPath: '/workspace/drive',
+      driveName: 'agent-drive',
+    };
+    const list = reuseSandboxWithDrives([peer]);
+    list.mockResolvedValueOnce([]);
+    const reader = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    let finish!: () => void;
+    driveMountMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ success: true, readOnly: true });
+      }),
+    );
+    const applying = reader.applyManifest(driveManifest(true));
+    await vi.waitFor(() => expect(driveMountMock).toHaveBeenCalledOnce());
+    try {
+      await expect(reader.execCommand({ cmd: 'ls' })).rejects.toThrow(
+        'Sandbox session is unavailable',
+      );
+    } finally {
+      finish();
+    }
+    await expect(applying).rejects.toThrow('already mounted');
+    expect(reader.state.manifest.entries).not.toHaveProperty('drive');
+    await reader.close();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    expect(await list()).toEqual([peer]);
+  });
+
+  test('rejects an unconfirmed drive without claiming the target for cleanup', async () => {
+    const list = reuseSandboxWithDrives([]);
+    list.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    await expect(client.create(driveManifest(true))).rejects.toThrow(
+      'Cannot verify the mounted Blaxel drive',
+    );
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+  });
+
+  test('rechecks an unverified drive during failed shared creation and rolls it back', async () => {
+    const list = reuseSandboxWithDrives([existingDrive]);
+    list
+      .mockResolvedValueOnce([existingDrive])
+      .mockResolvedValueOnce([existingDrive])
+      .mockRejectedValueOnce(new Error('listing failed'));
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    await expect(client.create(twoDriveManifest())).rejects.toThrow(
+      'listing failed',
+    );
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/second',
+    );
+    expect(await list()).toEqual([existingDrive]);
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('does not detach a conflicting peer after drive verification fails', async () => {
+    const peer = {
+      ...existingDrive,
+      mountPath: '/workspace/drive',
+      driveName: 'agent-drive',
+    };
+    const list = reuseSandboxWithDrives([peer]);
+    list
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('listing failed'));
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    await expect(client.create(driveManifest(true))).rejects.toThrow(
+      'listing failed',
+    );
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    expect(await list()).toEqual([peer]);
+  });
+
+  test('retains a pending drive check until cleanup can verify the target', async () => {
+    const list = reuseSandboxWithDrives([]);
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const session = await client.create(new Manifest());
+    const failure = new Error('listing failed');
+    list.mockResolvedValueOnce([]).mockRejectedValue(failure);
+    await expect(
+      session.applyManifest(driveManifest(true)),
+    ).rejects.toMatchObject({
+      cause: failure,
+      details: { cleanupFailed: true },
+    });
+    await expect(session.execCommand({ cmd: 'ls' })).rejects.toThrow(
+      'Sandbox session is unavailable',
+    );
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    list.mockResolvedValue([
+      {
+        mountPath: '/workspace/drive',
+        driveName: 'agent-drive',
+        drivePath: '/',
+        readOnly: true,
+      },
+    ]);
+    await session.close();
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/drive',
+    );
+  });
+
+  test.each([
+    { drivePath: '/project files', listedPath: '/project\\040files' },
+    { drivePath: '/project files//', listedPath: '/project\\040files' },
+    // A space in a replacement path must not match the original literal backslash and digits.
+    {
+      drivePath: '/project\\040files',
+      listedPath: '/project\\134040files',
+      replacement: '/project\\040files',
+    },
+  ])(
+    'checks escaped shared drive paths before cleanup for $drivePath',
+    async ({ drivePath, listedPath, replacement }) => {
+      const { sandbox, active, list } = sandboxWithDrives([]);
+      createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+      getMock.mockResolvedValue(sandbox);
+      const listed = { ...existingDrive, drivePath: listedPath };
+      driveMountMock.mockImplementationOnce(async () => {
+        // Blaxel returns the mount source from /proc/mounts verbatim.
+        active.set(listed.mountPath, listed);
+        return { success: true };
+      });
+      const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+        new Manifest({
+          entries: {
+            first: new BlaxelDriveMount({ driveName: 'first', drivePath }),
+          },
+        }),
+      );
+      expect(driveMountMock).toHaveBeenCalledExactlyOnceWith({
+        ...existingDrive,
+        drivePath,
+      });
+      if (replacement)
+        active.set(listed.mountPath, { ...listed, drivePath: replacement });
+      await session.close();
+      if (replacement) {
+        expect(await list()).toEqual([
+          { ...existingDrive, drivePath: replacement },
+        ]);
+        expect(driveUnmountMock).not.toHaveBeenCalled();
+      } else {
+        expect(await list()).toEqual([]);
+        expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+          listed.mountPath,
+        );
+      }
+    },
+  );
+
+  test.each(['/logs/2026-12-21T00:34', '/project\u3000files'])(
+    'rejects a shared drive path that Blaxel cannot list before attaching it (%s)',
+    async (drivePath) => {
+      reuseSandboxWithDrives([]);
+      const client = new BlaxelSandboxClient({ name: 'shared' });
+      await expect(
+        client.create(
+          new Manifest({
+            entries: {
+              first: new BlaxelDriveMount({ driveName: 'first', drivePath }),
+            },
+          }),
+        ),
+      ).rejects.toThrow('Blaxel cannot reliably list');
+      expect(driveMountMock).not.toHaveBeenCalled();
+      expect(driveUnmountMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test('preserves a peer replacement before the first rollback', async () => {
+    const { sandbox, list, active } = sandboxWithDrives([]);
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    getMock.mockResolvedValue(sandbox);
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    const peer = { ...existingDrive, driveName: 'peer' };
+    driveMountMock
+      .mockResolvedValueOnce({ success: true })
+      .mockImplementationOnce(async () => {
+        active.set(peer.mountPath, peer);
+        return { success: false };
+      });
+    await expect(session.applyManifest(twoDriveManifest())).rejects.toThrow(
+      'Blaxel drive mount failed',
+    );
+    await session.close();
+    expect(await list()).toEqual([peer]);
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+  });
+
+  test.each([false, true])(
+    'protects an identical reacquisition after absence when the next mount returns success=%s',
+    async (success) => {
+      const { sandbox, list, active } = sandboxWithDrives([]);
+      createSandboxMock.mockRejectedValue(sandboxAlreadyExistsError());
+      getMock.mockResolvedValue(sandbox);
+      const first = await new BlaxelSandboxClient({ name: 'shared' }).create(
+        new Manifest(),
+      );
+      const second = await new BlaxelSandboxClient({ name: 'shared' }).create(
+        new Manifest(),
+      );
+      driveMountMock
+        .mockResolvedValueOnce({ success: true })
+        .mockImplementationOnce(async () => {
+          // Another provider client removed the original mount before the second client acquired it.
+          active.delete(existingDrive.mountPath);
+          await second.applyManifest(
+            new Manifest({
+              entries: { first: new BlaxelDriveMount({ driveName: 'first' }) },
+            }),
+          );
+          return { success };
+        });
+      await expect(first.applyManifest(twoDriveManifest())).rejects.toThrow(
+        success
+          ? 'conflicts with sandbox cleanup'
+          : 'Blaxel drive mount failed',
+      );
+      await first.close();
+      expect(await list()).toEqual([existingDrive]);
+      expect(driveUnmountMock).not.toHaveBeenCalledWith(
+        existingDrive.mountPath,
+      );
+      await second.close();
+      expect(await list()).toEqual([]);
+      expect(driveUnmountMock).toHaveBeenLastCalledWith(
+        existingDrive.mountPath,
+      );
+    },
+  );
+
+  test('rejects a borrowed external drive when a local client reacquires and releases it before publication', async () => {
+    const { sandbox, list, active } = sandboxWithDrives([existingDrive]);
+    createSandboxMock.mockRejectedValue(sandboxAlreadyExistsError());
+    getMock.mockResolvedValue(sandbox);
+    const borrower = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    const owner = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    driveMountMock.mockImplementationOnce(async () => {
+      // The external mount disappears while the borrower is attaching the second drive.
+      active.delete(existingDrive.mountPath);
+      await owner.applyManifest(
+        new Manifest({
+          entries: { first: new BlaxelDriveMount({ driveName: 'first' }) },
+        }),
+      );
+      await owner.close();
+      return { success: true };
+    });
+    await expect(borrower.applyManifest(twoDriveManifest())).rejects.toThrow(
+      'conflicts with sandbox cleanup',
+    );
+    expect(borrower.state.manifest.entries).not.toHaveProperty('first');
+    expect(await list()).toEqual([]);
+    await borrower.close();
+    expect(driveUnmountMock.mock.calls.map(([path]) => path)).toEqual([
+      '/workspace/first',
+      '/workspace/second',
+    ]);
+  });
+
+  test('rolls back the second drive when a borrowed first drive detaches just before publication', async () => {
+    const list = reuseSandboxWithDrives([]);
+    const owner = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest({
+        entries: { first: new BlaxelDriveMount({ driveName: 'first' }) },
+      }),
+    );
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    const borrower = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    let closing!: Promise<void>;
+    const read = list.getMockImplementation()!;
+    driveMountMock.mockImplementationOnce(async () => {
+      list.mockImplementationOnce(async () => {
+        // Let the list and drive status continuations run before shutdown races publication.
+        const snapshot = await read();
+        queueMicrotask(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+          closing = owner.shutdown();
+        });
+        return snapshot;
+      });
+      return { success: true };
+    });
+    await expect(borrower.applyManifest(twoDriveManifest())).rejects.toThrow(
+      'conflicts with sandbox cleanup',
+    );
+    await closing;
+    expect(borrower.state.manifest.entries).not.toHaveProperty('second');
+    expect(await list()).toEqual([]);
+    await borrower.applyManifest(twoDriveManifest());
+    expect(await list()).toHaveLength(2);
+    await borrower.close();
+    expect(await list()).toEqual([]);
+  });
+
+  test('a lost rollback response cannot authorize a retry against a newer acquisition', async () => {
+    const { sandbox, list, active } = sandboxWithDrives([]);
+    createSandboxMock.mockRejectedValue(sandboxAlreadyExistsError());
+    getMock.mockResolvedValue(sandbox);
+    const first = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    const second = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    driveMountMock
+      .mockResolvedValueOnce({ success: true })
+      .mockResolvedValueOnce({ success: false });
+    let fail!: () => void;
+    driveUnmountMock.mockImplementationOnce(
+      (path) =>
+        new Promise((_, reject) => {
+          // The remote DELETE succeeded but the client has not received the response.
+          active.delete(path);
+          fail = () => reject(new Error('response lost'));
+        }),
+    );
+    const applying = expect(
+      first.applyManifest(twoDriveManifest()),
+    ).rejects.toThrow('Blaxel drive mount failed');
+    await vi.waitFor(() => expect(driveUnmountMock).toHaveBeenCalledOnce());
+    try {
+      await second.applyManifest(
+        new Manifest({
+          entries: { first: new BlaxelDriveMount({ driveName: 'first' }) },
+        }),
+      );
+    } finally {
+      fail();
+    }
+    await applying;
+    await first.close();
+    expect(await list()).toEqual([existingDrive]);
+    expect(driveUnmountMock).toHaveBeenCalledOnce();
+    await second.close();
+    expect(await list()).toEqual([]);
+  });
+
+  test.each(['empty', 'replaced'])(
+    'stops rollback retries when an external target is %s after a lost response',
+    async (target) => {
+      const { sandbox, list, active } = sandboxWithDrives([]);
+      createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+      getMock.mockResolvedValue(sandbox);
+      const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+        new Manifest(),
+      );
+      const peer = { ...existingDrive, driveName: 'other' };
+      driveMountMock
+        .mockResolvedValueOnce({ success: true })
+        .mockResolvedValueOnce({ success: false });
+      driveUnmountMock.mockImplementationOnce(async (path) => {
+        active.delete(path);
+        // An external client does not participate in the adapter's local queue.
+        if (target === 'replaced') active.set(path, peer);
+        throw new Error('response lost');
+      });
+      await expect(session.applyManifest(twoDriveManifest())).rejects.toThrow(
+        'Blaxel drive mount failed',
+      );
+      await session.close();
+      expect(await list()).toEqual(target === 'replaced' ? [peer] : []);
+      expect(driveUnmountMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  test('rejects a Runner resume if the live manifest changed during provider lookup', async () => {
+    const { sandbox, list } = sandboxWithDrives([existingDrive]);
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    getMock.mockResolvedValue(sandbox);
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const manifest = new Manifest({
+      entries: { first: new BlaxelDriveMount({ driveName: 'first' }) },
+    });
+    const session = await client.create(manifest);
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([[assistantMessage('done')]]),
+      defaultManifest: manifest,
+    });
+    getMock.mockImplementationOnce(async () => {
+      await session.applyManifest(twoDriveManifest());
+      return sandbox;
+    });
+    await expect(
+      new Runner({ tracingDisabled: true }).run(agent, 'Hello', {
+        sandbox: { client, sessionState: session.state },
+      }),
+    ).rejects.toThrow('Sandbox manifest changed');
+    expect(await list()).toHaveLength(2);
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    await session.close();
+    expect(await list()).toEqual([existingDrive]);
+  });
+
+  test('Runner preserves live drive cleanup across rebinding and rejects serialized ownership', async () => {
+    const list = reuseSandboxWithDrives([existingDrive]);
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const session = await client.create(twoDriveManifest());
+    const serialized = await client.serializeSessionState(session.state);
+    const other = new BlaxelSandboxClient({ name: 'shared' });
+    const restored = await other.deserializeSessionState(
+      JSON.parse(JSON.stringify(serialized)),
+    );
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([[assistantMessage('done')]]),
+      defaultManifest: twoDriveManifest(),
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    getMock.mockClear();
+    await expect(
+      runner.run(agent, 'Hello', {
+        sandbox: { client: other, sessionState: restored },
+      }),
+    ).rejects.toThrow('live session state');
+    expect(getMock).not.toHaveBeenCalled();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+
+    const result = await runner.run(agent, 'Hello', {
+      sandbox: { client: other, sessionState: session.state },
+    });
+    expect(result.finalOutput).toBe('done');
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/second',
+    );
+    await session.close();
+    expect(driveUnmountMock).toHaveBeenCalledOnce();
+    expect(await list()).toEqual([existingDrive]);
+  });
+
+  test('checks the actual drive mode when another client mounts in an owned sandbox', async () => {
+    const { owner, borrower } = await mountThroughSecondClient();
+    await expect(owner.applyManifest(driveManifest(true))).rejects.toThrow(
+      'already mounted',
+    );
+    expect(driveMountMock).toHaveBeenCalledOnce();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    await borrower.close();
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/drive',
+    );
+    await owner.delete();
+  });
+
+  test('protects a peer mount during owner rollback and resume', async () => {
+    const { client, owner, list } = await mountThroughSecondClient();
+    const entries = {
+      drive: new BlaxelDriveMount({ driveName: 'agent-drive' }),
+      second: new BlaxelDriveMount({ driveName: 'second' }),
+    };
+    await expect(
+      owner.applyManifest(
+        new Manifest({
+          entries: {
+            ...entries,
+            third: new BlaxelDriveMount({ driveName: 'third' }),
+          },
+        }),
+      ),
+    ).rejects.toThrow('Blaxel drive mount failed');
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/second',
+    );
+    expect(await list()).toMatchObject([{ mountPath: '/workspace/drive' }]);
+
+    await owner.applyManifest(new Manifest({ entries }));
+    const resumed = await client.resume(owner.state);
+    await resumed.delete();
+    expect(driveUnmountMock.mock.calls.map(([path]) => path)).toEqual([
+      '/workspace/second',
+      '/workspace/second',
+    ]);
+    expect(deleteMock).toHaveBeenCalledOnce();
+  });
+
+  async function mountThroughSecondClient() {
+    const { sandbox, list } = sandboxWithDrives([]);
+    driveMountMock.mockImplementation(async (request) => ({
+      success: request.driveName !== 'third',
+      readOnly: request.readOnly,
+    }));
+    createSandboxMock
+      .mockResolvedValueOnce(sandbox)
+      .mockRejectedValueOnce(sandboxAlreadyExistsError());
+    getMock.mockResolvedValue(sandbox);
+    const client = new BlaxelSandboxClient({
+      name: 'shared',
+      pauseOnExit: true,
+    });
+    const owner = await client.create(new Manifest());
+    const borrower = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      driveManifest(false),
+    );
+    expect(owner.state.ownsSandbox).toBe(true);
+    expect(borrower.state.ownsSandbox).toBe(false);
+    return { client, owner, borrower, list };
+  }
+
+  test('rolls back only the newly attached drive in a shared sandbox', async () => {
+    reuseSandboxWithDrives([existingDrive]);
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    driveMountMock.mockImplementation(async ({ driveName }) => ({
+      success: driveName !== 'third',
+    }));
+    await expect(
+      session.applyManifest(
+        new Manifest({
+          entries: {
+            first: new BlaxelDriveMount({ driveName: 'first' }),
+            second: new BlaxelDriveMount({ driveName: 'second' }),
+            third: new BlaxelDriveMount({ driveName: 'third' }),
+          },
+        }),
+      ),
+    ).rejects.toThrow('Blaxel drive mount failed');
+    await session.close();
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/second',
+    );
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('keeps a matching shared drive through close and resume', async () => {
+    reuseSandboxWithDrives([{ ...existingDrive, drivePath: '/projects' }]);
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const session = await client.create(
+      new Manifest({
+        entries: {
+          first: new BlaxelDriveMount({
+            driveName: 'first',
+            drivePath: '/projects/',
+          }),
+        },
+      }),
+    );
+    const resumed = await client.resume(session.state);
+    await resumed.close();
+    await session.close();
+    expect(driveMountMock).not.toHaveBeenCalled();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+  });
+
+  test('shares only acquired drives across live resume of the same sandbox', async () => {
+    reuseSandboxWithDrives([existingDrive]);
+    const client = new BlaxelSandboxClient({
+      name: 'shared',
+      pauseOnExit: true,
+    });
+    const session = await client.create(twoDriveManifest());
+    await session.close();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+
+    const resumed = await client.resume(session.state);
+    await resumed.delete();
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/second',
+    );
+    await session.delete();
+    expect(driveUnmountMock).toHaveBeenCalledOnce();
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('rejects a shared mount when shutdown completes during drive lookup', async () => {
+    const list = reuseSandboxWithDrives([]);
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const session = await client.create(new Manifest());
+    let finish!: (mounts: unknown[]) => void;
+    list.mockReturnValueOnce(
+      new Promise<unknown[]>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const applying = session.applyManifest(driveManifest(false));
+    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+    await session.shutdown();
+    await session.delete();
+    finish([]);
+    await expect(applying).rejects.toThrow('conflicts with sandbox cleanup');
+    expect(driveMountMock).not.toHaveBeenCalled();
+  });
+
+  test('rolls back a late shared mount that finishes after shutdown', async () => {
+    reuseSandboxWithDrives([]);
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    let finish!: () => void;
+    driveMountMock.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const applying = session.applyManifest(driveManifest(false));
+    await vi.waitFor(() => expect(driveMountMock).toHaveBeenCalledOnce());
+    await session.shutdown();
+    finish();
+    await expect(applying).rejects.toThrow('conflicts with sandbox cleanup');
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/drive',
+    );
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('rejects a matching listing returned after another client detached the drive', async () => {
+    const list = reuseSandboxWithDrives([]);
+    const first = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      driveManifest(false),
+    );
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    const second = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    const snapshot = await list();
+    let finish!: () => void;
+    list.mockClear().mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve(snapshot);
+      }),
+    );
+    const applying = second.applyManifest(driveManifest(false));
+    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+    await first.shutdown();
+    finish();
+    await expect(applying).rejects.toThrow('conflicts with sandbox cleanup');
+    expect(second.state.manifest.entries).not.toHaveProperty('drive');
+    await second.applyManifest(driveManifest(false));
+    expect(await list()).toEqual(snapshot);
+    await second.close();
+  });
+
+  test.each(['resumed handle', 'independent client'])(
+    'rejects remount during a shared detach and allows retry on the %s',
+    async (source) => {
+      reuseSandboxWithDrives([]);
+      const client = new BlaxelSandboxClient({ name: 'shared' });
+      const session = await client.create(driveManifest(false));
+      createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+      const resumed =
+        source === 'resumed handle'
+          ? await client.resume(session.state)
+          : await new BlaxelSandboxClient({ name: 'shared' }).create(
+              new Manifest(),
+            );
+      let finish!: () => void;
+      driveUnmountMock.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const closing = session.shutdown();
+      await vi.waitFor(() => expect(driveUnmountMock).toHaveBeenCalledOnce());
+      try {
+        await expect(
+          resumed.applyManifest(driveManifest(false)),
+        ).rejects.toThrow('conflicts with sandbox cleanup');
+        expect(driveMountMock).toHaveBeenCalledOnce();
+      } finally {
+        finish();
+        await closing;
+      }
+      await resumed.applyManifest(driveManifest(false));
+      await resumed.close();
+      expect(driveMountMock).toHaveBeenCalledTimes(2);
+      expect(driveUnmountMock).toHaveBeenCalledTimes(2);
+      expect(deleteMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test('rejects shared updates until partial cleanup succeeds and retries only failed detaches', async () => {
+    reuseSandboxWithDrives([]);
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const session = await client.create(twoDriveManifest());
+    driveUnmountMock
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('busy'));
+    await expect(session.shutdown()).rejects.toThrow(
+      'failed to unmount an active drive',
+    );
+    const resumed = await client.resume(session.state);
+    await expect(resumed.applyManifest(twoDriveManifest())).rejects.toThrow(
+      'conflicts with sandbox cleanup',
+    );
+    expect(driveMountMock).toHaveBeenCalledTimes(2);
+    await session.delete();
+    expect(driveUnmountMock.mock.calls.map(([path]) => path)).toEqual([
+      '/workspace/second',
+      '/workspace/first',
+      '/workspace/first',
+    ]);
+    await resumed.applyManifest(twoDriveManifest());
+    await session.delete();
+    expect(driveUnmountMock).toHaveBeenCalledTimes(3);
+    await resumed.close();
+    expect(driveUnmountMock).toHaveBeenCalledTimes(5);
+  });
+
+  test.each(['acquired', 'borrowed'])(
+    'rejects a mixed manifest when shutdown removes its %s drive during a bucket mount',
+    async (kind) => {
+      reuseSandboxWithDrives([]);
+      const client = new BlaxelSandboxClient({ name: 'shared' });
+      const borrowed = kind === 'borrowed';
+      const session = await client.create(
+        borrowed ? driveManifest(false) : new Manifest(),
+      );
+      createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+      const resumed = borrowed
+        ? await new BlaxelSandboxClient({ name: 'shared' }).create(
+            new Manifest(),
+          )
+        : await client.resume(session.state);
+      let finish!: () => void;
+      const bucket = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      let mounting = false;
+      const execute = processExecMock.getMockImplementation()!;
+      processExecMock.mockImplementation(async (params) => {
+        if (
+          params.command.includes('s3fs') &&
+          !params.command.includes('fusermount -u')
+        ) {
+          mounting = true;
+          await bucket;
+        }
+        return execute(params);
+      });
+      const applying = resumed.applyManifest(
+        new Manifest({
+          entries: {
+            drive: new BlaxelDriveMount({ driveName: 'agent-drive' }),
+            publicS3: {
+              type: 's3_mount',
+              bucket: 'public-s3',
+              mountPath: 'z-bucket',
+              mountStrategy: new BlaxelCloudBucketMountStrategy(),
+            },
+          },
+        }),
+      );
+      try {
+        await vi.waitFor(() => expect(mounting).toBe(true));
+        await session.shutdown();
+      } finally {
+        finish();
+      }
+      await expect(applying).rejects.toThrow('conflicts with sandbox cleanup');
+      expect(resumed.state.manifest.entries).not.toHaveProperty('drive');
+      expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+        '/workspace/drive',
+      );
+      expect(
+        processExecMock.mock.calls.some(([params]) =>
+          params.command.includes('fusermount -u'),
+        ),
+      ).toBe(true);
+      await expect(resumed.execCommand({ cmd: 'ls' })).rejects.toThrow(
+        'Sandbox session is unavailable',
+      );
+      expect(deleteMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test('a completed shutdown does not detach later mounts on a resumed handle', async () => {
+    reuseSandboxWithDrives([]);
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const session = await client.create(new Manifest());
+    const resumed = await client.resume(session.state);
+    await session.shutdown();
+    await resumed.applyManifest(driveManifest(false));
+    await session.delete();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    await resumed.delete();
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/drive',
+    );
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('does not transfer drive cleanup to a replacement sandbox with the same name', async () => {
+    reuseSandboxWithDrives([]);
+    const client = new BlaxelSandboxClient({
+      name: 'shared',
+      pauseOnExit: true,
+    });
+    const session = await client.create(driveManifest(false));
+    await session.close();
+    getMock.mockResolvedValueOnce(
+      makeSandbox({
+        metadata: {
+          ...makeSandbox().metadata,
+          createdAt: '2026-05-01T00:00:00.000Z',
+        },
+      }),
+    );
+    const replacement = await client.resume(session.state);
+    await replacement.delete();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('rejects a writable shared drive before requesting a read-only mount', async () => {
+    reuseSandboxWithDrives([existingDrive]);
+    driveMountMock.mockResolvedValueOnce({ success: true, readOnly: true });
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    await expect(
+      client.create(
+        new Manifest({
+          entries: {
+            first: new BlaxelDriveMount({
+              driveName: 'first',
+              driveReadOnly: true,
+            }),
+          },
+        }),
+      ),
+    ).rejects.toThrow('already mounted');
+    expect(driveMountMock).not.toHaveBeenCalled();
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('preserves a peer replacement when rolling back a reported writable mount', async () => {
+    const { sandbox, list, active } = sandboxWithDrives([]);
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    getMock.mockResolvedValue(sandbox);
+    const peer = { ...existingDrive, mountPath: '/workspace/drive' };
+    driveMountMock.mockImplementationOnce(async () => {
+      active.set(peer.mountPath, peer);
+      return { success: true, readOnly: false };
+    });
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    await expect(client.create(driveManifest(true))).rejects.toThrow(
+      'reported a writable mount',
+    );
+    expect(await list()).toEqual([peer]);
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+  });
+
+  test('detaches a writable drive from a shared sandbox when read-only was requested', async () => {
+    reuseSandboxWithDrives([]);
+    driveMountMock.mockResolvedValueOnce({
+      success: true,
+      readOnly: false,
+      mountPath: '/untrusted',
+    });
+    const client = new BlaxelSandboxClient({ name: 'shared-sandbox' });
+    await expect(client.create(driveManifest(true))).rejects.toThrow(
+      'reported a writable mount',
+    );
+    expect(driveMountMock).toHaveBeenCalledExactlyOnceWith({
+      driveName: 'agent-drive',
+      drivePath: '/',
+      mountPath: '/workspace/drive',
+      readOnly: true,
+    });
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/drive',
+    );
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test.each(['shared close', 'owned preservation'])(
+    'cleans up a drive rollback that fails after %s',
+    async (operation) => {
+      const shared = operation === 'shared close';
+      if (shared) {
+        reuseSandboxWithDrives([]);
+      }
+      const client = new BlaxelSandboxClient({
+        name: 'blaxel-test',
+        pauseOnExit: !shared,
+      });
+      const session = await client.create(new Manifest());
+      driveMountMock.mockResolvedValueOnce({ readOnly: false });
+      let finishUnmount!: (result: { success: boolean }) => void;
+      const pendingUnmount = new Promise<{ success: boolean }>((resolve) => {
+        finishUnmount = resolve;
+      });
+      driveUnmountMock.mockReturnValueOnce(pendingUnmount);
+      const applying = session.applyManifest(driveManifest(true));
+      await vi.waitFor(() => expect(driveUnmountMock).toHaveBeenCalledOnce());
+      if (shared) {
+        await session.close();
+      } else {
+        await session.delete({
+          reason: 'cleanup',
+          preserveOwnedSessions: true,
+        });
+      }
+      expect(deleteMock).not.toHaveBeenCalled();
+      finishUnmount({ success: false });
+      await expect(applying).rejects.toMatchObject({
+        message: expect.stringContaining('reported a writable mount'),
+        details: { cleanupFailed: true },
+      });
+      await expect(client.serializeSessionState(session.state)).rejects.toThrow(
+        'Sandbox session is unavailable',
+      );
+      await expect(session.execCommand({ cmd: 'ls' })).rejects.toThrow(
+        'Sandbox session is unavailable',
+      );
+      if (shared) {
+        expect(driveUnmountMock).toHaveBeenNthCalledWith(2, '/workspace/drive');
+      }
+      await session.close();
+      expect(driveUnmountMock).toHaveBeenCalledTimes(shared ? 2 : 1);
+      expect(deleteMock).toHaveBeenCalledTimes(shared ? 0 : 1);
+    },
+  );
+
+  test('does not delete twice when close resumes after a failed rollback', async () => {
+    const client = new BlaxelSandboxClient({ name: 'owned-sandbox' });
+    const session = await client.create(driveManifest(false));
+    let failRollback!: () => void;
+    let finishClose!: () => void;
+    driveUnmountMock
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          failRollback = () => resolve({ success: false });
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finishClose = resolve;
+        }),
+      );
+    driveMountMock.mockResolvedValueOnce({ readOnly: false });
+    const applying = session.applyManifest(
+      new Manifest({
+        entries: {
+          next: new BlaxelDriveMount({
+            driveName: 'next',
+            driveReadOnly: true,
+          }),
+        },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(driveUnmountMock).toHaveBeenCalledWith('/workspace/next'),
+    );
+    const closing = session.close();
+    await vi.waitFor(() =>
+      expect(driveUnmountMock).toHaveBeenCalledWith('/workspace/drive'),
+    );
+    failRollback();
+    await expect(applying).rejects.toThrow('reported a writable mount');
+    expect(deleteMock).toHaveBeenCalledOnce();
+    finishClose();
+    await closing;
+    expect(deleteMock).toHaveBeenCalledOnce();
+  });
+
+  test.each([true, false])(
+    'does not detach a late drive response after a resumed owner deletes the sandbox (readOnly=%s)',
+    async (readOnly) => {
+      const sandbox = makeSandbox({
+        drives: {
+          list: async () => [],
+          mount: driveMountMock,
+          unmount: driveUnmountMock,
+        },
+      });
+      createSandboxMock.mockResolvedValueOnce(sandbox);
+      getMock.mockResolvedValue(sandbox);
+      const client = new BlaxelSandboxClient({
+        name: 'shared',
+        pauseOnExit: true,
+      });
+      const owner = await client.create(new Manifest());
+      const resumed = await client.resume(owner.state);
+      let finish!: () => void;
+      driveMountMock.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve({ success: true, readOnly });
+        }),
+      );
+      driveUnmountMock.mockRejectedValue(new Error('sandbox deleted'));
+      const applying = owner.applyManifest(driveManifest(true));
+      await vi.waitFor(() => expect(driveMountMock).toHaveBeenCalledOnce());
+      await resumed.delete();
+      finish();
+      await expect(applying).rejects.toThrow(
+        readOnly
+          ? 'conflicts with sandbox cleanup'
+          : 'reported a writable mount',
+      );
+      await owner.delete();
+      expect(driveUnmountMock).not.toHaveBeenCalled();
+      expect(deleteMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  test('rolls back a late drive when pending owner deletion fails', async () => {
+    const { sandbox, list } = sandboxWithDrives([]);
+    createSandboxMock.mockResolvedValueOnce(sandbox);
+    getMock.mockResolvedValueOnce(sandbox);
+    const client = new BlaxelSandboxClient({
+      name: 'shared',
+      pauseOnExit: true,
+    });
+    const owner = await client.create(new Manifest());
+    const resumed = await client.resume(owner.state);
+    let finishMount!: () => void;
+    driveMountMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishMount = () => resolve({ success: true, readOnly: true });
+      }),
+    );
+    let failDelete!: () => void;
+    deleteMock.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        failDelete = () => reject(new Error('delete failed'));
+      }),
+    );
+    const applying = expect(
+      owner.applyManifest(driveManifest(true)),
+    ).rejects.toThrow('conflicts with sandbox cleanup');
+    await vi.waitFor(() => expect(driveMountMock).toHaveBeenCalledOnce());
+    const deleting = expect(resumed.delete()).rejects.toThrow('delete failed');
+    await vi.waitFor(() => expect(deleteMock).toHaveBeenCalledOnce());
+    finishMount();
+    // Let the successful mount response reach the adapter before deletion fails.
+    await new Promise((resolve) => setImmediate(resolve));
+    failDelete();
+    await Promise.all([applying, deleting]);
+    expect(owner.state.manifest.entries).not.toHaveProperty('drive');
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/drive',
+    );
+    expect(await list()).toEqual([]);
+    await resumed.delete();
+    expect(deleteMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('shares pending deletion and permits a retry after provider failure', async () => {
+    const session = await new BlaxelSandboxClient().create(new Manifest());
+    let fail!: () => void;
+    deleteMock.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        fail = () => reject(new Error('delete failed'));
+      }),
+    );
+    const results = Promise.allSettled([session.close(), session.delete()]);
+    await vi.waitFor(() => expect(deleteMock).toHaveBeenCalled());
+    fail();
+    for (const result of await results) {
+      expect(result).toMatchObject({
+        status: 'rejected',
+        reason: { message: 'delete failed' },
+      });
+    }
+    expect(deleteMock).toHaveBeenCalledOnce();
+    await session.close();
+    expect(deleteMock).toHaveBeenCalledTimes(2);
+  });
+
+  function twoDriveManifest() {
+    return new Manifest({
+      entries: {
+        first: new BlaxelDriveMount({ driveName: 'first' }),
+        second: new BlaxelDriveMount({
+          driveName: 'second',
+          driveReadOnly: true,
+        }),
+      },
+    });
+  }
+
+  test('rolls back only new drives when a manifest update fails', async () => {
+    const client = new BlaxelSandboxClient({ pauseOnExit: true });
+    const session = await client.create(driveManifest(false));
+    driveMountMock
+      .mockResolvedValueOnce({ success: true })
+      .mockResolvedValueOnce({ success: false });
+    await expect(session.applyManifest(twoDriveManifest())).rejects.toThrow(
+      'Blaxel drive mount failed',
+    );
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/first',
+    );
+    await client.serializeSessionState(session.state);
+    await session.delete();
+    expect(driveUnmountMock).toHaveBeenNthCalledWith(2, '/workspace/drive');
+  });
+
+  test('disposes of an owned sandbox if a prior drive fails to detach during failed creation', async () => {
+    driveMountMock
+      .mockResolvedValueOnce({ success: true })
+      .mockResolvedValueOnce({ success: false });
+    driveUnmountMock.mockResolvedValueOnce({ success: false });
+    await expect(
+      new BlaxelSandboxClient().create(twoDriveManifest()),
+    ).rejects.toThrow(/Blaxel drive mount failed.*cleanup failed/);
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/first',
+    );
+    expect(deleteMock).toHaveBeenCalledOnce();
+  });
+
+  test('shares a pending drive detach between rollback and close', async () => {
+    const session = await new BlaxelSandboxClient().create(new Manifest());
+    driveMountMock
+      .mockResolvedValueOnce({ success: true })
+      .mockResolvedValueOnce({ success: false });
+    let finish!: () => void;
+    driveUnmountMock.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const applying = session.applyManifest(twoDriveManifest());
+    await vi.waitFor(() => expect(driveUnmountMock).toHaveBeenCalledOnce());
+    const closing = session.close();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    finish();
+    await expect(applying).rejects.toThrow('Blaxel drive mount failed');
+    await closing;
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/first',
+    );
+    expect(deleteMock).toHaveBeenCalledOnce();
+  });
+
+  test('blocks commands and PTY input until a writable drive is detached', async () => {
+    reuseSandboxWithDrives([]);
+    const client = new BlaxelSandboxClient({
+      name: 'shared',
+      apiKey: 'blaxel-token',
+    });
+    const session = await client.create(new Manifest());
+    const resumed = await client.resume(session.state);
+    const opening = session.execCommand({ cmd: 'echo ready', tty: true });
+    const socket = await TestWebSocket.nextInstance();
+    driveMountMock.mockResolvedValueOnce({ readOnly: false });
+    let finish!: () => void;
+    driveUnmountMock.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const applying = session.applyManifest(driveManifest(true));
+    await vi.waitFor(() => expect(driveUnmountMock).toHaveBeenCalledOnce());
+    processExecMock.mockClear();
+    try {
+      socket.open();
+      await expect(opening).rejects.toThrow('Sandbox session is unavailable');
+      expect(socket.sent).toHaveLength(0);
+      expect(socket.readyState).toBe(3);
+      await expect(resumed.execCommand({ cmd: 'ls' })).rejects.toThrow(
+        'Sandbox session is unavailable',
+      );
+      await expect(session.execCommand({ cmd: 'ls' })).rejects.toThrow(
+        'Sandbox session is unavailable',
+      );
+      await expect(
+        session.writeStdin({ sessionId: 1, chars: 'blocked' }),
+      ).rejects.toThrow('Sandbox session is unavailable');
+      expect(processExecMock).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await expect(applying).rejects.toThrow('reported a writable mount');
+    }
+    await resumed.execCommand({ cmd: 'ls' });
+    expect(processExecMock).toHaveBeenCalledOnce();
+    await session.close();
+  });
+
+  test('blocks commands after a failed drive rollback while earlier drives are detaching', async () => {
+    reuseSandboxWithDrives([]);
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    driveMountMock
+      .mockResolvedValueOnce({ success: true })
+      .mockResolvedValueOnce({ readOnly: false });
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    driveUnmountMock
+      .mockRejectedValueOnce(new Error('unmount failed'))
+      .mockImplementation((path: string) =>
+        path === '/workspace/first' ? pending : Promise.resolve(),
+      );
+    const applying = session.applyManifest(twoDriveManifest());
+    await vi.waitFor(() =>
+      expect(driveUnmountMock).toHaveBeenCalledWith('/workspace/first'),
+    );
+    try {
+      await expect(session.execCommand({ cmd: 'ls' })).rejects.toThrow(
+        'Sandbox session is unavailable',
+      );
+    } finally {
+      finish();
+      await expect(applying).rejects.toThrow('reported a writable mount');
+    }
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
   test('mounts and unmounts Blaxel drives through the drives API', async () => {
+    driveMountMock.mockResolvedValueOnce({ success: true });
     const client = new BlaxelSandboxClient();
 
     const session = await client.create(
@@ -2996,6 +4330,7 @@ describe('BlaxelSandboxClient', () => {
   });
 
   test('uses the validated mount path for Blaxel drive mounts', async () => {
+    driveMountMock.mockResolvedValueOnce({ success: true, readOnly: false });
     const client = new BlaxelSandboxClient();
 
     const session = await client.create(

@@ -351,17 +351,48 @@ const liveMountRuntimeAuthority = new WeakMap<
   ReadonlyMap<symbol, string>
 >();
 const trustedCredentialReboundManifests = new WeakSet<Manifest>();
-const unsafeManifestTransitionStates = new WeakSet<object>();
-const pendingManifestMutationCounts = new WeakMap<object, number>();
-const sandboxStateAccessTails = new WeakMap<object, Promise<void>>();
-const sandboxStateGenerations = new WeakMap<object, number>();
+type SandboxStateLifecycle = {
+  liveKey?: object;
+  unsafe?: boolean;
+  pending: number;
+  generation: number;
+  tail?: Promise<void>;
+};
+
+const stateLifecycles = new WeakMap<object, SandboxStateLifecycle>();
+
+function stateLifecycle(state: object): SandboxStateLifecycle {
+  let lifecycle = stateLifecycles.get(state);
+  if (!lifecycle) {
+    lifecycle = { pending: 0, generation: 0 };
+    stateLifecycles.set(state, lifecycle);
+  }
+  return lifecycle;
+}
+
+// Providers can associate resources with a live session without persisting a key.
+export function getLiveSandboxSessionKey(state: object): object {
+  return (stateLifecycle(state).liveKey ??= {});
+}
+
+// A trusted rebind copies the manifest and grants, but the live resources are shared.
+// Reject the copy if the original changed while the Runner was preparing it.
+export function prepareLiveSandboxSessionRebind(source: object) {
+  const lifecycle = stateLifecycles.get(source);
+  if (!lifecycle?.liveKey) return undefined;
+  const generation = captureSandboxStateGeneration(source);
+  return (rebound: object) => {
+    assertSandboxStateGenerationUnchanged(source, generation);
+    stateLifecycles.set(rebound, lifecycle);
+  };
+}
 
 export function markSandboxSessionStateUnsafe(state: object): void {
-  unsafeManifestTransitionStates.add(state);
+  stateLifecycle(state).unsafe = true;
 }
 
 export function isSandboxSessionStateUnsafe(state: object): boolean {
-  return unsafeManifestTransitionStates.has(state);
+  return stateLifecycles.get(state)?.unsafe === true;
 }
 
 export function assertSandboxSessionStateUsable(state: object): void {
@@ -378,19 +409,14 @@ export async function withExclusiveSandboxManifestMutation<T>(
   state: object,
   operation: () => Promise<T>,
 ): Promise<T> {
-  const pendingCount = pendingManifestMutationCounts.get(state) ?? 0;
-  pendingManifestMutationCounts.set(state, pendingCount + 1);
-  sandboxStateGenerations.set(state, sandboxStateGeneration(state) + 1);
+  const lifecycle = stateLifecycle(state);
+  lifecycle.pending++;
+  lifecycle.generation++;
   try {
     return await withExclusiveSandboxStateAccess(state, operation);
   } finally {
-    const remaining = (pendingManifestMutationCounts.get(state) ?? 1) - 1;
-    if (remaining > 0) {
-      pendingManifestMutationCounts.set(state, remaining);
-    } else {
-      pendingManifestMutationCounts.delete(state);
-    }
-    sandboxStateGenerations.set(state, sandboxStateGeneration(state) + 1);
+    lifecycle.pending--;
+    lifecycle.generation++;
   }
 }
 
@@ -406,33 +432,35 @@ async function withExclusiveSandboxStateAccess<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   assertSandboxSessionStateUsable(state);
-  const previous = sandboxStateAccessTails.get(state) ?? Promise.resolve();
+  const lifecycle = stateLifecycle(state);
+  const previous = lifecycle.tail ?? Promise.resolve();
   let release!: () => void;
   const turn = new Promise<void>((resolve) => {
     release = resolve;
   });
   const tail = previous.catch(() => {}).then(() => turn);
-  sandboxStateAccessTails.set(state, tail);
+  lifecycle.tail = tail;
   await previous.catch(() => {});
   try {
     assertSandboxSessionStateUsable(state);
     return await operation();
   } finally {
     release();
-    if (sandboxStateAccessTails.get(state) === tail) {
-      sandboxStateAccessTails.delete(state);
+    if (lifecycle.tail === tail) {
+      delete lifecycle.tail;
     }
   }
 }
 
 export function captureSandboxStateGeneration(state: object): number {
   assertSandboxSessionStateUsable(state);
-  if ((pendingManifestMutationCounts.get(state) ?? 0) > 0) {
+  const lifecycle = stateLifecycle(state);
+  if (lifecycle.pending > 0) {
     throw new UserError(
       'Sandbox state cannot be inspected while a manifest mutation is in progress.',
     );
   }
-  return sandboxStateGeneration(state);
+  return lifecycle.generation;
 }
 
 export function assertSandboxStateGenerationUnchanged(
@@ -440,18 +468,12 @@ export function assertSandboxStateGenerationUnchanged(
   generation: number,
 ): void {
   assertSandboxSessionStateUsable(state);
-  if (
-    (pendingManifestMutationCounts.get(state) ?? 0) > 0 ||
-    sandboxStateGeneration(state) !== generation
-  ) {
+  const lifecycle = stateLifecycle(state);
+  if (lifecycle.pending > 0 || lifecycle.generation !== generation) {
     throw new UserError(
       'Sandbox manifest changed while session state was being inspected.',
     );
   }
-}
-
-function sandboxStateGeneration(state: object): number {
-  return sandboxStateGenerations.get(state) ?? 0;
 }
 
 export function configuredMountCredentialFields(

@@ -34,6 +34,7 @@ import {
   manifestHasNonResumableMountAuthority,
   recordLiveMountCredentialAuthority,
   resolveAndValidateMountEnvironment,
+  prepareLiveSandboxSessionRebind,
   validateMountCredentialBoundaries,
   validateMountEnvironmentCredentialBoundaries,
   withExclusiveSandboxStateInspection,
@@ -1248,6 +1249,10 @@ export class SandboxRuntimeManager<TContext> {
         },
       );
     }
+    const bindLiveSession =
+      explicitSessionStateInput && !clientPreparesEnvironment
+        ? prepareLiveSandboxSessionRebind(explicitSessionStateInput)
+        : undefined;
     const explicitResume = hasExplicitSessionState
       ? await this.prepareExplicitSessionStateForResume(
           client,
@@ -1333,14 +1338,16 @@ export class SandboxRuntimeManager<TContext> {
           agent_name: agent.name,
           backend_id: client.backendId,
         },
-        async () =>
-          await resumeSandboxSession(client, explicitSessionState, {
+        async () => {
+          bindLiveSession?.(explicitSessionState);
+          return await resumeSandboxSession(client, explicitSessionState, {
             archiveLimits: this.sandboxConfig?.archiveLimits,
             clientOptions: this.sandboxConfig?.options,
             ...(clientPreparesEnvironment
               ? { trustedManifest: explicitResume?.trustedManifest }
               : {}),
-          }),
+          });
+        },
         tracingParent,
       );
       return await this.replaceRejectedLiveSession(rejectedLiveEntry, session);
