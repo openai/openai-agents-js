@@ -1,3 +1,9 @@
+import {
+  serializedNativeTool,
+  selectNativeTool,
+  bindNativeAction,
+  rebindNativeAction,
+} from './runner/nativeToolBinding';
 import { z } from 'zod';
 import { randomUUID } from '@openai/agents-core/_shims';
 import { Agent, type ToolUseBehavior } from './agent';
@@ -84,8 +90,6 @@ import {
   type FunctionToolPreparedInput,
   prepareFunctionToolInput,
   hasDynamicFunctionToolApprovalPolicy,
-  ShellTool,
-  ApplyPatchTool,
   Tool,
 } from './tool';
 import { getMcpToolApprovalPolicy } from './mcp';
@@ -488,6 +492,7 @@ function getSerializedLocalToolIdentity(
   approvalNames: ReadonlyMap<string, string>,
   agent: Agent<any, any>,
   functionToolStateKey?: string,
+  completions?: ReadonlyMap<string, ToolInvocationCompletionEvidence>,
 ): string | undefined {
   if (toolCall.type === 'function_call') {
     const callIdentity = getFunctionToolStateKeyForCall(
@@ -514,6 +519,16 @@ function getSerializedLocalToolIdentity(
     const approvalName = approvalNames.get(callId);
     if (approvalName) {
       return approvalName;
+    }
+    // Native calls omit the recipient name. Once the approval leaves history,
+    // use the correlated completion even if the agent's tool order changed.
+    if (
+      toolCall.type === 'shell_call' ||
+      toolCall.type === 'apply_patch_call'
+    ) {
+      const completion = completions?.get(callId);
+      if (completion)
+        return getToolInvocationNameFromFingerprint(completion.fingerprint);
     }
   }
   const expectedType =
@@ -693,7 +708,10 @@ function deserializeAgentCallIdSets(
   return deserialized;
 }
 
-function inferCompletedToolInvocations(generatedItems: readonly RunItem[]): {
+function inferCompletedToolInvocations(
+  generatedItems: readonly RunItem[],
+  completions?: RunState<any, any>['_completedToolInvocationEvidence'],
+): {
   completed: Map<Agent<any, any>, Map<string, string>>;
   ambiguous: Map<Agent<any, any>, Set<string>>;
   evidence: Map<Agent<any, any>, Map<string, RunItem[]>>;
@@ -879,6 +897,7 @@ function inferCompletedToolInvocations(generatedItems: readonly RunItem[]): {
         approvalNames.get(item.agent) ?? new Map(),
         item.agent,
         item.functionToolStateKey,
+        completions?.get(item.agent),
       );
       const agentPending = getAgentInvocationMap(pendingLocalCalls, item.agent);
       const previousPending = agentPending.get(callId);
@@ -1292,8 +1311,6 @@ function validateCurrentCompletedToolInvocations(
   schemaVersion: SupportedSchemaVersion,
 ): void {
   const serializedCompleted = state._completedToolInvocations;
-  const inferred = inferCompletedToolInvocations(generatedItems);
-  const inferredCompleted = inferred.completed;
   const evidenceCompleted = new Map<Agent<any, any>, Map<string, string>>();
   for (const [agent, invocations] of state._completedToolInvocationEvidence) {
     for (const [callId, evidence] of invocations) {
@@ -1318,7 +1335,11 @@ function validateCurrentCompletedToolInvocations(
     }
   }
 
-  for (const [agent, invocations] of inferredCompleted) {
+  const inferred = inferCompletedToolInvocations(
+    generatedItems,
+    state._completedToolInvocationEvidence,
+  );
+  for (const [agent, invocations] of inferred.completed) {
     const serializedInvocations = serializedCompleted.get(agent);
     for (const [callId, fingerprint] of invocations) {
       if (serializedInvocations?.get(callId) !== fingerprint) {
@@ -3765,6 +3786,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     );
     const inferredInvocations = inferCompletedToolInvocations(
       this._generatedItems,
+      this._completedToolInvocationEvidence,
     );
     for (const [agent, invocations] of inferredInvocations.completed) {
       const completedByAgent = getAgentInvocationMap(
@@ -7037,6 +7059,7 @@ export async function rehydrateProcessedResponseTools<
     {
       executionTools,
       executionFunctionToolsByCallId,
+      previousActions: state._lastProcessedResponse,
       allowSerializedExecutionToolPlaceholder: false,
     },
   );
@@ -7210,6 +7233,14 @@ function serializeProcessedResponse<TContext>(
 ): z.infer<typeof serializedProcessedResponseSchema> {
   return {
     ...processedResponse,
+    shellActions: processedResponse.shellActions?.map((action) => ({
+      ...action,
+      shell: serializedNativeTool(action, action.shell),
+    })),
+    applyPatchActions: processedResponse.applyPatchActions?.map((action) => ({
+      ...action,
+      applyPatch: serializedNativeTool(action, action.applyPatch),
+    })),
     newItems: processedResponse.newItems.map((item) =>
       serializeRunItem(item, agentIdentityKeys),
     ),
@@ -8042,6 +8073,7 @@ function migrateLegacyFunctionToolState<TContext>(
 }
 
 type DeserializeProcessedResponseOptions<TContext> = {
+  previousActions?: ProcessedResponse<TContext>;
   executionTools?: Tool<TContext>[];
   executionHandoffs?: Handoff<any, any>[];
   executionFunctionToolsByCallId?: Map<string, FunctionTool<TContext>>;
@@ -8138,16 +8170,6 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
 
     return undefined;
   };
-  const shellTools = new Map(
-    allTools
-      .filter((tool): tool is ShellTool => tool.type === 'shell')
-      .map((tool) => [tool.name, tool]),
-  );
-  const applyPatchTools = new Map(
-    allTools
-      .filter((tool): tool is ApplyPatchTool => tool.type === 'apply_patch')
-      .map((tool) => [tool.name, tool]),
-  );
   const mcpTools = new Map(
     allTools
       .filter(
@@ -8290,10 +8312,12 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
       },
     ),
     shellActions: (serializedProcessedResponse.shellActions ?? []).map(
-      (shellAction) => {
+      (shellAction, index) => {
+        const previous = options.previousActions?.shellActions[index];
+        if (previous) return rebindNativeAction(previous, state, allTools);
         const toolName = shellAction.shell.name;
         const shellTool =
-          shellTools.get(toolName) ??
+          selectNativeTool(allTools, 'shell', toolName) ??
           getSerializedShellToolPlaceholder({
             agent: currentAgent,
             baseAgentTools,
@@ -8312,18 +8336,21 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
           currentAgent,
         );
 
-        return {
-          toolCall: shellAction.toolCall,
-          shell: shellTool,
-        };
+        return bindNativeAction(
+          { toolCall: shellAction.toolCall, shell: shellTool },
+          currentAgent,
+          toolName,
+        );
       },
     ),
     applyPatchActions: (
       serializedProcessedResponse.applyPatchActions ?? []
-    ).map((applyPatchAction) => {
+    ).map((applyPatchAction, index) => {
+      const previous = options.previousActions?.applyPatchActions[index];
+      if (previous) return rebindNativeAction(previous, state, allTools);
       const toolName = applyPatchAction.applyPatch.name;
       const applyPatchTool =
-        applyPatchTools.get(toolName) ??
+        selectNativeTool(allTools, 'apply_patch', toolName) ??
         getSerializedApplyPatchToolPlaceholder({
           agent: currentAgent,
           baseAgentTools,
@@ -8342,10 +8369,11 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
         currentAgent,
       );
 
-      return {
-        toolCall: applyPatchAction.toolCall,
-        applyPatch: applyPatchTool,
-      };
+      return bindNativeAction(
+        { toolCall: applyPatchAction.toolCall, applyPatch: applyPatchTool },
+        currentAgent,
+        toolName,
+      );
     }),
     mcpApprovalRequests: (
       serializedProcessedResponse.mcpApprovalRequests ?? []

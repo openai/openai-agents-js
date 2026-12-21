@@ -1839,6 +1839,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                       await persistResult(approvedToolResult, {
                         compactionMode: 'input',
                         resumedSessionWritePreparation,
+                        // Checkpoint completed siblings before surfacing the original failure.
+                        deferResumedSessionWrite: Boolean(
+                          outcome.resumeFailure,
+                        ),
                       });
                       approvedToolCheckpointCompacted = true;
                       approvedToolCheckpointModelResponseCount =
@@ -1856,10 +1860,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   approvedToolCheckpointDeferred: checkpointDeferred,
                 };
               })();
-            if (options.signal?.aborted && !approvedToolCheckpointDeferred) {
-              persistenceCheckpoint = new RunResult<TContext, TAgent>(state);
+            if (!interruptedOutcome.resumeFailure) {
+              if (options.signal?.aborted && !approvedToolCheckpointDeferred) {
+                persistenceCheckpoint = new RunResult<TContext, TAgent>(state);
+              }
+              options.signal?.throwIfAborted();
             }
-            options.signal?.throwIfAborted();
 
             // Don't reset counter here - resolveInterruptedTurn already adjusted it via rewind logic
             // The counter will be reset when _currentTurn is incremented (starting a new turn)
@@ -2924,6 +2930,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   await saveStreamResultToSession(options.session, result, {
                     compactionMode: 'input',
                     resumedSessionWritePreparation,
+                    deferResumedSessionWrite: Boolean(outcome.resumeFailure),
                   });
                   approvedToolCheckpointCompacted = true;
                   approvedToolCheckpointModelResponseCount =

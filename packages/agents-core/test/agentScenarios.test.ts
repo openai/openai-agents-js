@@ -3611,6 +3611,59 @@ describe('Agent scenarios (examples and docs patterns)', () => {
     ).toBe('server-b');
   });
 
+  it('keeps only current hosted approvals after a late native resume failure', async () => {
+    const mcp = hostedMcpTool({
+      serverLabel: 'server-a',
+      serverUrl: 'https://server-a.example/mcp',
+      requireApproval: 'always',
+    });
+    const childModel = new RecordingModel();
+    childModel.addMultipleTurnOutputs([
+      [hostedMcpApprovalRequest('child', 'server-a', 'lookup')],
+      [textMessage('done')],
+    ]);
+    const child = new Agent({ name: 'child', model: childModel, tools: [mcp] });
+    const execute = vi.fn(async () => ({ output: [] }));
+    const terminal = shellTool({
+      shell: { run: execute },
+      needsApproval: true,
+    });
+    const nested = child.asTool({
+      toolName: 'child_tool',
+      toolDescription: 'Run child.',
+      customOutputExtractor: async () => {
+        terminal.shell = { run: execute };
+        return 'done';
+      },
+    });
+    const parent = new Agent({
+      name: 'parent',
+      tools: [nested, terminal, mcp],
+      model: new RecordingModel([
+        functionToolCall(
+          nested.name,
+          JSON.stringify({ input: 'lookup' }),
+          'nested',
+        ),
+        shellCall({ commands: ['synthetic'] }),
+        hostedMcpApprovalRequest('parent', 'server-a', 'other'),
+      ]),
+    });
+    const first = await run(parent, 'start');
+    expect(first.interruptions).toHaveLength(3);
+    for (const item of first.interruptions) first.state.approve(item);
+    await expect(run(parent, first.state)).rejects.toThrow(
+      /configuration changed/,
+    );
+    expect(execute).not.toHaveBeenCalled();
+    expect(
+      first.state
+        .getInterruptions()
+        .filter((item) => item.rawItem.type === 'hosted_tool_call')
+        .map((item) => item.rawItem.id),
+    ).toEqual(['parent']);
+  });
+
   it('keeps hosted MCP approvals server-scoped in nested agent resumes', async () => {
     const nestedModel = new RecordingModel();
     nestedModel.addMultipleTurnOutputs([

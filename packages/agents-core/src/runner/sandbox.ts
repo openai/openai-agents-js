@@ -12,6 +12,7 @@ import { resetCurrentSpan } from '../tracing/context';
 import type { Span } from '../tracing/spans';
 import type { Trace } from '../tracing/traces';
 import type { AgentInputItem } from '../types';
+import { needsNativeWorkspacePreparation } from './nativeToolBinding';
 import { prepareAgentArtifacts } from './modelPreparation';
 import type { ToolNameCollisionPolicy } from './runConfig';
 
@@ -57,14 +58,16 @@ export async function prepareSandboxInterruptedTurnResume<
 
   const resumedPreservedSessions =
     await sandboxRuntime.adoptPreservedOwnedSessions(tracingParent);
-  if (resumedPreservedSessions || requiresExecutionToolRehydration) {
+  const force =
+    resumedPreservedSessions || needsNativeWorkspacePreparation(state);
+  if (force || requiresExecutionToolRehydration) {
     await rehydrateInterruptedTurnExecutionTools({
       startingAgent,
       state,
       sandboxRuntime,
       runConfigModel,
       toolNameCollisionPolicy,
-      force: resumedPreservedSessions,
+      force,
       tracingParent,
     });
   }

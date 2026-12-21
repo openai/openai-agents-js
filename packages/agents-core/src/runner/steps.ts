@@ -27,6 +27,9 @@ export const nextStepSchema = z.discriminatedUnion('type', [
 export type NextStep = z.infer<typeof nextStepSchema>;
 
 export class SingleStepResult {
+  // Propagate a late failure after committing the completed part of an interrupted turn.
+  resumeFailure?: { error: unknown };
+
   constructor(
     public originalInput: string | AgentInputItem[],
     public modelResponse: ModelResponse,
