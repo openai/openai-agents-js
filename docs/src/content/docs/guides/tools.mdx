@@ -205,6 +205,14 @@ To share a local image with the model without hosting it publicly, have your app
 
 Use `customDataExtractor` when your application needs renderer hints, internal IDs, or other JSON-compatible metadata next to a tool result. The callback receives the run context, tool definition, model tool call, parsed input, output, and a cloned raw output item. Returned data is stored on `RunToolCallOutputItem.customData` and in `RunState`, but it is excluded from `history` and model replay.
 
+#### Save a confirmed booking in the background
+
+The runner waits for an async function tool to finish. To tell the user a meeting is booked before the database write completes, have the tool wait for calendar confirmation and submit a save job to a queue. A worker can write the booking later.
+
+In the [background booking example](https://github.com/openai/openai-agents-js/blob/main/examples/agent-patterns/background-booking.ts), the queue accepts the job but the tool times out waiting for acknowledgement. The app replies with the booking tool's result and retries only the save job. The worker uses the calendar ID and event ID as a unique key so both deliveries update the same row.
+
+In production, persist the approved details and a stable request ID before calling the calendar. Reuse that ID across tool calls if the calendar enforces idempotency. After a crash, [check the calendar before retrying](/openai-agents-js/guides/running-agents#exceptions) and queue any confirmed events that still need saving.
+
 #### Function tool timeouts
 
 Use `timeoutMs` to bound each function tool invocation.

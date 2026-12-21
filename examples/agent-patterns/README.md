@@ -14,6 +14,10 @@ This directory contains small scripts that demonstrate different agent patterns.
   ```bash
   pnpm examples:agents-as-tools-conditional
   ```
+- `background-booking.ts` – Confirm a meeting before a worker saves it. The queue accepts a job but loses the acknowledgement. Retrying the save produces two deliveries and one saved row. This example uses an in-memory calendar, queue, and database and runs without an API key.
+  ```bash
+  pnpm -F agent-patterns start:background-booking
+  ```
 - `deterministic.ts` – Fixed agent flow with gating and quality checks.
   ```bash
   pnpm examples:deterministic
@@ -70,4 +74,4 @@ This directory contains small scripts that demonstrate different agent patterns.
 
 ## Runtime requirements
 
-Use Node.js 22.18 or later within the 22.x line, Node.js 24.x, or Node.js 26 or later. The following commands execute TypeScript directly with Node.js: `start:agents-as-tools`, `start:agents-as-tools-conditional`, `start:agents-as-tools-structured`, `start:agents-as-tools-streaming`, `start:deterministic`, `start:forcing-tool-use`, `start:human-in-the-loop-stream`, `start:human-in-the-loop`, `start:input-guardrails`, `start:llm-as-a-judge`, `start:output-guardrails`, `start:parallelization`, `start:runnable-citations`, `start:routing`, `start:streamed`, `start:streaming-guardrails`.
+Use Node.js 22.18 or later within the 22.x line, Node.js 24.x, or Node.js 26 or later. The following commands execute TypeScript directly with Node.js: `start:agents-as-tools`, `start:agents-as-tools-conditional`, `start:agents-as-tools-structured`, `start:agents-as-tools-streaming`, `start:background-booking`, `start:deterministic`, `start:forcing-tool-use`, `start:human-in-the-loop-stream`, `start:human-in-the-loop`, `start:input-guardrails`, `start:llm-as-a-judge`, `start:output-guardrails`, `start:parallelization`, `start:runnable-citations`, `start:routing`, `start:streamed`, `start:streaming-guardrails`.

@@ -6,6 +6,7 @@ import {
   functionCall,
   ScriptedModel,
 } from '@openai/agents/testing';
+import { DemoServices, runBooking } from './background-booking';
 import { main as runWeather } from './forcing-tool-use';
 import { generateOutline } from './llm-as-a-judge';
 import { ask } from './runnable-citations';
@@ -238,4 +239,112 @@ it('requires a real search in each run regardless of model-supplied citations', 
     'did not call the search tool',
   );
   expect(search.onText).toHaveBeenCalledExactlyOnceWith('Real answer');
+});
+
+const booking = { requestId: 'approved', calendarId: 'team', slot: 'noon' };
+
+function bookingCall(callId: string) {
+  return functionCall('book_meeting', {}, { callId });
+}
+
+it('retries only the save after losing the queue acknowledgement', async () => {
+  const services = new DemoServices();
+  services.loseNextAck = true;
+  const model = new ScriptedModel([[bookingCall('first')]]);
+
+  expect(await runBooking(booking, services, model)).toBe(
+    'Your meeting is booked for noon.',
+  );
+  const event = services.events.get('approved')!;
+  expect(services.pending.get('approved')).toEqual(event);
+  expect(services.bookings.size).toBe(0);
+
+  await services.submitSave(event);
+  expect(services.pending.size).toBe(0);
+  expect(services.jobs).toEqual([event, event]);
+  for (const job of services.jobs) services.saveBooking(job);
+  expect([...services.bookings.values()]).toEqual([event]);
+  expect(services.events.size).toBe(1);
+});
+
+it('reuses an approved booking across calls and rejects conflicting details', async () => {
+  const services = new DemoServices();
+  const model = new ScriptedModel([
+    [bookingCall('first')],
+    [bookingCall('retry')],
+    [bookingCall('changed')],
+  ]);
+
+  await runBooking(booking, services, model);
+  await runBooking(booking, services, model);
+  expect(services.events.size).toBe(1);
+  expect(services.jobs).toHaveLength(2);
+  expect(services.jobs[1]).toEqual(services.jobs[0]);
+
+  await expect(
+    runBooking({ ...booking, slot: 'evening' }, services, model),
+  ).rejects.toMatchObject({
+    error: { message: 'This request ID belongs to a different booking.' },
+  });
+  expect(services.jobs).toHaveLength(2);
+  expect(services.events.get('approved')?.slot).toBe('noon');
+});
+
+it('keeps unconfirmed calendar events out of the queue', async () => {
+  const services = new DemoServices();
+  services.events.set('approved', {
+    ...booking,
+    eventId: 'declined',
+    confirmed: false,
+  });
+  const model = new ScriptedModel([[bookingCall('first')]]);
+
+  expect(await runBooking(booking, services, model)).toBe(
+    'The calendar did not confirm the booking.',
+  );
+  expect(services.pending.size).toBe(0);
+  expect(services.jobs).toHaveLength(0);
+});
+
+it('requires a booking tool result in each run even with unrelated output items', async () => {
+  const services = new DemoServices();
+  const unrelated = {
+    type: 'shell_call_output' as const,
+    callId: 'unrelated',
+    status: 'completed' as const,
+    output: [],
+  };
+  const claim = assistantMessage('Your meeting is booked for midnight.');
+  const model = new ScriptedModel([
+    [claim],
+    [unrelated, claim, bookingCall('real')],
+    [unrelated, claim],
+  ]);
+
+  await expect(runBooking(booking, services, model)).rejects.toThrow(
+    'booking tool did not execute',
+  );
+  expect(services.events.size).toBe(0);
+  expect(await runBooking(booking, services, model)).toBe(
+    'Your meeting is booked for noon.',
+  );
+  await expect(runBooking(booking, services, model)).rejects.toThrow(
+    'booking tool did not execute',
+  );
+  expect(services.jobs).toHaveLength(1);
+  expect(services.pending.size).toBe(0);
+  model.assertComplete();
+});
+
+it('rejects a tool argument error before any booking executes', async () => {
+  const services = new DemoServices();
+  const model = new ScriptedModel([
+    [functionCall('book_meeting', '{', { callId: 'invalid' })],
+  ]);
+
+  await expect(runBooking(booking, services, model)).rejects.toThrow(
+    'booking tool did not execute',
+  );
+  expect(services.events.size).toBe(0);
+  expect(services.jobs).toHaveLength(0);
 });
