@@ -24,11 +24,17 @@ There are two ways to disable tracing in server environments:
 
 ## Export loop lifecycle
 
-In supported server runtimes, traces are exported on a regular interval. In some runtimes, including Cloudflare Workers, the automatic export loop is unavailable even though tracing itself is still enabled. In those environments you should call `getGlobalTraceProvider().forceFlush()` as part of your request lifecycle to export queued traces before the runtime is torn down.
+The default `BatchTraceProcessor` in `@openai/agents` queues each trace when it starts and each span when it ends. The processor can export a trace and its spans in different batches.
+
+In supported server runtimes, the processor exports batches periodically or sooner if the queue exceeds its size threshold. Long-running workers can usually rely on this background export.
+
+To flush at the end of a job, wait for `run()` and any surrounding `withTrace()` call to finish. For streaming runs, also await `stream.completed`. Then call `await getGlobalTraceProvider().forceFlush()`. The flush excludes spans that are still open.
+
+The default processor attempts to export the items queued when you call `forceFlush()`. The call waits for those attempts and any exports already in progress to finish. The promise can resolve even if delivery fails. If a span is missing, check the SDK logs for export errors or serialization warnings.
 
 This guidance does not apply to browsers because tracing is disabled there by default.
 
-For example, in a Cloudflare Worker, you should wrap your code into a `try/catch/finally` block and use `forceFlush()` with `waitUntil` to ensure that traces are exported before the worker exits.
+In Cloudflare Workers, tracing is enabled by default, but the automatic export loop is unavailable. In the request handler, pass the promise from `forceFlush()` to `ctx.waitUntil()` in a `finally` block. This gives the exporter time to finish even if the request fails.
 
 <Code
   lang="typescript"
