@@ -519,8 +519,15 @@ function applyChunks(
   lineEnding: '\n' | '\r\n',
 ): string {
   const origLines = input.split('\n');
-  const destLines: string[] = [];
+  const output: string[] = [];
   let origIndex = 0;
+  let separator = '';
+
+  function emit(line: string, ending = lineEnding) {
+    // A replacement at EOF only needs its separator if another line follows.
+    output.push(separator, line);
+    separator = ending;
+  }
 
   for (const chunk of chunks) {
     if (chunk.origIndex > origLines.length) {
@@ -534,17 +541,24 @@ function applyChunks(
       );
     }
 
-    destLines.push(...origLines.slice(origIndex, chunk.origIndex));
-    origIndex = chunk.origIndex;
-
-    if (chunk.insLines.length) {
-      destLines.push(...chunk.insLines);
+    while (origIndex < chunk.origIndex) {
+      emit(origLines[origIndex++]);
     }
 
+    for (const [offset, line] of chunk.insLines.entries()) {
+      // Mixed files are split on LF, so the CR stays on the original line.
+      const source = origIndex + offset;
+      const replacesCRLF =
+        offset < chunk.delLines.length &&
+        source < origLines.length - 1 &&
+        origLines[source].endsWith('\r');
+      emit(line, replacesCRLF ? '\r\n' : lineEnding);
+    }
     origIndex += chunk.delLines.length;
   }
 
-  destLines.push(...origLines.slice(origIndex));
-  const result = destLines.join(lineEnding);
-  return result;
+  while (origIndex < origLines.length) {
+    emit(origLines[origIndex++]);
+  }
+  return output.join('');
 }

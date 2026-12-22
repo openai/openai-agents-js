@@ -80,6 +80,20 @@ describe('applyDiff', () => {
     expect(applyDiff(input, diff)).toBe('alpha\r\nbeta\ninserted\ngamma');
   });
 
+  it('pairs mixed line endings with replacements and uses LF for extra lines', () => {
+    const input = 'one\r\ntwo\nlast';
+    const diff = '@@\n-one\n-two\n+first\n+second\n+extra\n last';
+
+    expect(applyDiff(input, diff)).toBe('first\r\nsecond\nextra\nlast');
+  });
+
+  it('leaves a shorter replacement at EOF unterminated', () => {
+    const input = 'keep\none\r\ntwo';
+    const diff = '@@\n-one\n-two\n+last';
+
+    expect(applyDiff(input, diff)).toBe('keep\nlast');
+  });
+
   it('applies V4A replacements with context', () => {
     const input = ['line1', 'line2', 'line3'].join('\n') + '\n';
     const diff = ['@@ line1', '-line2', '+updated', ' line3'].join('\n');
