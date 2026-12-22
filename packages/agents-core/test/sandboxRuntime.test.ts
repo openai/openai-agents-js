@@ -392,6 +392,22 @@ describe('prepareSandboxAgent', () => {
           mountStrategy: { type: 'in_container' },
           mountPath: '/mnt/external',
         },
+        shared: {
+          type: 'dir',
+          children: {
+            inputs: {
+              type: 'dir',
+              children: {
+                bucket: {
+                  type: 'mount',
+                  source: 's3://bucket/inputs',
+                  mountStrategy: { type: 'in_container' },
+                  mountPath: 'remote',
+                },
+              },
+            },
+          },
+        },
       },
     });
     const prepared = prepareSandboxAgent({
@@ -429,6 +445,12 @@ describe('prepareSandboxAgent', () => {
     expect(remotePolicyIndex).toBeGreaterThanOrEqual(0);
     expect(filesystemIndex).toBeGreaterThanOrEqual(0);
     expect(remotePolicyIndex).toBeLessThan(filesystemIndex);
+
+    const filesystem = instructions?.slice(filesystemIndex);
+    expect(filesystem).toContain('data # /workspace/mounted/data');
+    expect(filesystem).toContain('external # /mnt/external');
+    expect(filesystem).toContain('bucket # /workspace/remote');
+    expect(filesystem).not.toContain('/workspace/shared/inputs/bucket');
   });
 
   it('does not suggest writing edits back to read-only remote mounts', () => {

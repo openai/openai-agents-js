@@ -832,7 +832,10 @@ export function renderManifestDescription(
     const name = logicalPath.split('/').pop() ?? logicalPath;
     const label = entry.type === 'dir' ? `${name}/` : name;
     const description = entry.description ? ` - ${entry.description}` : '';
-    const line = `${indent}${label} # ${absolutePath}${description}`;
+    const displayPath = isMount(entry)
+      ? resolveMountPathForRoot(manifest.root, absolutePath, entry.mountPath)
+      : absolutePath;
+    const line = `${indent}${label} # ${displayPath}${description}`;
     if (!lineFits(lines, line, maxChars, renderedChars)) {
       break;
     }
