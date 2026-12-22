@@ -22,7 +22,6 @@ import {
   setCurrentSpan,
   Usage,
   UserError,
-  withGenerationSpan,
   getLogger,
   ModelSettingsToolChoice,
   HostedTool,
@@ -31,7 +30,7 @@ import { randomUUID } from '@openai/agents-core/_shims';
 import { snapshotRawUsage } from '@openai/agents-core/utils/internal';
 import { setCompletedReasoningId } from './reasoningIdentity';
 import { isZodObject } from '@openai/agents/utils';
-import { recordOfferedTools } from './tracing';
+import { recordOfferedTools, withOptionalGenerationSpan } from './tracing';
 import { extractUsage, toTracingUsage } from './usage';
 import type {
   LanguageModelV2ProviderToolCompat,
@@ -996,13 +995,16 @@ export class AiSdkModel implements Model {
   }
 
   async getResponse(request: ModelRequest) {
-    return withGenerationSpan(async (span) => {
+    return withOptionalGenerationSpan(request.tracing, async (span) => {
       try {
-        span.spanData.model = this.#model.provider + ':' + this.#model.modelId;
-        span.spanData.model_config = {
-          provider: this.#model.provider,
-          model_impl: 'ai-sdk',
-        };
+        if (span) {
+          span.spanData.model =
+            this.#model.provider + ':' + this.#model.modelId;
+          span.spanData.model_config = {
+            provider: this.#model.provider,
+            model_impl: 'ai-sdk',
+          };
+        }
 
         let input: LanguageModelV2Prompt =
           typeof request.input === 'string'
@@ -1257,6 +1259,9 @@ export class AiSdkModel implements Model {
 
         return response;
       } catch (error) {
+        if (!span) {
+          throw error;
+        }
         if (error instanceof Error) {
           span.setError({
             message: request.tracing === true ? error.message : 'Unknown error',
