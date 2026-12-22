@@ -2273,6 +2273,61 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
     ]);
   });
 
+  it.each([
+    ['clear', undefined],
+    ['clear', 2],
+    ['add', undefined],
+    ['add', 2],
+  ] as const)(
+    'restores history after an in-place clear and a failed %s (budget %s)',
+    async (failureStage, maxRollbackItems) => {
+      const expected: AgentInputItem[] = [
+        history[0],
+        { ...history[1], providerData: { source: 'original' } },
+      ];
+      const stored = structuredClone(expected);
+      const error = new Error('replacement failed');
+      let failAdd = failureStage === 'add';
+      const underlyingSession: Session = {
+        getSessionId: async () => 'in-place',
+        getItems: async (limit) =>
+          limit === undefined || limit >= stored.length
+            ? stored
+            : stored.slice(stored.length - limit),
+        clearSession: async () => {
+          stored.length = 0;
+          if (failureStage === 'clear') {
+            throw error;
+          }
+        },
+        addItems: async (items) => {
+          if (failAdd) {
+            failAdd = false;
+            throw error;
+          }
+          stored.push(...items);
+        },
+        popItem: async () => stored.pop(),
+      };
+      const session = new OpenAIResponsesCompactionSession({
+        underlyingSession,
+        maxRollbackItems,
+        client: {
+          responses: { compact: vi.fn().mockResolvedValue({ output }) },
+        } as any,
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(session.runCompaction({ force: true })).rejects.toBe(
+          error,
+        );
+        await expect(session.getItems()).resolves.toEqual(expected);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
   it.each(['clear', 'add'] as const)(
     'restores the post-API snapshot after a failing %s without reviving removed items',
     async (failureStage) => {
