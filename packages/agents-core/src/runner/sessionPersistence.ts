@@ -23,6 +23,7 @@ import {
   capturePendingSessionWriteTerminalFinalization,
   clearPendingSessionWriteTerminalProducer,
   getPendingSessionWriteAppendItems,
+  pendingStreamInputs,
   RunState,
   type PendingSessionWrite,
 } from '../runState';
@@ -748,17 +749,6 @@ function comparableStoredItems(
   }
   return currentItems;
 }
-
-// Only the original live state can authorize recovery of an input-only append.
-// A null entry blocks unsafe retries without retaining unverifiable input.
-const pendingStreamInputs = new WeakMap<
-  RunState<any, any>,
-  {
-    sessionId: string;
-    items: AgentInputItem[];
-    evidence: ReturnType<typeof sessionAppendEvidence>;
-  } | null
->();
 
 export function hasPendingStreamInput(state: RunState<any, any>): boolean {
   return pendingStreamInputs.has(state);

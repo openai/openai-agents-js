@@ -439,6 +439,20 @@ export function getPendingSessionWriteAppendItems(
   return normalizeItemsForSessionPersistence([...inputPrefix, ...ownedItems]);
 }
 
+// Only the original live state can authorize recovery of an input-only append.
+// A null entry blocks unsafe retries without retaining unverifiable input.
+export const pendingStreamInputs = new WeakMap<
+  RunState<any, any>,
+  {
+    sessionId: string;
+    items: AgentInputItem[];
+    evidence: {
+      beforeItems: AgentInputItem[];
+      comparableAppendItems: AgentInputItem[];
+    };
+  } | null
+>();
+
 type PendingSessionWriteTerminalProducer = {
   behavior: ToolUseBehavior;
   resultCallIds: string[];
@@ -3805,6 +3819,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
    * or JSON.stringify(state) for local MCP approvals or handoff input guardrails.
+   * An unconfirmed streamed input write prevents saving until live reconciliation succeeds.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
   toJSON(options?: { includeTracingApiKey?: boolean }): CompatibleRunStateJSON;
@@ -3838,6 +3853,11 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     options: { includeTracingApiKey?: boolean } = {},
   ): z.infer<typeof SerializedRunState> {
     this.#assertHandoffCheckSettled();
+    if (pendingStreamInputs.has(this)) {
+      throw new UserError(
+        'Cannot save RunState after an unconfirmed streamed input write. Resume with the original RunState and the same Session to attempt reconciliation.',
+      );
+    }
     assertSandboxStateUsesCurrentSessionEnvelope(this._sandbox);
     const agentIdentity = buildAgentIdentityMap(this.#startingAgent);
     const completedToolInvocations = new Map(
@@ -4194,7 +4214,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * Serializes the run state to a string.
    *
    * This method is used to serialize the run state to a string that can be used to
-   * resume the run later.
+   * resume the run later. An unconfirmed streamed input write prevents saving
+   * until live reconciliation succeeds.
    *
    * @returns The serialized run state.
    */
