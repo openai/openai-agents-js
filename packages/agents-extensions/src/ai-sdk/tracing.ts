@@ -1,5 +1,17 @@
-import type { GenerationSpanData, ModelRequest, Span } from '@openai/agents';
+import {
+  withGenerationSpan,
+  type GenerationSpanData,
+  type ModelRequest,
+  type Span,
+} from '@openai/agents';
 import type { LanguageModelV2CallOptionsCompat } from './modelTypes';
+
+export function withOptionalGenerationSpan<T>(
+  tracing: ModelRequest['tracing'],
+  generate: (span?: Span<GenerationSpanData>) => Promise<T>,
+): Promise<T> {
+  return tracing ? withGenerationSpan(generate) : generate();
+}
 
 // Only read data properties. Capturing a trace must not run user getters.
 function own(object: object, key: string | number): unknown {

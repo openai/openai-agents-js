@@ -42,6 +42,52 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const untracedRequest: ModelRequest = {
+  input: 'hi',
+  tools: [],
+  handoffs: [],
+  modelSettings: {},
+  outputType: 'text',
+  tracing: false,
+};
+
+test('aisdk generates a response without a trace when tracing is disabled', async () => {
+  setTracingDisabled(true);
+  const doGenerate = vi.fn(async () => ({
+    content: [{ type: 'text' as const, text: 'hello' }],
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    finishReason: 'stop' as const,
+    warnings: [],
+  }));
+
+  const response = await aisdk(stubModel({ doGenerate })).getResponse(
+    untracedRequest,
+  );
+
+  expect(doGenerate).toHaveBeenCalledTimes(1);
+  expect(response.output).toMatchObject([
+    { type: 'message', content: [{ type: 'output_text', text: 'hello' }] },
+  ]);
+});
+
+test('an untraced request propagates provider errors without recording a span on the caller trace', async () => {
+  const processor = new RecordingProcessor();
+  setTraceProcessors([processor]);
+  const error = new Error('Provider request failed');
+  const model = aisdk(
+    stubModel({
+      async doGenerate() {
+        throw error;
+      },
+    }),
+  );
+
+  await expect(
+    withTrace('caller', () => model.getResponse(untracedRequest)),
+  ).rejects.toBe(error);
+  expect(processor.spans).toHaveLength(0);
+});
+
 test.each([false, true])(
   'retains AI SDK reasoning for results and processors but omits it from OpenAI export (stream: %s)',
   async (stream) => {
