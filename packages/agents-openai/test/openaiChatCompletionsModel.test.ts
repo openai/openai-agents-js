@@ -1120,7 +1120,6 @@ describe('OpenAIChatCompletionsModel', () => {
       usage: {
         prompt_tokens: 11,
         completion_tokens: 7,
-        total_tokens: 18,
         prompt_tokens_details: { cached_tokens: 2 },
         completion_tokens_details: { reasoning_tokens: 6 },
       },
@@ -1148,6 +1147,7 @@ describe('OpenAIChatCompletionsModel', () => {
       (span) => span.spanData.type === 'generation',
     );
     expect(generationSpan?.spanData.output).toEqual([response]);
+    expect(response.usage).not.toHaveProperty('total_tokens');
     expect(generationSpan?.spanData.usage).toEqual({
       requests: 1,
       input_tokens: 11,
@@ -1162,8 +1162,18 @@ describe('OpenAIChatCompletionsModel', () => {
   it.each([
     [
       'reported',
-      { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+      { prompt_tokens: 11, completion_tokens: 7, total_tokens: 20 },
+      { requests: 1, input_tokens: 11, output_tokens: 7, total_tokens: 20 },
+    ],
+    [
+      'missing the total',
+      { prompt_tokens: 11, completion_tokens: 7 },
       { requests: 1, input_tokens: 11, output_tokens: 7, total_tokens: 18 },
+    ],
+    [
+      'explicitly zero in total',
+      { prompt_tokens: 11, completion_tokens: 7, total_tokens: 0 },
+      { requests: 1, input_tokens: 11, output_tokens: 7, total_tokens: 0 },
     ],
     [
       'omitted',
@@ -1171,7 +1181,7 @@ describe('OpenAIChatCompletionsModel', () => {
       { requests: 1, input_tokens: 0, output_tokens: 0, total_tokens: 0 },
     ],
   ])(
-    'vetoes replay and records task and turn usage when usage is %s',
+    'vetoes replay and records failed response usage when usage is %s',
     async (_label, usage, expectedUsage) => {
       const processor = new RecordingProcessor();
       setTraceProcessors([processor]);
@@ -1213,6 +1223,10 @@ describe('OpenAIChatCompletionsModel', () => {
         replaySafety: 'unsafe',
         responseStarted: true,
       });
+      const generationSpan = processor.spansEnded.find(
+        (candidate) => candidate.spanData.type === 'generation',
+      );
+      expect(generationSpan?.spanData.usage).toMatchObject(expectedUsage);
       const taskSpan = processor.spansEnded.find(
         (candidate) => candidate.spanData.type === 'task',
       );
