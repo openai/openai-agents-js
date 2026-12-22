@@ -109,6 +109,7 @@ function createProjects(reviewTestProfile: boolean) {
           'scripts/run-integration-tests-managed.test.mjs',
           'scripts/workflow-contracts.test.mjs',
           'docs/src/scripts/headingAnchors.test.ts',
+          'examples/a2a/recovery.test.ts',
           'examples/agent-patterns/human-in-the-loop-server.test.ts',
           'examples/agent-patterns/workflows.test.ts',
           'examples/basic/reasoning.test.ts',
