@@ -94,6 +94,72 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
     },
   );
 
+  it.each([
+    { stopAt: 'response_done', tracing: true, expectOutput: true },
+    {
+      stopAt: 'response_done',
+      tracing: 'enabled_without_data',
+      expectOutput: false,
+    },
+    { stopAt: 'output_text_delta', tracing: true, expectOutput: false },
+  ] as const)(
+    'records generation output on close at $stopAt with tracing=$tracing',
+    async ({ stopAt, tracing, expectOutput }) => {
+      const usage = {
+        prompt_tokens: 7,
+        completion_tokens: 5,
+        total_tokens: 12,
+      };
+      const terminal = makeChunk({});
+      terminal.choices[0].finish_reason = 'stop';
+      const model = streamedModel([
+        makeChunk({ content: 'Hello' }),
+        terminal,
+        { ...makeChunk({}, usage), choices: [] },
+      ]);
+      const outputs: unknown[] = [];
+      const processor: AgentsCore.TracingProcessor = {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {},
+        async onSpanEnd(span) {
+          if (span.spanData.type === 'generation') {
+            outputs.push(span.spanData.output);
+          }
+        },
+        async forceFlush() {},
+        async shutdown() {},
+      };
+      AgentsCore.addTraceProcessor(processor);
+      setTracingDisabled(false);
+      try {
+        await withTrace('stream-close', async () => {
+          for await (const event of model.getStreamedResponse({
+            ...streamedRequest,
+            tracing,
+          })) {
+            if (event.type === stopAt) return;
+          }
+          throw new Error(`Missing ${stopAt}`);
+        });
+      } finally {
+        setTracingDisabled(true);
+        AgentsCore.removeTraceProcessor(processor);
+      }
+      expect(outputs).toHaveLength(1);
+      if (expectOutput) {
+        expect(outputs[0]).toMatchObject([
+          {
+            choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+            usage,
+          },
+        ]);
+      } else {
+        expect(outputs[0]).toBeUndefined();
+      }
+    },
+  );
+
   it('exposes partial text but rejects an official stream without a received finish reason', async () => {
     const model = streamedModel([makeChunk({ content: 'partial' })]);
     const kinds: string[] = [];
