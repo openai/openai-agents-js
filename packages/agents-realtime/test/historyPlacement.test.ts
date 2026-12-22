@@ -153,6 +153,30 @@ function ids(items: RealtimeItem[]) {
 }
 
 describe('Realtime history placement with delayed acknowledgements', () => {
+  it.each(['pending', 'confirmed'])(
+    'replaces a newly added message while its creation is %s',
+    async (state) => {
+      const { session, transport, errors } = await setup([]);
+      session.updateHistory([message('b', 'one')]);
+      if (state === 'confirmed') transport.flush();
+
+      const edited = [message('b', 'two')];
+      session.updateHistory(edited);
+      session.updateHistory(edited);
+      transport.flush();
+
+      expect(errors).toEqual([]);
+      expect(transport.history).toMatchObject(edited);
+      expect(session.history).toMatchObject(edited);
+      expect(transport.sent).toMatchObject([
+        { type: 'conversation.item.create', item: { id: 'b' } },
+        { type: 'conversation.item.delete', item_id: 'b' },
+        { type: 'conversation.item.create', item: { id: 'b' } },
+      ]);
+      session.close();
+    },
+  );
+
   it('rejects a pair swap even with updated predecessors before sending changes', async () => {
     const { session, transport } = await setup(
       ['a', 'b', 'c', 'd'].map((id) => message(id)),

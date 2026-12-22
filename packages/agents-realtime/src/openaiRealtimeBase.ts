@@ -1151,9 +1151,16 @@ export abstract class OpenAIRealtimeBase
     }
 
     const removalIds = new Set(removals.map((item) => item.itemId));
-    // we don't have an update event for items so we will remove and re-add what's there
+    // Realtime replaces messages by deleting and recreating them.
     for (const update of updates) {
       removalIds.add(update.itemId);
+    }
+    // Before the create is acknowledged, an edit looks like an addition.
+    // Identical pending messages have already been filtered out.
+    for (const item of additions) {
+      if (item.type === 'message' && pendingCreates.has(item.itemId)) {
+        removalIds.add(item.itemId);
+      }
     }
 
     if (removalIds.size > 0) {
