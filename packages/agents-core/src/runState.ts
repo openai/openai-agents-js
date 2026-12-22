@@ -1,4 +1,5 @@
 import {
+  assertNativeStartSafe,
   serializedNativeTool,
   selectNativeTool,
   bindNativeAction,
@@ -49,6 +50,7 @@ import {
   getCurrentTurnFunctionOutputs,
   interruptedCallbackOutputs,
   completedToolMayStopResume,
+  hasPendingHandoff,
 } from './runner/currentTurnFunctionOutputs';
 import { AgentToolUseTracker } from './runner/toolUseTracker';
 import { nextStepSchema, NextStep } from './runner/steps';
@@ -3550,6 +3552,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Stages input for admission immediately before the next resumed model call.
+   * A pending handoff takes precedence over tool results that would end the run.
+   * The receiving agent can see the input after a successful handoff. If the
+   * handoff's errorFunction handles a failure, the original agent can see it.
+   * Staging input does not approve a tool call or change its arguments.
    */
   addInput(input: string | AgentInputItem[]): void {
     const currentStep = this._currentStep;
@@ -3559,16 +3565,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     ) {
       throw new UserError('Cannot add input to a terminal RunState', this);
     }
-    if (
-      this._maxTurns !== null &&
-      this._currentTurn >= this._maxTurns &&
-      !this._currentTurnInProgress
-    ) {
-      throw new UserError(
-        'Cannot add input to a RunState with no remaining model turns',
-        this,
-      );
-    }
+    let needsNewTurn = !this._currentTurnInProgress;
     if (currentStep.type === 'next_step_interruption') {
       if (currentStep.data?.responseAccepted === true) {
         throw new UserError(
@@ -3592,11 +3589,34 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
             ),
           ));
       if (stopsBeforeNextModel || typeof toolUseBehavior === 'function') {
-        throw new UserError(
-          'Cannot add input to an interrupted RunState whose tool result may end the run',
-          this,
-        );
+        const response = this._lastProcessedResponse;
+        if (!response || !hasPendingHandoff(this)) {
+          throw new UserError(
+            'Cannot add input to an interrupted RunState whose tool result may end the run',
+            this,
+          );
+        }
+        // Resolving approvals finishes the interrupted turn before either agent continues.
+        needsNewTurn = true;
+        // A failed handoff filter can leave a started native action without a committed output.
+        for (const action of [
+          ...response.shellActions,
+          ...response.applyPatchActions,
+        ]) {
+          assertNativeStartSafe(action);
+        }
       }
+    }
+
+    if (
+      this._maxTurns !== null &&
+      this._currentTurn >= this._maxTurns &&
+      needsNewTurn
+    ) {
+      throw new UserError(
+        'Cannot add input to a RunState with no remaining model turns',
+        this,
+      );
     }
 
     const normalized = toAgentInputList(input).map((item) =>

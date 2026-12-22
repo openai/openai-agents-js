@@ -322,6 +322,17 @@ function pausedRoute(check: InputGuardrail['execute']) {
   return { source, execute, targetModel };
 }
 
+it('requires another model turn before staging input for a pending transfer', async () => {
+  const { source, execute, targetModel } = pausedRoute(async () => pass);
+  source.toolUseBehavior = 'stop_on_first_tool';
+  const { state } = await run(source, 'start', { maxTurns: 1 });
+  const before = state.toString();
+  expect(() => state.addInput('too late')).toThrow(/no remaining model turns/);
+  expect(state.toString()).toBe(before);
+  expect(execute).not.toHaveBeenCalled();
+  expect(targetModel.calls).toHaveLength(0);
+});
+
 it.each([true, false])(
   'requires the opt-in before approved work and checks staged input separately (restore=%s)',
   async (restore) => {
@@ -460,6 +471,49 @@ it('rechecks after recovery without repeating approved work', async () => {
   expect(execute).toHaveBeenCalledOnce();
   expect(check).toHaveBeenCalledOnce();
   expect(targetModel.calls).toHaveLength(1);
+});
+
+it('keeps staged parent input out of an interrupted child until the parent transfers', async () => {
+  const {
+    source,
+    execute,
+    targetModel: childModel,
+  } = pausedRoute(async () => pass);
+  const inputs: unknown[] = [];
+  const { target, targetModel } = route(async ({ input }) => {
+    inputs.push(input);
+    return pass;
+  });
+  const parent = new Agent({
+    name: 'Parent',
+    model: new ScriptedModel([
+      [
+        functionCall('child', { input: 'start' }, { callId: 'child' }),
+        transfer(),
+      ],
+    ]),
+    tools: [source.asTool({ toolName: 'child', toolDescription: 'child' })],
+    handoffs: [target],
+    toolUseBehavior: 'stop_on_first_tool',
+  });
+  const runner = new Runner({ runHandoffInputGuardrails: true });
+  const paused = await runner.run(parent, 'start');
+  paused.state.addInput([user('parent only')]);
+  const state = await RunState.fromString(parent, paused.state.toString());
+  state.approve(state.getInterruptions()[0]);
+  const result = await runner.run(parent, state);
+  expect(result.lastAgent).toBe(target);
+  expect(execute).toHaveBeenCalledOnce();
+  expect(childModel.calls[0].request.input).not.toContainEqual(
+    user('parent only'),
+  );
+  expect(inputs).toEqual([
+    [user('parent only')],
+    targetModel.calls[0].request.input,
+  ]);
+  expect(targetModel.calls[0].request.input).toContainEqual(
+    user('parent only'),
+  );
 });
 
 it.each(['restored', 'namespaced'])(

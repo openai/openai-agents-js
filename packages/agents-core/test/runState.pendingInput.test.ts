@@ -26,6 +26,8 @@ import { Usage } from '../src/usage';
 import { fakeModelMessage, fakeModelRefusal } from './stubs';
 import {
   ScriptedModel,
+  assistantMessage,
+  functionCall,
   modelError,
   modelResponder,
   modelResponse,
@@ -812,6 +814,123 @@ describe('RunState pending input', () => {
     ]);
     expect(done).toHaveBeenCalledTimes(2);
     expect(model.calls).toHaveLength(2);
+  });
+
+  it.each([
+    { behavior: 'first', stream: false },
+    { behavior: 'first', stream: true },
+    { behavior: 'named', stream: false },
+    { behavior: 'callback', stream: false },
+  ])(
+    'stages input before a pending handoff ($behavior, stream=$stream)',
+    async ({ behavior, stream }) => {
+      const execute = vi.fn(async ({ report }: { report: string }) => report);
+      const gate = tool({
+        name: 'submit',
+        description: 'Submit a report.',
+        parameters: z.object({ report: z.string() }),
+        needsApproval: true,
+        execute,
+      });
+      const finish = vi.fn(async () => ({
+        isFinalOutput: true as const,
+        isInterrupted: undefined,
+        finalOutput: 'stopped',
+      }));
+      const targetModel = new ScriptedModel([[assistantMessage('summary')]]);
+      const target = new Agent({ name: 'Target', model: targetModel });
+      const transfer = handoff(target);
+      const source = new Agent({
+        name: 'Source',
+        model: new ScriptedModel([
+          [
+            functionCall(
+              'submit',
+              { report: 'original' },
+              { callId: 'submit' },
+            ),
+            functionCall(transfer.toolName, {}, { callId: 'transfer' }),
+          ],
+        ]),
+        tools: [gate],
+        handoffs: [transfer],
+        toolUseBehavior:
+          behavior === 'first'
+            ? 'stop_on_first_tool'
+            : behavior === 'named'
+              ? { stopAtToolNames: ['submit'] }
+              : finish,
+      });
+      const paused = await run(source, 'start');
+      paused.state.addInput('Keep the summary short.');
+      const state = await RunState.fromString(source, paused.state.toString());
+      expect(execute).not.toHaveBeenCalled();
+      state.approve(state.getInterruptions()[0]!);
+      const result = stream
+        ? await run(source, state, { stream: true })
+        : await run(source, state);
+      if ('completed' in result) await result.completed;
+      expect(result.lastAgent).toBe(target);
+      expect(result.finalOutput).toBe('summary');
+      expect(finish).not.toHaveBeenCalled();
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute.mock.calls[0][0]).toEqual({ report: 'original' });
+      expect(targetModel.calls).toHaveLength(1);
+      const input = targetModel.calls[0].request.input;
+      expect(
+        Array.isArray(input) &&
+          input.filter(
+            (item) =>
+              item.type === 'message' &&
+              item.role === 'user' &&
+              item.content === 'Keep the summary short.',
+          ),
+      ).toHaveLength(1);
+      expect(state.pendingInput).toEqual([]);
+    },
+  );
+
+  it('keeps a handled handoff on the source and rejects input for its replay', async () => {
+    const onHandoff = vi.fn(() => {
+      throw new Error('busy');
+    });
+    const transfer = handoff(new Agent({ name: 'Target' }), {
+      onHandoff,
+      errorFunction: () => 'unavailable',
+    });
+    const request = functionCall(transfer.toolName, {}, { callId: 'transfer' });
+    const model = new ScriptedModel([
+      [functionCall('submit', {}, { callId: 'first' }), request],
+      [functionCall('submit', {}, { callId: 'second' }), request],
+    ]);
+    const source = new Agent({
+      name: 'Source',
+      model,
+      handoffs: [transfer],
+      toolUseBehavior: 'stop_on_first_tool',
+      tools: [
+        tool({
+          name: 'submit',
+          description: 'Submit.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: () => 'submitted',
+        }),
+      ],
+    });
+    const first = await run(source, 'start');
+    first.state.addInput('follow-up');
+    first.state.approve(first.interruptions[0]);
+    const second = await run(source, first.state);
+    expect(model.calls[1].request.input).toContainEqual(message('follow-up'));
+    const before = second.state.toString();
+    expect(() => second.state.addInput('too late')).toThrow(
+      /tool result may end the run/,
+    );
+    expect(second.state.toString()).toBe(before);
+    second.state.approve(second.interruptions[0]);
+    expect((await run(source, second.state)).finalOutput).toBe('submitted');
+    expect(onHandoff).toHaveBeenCalledOnce();
   });
 
   it.each([false, true])(

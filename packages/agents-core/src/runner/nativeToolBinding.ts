@@ -342,7 +342,7 @@ export function finishCommittedNativeActions(state: RunState<any, any>) {
   }
 }
 
-function assertNativeStartSafe(action: NativeAction) {
+export function assertNativeStartSafe(action: NativeAction) {
   if (bindings.get(action)?.started) {
     throw new UserError(
       'A resumed native tool start hook already ran. Check its effects before starting a new run.',

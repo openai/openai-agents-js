@@ -1637,6 +1637,7 @@ describe('tool invocation replay binding', () => {
       );
       const agent = new Agent({
         name: 'source',
+        toolUseBehavior: 'stop_on_first_tool',
         model: new ScriptedModel([
           modelResponse(
             response([
@@ -1650,8 +1651,12 @@ describe('tool invocation replay binding', () => {
       });
       const runner = new Runner({ tracingDisabled: true });
       const { state, interruptions } = await runner.run(agent, 'start');
+      state.addInput('before approval');
       state.approve(interruptions[0]);
       await expect(runner.run(agent, state)).rejects.toBe(failure);
+      const staged = state.pendingInput;
+      expect(() => state.addInput('too late')).toThrow(/hook already ran/);
+      expect(state.pendingInput).toEqual(staged);
       await expect(runner.run(agent, state)).rejects.toThrow(
         /hook already ran/,
       );

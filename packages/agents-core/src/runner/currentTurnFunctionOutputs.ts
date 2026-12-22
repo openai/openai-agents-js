@@ -125,7 +125,7 @@ export function getCurrentTurnFunctionOutputs(
   return outputs;
 }
 
-function hasPendingHandoff(state: RunState<any, any>): boolean {
+export function hasPendingHandoff(state: RunState<any, any>): boolean {
   const processed = state._lastProcessedResponse;
   if (!processed) return false;
   return processed.handoffs.some(
@@ -177,7 +177,6 @@ export function completedToolMayStopResume(
 ): boolean {
   const processed = state._lastProcessedResponse;
   if (!processed) return false;
-  if (hasPendingHandoff(state)) return false;
   const outputs = finalizableCurrentOutputs(state);
   return processed.functions.some(
     ({ toolCall, tool }) =>
