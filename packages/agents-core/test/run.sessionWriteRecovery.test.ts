@@ -6,6 +6,7 @@ import {
   computerTool,
   MaxTurnsExceededError,
   MemorySession,
+  Runner,
   RunState,
   ToolGuardrailFunctionOutputFactory,
   Usage,
@@ -482,24 +483,169 @@ describe('resumed Session write recovery', () => {
     },
   );
 
+  it.each([
+    { mode: 'non_streamed', resume: 'uninterrupted' },
+    { mode: 'non_streamed', resume: 'live' },
+    { mode: 'streamed', resume: 'restored' },
+    { mode: 'non_streamed', resume: 'before' },
+    { mode: 'streamed', resume: 'after' },
+    { mode: 'non_streamed', resume: 'replay' },
+  ] as const)(
+    'filters the whole handoff turn after a sibling finishes ($resume)',
+    async ({ mode, resume }) => {
+      const session = new UncertainAppendSession();
+      const targetModel = new ScriptedModel([
+        [fakeModelMessage('target done')],
+      ]);
+      const target = new Agent({ name: 'Delegate', model: targetModel });
+      const inputFilter = vi.fn((data: HandoffInputData) => ({
+        ...data,
+        newItems: data.newItems.filter(
+          (item) => item.type === 'message_output_item',
+        ),
+      }));
+      const onHandoff = vi.fn();
+      const transfer = handoff(target, { inputFilter, onHandoff });
+      const lookup = vi.fn(async () => 'quote');
+      const confirm = vi.fn(async () => 'confirmed');
+      const source = new Agent({
+        name: 'Source',
+        handoffs: [transfer],
+        tools: [
+          tool({
+            name: 'lookup',
+            description: 'Fetch a quote.',
+            parameters: z.object({}),
+            execute: lookup,
+          }),
+          tool({
+            name: 'approval_tool',
+            description: 'Confirm the quote.',
+            parameters: z.object({}),
+            needsApproval: resume !== 'uninterrupted',
+            execute: confirm,
+          }),
+        ],
+        model: new ScriptedModel([
+          [{ ...functionToolCall('earlier'), name: 'lookup' }],
+          [
+            // A repeated call is suppressed from generated history, so restore cannot relink the entire response.
+            ...(resume === 'replay'
+              ? [{ ...functionToolCall('earlier'), name: 'lookup' }]
+              : []),
+            fakeModelMessage('forward me'),
+            { ...functionToolCall('current'), name: 'lookup' },
+            functionToolCall('confirm'),
+            { ...functionToolCall('transfer'), name: transfer.toolName },
+          ],
+        ]),
+      });
+      let result = await runOnce(mode, source, 'start', session);
+      if (resume !== 'uninterrupted') {
+        expect(inputFilter).not.toHaveBeenCalled();
+        const state =
+          resume === 'live'
+            ? result.state
+            : await RunState.fromString(source, result.state.toString());
+        state.approve(state.getInterruptions()[0]!);
+        if (resume === 'before' || resume === 'after') {
+          session.failNextAppend(resume);
+          await expect(runOnce(mode, source, state, session)).rejects.toThrow();
+          expect(targetModel.calls).toHaveLength(0);
+          result = await runOnce(
+            mode,
+            source,
+            await RunState.fromString(source, state.toString()),
+            session,
+          );
+        } else {
+          result = await runOnce(mode, source, state, session);
+        }
+      }
+      expect(result.finalOutput).toBe('target done');
+      expect(inputFilter).toHaveBeenCalledTimes(1);
+      const { preHandoffItems, newItems } = inputFilter.mock.calls[0]![0];
+      const label = (item: AgentInputItem) =>
+        'callId' in item ? item.callId : item.type;
+      expect(preHandoffItems.map((item) => label(item.rawItem))).toEqual([
+        'earlier',
+        'earlier',
+      ]);
+      expect(newItems.map((item) => label(item.rawItem))).toEqual([
+        'message',
+        'current',
+        'confirm',
+        'transfer',
+        'current',
+        'confirm',
+        'transfer',
+      ]);
+      const input = targetModel.calls[0]!.request.input as AgentInputItem[];
+      expect(input.map(label)).toEqual([
+        'message',
+        'earlier',
+        'earlier',
+        'message',
+      ]);
+      expect(input.at(-1)).toMatchObject({ content: [{ text: 'forward me' }] });
+      expect(result.history.map(label)).toEqual([
+        ...input.map(label),
+        'message',
+      ]);
+      const stored = await session.getItems();
+      for (const id of ['earlier', 'current', 'confirm', 'transfer']) {
+        expect(
+          stored.filter((item) => label(item) === id).map((item) => item.type),
+        ).toEqual(
+          id === 'earlier' || resume !== 'uninterrupted'
+            ? ['function_call', 'function_call_result']
+            : [],
+        );
+      }
+      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(onHandoff).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('emits one target update on a streamed approved handoff without a Session', async () => {
     const { agent, target, execute, onHandoff, targetStart } =
       createApprovalHandoffRun({
         toolUseBehavior: 'stop_on_first_tool',
       });
-    const paused = await run(agent, 'Approve then transfer.', { stream: true });
+    const handoffInputFilter = vi.fn((input: HandoffInputData) => input);
+    const runner = new Runner({ handoffInputFilter });
+    agent.handoffs = [handoff(target, { onHandoff })];
+    const paused = await runner.run(agent, 'Approve then transfer.', {
+      stream: true,
+    });
     await paused.completed;
     expect(paused.interruptions).toHaveLength(1);
     paused.state.approve(paused.interruptions[0]!);
-    const completed = await run(agent, paused.state, { stream: true });
+    const completed = await runner.run(agent, paused.state, { stream: true });
     const updates = [];
+    const items = [];
     for await (const event of completed.toStream()) {
+      if (event.type === 'run_item_stream_event') items.push(event.name);
       if (event.type === 'agent_updated_stream_event') {
         updates.push(event.agent);
       }
     }
     await completed.completed;
+    expect(
+      handoffInputFilter.mock.calls[0]![0].newItems.map((item) => item.type),
+    ).toEqual([
+      'tool_call_item',
+      'handoff_call_item',
+      'tool_call_output_item',
+      'handoff_output_item',
+    ]);
     expect(updates).toEqual([target]);
+    expect(items).toEqual([
+      'tool_output',
+      'handoff_occurred',
+      'message_output_created',
+    ]);
     expect(completed.finalOutput).toBe('target done');
     expect(execute).toHaveBeenCalledTimes(1);
     expect(onHandoff).toHaveBeenCalledTimes(1);

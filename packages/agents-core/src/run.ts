@@ -2891,7 +2891,13 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 this.#validateModelTimeoutForAgent(handoffAgent);
               },
               onStepItems: (turnResult) => {
-                addStepToRunResult(result, turnResult);
+                // The handoff filter sees the full turn, including items emitted before approval.
+                addStepToRunResult(result, turnResult, {
+                  skipItems:
+                    turnResult.nextStep.type === 'next_step_handoff'
+                      ? new Set(result.state._generatedItems)
+                      : undefined,
+                });
               },
               onHandoff: (agent) => {
                 result._addItem(new RunAgentUpdatedStreamEvent(agent));
