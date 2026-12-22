@@ -1,5 +1,5 @@
 import { Agent } from './agent';
-import { getAgentToolSourceAgent } from './agentToolSourceRegistry';
+import { getAgentToolSource } from './agentToolSourceRegistry';
 import type { Tool } from './tool';
 
 export type AgentIdentityMap = {
@@ -15,7 +15,30 @@ type TraversedAgent = {
 export function buildAgentIdentityMap(
   initialAgent: Agent<any, any>,
 ): AgentIdentityMap {
-  const agents = collectAgentGraph(initialAgent);
+  const identities: AgentIdentityMap = {
+    byIdentity: new Map(),
+    byAgent: new Map(),
+  };
+  const copies: Agent<any, any>[] = [];
+  const visited = new Set<Agent<any, any>>();
+  // Reserve all previously reachable identities first. Even a literal name
+  // like "Booking#2" on a newly reachable agent must not renumber older ones.
+  assignAgentIdentities(
+    collectAgentGraph([initialAgent], visited, copies),
+    identities,
+    initialAgent,
+  );
+  if (copies.length) {
+    assignAgentIdentities(collectAgentGraph(copies, visited), identities);
+  }
+  return identities;
+}
+
+function assignAgentIdentities(
+  agents: TraversedAgent[],
+  { byIdentity, byAgent }: AgentIdentityMap,
+  legacyRoot?: Agent<any, any>,
+) {
   const groups = new Map<string, TraversedAgent[]>();
   const literalNames = new Set<string>();
 
@@ -26,17 +49,15 @@ export function buildAgentIdentityMap(
     groups.set(entry.agent.name, group);
   }
 
-  const byIdentity = new Map<string, Agent<any, any>>();
-  const byAgent = new Map<Agent<any, any>, string>();
-  const usedIdentities = new Set<string>();
-
   for (const [agentName, group] of groups) {
+    // Preserve the released ordering for the original graph. Newly reachable
+    // agents use traversal order because signatures can include mutable model state.
     const sortedGroup =
-      group.length === 1
+      !legacyRoot || group.length === 1
         ? group
         : [...group].sort((left, right) => {
-            if (left.agent === initialAgent) return -1;
-            if (right.agent === initialAgent) return 1;
+            if (left.agent === legacyRoot) return -1;
+            if (right.agent === legacyRoot) return 1;
 
             const leftSignature = getAgentIdentitySignature(left.agent);
             const rightSignature = getAgentIdentitySignature(right.agent);
@@ -54,23 +75,22 @@ export function buildAgentIdentityMap(
           nextSuffix === 0 ? agentName : `${agentName}#${nextSuffix + 1}`;
         nextSuffix += 1;
       } while (
-        usedIdentities.has(identity) ||
+        byIdentity.has(identity) ||
         (identity !== agent.name && literalNames.has(identity))
       );
 
-      usedIdentities.add(identity);
       byIdentity.set(identity, agent);
       byAgent.set(agent, identity);
     }
   }
-
-  return { byIdentity, byAgent };
 }
 
-function collectAgentGraph(initialAgent: Agent<any, any>): TraversedAgent[] {
+function collectAgentGraph(
+  queue: Agent<any, any>[],
+  visitedAgents: Set<Agent<any, any>>,
+  copies?: Agent<any, any>[],
+): TraversedAgent[] {
   const agents: TraversedAgent[] = [];
-  const visitedAgents = new Set<Agent<any, any>>();
-  const queue: Agent<any, any>[] = [initialAgent];
 
   while (queue.length > 0) {
     const currentAgent = queue.shift()!;
@@ -84,8 +104,10 @@ function collectAgentGraph(initialAgent: Agent<any, any>): TraversedAgent[] {
     }
 
     for (const tool of currentAgent.tools) {
-      const sourceAgent = getAgentToolSourceAgent(tool);
-      if (sourceAgent) queue.push(sourceAgent);
+      const source = getAgentToolSource(tool);
+      if (!source) continue;
+      if (copies && source.tool !== tool) copies.push(source.agent);
+      else queue.push(source.agent);
     }
   }
   return agents;

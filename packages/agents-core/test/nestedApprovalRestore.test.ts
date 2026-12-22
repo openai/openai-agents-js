@@ -1,7 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   Agent,
+  type ModelRequest,
   RunContext,
   Runner,
   RunState,
@@ -28,6 +30,165 @@ function call(name: string, callId: string) {
 }
 
 describe('nested approval restoration', () => {
+  it.each(['approve', 'reject', 'approve before saving'])(
+    'resumes a namespaced agent tool after restore (%s)',
+    async (decision) => {
+      // ScriptedModel keeps its history private. A provider can expose mutable
+      // request counters that reset when another worker rebuilds the graph.
+      class CountingModel extends ScriptedModel {
+        requests = 0;
+        override async getResponse(request: ModelRequest) {
+          this.requests++;
+          return super.getResponse(request);
+        }
+      }
+      function specialist() {
+        const execute = vi.fn(async () => 'booked');
+        const model = new CountingModel();
+        const agent = new Agent({
+          name: 'Booking',
+          model,
+          tools: [
+            tool({
+              name: 'book',
+              description: 'Book a table',
+              parameters: z.object({}),
+              needsApproval: true,
+              execute,
+            }),
+          ],
+        });
+        return { agent, model, execute };
+      }
+      function createGraph() {
+        const dinner = specialist();
+        const lunch = specialist();
+        const model = new ScriptedModel();
+        const manager = new Agent({
+          name: 'Manager',
+          model,
+          tools: toolNamespace({
+            name: 'agents',
+            description: 'Specialists',
+            tools: [
+              dinner.agent.asTool({
+                toolName: 'dinner',
+                toolDescription: 'Book dinner',
+              }),
+              lunch.agent.asTool({
+                toolName: 'lunch',
+                toolDescription: 'Book lunch',
+              }),
+            ],
+          }),
+        });
+        return { manager, model, dinner, lunch };
+      }
+      const runner = new Runner({ tracingDisabled: true });
+      const initial = createGraph();
+      initial.model.enqueue([
+        functionCall(
+          'dinner',
+          { input: 'Dinner' },
+          { namespace: 'agents', callId: 'outer' },
+        ),
+      ]);
+      initial.dinner.model.enqueue([call('book', 'inner')]);
+      const paused = await runner.run(initial.manager, 'Start');
+      expect(paused.interruptions[0].agent).toBe(initial.dinner.agent);
+      if (decision === 'approve before saving') {
+        paused.state.approve(paused.interruptions[0]);
+      }
+      const { manager, model, dinner, lunch } = createGraph();
+      model.enqueue([message('Done')]);
+      dinner.model.enqueue([message('Booking finished')]);
+      const restored = await RunState.fromString(
+        manager,
+        paused.state.toString(),
+      );
+      const [request] = restored.getInterruptions();
+      expect(request.agent).toBe(dinner.agent);
+      if (decision === 'reject') {
+        restored.reject(request, { message: 'Declined' });
+      }
+      if (decision === 'approve') restored.approve(request);
+
+      const result = await runner.run(manager, restored);
+      expect(result.interruptions).toHaveLength(0);
+      expect(result.finalOutput).toBe('Done');
+      expect(lunch.execute).not.toHaveBeenCalled();
+      expect(dinner.execute).toHaveBeenCalledTimes(
+        decision === 'reject' ? 0 : 1,
+      );
+      expect(dinner.model.lastCall?.request.input).toContainEqual(
+        expect.objectContaining({
+          type: 'function_call_result',
+          callId: 'inner',
+          output: expect.objectContaining({
+            text: decision === 'reject' ? 'Declined' : 'booked',
+          }),
+        }),
+      );
+    },
+  );
+
+  it('preserves existing handoff identities when a namespaced agent name matches a generated suffix', async () => {
+    const first = new Agent({ name: 'Billing', instructions: 'A' });
+    const second = new Agent({ name: 'Billing', instructions: 'B' });
+    const specialist = new Agent({ name: 'Billing#2' });
+    const manager = new Agent({
+      name: 'Manager',
+      handoffs: [first, second],
+      tools: toolNamespace({
+        name: 'agents',
+        description: 'Specialists',
+        tools: [
+          specialist.asTool({
+            toolName: 'specialist',
+            toolDescription: 'Billing',
+          }),
+        ],
+      }),
+    });
+    const state = new RunState(new RunContext(), 'start', manager, 3);
+    state.setCurrentAgent(second);
+    const saved = state.toString();
+    // v0.25.0 assigned this identity before namespaced tools joined the graph.
+    expect(JSON.parse(saved).currentAgent).toEqual({
+      name: 'Billing',
+      identity: 'Billing#2',
+    });
+    expect((await RunState.fromString(manager, saved)).currentAgent).toBe(
+      second,
+    );
+    state.setCurrentAgent(specialist);
+    expect(
+      (await RunState.fromString(manager, state.toString())).currentAgent,
+    ).toBe(specialist);
+  });
+
+  it('reads name-only checkpoints when a namespaced agent shares the original name', async () => {
+    const snapshot = readFileSync(
+      new URL(
+        './fixtures/run-state/historical/v1.9-minimal.json',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    const nested = new Agent({ name: 'HistoricalAgent' });
+    const root = new Agent({
+      name: 'HistoricalAgent',
+      tools: toolNamespace({
+        name: 'agents',
+        description: 'Specialists',
+        tools: [
+          nested.asTool({ toolName: 'nested', toolDescription: 'Nested' }),
+        ],
+      }),
+    });
+    expect((await RunState.fromString(root, snapshot)).currentAgent).toBe(root);
+  });
+
   it.each([
     [false, false],
     [true, false],

@@ -9,14 +9,6 @@ import type { RunContext } from './runContext';
 import type { RunState } from './runState';
 import type { ToolRunFunction } from './runner/types';
 
-// Internal registry that links Agent.asTool() function tools back to their source
-// Agent instances so RunState reconstruction can traverse nested agent-tools
-// without storing hidden metadata on the tool object itself.
-const agentToolSourceRegistry = new WeakMap<
-  FunctionTool<any, any, any>,
-  Agent<any, any>
->();
-
 type ChildState = RunState<any, any>;
 type AgentToolHandoffConfig = {
   checksHandoffs: () => boolean;
@@ -35,9 +27,13 @@ type AgentToolHandoffConfig = {
 };
 
 // toolNamespace clones the tool but retains its invocation closure.
-const agentToolHandoffConfig = new WeakMap<
+const agentToolSources = new WeakMap<
   FunctionTool<any, any, any>['invoke'],
-  AgentToolHandoffConfig
+  {
+    tool: FunctionTool<any, any, any>;
+    agent: Agent<any, any>;
+    config: AgentToolHandoffConfig;
+  }
 >();
 
 export function registerAgentToolSourceAgent(
@@ -45,8 +41,7 @@ export function registerAgentToolSourceAgent(
   agent: Agent<any, any>,
   config: AgentToolHandoffConfig,
 ): void {
-  agentToolSourceRegistry.set(tool, agent);
-  agentToolHandoffConfig.set(tool.invoke, config);
+  agentToolSources.set(tool.invoke, { tool, agent, config });
 }
 
 // Only the bound invocation can consume the state whose enabled tools we checked.
@@ -67,17 +62,16 @@ export function getPreparedAgentToolState(details: ToolCallDetails) {
   )[preparedAgentToolState];
 }
 
-export function getAgentToolSourceAgent(
-  tool: Tool<any>,
-): Agent<any, any> | undefined {
-  if (tool.type !== 'function') {
-    return undefined;
-  }
-  return agentToolSourceRegistry.get(tool);
+export function getAgentToolSource(tool: Tool<any>) {
+  return tool.type === 'function'
+    ? agentToolSources.get(tool.invoke)
+    : undefined;
+}
+
+export function getAgentToolSourceAgent(tool: Tool<any>) {
+  return getAgentToolSource(tool)?.agent;
 }
 
 export function getAgentToolHandoffConfig(tool: Tool<any>) {
-  return tool.type === 'function'
-    ? agentToolHandoffConfig.get(tool.invoke)
-    : undefined;
+  return getAgentToolSource(tool)?.config;
 }

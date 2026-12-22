@@ -12,6 +12,7 @@ import type { Handoff } from './handoff';
 import {
   getAgentToolHandoffConfig,
   preparedAgentToolResumes,
+  getAgentToolSource,
   getAgentToolSourceAgent,
 } from './agentToolSourceRegistry';
 import { buildAgentIdentityMap } from './runStateIdentity';
@@ -7250,9 +7251,10 @@ export function buildAgentMap(
     }
 
     for (const tool of currentAgent.tools) {
-      const sourceAgent = getAgentToolSourceAgent(tool);
-      if (sourceAgent) {
-        queue.push(sourceAgent);
+      // Snapshots before schema 1.10 used only the original tool objects.
+      const source = getAgentToolSource(tool);
+      if (source?.tool === tool) {
+        queue.push(source.agent);
       }
     }
   }
