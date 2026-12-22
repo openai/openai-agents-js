@@ -4,6 +4,7 @@ import {
   Agent,
   AgentInputItem,
   GuardrailExecutionError,
+  MemorySession,
   MaxTurnsExceededError,
   ModelRefusalError,
   run,
@@ -4475,6 +4476,27 @@ describe('Runner.run (streaming)', () => {
     expect(saveInputSpy).toHaveBeenCalledTimes(1);
     expect(saveResultSpy).not.toHaveBeenCalled();
     expect(guardrail.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores a failed stream when the Session saved its input', async () => {
+    const session = new MemorySession();
+    const failure = new Error('stream failed');
+    const agent = new Agent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        modelError(failure),
+        [fakeModelMessage('done')],
+      ]),
+    });
+    const result = await run(agent, 'hello', { session, stream: true });
+    await expect(result.completed).rejects.toBe(failure);
+    const restored = await RunState.fromString(agent, result.state.toString());
+    const resumed = await run(agent, restored, { session });
+    expect(resumed.finalOutput).toBe('done');
+    expect(await session.getItems()).toMatchObject([
+      { role: 'user', content: 'hello' },
+      fakeModelMessage('done'),
+    ]);
   });
 
   it('resumes a cancelled in-progress turn without double-counting turns', async () => {

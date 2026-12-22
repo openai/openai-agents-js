@@ -8003,6 +8003,7 @@ describe('sandbox runner integration', () => {
         sandbox: { client },
       });
       await expect(result.completed).rejects.toBe(failure);
+      expect(() => result.state.toString()).toThrow('streamed input');
       expect(result.cancelled).toBe(pause === 'cancellation');
       if (pause === 'approval') {
         expect(result.interruptions).toHaveLength(1);
@@ -8126,8 +8127,19 @@ describe('sandbox runner integration', () => {
       });
       await expect(result.completed).rejects.toBe(failure);
       expect(result.cancelled).toBe(cancel !== 'never');
+      expect(() => result.state.toString()).toThrow(
+        /streamed input.*same Session/,
+      );
+      expect(() => result.state.toJSON()).toThrow(UserError);
+      expect(() => JSON.stringify(result.state)).toThrow(UserError);
+      expect(result.error).toBe(failure);
+      expect(session.addItems).toHaveBeenCalledOnce();
+
       const resumed = await run(agent, result.state, { session });
       expect(resumed.finalOutput).toBe('done');
+      await expect(
+        RunState.fromString(agent, resumed.state.toString()),
+      ).resolves.toBeInstanceOf(RunState);
       expect(await session.getItems()).toMatchObject([
         { role: 'user', content: 'hello' },
         fakeModelMessage('done'),
@@ -8164,6 +8176,7 @@ describe('sandbox runner integration', () => {
     await expect(
       run(agent, result.state, { session, stream: true }),
     ).rejects.toThrow('Session history changed');
+    expect(() => result.state.toString()).toThrow('streamed input');
     expect(await session.getItems()).toMatchObject([
       message,
       user('unrelated'),
