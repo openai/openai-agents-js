@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
+import { ScriptedRealtimeTransport } from '../src/testing';
 import { FakeTransport, TEST_TOOL } from './stubs';
 import {
   ModelBehaviorError,
@@ -360,6 +361,75 @@ describe('RealtimeSession', () => {
     expect(execute).not.toHaveBeenCalled();
     await current.approve(await request());
     expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('skips an approved tool when the peer disconnects during its input guardrail', async () => {
+    let entered!: () => void;
+    let release!: () => void;
+    const guardrailEntered = new Promise<void>(
+      (resolve) => (entered = resolve),
+    );
+    const guardrailGate = new Promise<void>((resolve) => (release = resolve));
+    const execute = vi.fn(async () => 'confirmed');
+    const guarded = tool({
+      name: 'confirm_order',
+      description: 'Confirm an order.',
+      parameters: z.object({}),
+      needsApproval: true,
+      inputGuardrails: [
+        {
+          name: 'check_order',
+          run: async () => {
+            entered();
+            await guardrailGate;
+            return ToolGuardrailFunctionOutputFactory.allow();
+          },
+        },
+      ],
+      execute,
+    });
+    const peer = new ScriptedRealtimeTransport();
+    const agent = new RealtimeAgent({ name: 'Orders', tools: [guarded] });
+    const current = new RealtimeSession(agent, { transport: peer });
+    const sessionStart = vi.fn();
+    const agentStart = vi.fn();
+    current.on('agent_tool_start', sessionStart);
+    agent.on('agent_tool_start', agentStart);
+    const request = async (responseId: string) => {
+      const pending = waitForEvent<any[]>(current, 'tool_approval_requested');
+      peer.emit('function_call', {
+        type: 'function_call',
+        name: guarded.name,
+        arguments: '{}',
+        callId: 'same-call',
+        responseId,
+      });
+      return (await pending)[2].approvalItem;
+    };
+    const outputs = () =>
+      peer.calls.filter((call) => call.method === 'sendFunctionCallOutput');
+
+    await current.connect({ apiKey: 'test' });
+    const approval = current.approve(await request('first'));
+    await guardrailEntered;
+    peer.disconnect();
+    await current.connect({ apiKey: 'test' });
+    release();
+    await approval;
+
+    expect(sessionStart).not.toHaveBeenCalled();
+    expect(agentStart).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(outputs()).toHaveLength(0);
+
+    await current.approve(await request('second'));
+    expect(sessionStart).toHaveBeenCalledOnce();
+    expect(agentStart).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+    expect(outputs()).toMatchObject([
+      { toolCall: { responseId: 'second' }, output: 'confirmed' },
+    ]);
+    current.close();
   });
 
   it.each(['approve', 'reject'] as const)(
