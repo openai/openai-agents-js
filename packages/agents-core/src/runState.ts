@@ -49,6 +49,7 @@ import {
   getCurrentTurnFunctionOutputs,
   interruptedCallbackOutputs,
   completedToolMayStopResume,
+  hasPendingHandoff,
 } from './runner/currentTurnFunctionOutputs';
 import { AgentToolUseTracker } from './runner/toolUseTracker';
 import { nextStepSchema, NextStep } from './runner/steps';
@@ -152,6 +153,7 @@ import {
   getHandoffToolInvocationName,
   getHostedMcpApprovalToolName,
   getToolInvocationCallId,
+  hasLocalToolDecision,
   getToolInvocationFingerprint,
   getToolInvocationNameFromFingerprint,
   type LocalToolCall,
@@ -3550,6 +3552,9 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Stages input for admission immediately before the next resumed model call.
+   * If the same response requests a function tool and a handoff, stage input before
+   * deciding approvals. The receiving agent can see it after transfer, or the source
+   * agent if it handles a handoff error. This leaves tool arguments and approvals unchanged.
    */
   addInput(input: string | AgentInputItem[]): void {
     const currentStep = this._currentStep;
@@ -3591,7 +3596,16 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
                   getToolCallName(item.rawItem) === toolName),
             ),
           ));
-      if (stopsBeforeNextModel || typeof toolUseBehavior === 'function') {
+      // A pending handoff takes precedence over tool finalization. After a
+      // decision, a failed invocation or filter can leave the same step in place.
+      if (
+        (stopsBeforeNextModel || typeof toolUseBehavior === 'function') &&
+        !(
+          hasPendingHandoff(this) &&
+          interruptions.some((item) => item.rawItem.type === 'function_call') &&
+          !hasLocalToolDecision(this._context, interruptions)
+        )
+      ) {
         throw new UserError(
           'Cannot add input to an interrupted RunState whose tool result may end the run',
           this,

@@ -11,7 +11,7 @@ import { UserError } from '../errors';
 import { resetCurrentSpan } from '../tracing/context';
 import type { RunState } from '../runState';
 import type { RunConfig, Runner, ToolErrorFormatter } from '../run';
-import { getFunctionToolStateKeyForCall } from '../toolIdentity';
+import { hasLocalToolDecision } from '../toolInvocation';
 import type { SingleStepResult } from './steps';
 import type { ProcessedResponse } from './types';
 import type { ResumedSessionWritePreparation } from './sessionPersistence';
@@ -309,35 +309,13 @@ export async function resumeInterruptedTurn<
     true,
   );
   // A rejection also produces a tool result that must survive the next pause or failure.
-  const hasLocalToolDecision = state.getInterruptions().some((item) => {
-    const rawItem = item.rawItem;
-    if (rawItem.type === 'hosted_tool_call') {
-      return false;
-    }
-    const toolName =
-      rawItem.type === 'function_call'
-        ? (item.functionToolStateKey ??
-          getFunctionToolStateKeyForCall(rawItem, item.name))
-        : item.name;
-    const callId =
-      'callId' in rawItem && typeof rawItem.callId === 'string'
-        ? rawItem.callId
-        : 'id' in rawItem && typeof rawItem.id === 'string'
-          ? rawItem.id
-          : undefined;
-    return (
-      toolName !== undefined &&
-      callId !== undefined &&
-      state._context._resolveToolInvocationApproval(
-        item.agent,
-        toolName,
-        rawItem,
-      ) !== undefined
-    );
-  });
+  const localToolDecided = hasLocalToolDecision(
+    state._context,
+    state.getInterruptions(),
+  );
   const pendingHandoffs = state._lastProcessedResponse?.handoffs ?? [];
   const preparation =
-    hasLocalToolDecision || pendingHandoffs.length > 0
+    localToolDecided || pendingHandoffs.length > 0
       ? await beforeResumedSideEffects?.()
       : undefined;
   let unfilteredHandoffInput: ResumedSessionWritePreparation['handoffInput'];
@@ -380,7 +358,7 @@ export async function resumeInterruptedTurn<
         )
       );
     }) ||
-    (hasLocalToolDecision &&
+    (localToolDecided &&
       turnResult.generatedItems.length > state._currentTurnPersistedItemCount);
 
   if (preparation && unfilteredHandoffInput) {
