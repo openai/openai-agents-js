@@ -806,7 +806,7 @@ canonicalHeadingIds:
     }
   });
 
-  test('renders safe IDs from the unchanged checked-in locale corpus', async () => {
+  test('renders safe IDs for checked-in translations and English fallback pages', async () => {
     const processor = await createMarkdownProcessor({
       syntaxHighlight: false,
       rehypePlugins: [[rehypeCanonicalHeadingIds, { contentRoot: DOCS_ROOT }]],
@@ -834,12 +834,21 @@ canonicalHeadingIds:
       const sourceHeadings = await canonicalHeadingIds(source);
       for (const locale of ['ja', 'ko', 'zh']) {
         const localizedPath = path.join(DOCS_ROOT, locale, relativePath);
-        const localized = await fs.readFile(localizedPath, 'utf8');
-        const localizedHeadings = await canonicalHeadingIds(localized);
-        const { content, frontmatter } = parseFrontmatter(localized);
+        // Starlight serves the English source until a translation is available.
+        const localized = await fs
+          .readFile(localizedPath, 'utf8')
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error;
+            return undefined;
+          });
+        const page = localized ?? source;
+        const localizedHeadings = await canonicalHeadingIds(page);
+        const { content, frontmatter } = parseFrontmatter(page);
         const rendered = await processor.render(content, {
           frontmatter,
-          fileURL: pathToFileURL(localizedPath),
+          fileURL: pathToFileURL(
+            localized === undefined ? sourcePath : localizedPath,
+          ),
         });
         const expectedHeadings =
           sourceHeadings.length === localizedHeadings.length
