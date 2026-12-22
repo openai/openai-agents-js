@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, it, expect, vi } from 'vitest';
 import { applyDiff } from '../../src/utils/applyDiff';
 
@@ -92,6 +93,36 @@ describe('applyDiff', () => {
     const diff = '@@\n-one\n-two\n+last';
 
     expect(applyDiff(input, diff)).toBe('keep\nlast');
+  });
+
+  it('preserves text around edits matched with different whitespace', () => {
+    const input = 'first\r\n  old  \r\n\nunchanged 🐈\nlast\r\n';
+    const diff = '@@\n-old\n+new\n@@\n-last\n+end';
+
+    expect(applyDiff(input, diff)).toBe(
+      'first\r\nnew\r\n\nunchanged 🐈\nend\r\n',
+    );
+  });
+
+  it('patches a large Unicode file with many blank lines within a small heap', () => {
+    // Limit only the child process, independently of the test runner's heap.
+    execFileSync(
+      process.execPath,
+      [
+        '--max-old-space-size=96',
+        '--require',
+        'tsx/cjs',
+        '--eval',
+        String.raw`
+          const { applyDiff } = require('./applyDiff.ts');
+          // A single wide character can double the storage of the whole string.
+          const gap = '\n'.repeat(10 * 1024 * 1024 - 8) + '猫\n';
+          const result = applyDiff('old\n' + gap, '@@\n-old\n+new\n@@\n+end\n*** End of File');
+          if (result !== 'new\n' + gap + 'end\n') throw new Error('Unexpected output');
+        `,
+      ],
+      { cwd: new URL('../../src/utils/', import.meta.url), stdio: 'pipe' },
+    );
   });
 
   it('applies V4A replacements with context', () => {
@@ -317,20 +348,13 @@ describe('applyDiff', () => {
       rows.map((row) => `@@ child\n begin\n-${row}\n+updated\n end\n`).join('');
     // Count reads of the later block through the public API without timing the test.
     let reads = 0;
-    const split = String.prototype.split;
+    const lastBegin = input.lastIndexOf('begin');
+    const slice = String.prototype.slice;
     const spy = vi
-      .spyOn(String.prototype, 'split')
-      .mockImplementation(function (this: string, ...args) {
-        const lines: string[] = Reflect.apply(split, this, args);
-        if (this === input) {
-          Object.defineProperty(lines, lines.lastIndexOf('begin'), {
-            get() {
-              reads++;
-              return 'begin';
-            },
-          });
-        }
-        return lines;
+      .spyOn(String.prototype, 'slice')
+      .mockImplementation(function (this: string, start, end) {
+        if (this === input && start === lastBegin) reads++;
+        return slice.call(this, start, end);
       });
     let result: string;
     try {
@@ -346,7 +370,7 @@ describe('applyDiff', () => {
         block('updated').repeat(rows.length) +
         tail,
     );
-    // Allow a constant number of passes over the later block, including the output copy.
+    // Allow only a constant number of reads of that line across all hunks.
     expect(reads).toBeGreaterThan(0);
     expect(reads).toBeLessThanOrEqual(5);
   });

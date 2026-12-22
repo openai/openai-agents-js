@@ -18,23 +18,40 @@ export function applyDiff(
     return parseCreateDiff(diffLines);
   }
 
-  const lineEnding = updateLineEnding(input);
-  const normalizedInput =
-    lineEnding === '\r\n' ? input.replace(/\r\n/g, '\n') : input;
-  const { chunks } = parseUpdateDiff(diffLines, normalizedInput);
-  return applyChunks(normalizedInput, chunks, lineEnding);
+  const inputLines = indexLines(input);
+  const { chunks } = parseUpdateDiff(diffLines, inputLines);
+  return applyChunks(inputLines, chunks);
 }
 
-function updateLineEnding(input: string): '\n' | '\r\n' {
-  let hasNewline = false;
-  for (let index = 0; index < input.length; index += 1) {
-    if (input[index] !== '\n') continue;
-    hasNewline = true;
-    if (index === 0 || input[index - 1] !== '\r') {
-      return '\n';
-    }
+type SourceLines = {
+  length: number;
+  lineEnding: '\n' | '\r\n';
+  range: (start: number, end?: number) => string;
+};
+
+// Keep one compact offset per line instead of materializing each line as a string.
+// A run of unchanged lines then needs only one slice, even for mixed line endings.
+function indexLines(input: string): SourceLines {
+  let length = 1;
+  let crlfOnly = true;
+  for (let i = input.indexOf('\n'); i !== -1; i = input.indexOf('\n', i + 1)) {
+    length++;
+    if (i === 0 || input[i - 1] !== '\r') crlfOnly = false;
   }
-  return hasNewline ? '\r\n' : '\n';
+  const lineEnding = crlfOnly && length > 1 ? '\r\n' : '\n';
+  const starts = new Uint32Array(length);
+  for (let i = 1; i < length; i++) {
+    starts[i] = input.indexOf('\n', starts[i - 1]) + 1;
+  }
+
+  function range(start: number, end = start + 1) {
+    // Exclude the last separator. applyChunks adds it if another line follows.
+    const stop =
+      end === length ? input.length : starts[end] - lineEnding.length;
+    return input.slice(starts[start], stop);
+  }
+
+  return { length, lineEnding, range };
 }
 
 type Chunk = { origIndex: number; delLines: string[]; insLines: string[] };
@@ -104,17 +121,16 @@ function parseCreateDiff(lines: string[]): string {
 
 function parseUpdateDiff(
   lines: string[],
-  input: string,
+  inputLines: SourceLines,
 ): { chunks: Chunk[]; fuzz: number } {
   const parser: ParserState = {
     lines: [...lines, END_PATCH],
     index: 0,
     fuzz: 0,
   };
-  const inputLines = input.split('\n');
   const findAnchor = createAnchorLookup(inputLines, lines);
   const contextEnds = new Map<number, Map<number, number>>();
-  let eofLines: string[] | undefined;
+  let eofLines: SourceLines | undefined;
   const chunks: Chunk[] = [];
   let cursor = 0;
 
@@ -145,8 +161,8 @@ function parseUpdateDiff(
     );
     if (eof && !eofLines) {
       eofLines =
-        inputLines.length > 1 && inputLines.at(-1) === ''
-          ? inputLines.slice(0, -1)
+        inputLines.length > 1 && inputLines.range(inputLines.length - 1) === ''
+          ? { ...inputLines, length: inputLines.length - 1 }
           : inputLines;
     }
     const searchLines = eof ? eofLines! : inputLines;
@@ -220,7 +236,7 @@ function readAnchors(parser: ParserState): {
 }
 
 // Index only names requested by this diff, and scan only as far as needed.
-function createAnchorLookup(inputLines: string[], diffLines: string[]) {
+function createAnchorLookup(inputLines: SourceLines, diffLines: string[]) {
   const exact = new Map<string, number[]>();
   const trimmed = new Map<string, number[]>();
   for (const line of diffLines) {
@@ -247,7 +263,7 @@ function createAnchorLookup(inputLines: string[], diffLines: string[]) {
 
     while (scanned < inputLines.length) {
       const index = scanned++;
-      const line = inputLines[index];
+      const line = inputLines.range(index);
       exact.get(line)?.push(index);
       trimmed.get(line.trim())?.push(index);
       if (index >= start && positions.at(-1) === index) return index;
@@ -385,7 +401,7 @@ type ContextMatch = {
 };
 
 function findContext(
-  lines: string[],
+  lines: SourceLines,
   context: string[],
   start: number,
   eof: boolean,
@@ -414,7 +430,7 @@ const contextStrengths: [number, NormalizeLine][] = [
 ];
 
 function findContextCore(
-  lines: string[],
+  lines: SourceLines,
   context: string[],
   start: number,
 ): ContextMatch {
@@ -435,7 +451,7 @@ function findContextCore(
 // Use Aho-Corasick to find the rightmost occurrence of each hunk context in
 // one file scan per match strength. Only diff lines create nodes in the trie.
 function indexContextEnds(
-  lines: string[],
+  lines: SourceLines,
   diff: string[],
   normalize: NormalizeLine,
 ) {
@@ -485,7 +501,7 @@ function indexContextEnds(
 
   node = root;
   for (let i = 0; i < lines.length; i++) {
-    node = advance(node, normalize(lines[i]));
+    node = advance(node, normalize(lines.range(i)));
     node.lastEnd = i;
   }
   // A longer match also matches its suffixes. Propagate once per node.
@@ -501,24 +517,20 @@ function indexContextEnds(
 }
 
 function equalsSlice(
-  source: string[],
+  source: SourceLines,
   target: string[],
   start: number,
   mapFn: (value: string) => string,
 ): boolean {
   if (start + target.length > source.length) return false;
   for (let i = 0; i < target.length; i += 1) {
-    if (mapFn(source[start + i]) !== mapFn(target[i])) return false;
+    if (mapFn(source.range(start + i)) !== mapFn(target[i])) return false;
   }
   return true;
 }
 
-function applyChunks(
-  input: string,
-  chunks: Chunk[],
-  lineEnding: '\n' | '\r\n',
-): string {
-  const origLines = input.split('\n');
+function applyChunks(origLines: SourceLines, chunks: Chunk[]): string {
+  const { lineEnding } = origLines;
   const output: string[] = [];
   let origIndex = 0;
   let separator = '';
@@ -541,8 +553,9 @@ function applyChunks(
       );
     }
 
-    while (origIndex < chunk.origIndex) {
-      emit(origLines[origIndex++]);
+    if (origIndex < chunk.origIndex) {
+      emit(origLines.range(origIndex, chunk.origIndex));
+      origIndex = chunk.origIndex;
     }
 
     for (const [offset, line] of chunk.insLines.entries()) {
@@ -551,14 +564,14 @@ function applyChunks(
       const replacesCRLF =
         offset < chunk.delLines.length &&
         source < origLines.length - 1 &&
-        origLines[source].endsWith('\r');
+        origLines.range(source).endsWith('\r');
       emit(line, replacesCRLF ? '\r\n' : lineEnding);
     }
     origIndex += chunk.delLines.length;
   }
 
-  while (origIndex < origLines.length) {
-    emit(origLines[origIndex++]);
+  if (origIndex < origLines.length) {
+    emit(origLines.range(origIndex, origLines.length));
   }
   return output.join('');
 }
