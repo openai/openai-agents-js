@@ -1,0 +1,67 @@
+---
+title: Agent2Agent (A2A)
+description: Call an independent agent or make your own agent available over the Agent2Agent protocol.
+canonicalHeadingIds:
+  - depth: 2
+    id: 'when-to-use-a2a'
+    aliases:
+      - 'a2a-사용-시점'
+  - depth: 2
+    id: 'install-the-extension'
+    aliases:
+      - '확장-패키지-설치'
+  - depth: 2
+    id: 'how-a-lookup-works'
+    aliases:
+      - '재고-조회-흐름'
+  - depth: 2
+    id: 'supported-operations'
+    aliases:
+      - '지원되는-작업'
+---
+
+[Agent2Agent (A2A)](https://a2a-protocol.org/v1.0.0/topics/what-is-a2a/)를 사용하면 서로 다른 애플리케이션의 에이전트가 메시지를 주고받고 작업 진행 상황을 추적할 수 있습니다. 예를 들어 구매 에이전트가 창고에 재고 수량을 요청할 수 있습니다. 창고는 재고를 확인할 방법을 정한 뒤 보고서를 반환합니다. 구매 에이전트는 요청과 보고서의 형식만 알면 됩니다.
+
+| 목표 | 참고 문서 |
+| --- | --- |
+| TypeScript 또는 함수 도구에서 원격 에이전트 호출 | [클라이언트 가이드](/openai-agents-js/ko/extensions/a2a/client/) |
+| A2A 클라이언트가 Agents SDK 에이전트에 요청을 보낼 수 있도록 설정 | [실행기 가이드](/openai-agents-js/ko/extensions/a2a/executor/) |
+
+클라이언트와 실행기는 각각 독립적으로 사용할 수 있습니다. 둘 다 사용해 보려면 한 터미널에서 [창고 서비스를 시작](/openai-agents-js/ko/extensions/a2a/executor/#quickstart)하고 다른 터미널에서 [재고 조회를 실행](/openai-agents-js/ko/extensions/a2a/client/#quickstart)하세요. 두 예제 모두 Node.js 24를 사용합니다. 창고 서비스는 [스크립트로 동작을 정의한 모델](/openai-agents-js/ko/guides/testing/)을 사용하므로 OpenAI API 키가 필요하지 않습니다.
+
+## A2A 사용 시점
+
+| 누가 작업을 제어하나요? | 통합 방식 |
+| --- | --- |
+| 같은 애플리케이션의 다른 에이전트가 대화를 이어받습니다. | [핸드오프](/openai-agents-js/ko/guides/handoffs/) |
+| 관리자 에이전트가 같은 애플리케이션의 전문 에이전트를 호출하고 최종 답변을 작성합니다. | [에이전트 오케스트레이션](/openai-agents-js/ko/guides/multi-agent/) |
+| 에이전트가 서버에서 호출할 도구를 선택합니다. | [모델 컨텍스트 프로토콜 (MCP)](/openai-agents-js/ko/guides/mcp/) |
+| 독립 서비스가 요청을 받아 처리 방법을 결정합니다. | A2A |
+
+이러한 방식을 조합할 수 있습니다. 구매 에이전트는 함수 도구를 사용해 A2A 요청을 보낼 수 있고, 창고 서비스는 MCP 도구를 사용해 데이터베이스를 조회할 수 있습니다. [A2A와 MCP](https://a2a-protocol.org/v1.0.0/topics/a2a-and-mcp/)를 참고하세요.
+
+## 확장 패키지 설치
+
+Node.js 프로젝트에 Agents SDK, 확장 패키지, 선택적 피어 종속성인 [A2A JavaScript SDK](https://github.com/a2aproject/a2a-js)를 설치합니다. 예제에서는 Zod로 재고 보고서를 검증하고 tsx로 TypeScript를 실행합니다.
+
+```bash
+npm install @openai/agents @openai/agents-extensions @a2a-js/sdk@^1.3.0 zod@^4
+npm install --save-dev tsx
+```
+
+[`@openai/agents-extensions/a2a`](/openai-agents-js/openai/agents-extensions/a2a/readme/)에서 통합 기능을 가져옵니다. `AgentCard`, `Message`, `Part`, `Task`와 같은 프로토콜 객체는 `@a2a-js/sdk`에서 가져옵니다.
+
+## 재고 조회 흐름
+
+1. **서비스 검색.** 클라이언트는 창고의 에이전트 카드(Agent Card)를 읽고, 애플리케이션이 선택한 엔드포인트가 카드에 명시되어 있는지 확인합니다.
+2. **메시지 전송.** 클라이언트는 `blue mugs`가 들어 있는 텍스트 파트 하나를 담아 메시지를 보냅니다.
+3. **작업 추적.** 요청 핸들러가 작업 ID를 할당합니다. 실행기는 창고 에이전트를 실행하고 진행 상황을 게시합니다. 핸들러는 작업과 그 상태를 저장합니다.
+4. **아티팩트 읽기.** 클라이언트는 완료된 작업을 받습니다. 작업의 아티팩트에는 머그잔 7개가 재고로 남아 있음을 나타내는 JSON 데이터 파트가 들어 있습니다.
+
+서비스는 작업 대신 메시지로 바로 응답할 수도 있습니다. 작업에 추가 입력이 필요하면 해당 작업에 답변을 보내세요. 같은 대화에서 새 조회를 하려면 `contextId`를 재사용하고 서비스가 새 작업 ID를 할당하도록 하세요. [A2A 핵심 개념](https://a2a-protocol.org/v1.0.0/topics/key-concepts/)과 [작업 수명 주기](https://a2a-protocol.org/v1.0.0/topics/life-of-a-task/)를 참고하세요.
+
+## 지원되는 작업
+
+[클라이언트](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aclient/)는 [JSON-RPC 기반 A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/)의 `SendMessage`, `GetTask`, `CancelTask`를 지원합니다. 스트리밍 구독, 푸시 알림, 필수 확장, 테넌트별 인터페이스 또는 기타 바인딩이 필요하면 A2A JavaScript SDK를 직접 사용하세요.
+
+[실행기](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aexecutor/)는 에이전트를 A2A SDK의 요청 핸들러에 연결합니다. 핸들러는 외부에 공개되는 작업과 이벤트를 관리합니다. 애플리케이션은 서비스를 호스팅하고, 호출자를 인증하며, 비공개 실행 상태를 보호합니다.

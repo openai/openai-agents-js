@@ -1,0 +1,67 @@
+---
+title: Agent2Agent (A2A)
+description: Call an independent agent or make your own agent available over the Agent2Agent protocol.
+canonicalHeadingIds:
+  - depth: 2
+    id: 'when-to-use-a2a'
+    aliases:
+      - 'a2a-の利用場面'
+  - depth: 2
+    id: 'install-the-extension'
+    aliases:
+      - '拡張機能のインストール'
+  - depth: 2
+    id: 'how-a-lookup-works'
+    aliases:
+      - '在庫照会の流れ'
+  - depth: 2
+    id: 'supported-operations'
+    aliases:
+      - 'サポートされる操作'
+---
+
+[Agent2Agent (A2A)](https://a2a-protocol.org/v1.0.0/topics/what-is-a2a/) を使うと、別々のアプリケーションにあるエージェント同士がメッセージをやり取りし、作業の進捗を追跡できます。たとえば、購買エージェントは倉庫サービスに在庫数の確認を依頼できます。倉庫サービスは在庫の確認方法を自ら選び、結果をレポートとして返します。購買エージェントは、リクエストとレポートの形式だけを把握していれば十分です。
+
+| 目的 | 参照先 |
+| --- | --- |
+| TypeScript や関数ツールからリモートエージェントを呼び出す | [クライアントガイド](/openai-agents-js/ja/extensions/a2a/client/) |
+| A2A クライアントから Agents SDK のエージェントにリクエストを送れるようにする | [エグゼキューターガイド](/openai-agents-js/ja/extensions/a2a/executor/) |
+
+クライアントとエグゼキューターは、それぞれ単独で使用できます。両方を試すには、一方のターミナルで [倉庫サービスを起動](/openai-agents-js/ja/extensions/a2a/executor/#quickstart) し、もう一方で [在庫照会を実行](/openai-agents-js/ja/extensions/a2a/client/#quickstart) します。どちらの例も Node.js 24 を使用します。倉庫サービスはスクリプト化されたモデル（[テスト](/openai-agents-js/ja/guides/testing/) を参照）を使うため、OpenAI API キーは不要です。
+
+## A2A の利用場面
+
+| 誰が作業の進め方を決めるか | 連携方法 |
+| --- | --- |
+| アプリケーション内の別のエージェントが会話を引き継ぎます。 | [ハンドオフ](/openai-agents-js/ja/guides/handoffs/) |
+| マネージャーがアプリケーション内の専門エージェントを呼び出し、最終回答を作成します。 | [エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent/)（Agents as tools） |
+| エージェントがサーバー上のどのツールを呼び出すかを選びます。 | [MCP 連携](/openai-agents-js/ja/guides/mcp/)（Model Context Protocol） |
+| 独立したサービスがリクエストを受け付け、どのように処理するかを決めます。 | A2A |
+
+これらの方法は組み合わせて使えます。たとえば、購買エージェントは関数ツールで A2A リクエストを送信し、倉庫サービスは MCP ツールでデータベースに照会できます。[A2A と MCP](https://a2a-protocol.org/v1.0.0/topics/a2a-and-mcp/) を参照してください。
+
+## 拡張機能のインストール
+
+Node.js プロジェクトに、Agents SDK、その拡張パッケージ、およびオプションのピア依存関係である [A2A JavaScript SDK](https://github.com/a2aproject/a2a-js) をインストールします。例では、在庫レポートの検証に Zod を、TypeScript の実行に tsx を使います。
+
+```bash
+npm install @openai/agents @openai/agents-extensions @a2a-js/sdk@^1.3.0 zod@^4
+npm install --save-dev tsx
+```
+
+連携機能は [`@openai/agents-extensions/a2a`](/openai-agents-js/openai/agents-extensions/a2a/readme/) からインポートします。`AgentCard`、`Message`、`Part`、`Task` などのプロトコルオブジェクトは `@a2a-js/sdk` からインポートします。
+
+## 在庫照会の流れ
+
+1. **サービスの検出。** クライアントは倉庫サービスのエージェントカードを読み取り、アプリケーションが選択したエンドポイントがカードに記載されていることを確認します。
+2. **メッセージの送信。** クライアントは、`blue mugs` を含むテキストパートを 1 つ持つメッセージを送信します。
+3. **タスクの追跡。** リクエストハンドラーはタスク ID を割り当てます。エグゼキューターは倉庫エージェントを実行し、進捗を公開します。ハンドラーはタスクとそのステータスを保存します。
+4. **成果物の読み取り。** クライアントは完了済みのタスクを受け取ります。その成果物には、マグカップの在庫が 7 個あることを示す JSON データパートが含まれます。
+
+サービスは、メッセージで直接応答することもできます。タスクに追加の入力が必要な場合は、そのタスクに回答を送信します。同じ会話で新たに照会する場合は、`contextId` を再利用し、新しいタスク ID の割り当てはサービスに任せます。[A2A の主要コンセプト](https://a2a-protocol.org/v1.0.0/topics/key-concepts/) と [タスクのライフサイクル](https://a2a-protocol.org/v1.0.0/topics/life-of-a-task/) を参照してください。
+
+## サポートされる操作
+
+[クライアント](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aclient/) は、`SendMessage`、`GetTask`、`CancelTask` による [JSON-RPC 経由の A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) をサポートします。ストリーミングのサブスクリプション、プッシュ通知、必須の拡張機能、テナント固有のインターフェース、またはその他のバインディングを利用する場合は、A2A JavaScript SDK を直接使用してください。
+
+[エグゼキューター](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aexecutor/) は、エージェントを A2A SDK のリクエストハンドラーに接続します。ハンドラーは公開タスクとイベントを管理します。サービスのホスティング、呼び出し元の認証、非公開の実行状態の保護は、アプリケーションが担います。
