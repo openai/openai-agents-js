@@ -13,10 +13,12 @@ canonicalHeadingIds:
       - '浏览器默认选择-webrtc'
       - 'webrtc-是浏览器端的默认选择'
       - 'webrtc-是浏览器的默认选择'
+      - '浏览器的默认传输机制webrtc'
   - depth: 3
     id: 'azure-openai-uses-the-ga-protocol'
     aliases:
       - 'azure-openai-使用-ga-协议'
+      - 'azure-openai-的-ga-协议'
   - depth: 3
     id: 'browser-audio-with-server-side-controls'
     aliases:
@@ -30,6 +32,7 @@ canonicalHeadingIds:
       - 'react-native-使用应用自有传输层'
       - 'react-native-使用由应用管理的传输机制'
       - 'react-native-使用应用自行管理的传输层'
+      - 'react-native-中由应用管理的传输机制'
   - depth: 3
     id: 'websocket-is-the-default-server-choice'
     aliases:
@@ -37,12 +40,14 @@ canonicalHeadingIds:
       - '服务器默认选择-websocket'
       - 'websocket-是服务器端的默认选择'
       - 'websocket-是服务器的默认选择'
+      - '服务器端的默认传输机制websocket'
   - depth: 3
     id: 'sip-is-for-call-providers-and-telephony-bridges'
     aliases:
       - '用于通话提供商和电话桥接的-sip'
       - 'sip-适用于通话服务提供商和电话桥接'
       - 'sip-适用于通话提供商和电话桥接'
+      - '面向通话服务提供商和电话桥接的-sip-传输机制'
   - depth: 3
     id: 'cloudflare-workers-and-workerd'
     aliases:
@@ -61,16 +66,19 @@ canonicalHeadingIds:
     aliases:
       - '原始-realtime-事件访问'
       - '原始-realtime-事件的按需访问'
+      - '原始-realtime-事件的访问方式'
   - depth: 3
     id: 'option-1---accessing-the-transport-layer'
     aliases:
       - '选项-1传输层访问'
       - '选项-1---访问传输层'
+      - '方式-1访问传输层'
   - depth: 3
     id: 'option-2---only-using-the-transport-layer'
     aliases:
       - '选项-2仅使用传输层'
       - '选项-2---仅使用传输层'
+      - '方式-2仅使用传输层'
 ---
 
 import { Aside, Code } from '@astrojs/starlight/components';
@@ -81,146 +89,151 @@ import transportEventsExample from '../../../../../../../examples/docs/voice-age
 import thinClientExample from '../../../../../../../examples/docs/voice-agents/thinClient.ts?raw';
 import cloudflareTransportExample from '../../../../../../../examples/docs/extensions/cloudflare-basic.ts?raw';
 
-请根据会话的运行位置，以及所需的原始媒体数据访问权限或事件控制程度来选择传输方式。
+根据会话的运行环境，以及你需要在多大程度上控制原始媒体或事件，选择合适的传输机制。
 
-| 场景 | 推荐传输方式 | 原因 |
+| 场景 | 推荐的传输机制 | 推荐理由 |
 | --- | --- | --- |
-| 浏览器语音到语音应用 | `OpenAIRealtimeWebRTC` | 最便捷的方式。SDK 会为您管理麦克风采集、音频播放和 WebRTC 连接。 |
-| 浏览器音频与服务器端 Realtime 控制 | 应用自行管理的 WebRTC 音频，加上服务器端 `RealtimeSession` | 由浏览器传输音频，同时将 Realtime 事件、工具和业务逻辑保留在应用服务器上。 |
-| React Native 移动应用 | 由原生 WebRTC 支持、应用自行管理的 `RealtimeTransportLayer` | SDK 提供 React Native 包解析条件，而应用负责管理原生 WebRTC、权限、音频路由和生命周期。 |
-| 服务器端语音循环或自定义音频管道 | `OpenAIRealtimeWebSocket` | 适用于已自行控制音频采集和播放，并且希望直接访问事件的场景。 |
-| SIP 或电话桥接 | `OpenAIRealtimeSIP` | 通过 `callId` 将 `RealtimeSession` 附加到现有的、由 SIP 发起的 Realtime 通话。 |
-| Cloudflare Workers / workerd | Cloudflare 扩展传输层 | workerd 无法使用全局 `WebSocket` 构造函数建立出站 WebSocket 连接。 |
-| Twilio 上提供商特定的电话流程 | Twilio 扩展传输层 | 为您处理 Twilio 音频转发和打断行为。 |
+| 浏览器端语音到语音应用 | `OpenAIRealtimeWebRTC` | 最容易上手。SDK 会为你管理麦克风采集、音频播放和 WebRTC 连接。 |
+| 浏览器负责音频，服务器端负责 Realtime 控制 | 由应用管理的 WebRTC 音频和服务器端 `RealtimeSession` | Realtime 事件、工具和业务逻辑都留在应用服务器上，浏览器只负责音频传输。 |
+| React Native 移动应用 | 由应用管理、基于原生 WebRTC 的 `RealtimeTransportLayer` | SDK 提供 React Native 包解析条件，应用负责原生 WebRTC、权限、音频路由和生命周期。 |
+| 服务器端语音循环或自定义音频处理流程 | `OpenAIRealtimeWebSocket` | 适合已经自行控制音频采集和播放，并希望直接访问事件的场景。 |
+| SIP 或电话桥接 | `OpenAIRealtimeSIP` | 通过 `callId` 将 `RealtimeSession` 接入已有的、由 SIP 发起的 Realtime 通话。 |
+| Cloudflare Workers / workerd | Cloudflare 扩展传输机制 | workerd 无法通过全局 `WebSocket` 构造函数建立出站 WebSocket 连接。 |
+| 基于 Twilio 的专用电话流程 | Twilio 扩展传输机制 | 为你处理 Twilio 音频转发和中断行为。 |
 
 <Aside type="note">
-  如果您正在构建浏览器产品，并且没有自行管理原始音频的理由， 请从 WebRTC
-  开始。如果您在服务器上运行， 或需要桥接其他媒体系统，请从 WebSocket 或 SIP
-  开始。
+  如果你在开发浏览器产品，且不需要自行管理原始音频，请从 WebRTC 开始。
+  如果会话在服务器上运行，或需要桥接其他媒体系统，请从 WebSocket 或 SIP 开始。
 </Aside>
 
 ## 默认传输层
 
-### WebRTC 是浏览器的默认选择
+### 浏览器的默认传输机制：WebRTC
 
-默认的浏览器传输层使用 WebRTC。它会自动从麦克风采集音频并播放音频，因此[快速开始](/openai-agents-js/zh/guides/voice-agents/quickstart)中只需一个临时令牌和 `session.connect(...)` 即可建立连接。
+浏览器默认使用 WebRTC 传输。它会自动采集麦克风音频并播放音频，因此按照[快速开始](/openai-agents-js/zh/guides/voice-agents/quickstart)操作时，只需一个临时令牌并调用 `session.connect(...)` 即可连接。
 
-在此方式下，`session.connect()` 会尝试等待初始会话配置通过 `session.updated` 得到确认后再完成，从而在音频开始传输前应用您的指令和工具。如果始终未收到确认，仍有超时回退机制。
+使用这种方式时，`session.connect()` 会尝试等到收到 `session.updated`、确认初始会话配置已应用后再完成，以确保指令和工具在音频开始传输前生效。如果始终未收到确认，仍有超时回退机制。
 
-要使用自己的媒体流或音频元素，请在创建会话时提供一个 `OpenAIRealtimeWebRTC` 实例。
+如果要使用自己的媒体流或音频元素，请在创建会话时提供一个 `OpenAIRealtimeWebRTC` 实例。
 
 <Code lang="typescript" code={customWebRTCTransportExample} />
 
-传递给 `OpenAIRealtimeWebRTC` 的 `mediaStream` 仍由您的应用管理。关闭传输层不会停止该媒体流的轨道，因此您可以继续将其用于音量表、录音或重新连接。当应用确实不再需要该媒体流时，请对其轨道调用 `stop()`。如果传输层自行打开默认麦克风，`close()` 仍会停止这些由 SDK 管理的轨道。
+传给 `OpenAIRealtimeWebRTC` 的 `mediaStream` 仍由你的应用管理。关闭传输层不会停止该媒体流的轨道，因此你可以继续将它用于电平表、录音或重新连接。等应用确实不再需要该媒体流时，再对其轨道调用 `stop()`。如果是传输层自行打开的默认麦克风，`close()` 仍会停止这些由 SDK 管理的轨道。
 
-对于更底层的自定义，`OpenAIRealtimeWebRTC` 还接受 `changePeerConnection`，让您可以在生成 offer 之前检查或替换新创建的 `RTCPeerConnection`。
+如需更底层的自定义，`OpenAIRealtimeWebRTC` 也接受 `changePeerConnection`，让你在生成 SDP 提议之前检查或替换刚创建的 `RTCPeerConnection`。
 
-内置的浏览器传输层会创建一个数据通道，因为浏览器端的 `RealtimeSession` 使用 Realtime 事件来配置和控制会话。如果您的应用必须将这些事件和控制保留在应用服务器上，请使用下文的服务器端控制模式，而不要将浏览器端对等连接的自定义配置视为访问控制边界。
+内置浏览器传输层会创建数据通道，因为浏览器端的 `RealtimeSession` 使用 Realtime 事件来配置和控制会话。如果应用必须将这些事件和控制逻辑保留在应用服务器上，请使用下文的服务器端控制模式，不要将浏览器端的对等连接自定义视为访问控制边界。
 
-### Azure OpenAI 使用 GA 协议
+### Azure OpenAI 的 GA 协议
 
-内置的 Realtime 传输层发送 GA 协议消息。设置自定义 URL 不会将会话更新转换为 Azure 的旧版预览格式。已弃用的区域性 `realtimertc` 端点可能会拒绝 `session.type` 和 `output_modalities` 等 GA 字段，导致服务器无法应用同一次更新中的指令和工具。
+内置 Realtime 传输机制使用 GA 协议。设置自定义 URL 不会将会话更新转换为 Azure 的旧版预览格式。已弃用的区域 `realtimertc` 端点可能会拒绝 `session.type` 和 `output_modalities` 等 GA 字段，导致服务器无法应用同一次更新中的指令和工具。
 
-对于 Azure WebRTC，请遵循 Microsoft 的 [GA WebRTC 设置指南](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-webrtc)：
+在 Azure 上使用 WebRTC 时，请遵循 Microsoft 的 [GA WebRTC 设置指南](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-webrtc)：
 
-1. 让应用服务器从 Azure 资源的 `/openai/v1/realtime/client_secrets` 端点获取临时客户端令牌。将 Azure 资源凭据保留在服务器上。
-2. 将 `RealtimeSession` 构造函数的 `model` 选项设置为您的 Azure 部署名称。在 `RealtimeAgent` 上定义指令和可执行工具。
-3. 将临时令牌作为 `apiKey`，并将资源的 `https://<resource>.openai.azure.com/openai/v1/realtime/calls` URL 传递给 `session.connect()`。SDK 会将智能体配置转发给传输层；`initialSessionConfig` 是传输层选项，而不是 `RealtimeSession.connect()` 选项。
+1. 让应用服务器从 Azure 资源的 `/openai/v1/realtime/client_secrets` 端点获取临时客户端令牌。将 Azure 资源凭据保留在服务器端。
+2. 将 `RealtimeSession` 构造函数的 `model` 选项设为你的 Azure 部署名称。在 `RealtimeAgent` 上定义指令和可执行工具。
+3. 将临时令牌作为 `apiKey`，并将资源的 `https://<resource>.openai.azure.com/openai/v1/realtime/calls` URL 传给 `session.connect()`。SDK 会将智能体配置转交给传输层；`initialSessionConfig` 是传输层选项，不是 `RealtimeSession.connect()` 的选项。
 
-如果 Azure 签发的临时令牌不以 `ek_` 开头，则由于浏览器传输层会检查密钥前缀，您需要显式创建一个设置了 `useInsecureApiKey: true` 的 `OpenAIRealtimeWebRTC` 实例。此选项仅禁用前缀检查：仍应向浏览器代码传递临时令牌，绝不能传递长期有效的资源凭据。
+如果 Azure 签发的临时令牌不以 `ek_` 开头，由于浏览器传输层会检查密钥前缀，你需要显式创建 `OpenAIRealtimeWebRTC` 实例并设置 `useInsecureApiKey: true`。此选项只会禁用前缀检查：仍然只能向浏览器代码传递临时令牌，绝不能传递长期有效的资源凭据。
 
-使用 GA 时不要移除 `session.type`：GA 要求提供此字段。有关端点和协议的差异，请参阅 Microsoft 的[从预览版迁移到 GA 的指南](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-preview-api-migration-guide)。
+使用 GA 时，不要移除 `session.type`：GA 要求提供此字段。有关端点和协议的差异，请参阅 Microsoft 的[从预览版迁移到 GA 的指南](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-preview-api-migration-guide)。
 
 ### 浏览器音频与服务器端控制
 
-某些应用需要在浏览器中采集麦克风音频并播放音频，同时将 Realtime 事件、工具和业务逻辑保留在应用服务器上。此架构结合了 Realtime API 的[统一 WebRTC 接口](https://developers.openai.com/api/docs/guides/realtime-webrtc#creating-a-session-via-the-unified-interface)及其[服务器端控制](https://developers.openai.com/api/docs/guides/realtime-server-controls#with-webrtc)：
+有些应用需要在浏览器中采集麦克风音频并播放音频，同时将 Realtime 事件、工具和业务逻辑保留在应用服务器上。这种架构结合了 Realtime API 的[统一 WebRTC 接口](https://developers.openai.com/api/docs/guides/realtime-webrtc#creating-a-session-via-the-unified-interface)和[服务器端控制](https://developers.openai.com/api/docs/guides/realtime-server-controls#with-webrtc)：
 
-1. 浏览器使用标准 WebRTC API 创建仅音频的对等连接，并将其 SDP offer 发送到应用服务器。浏览器不使用 SDK 内置的 WebRTC 传输层，也不创建 Realtime 数据通道。
-2. 应用服务器对用户进行身份验证，应用其 SDP 策略，并使用标准 API 密钥将 offer 以及服务器管理的会话配置发送到 `/v1/realtime/calls`。
-3. 应用服务器验证 SDP answer，并从响应的 `Location` 标头中读取通话 ID。
-4. 应用服务器使用 WebSocket 传输层创建服务器端 `RealtimeSession`，注册事件监听器，将通话 ID 传递给 `session.connect(...)`，然后等待初始 `session.updated` 事件。
-5. 应用服务器将 SDP answer 返回给浏览器。浏览器将该 answer 设置为远程描述，随后音频直接在浏览器与 Realtime API 之间传输。
-6. 应用服务器处理 Realtime 事件和工具。如果浏览器需要状态更新，应用服务器会将其映射为允许列表中的应用事件，而不是转发原始 Realtime 事件流。
+1. 浏览器通过标准 WebRTC API 创建仅音频的对等连接，并将其 SDP 提议发送给应用服务器。浏览器不使用 SDK 的内置 WebRTC 传输层，也不创建 Realtime 数据通道。
+2. 应用服务器验证用户身份，执行其 SDP 策略，并使用标准 API 密钥将提议和由服务器管理的会话配置一起发送到 `/v1/realtime/calls`。
+3. 应用服务器验证 SDP 应答，并从响应的 `Location` 标头中读取通话 ID。
+4. 应用服务器创建使用 WebSocket 传输的服务器端 `RealtimeSession`，注册事件监听器，将通话 ID 传给 `session.connect(...)`，然后等待初始的 `session.updated` 事件。
+5. 应用服务器将 SDP 应答返回给浏览器。浏览器将应答设为远端描述，之后音频便在浏览器和 Realtime API 之间直接传输。
+6. 应用服务器处理 Realtime 事件和工具。如果浏览器需要状态更新，应用服务器应将相关信息转换为允许列表中的应用事件，而不是转发原始 Realtime 事件流。
 
 <Aside type="caution">
-  在浏览器代码中省略 `createDataChannel()` 并不能构成访问控制
-  边界，因为被修改的客户端可以更改其代码或 SDP offer。应在应用服务器创建
-  Realtime
-  通话之前强制执行媒体策略。每项需要特权的工具操作都必须根据可信且已通过身份验证的
-  应用或会话上下文（例如 `runContext.context`）进行授权，绝不能根据
-  模型提供的工具参数进行授权。
+  不在浏览器代码中调用 `createDataChannel()` 并不能构成访问控制边界，
+  因为客户端一旦被修改，就可以更改其代码或 SDP 提议。请在应用服务器创建 Realtime
+  通话之前，先在服务器上强制执行媒体策略。每项特权工具操作都必须
+  根据可信且经过身份验证的应用或会话上下文（例如
+  `runContext.context`）进行授权， 绝不能以模型提供的工具参数作为授权依据。
 </Aside>
 
-请参阅 [`realtime-server-controlled` 代码示例](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-server-controlled)，了解一个完整的应用，其中包含仅音频的浏览器对等连接、服务器强制执行的 SDP 策略、旁路 `RealtimeSession`、映射后的浏览器事件以及清理行为。
+请参阅 [`realtime-server-controlled` 代码示例](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-server-controlled)，了解完整的应用实现，包括浏览器端仅音频的对等连接、由服务器强制执行的 SDP 策略、旁路 `RealtimeSession`、从 Realtime 事件转换而来的浏览器事件，以及资源清理流程。
 
-### React Native 使用应用自行管理的传输层
+### React Native 中由应用管理的传输机制
 
-`@openai/agents-core` 和 `@openai/agents-realtime` 提供 React Native 包解析条件，使 Metro 无需 Node.js 内置模块即可解析可移植的 SDK 兼容层。内置的 `OpenAIRealtimeWebRTC` 仍然是浏览器传输层，因为它依赖浏览器的 WebRTC 全局对象和 DOM 音频元素。在 React Native 中，请安装并自行管理原生 WebRTC 实现，然后通过自定义 `RealtimeTransportLayer` 将其连接到 `RealtimeSession`。
+`@openai/agents-core` 和 `@openai/agents-realtime` 提供 React Native 包解析条件，让 Metro 无需依赖 Node.js 内置模块即可解析可移植的 SDK 兼容层。内置的 `OpenAIRealtimeWebRTC` 仍是浏览器端传输层，因为它依赖浏览器的 WebRTC 全局对象和 DOM 音频元素。在 React Native 中，请安装并自行管理原生 WebRTC 实现，再通过自定义的 `RealtimeTransportLayer` 将其接入 `RealtimeSession`。
 
-[`examples/realtime-react-native`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-react-native) Expo 开发构建代码示例展示了应用自行管理的 `react-native-webrtc` 传输层、麦克风权限、音频路由，以及服务器端临时令牌端点。由于 `react-native-webrtc` 包含原生代码，因此不支持 Expo Go。请将标准 OpenAI API 密钥保留在服务器上，并且只向移动应用传递短期有效的临时客户端令牌。
+[`examples/realtime-react-native`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-react-native) 中的 Expo 开发构建示例展示了如何由应用管理基于 `react-native-webrtc` 的传输层、麦克风权限和音频路由，以及如何在服务器端提供临时令牌端点。由于 `react-native-webrtc` 包含原生代码，因此不支持 Expo Go。请将标准 OpenAI API 密钥保留在服务器端，只向移动应用传递短期有效的临时客户端令牌。
 
-### WebSocket 是服务器的默认选择
+### 服务器端的默认传输机制：WebSocket
 
-创建会话时，传递 `transport: 'websocket'` 或 `OpenAIRealtimeWebSocket` 实例，即可使用 WebSocket 连接而非 WebRTC。这适用于服务器端用例、电话桥接和自定义音频管道。
+创建会话时，传入 `transport: 'websocket'` 或一个 `OpenAIRealtimeWebSocket` 实例，即可使用 WebSocket 连接代替 WebRTC。这适用于服务器端场景、电话桥接和自定义音频处理流程。
 
-使用 WebSocket 时，套接字打开且初始配置发送后，`session.connect()` 就会完成。相应的 `session.updated` 事件可能稍后才会到达，因此不要认为 `connect()` 完成就意味着服务器已经回传了该更新。
+使用 WebSocket 时，套接字打开且初始配置发出后，`session.connect()` 即完成。对应的 `session.updated` 事件可能稍后才到达，因此不要认为 `connect()` 完成就表示服务器已返回该更新的确认。
 
 <Code lang="typescript" code={websocketSessionExample} />
 
-可以使用任何录音或播放库来处理原始 PCM16 音频字节。
+使用录音和播放库处理原始 PCM16 音频。当会话发出 `audio_interrupted` 时，请停止本地播放，并丢弃该响应中仍在队列里的音频。[中断响应](/openai-agents-js/zh/guides/voice-agents/build#interruptions)不会停止正在运行的函数工具。
 
-对于高级集成，`OpenAIRealtimeWebSocket` 接受 `createWebSocket()`，以便您提供自己的套接字实现；当自定义连接器负责将套接字切换到已连接状态时，还可使用 `skipOpenEventListeners`。`@openai/agents-extensions` 中的 Cloudflare 传输层就是基于这些钩子构建的。
+对于高级集成，`OpenAIRealtimeWebSocket` 接受 `createWebSocket()`，让你提供自己的套接字实现。如果由自定义连接器负责将套接字切换到已连接状态，还可以使用 `skipOpenEventListeners`。`@openai/agents-extensions` 中的 Cloudflare 传输层就是基于这些扩展点实现的。
 
-### SIP 适用于通话提供商和电话桥接
+### 面向通话服务提供商和电话桥接的 SIP 传输机制
 
-当您希望将 `RealtimeSession` 附加到现有的、由 SIP 发起的 Realtime 通话时，请使用 `OpenAIRealtimeSIP`。这是一个支持 SIP 的轻量传输层：音频由 SIP 通话本身处理，您通过 `callId` 连接 SDK 会话。
+如果要将 `RealtimeSession` 接入已有的、由 SIP 发起的 Realtime 通话，请使用 `OpenAIRealtimeSIP`。它是一个支持 SIP 的轻量传输层：音频由 SIP 通话本身处理，你只需通过 `callId` 连接 SDK 会话。
 
-1. 使用 `OpenAIRealtimeSIP.buildInitialConfig()` 生成初始会话配置，以接受来电。这可确保 SIP 邀请和后续 SDK 会话从相同的默认配置开始。
-2. 附加一个使用 `OpenAIRealtimeSIP` 传输层的 `RealtimeSession`，并使用提供商 webhook 下发的 `callId` 进行连接。
-3. 如果需要提供商特定的媒体转发或事件桥接，请使用 Twilio 扩展等集成传输层。
+1. 接听来电时，使用 `OpenAIRealtimeSIP.buildInitialConfig()` 生成初始会话配置。这样可以确保 SIP 呼叫邀请与后续的 SDK 会话使用相同的默认设置。
+2. 将使用 `OpenAIRealtimeSIP` 传输层的 `RealtimeSession` 接入通话，并使用服务提供商的 Webhook 提供的 `callId` 建立连接。
+3. 如果需要特定服务提供商的媒体转发或事件桥接，请使用 Twilio 扩展等集成传输层。
 
 <Aside type="caution">
-  SIP 来电接受操作仅支持 Realtime 轮次检测字段的一个子集。 如果配置中包含
-  `threshold`、`prefixPaddingMs` 或 `silenceDurationMs`（或其 snake_case
-  对应形式），`OpenAIRealtimeSIP.buildInitialConfig()` 会在本地抛出异常， 因为
-  Realtime Calls API 会拒绝 SIP 会话中的这些
-  `session.audio.input.turn_detection` 属性。
+  SIP 通话的接听操作仅支持部分 Realtime 轮次检测字段。 如果配置包含
+  `threshold`、`prefixPaddingMs` 或
+  `silenceDurationMs`（或对应的蛇形命名形式），
+  `OpenAIRealtimeSIP.buildInitialConfig()` 会在本地抛出异常，因为 Realtime Calls
+  API 不接受 SIP 会话的 `session.audio.input.turn_detection` 中包含这些属性。
 </Aside>
 
 <Code lang="typescript" code={sipTransportExample} />
 
 ### Cloudflare Workers 和 workerd
 
-Cloudflare Workers 和其他 workerd 运行时无法使用全局 `WebSocket` 构造函数建立出站 WebSocket 连接。请使用扩展包中的 Cloudflare 传输层，它会在内部执行基于 `fetch()` 的协议升级。
+Cloudflare Workers 和其他 workerd 运行时无法使用全局 `WebSocket` 构造函数建立出站 WebSocket 连接。请使用扩展包中的 Cloudflare 传输层，它会在内部通过 `fetch()` 完成协议升级。
 
 <Code lang="typescript" code={cloudflareTransportExample} />
 
-完整设置步骤请参阅 [Cloudflare 上的语音智能体](/openai-agents-js/zh/extensions/cloudflare)。
+有关完整的设置步骤，请参阅 [Cloudflare 上的语音智能体](/openai-agents-js/zh/extensions/cloudflare)。
 
 ### Twilio 电话通话
 
-您可以使用原始 WebSocket 或 `@openai/agents-extensions` 中的专用 Twilio 传输层，将 `RealtimeSession` 连接到 Twilio。如果您希望 SDK 为 Twilio Media Streams 处理打断时机和音频转发，专用传输层是更好的默认选择。
+你可以通过原始 WebSocket 或 `@openai/agents-extensions` 中专用的 Twilio 传输层，将 `RealtimeSession` 连接到 Twilio。如果希望 SDK 为 Twilio Media Streams 处理中断时机和音频转发，专用传输层是更合适的默认选择。
 
-完整设置步骤请参阅 [Twilio 上的语音智能体](/openai-agents-js/zh/extensions/twilio)。
+有关完整的设置步骤，请参阅 [Twilio 上的语音智能体](/openai-agents-js/zh/extensions/twilio)。
 
-### 自定义传输层
+### 自定义传输机制
 
-如果您希望使用其他语音到语音 API，或已有自己的自定义传输机制，可以实现 `RealtimeTransportLayer` 接口并自行发出 `RealtimeTransportEventTypes` 事件。
+如果要使用其他语音到语音 API，或已有自定义传输机制，可以实现 `RealtimeTransportLayer` 接口，并自行发出 `RealtimeTransportEventTypes` 事件。
 
-## 原始 Realtime 事件的按需访问
+如果你的适配器从 `OpenAIRealtimeWebSocket` 或 `OpenAIRealtimeBase` 的其他子类继承了 `sendFunctionCallOutput()`，请在发出 `function_call` 事件时提供两个 ID。
 
-如果您希望更直接地访问底层 Realtime API，有两种选择。
+- 将 `id` 设为你在待处理的 `item_update` 事件中发送的 `itemId`。传输层使用此 ID 将 `session.history` 中的调用标记为 `completed`，并保存输出。
+- 将 `callId` 设为函数调用 ID。传输层会在 `function_call_output` 项中将其作为 `call_id` 发送。
 
-### 选项 1 - 访问传输层
+如果网关为这两种用途使用同一个标识符，请将两个字段都设为该值。虽然 `TransportToolCallEvent` 将 `id` 标记为可选，但如果省略它，传输层发送输出后，历史记录中的对应项可能仍处于 `in_progress` 状态。自动执行和手动批准的调用均是如此。
 
-如果您仍希望利用 `RealtimeSession` 的全部功能，可以通过 `session.transport` 访问传输层。
+## 原始 Realtime 事件的访问方式
 
-传输层会通过 `*` 事件发出它收到的每个事件，您也可以使用 `sendEvent()` 发送原始事件。`*` 监听器接收的是原始 JSON 解析结果的结构化克隆，其中包括当前 SDK 模式未知的字段。具名事件和派生事件的监听器仍会接收经过验证和规范化的事件对象。这为 `session.update`、`response.create` 或 `response.cancel` 等底层操作提供了直接访问通道。
+如果需要更直接地访问底层 Realtime API，有两种方式可供选择。
+
+### 方式 1：访问传输层
+
+如果仍想使用 `RealtimeSession` 的全部功能，可以通过 `session.transport` 访问传输层。
+
+传输层会通过 `*` 事件发出它收到的每个事件，你也可以使用 `sendEvent()` 发送原始事件。`*` 监听器收到的是原始解析后 JSON 载荷的结构化克隆，其中包括当前 SDK 模式无法识别的字段。具名事件和派生事件的监听器仍会收到经过验证和规范化的事件对象。这样，你就可以直接执行 `session.update`、`response.create` 或 `response.cancel` 等底层操作。
 
 <Code lang="typescript" code={transportEventsExample} />
 
-### 选项 2 - 仅使用传输层
+### 方式 2：仅使用传输层
 
-如果您不需要自动执行工具、护栏或本地历史记录管理，也可以将传输层用作仅管理连接和打断的"轻量"客户端。
+如果不需要自动执行工具、护栏或本地历史记录管理，也可以只将传输层用作仅管理连接和中断的"瘦客户端"。
 
 <Code lang="typescript" code={thinClientExample} />

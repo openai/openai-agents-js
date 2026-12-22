@@ -14,17 +14,20 @@ canonicalHeadingIds:
       - 'ブラウザーのデフォルト選択肢としての-webrtc'
       - 'ブラウザーでのデフォルトの選択肢である-webrtc'
       - 'ブラウザーのデフォルトとなる-webrtc'
+      - 'ブラウザーのデフォルトトランスポート-webrtc'
   - depth: 3
     id: 'azure-openai-uses-the-ga-protocol'
     aliases:
       - 'azure-openai-で使用する-ga-プロトコル'
       - 'azure-openai-の-ga-プロトコル対応'
+      - 'azure-openai-の-ga-プロトコル'
   - depth: 3
     id: 'browser-audio-with-server-side-controls'
     aliases:
       - 'サーバー側で制御するブラウザー音声'
       - 'サーバー側制御を使用するブラウザー音声'
       - 'サーバー側の制御とブラウザー音声の組み合わせ'
+      - 'ブラウザーでの音声処理とサーバー側での制御'
   - depth: 3
     id: 'react-native-uses-an-app-owned-transport'
     aliases:
@@ -32,6 +35,7 @@ canonicalHeadingIds:
       - 'アプリ所有のトランスポートを使用する-react-native'
       - 'react-native-で使用するアプリ管理のトランスポート'
       - 'react-native-でのアプリ管理トランスポートの使用'
+      - 'react-native-でアプリが管理するトランスポート'
   - depth: 3
     id: 'websocket-is-the-default-server-choice'
     aliases:
@@ -39,11 +43,13 @@ canonicalHeadingIds:
       - 'サーバーのデフォルト選択肢としての-websocket'
       - 'サーバーでのデフォルトの選択肢である-websocket'
       - 'サーバーのデフォルトとなる-websocket'
+      - 'サーバーのデフォルトトランスポート-websocket'
   - depth: 3
     id: 'sip-is-for-call-providers-and-telephony-bridges'
     aliases:
       - '通話プロバイダーとテレフォニーブリッジ向けの-sip'
       - '通話プロバイダーや電話システムとのブリッジ向けの-sip'
+      - '通話プロバイダーと電話システムのブリッジ向けの-sip'
   - depth: 3
     id: 'cloudflare-workers-and-workerd'
     aliases:
@@ -57,6 +63,7 @@ canonicalHeadingIds:
     aliases:
       - '独自トランスポートの導入'
       - '独自のトランスポートの使用'
+      - '独自のトランスポート'
   - depth: 2
     id: 'access-raw-realtime-events-when-you-need-them'
     aliases:
@@ -73,6 +80,7 @@ canonicalHeadingIds:
       - 'オプション-2---トランスポートレイヤーのみの使用'
       - 'オプション-2---トランスポート層のみの使用'
       - '方法-2---トランスポートレイヤーのみの使用'
+      - '方法-2---トランスポートレイヤーのみの利用'
 ---
 
 import { Aside, Code } from '@astrojs/starlight/components';
@@ -83,152 +91,156 @@ import transportEventsExample from '../../../../../../../examples/docs/voice-age
 import thinClientExample from '../../../../../../../examples/docs/voice-agents/thinClient.ts?raw';
 import cloudflareTransportExample from '../../../../../../../examples/docs/extensions/cloudflare-basic.ts?raw';
 
-セッションの実行場所と、元のメディアやイベントをどの程度制御する必要があるかに応じて、トランスポートを選択してください。
+セッションの実行環境と、元のメディアやイベントをどこまで制御する必要があるかに応じて、トランスポートを選びます。
 
 | シナリオ | 推奨トランスポート | 理由 |
 | --- | --- | --- |
-| ブラウザーの音声対話アプリ | `OpenAIRealtimeWebRTC` | 最も手軽な方法です。SDK がマイクからの音声キャプチャ、再生、WebRTC 接続を管理します。 |
-| サーバー側で Realtime を制御するブラウザー音声 | アプリが管理する WebRTC 音声とサーバー側の `RealtimeSession` | ブラウザーが音声を送受信し、Realtime イベント、ツール、ビジネスロジックはアプリケーションサーバーで管理します。 |
-| React Native モバイルアプリ | ネイティブ WebRTC を使用する、アプリ管理の `RealtimeTransportLayer` | SDK は React Native 向けのパッケージ条件を提供し、アプリがネイティブ WebRTC、権限、音声ルーティング、ライフサイクルを管理します。 |
-| サーバー側の音声ループやカスタム音声パイプライン | `OpenAIRealtimeWebSocket` | 音声のキャプチャと再生をすでに制御しており、イベントに直接アクセスしたい場合に適しています。 |
-| SIP またはテレフォニーブリッジ | `OpenAIRealtimeSIP` | `callId` を使って、SIP で開始された既存の Realtime 通話に `RealtimeSession` を接続します。 |
-| Cloudflare Workers / workerd | Cloudflare 拡張トランスポート | workerd では、グローバルの `WebSocket` コンストラクターを使って外向きの WebSocket 接続を開くことができません。 |
-| Twilio 上のプロバイダー固有の電話フロー | Twilio 拡張トランスポート | Twilio の音声転送と割り込み動作を処理します。 |
+| ブラウザーで動作する音声対音声アプリ | `OpenAIRealtimeWebRTC` | 最も手軽な方法です。SDK がマイク入力の取得、音声再生、WebRTC 接続を管理します。 |
+| ブラウザーで音声を扱い、サーバー側で Realtime を制御するアプリ | アプリが管理する WebRTC 音声接続とサーバー側の `RealtimeSession` | 音声はブラウザーで扱い、Realtime イベント、ツール、ビジネスロジックはアプリケーションサーバー側に保持できます。 |
+| React Native モバイルアプリ | ネイティブ WebRTC を利用する、アプリ管理の `RealtimeTransportLayer` | SDK は React Native 向けのパッケージ解決条件を提供し、ネイティブ WebRTC、権限、音声ルーティング、ライフサイクルはアプリが管理します。 |
+| サーバー側の音声ループやカスタム音声パイプライン | `OpenAIRealtimeWebSocket` | 音声の取得と再生をすでに自前で制御していて、イベントに直接アクセスしたい場合に適しています。 |
+| SIP または電話システムのブリッジ | `OpenAIRealtimeSIP` | `callId` を使って、SIP で開始された既存の Realtime 通話に `RealtimeSession` を接続します。 |
+| Cloudflare Workers / workerd | Cloudflare 拡張のトランスポート | workerd では、グローバルの `WebSocket` コンストラクターを使って外部への WebSocket 接続を開始できません。 |
+| Twilio 固有の通話フロー | Twilio 拡張のトランスポート | Twilio の音声転送と割り込み処理を代行します。 |
 
 <Aside type="note">
-  ブラウザー向けの製品を構築していて、元の音声を自分で管理する理由がない場合は、
-  WebRTC から始めてください。サーバー上で実行する場合や、
-  別のメディアシステムとの橋渡しをする場合は、WebSocket または SIP
-  から始めてください。
+  ブラウザー向け製品を開発していて、元の音声データを自前で管理する必要がなければ、
+  WebRTC から始めてください。サーバーで実行する場合や別のメディアシステムを
+  橋渡しする場合は、WebSocket または SIP から始めてください。
 </Aside>
 
 ## デフォルトのトランスポートレイヤー
 
-### ブラウザーのデフォルトとなる WebRTC
+### ブラウザーのデフォルトトランスポート: WebRTC
 
-デフォルトのブラウザートランスポートは WebRTC を使用します。マイクからの音声キャプチャと再生が自動的に行われるため、[クイックスタート](/openai-agents-js/ja/guides/voice-agents/quickstart)では一時トークンと `session.connect(...)` だけで接続できます。
+ブラウザーのデフォルトトランスポートは WebRTC を使用します。マイクからの音声取得と再生は自動で行われるため、[クイックスタート](/openai-agents-js/ja/guides/voice-agents/quickstart) では一時トークンと `session.connect(...)` だけで接続できます。
 
-この方式では、音声の送受信が始まる前に指示とツールが適用されるよう、`session.connect()` は初期セッション設定の確認応答である `session.updated` を受信するまで待機してから完了しようとします。確認応答が届かない場合には、タイムアウトによるフォールバックも用意されています。
+この方式では、`session.connect()` は、初期セッション構成が `session.updated` で確認されるまで待ってから解決しようとします。これにより、音声が流れ始める前に指示とツールが適用されます。ただし、確認が届かない場合に備え、タイムアウトによるフォールバックがあります。
 
-独自のメディアストリームや音声要素を使用するには、セッションの作成時に `OpenAIRealtimeWebRTC` インスタンスを指定します。
+独自のメディアストリームや音声要素を使用するには、セッションの作成時に `OpenAIRealtimeWebRTC` インスタンスを渡します。
 
 <Code lang="typescript" code={customWebRTCTransportExample} />
 
-`OpenAIRealtimeWebRTC` に渡した `mediaStream` は、引き続きアプリケーションが所有します。トランスポートを閉じても、そのストリームのトラックは停止しないため、レベルメーター、レコーダー、再接続などに引き続き使用できます。アプリケーションでそのストリームが本当に不要になった時点で、各トラックの `stop()` を呼び出してください。トランスポートがデフォルトのマイクを自ら開いた場合は、`close()` によって SDK が所有するトラックが引き続き停止されます。
+`OpenAIRealtimeWebRTC` に渡した `mediaStream` は、引き続きアプリケーションが所有します。トランスポートを閉じてもそのストリームのトラックは停止しないため、レベルメーターやレコーダーに使い続けたり、再接続時に再利用したりできます。アプリケーションでストリームが不要になった時点で、各トラックの `stop()` を呼び出してください。トランスポートがデフォルトのマイクを開いた場合は、`close()` で SDK が所有するトラックも停止します。
 
-より低レベルのカスタマイズのために、`OpenAIRealtimeWebRTC` は `changePeerConnection` も受け付けます。これにより、オファーが生成される前に、新しく作成された `RTCPeerConnection` を検査または置換できます。
+より低レベルのカスタマイズには、`OpenAIRealtimeWebRTC` が受け付ける `changePeerConnection` を使用できます。これにより、オファーが生成される前に、作成直後の `RTCPeerConnection` を調べたり差し替えたりできます。
 
-組み込みのブラウザートランスポートは、ブラウザー側の `RealtimeSession` が Realtime イベントを使用してセッションの設定と制御を行うため、データチャネルを作成します。これらのイベントと制御をアプリケーションサーバー側に保持する必要がある場合は、ブラウザー側のピア接続のカスタマイズをアクセス制御の境界とみなすのではなく、以下のサーバー側制御パターンを使用してください。
+組み込みのブラウザートランスポートは、ブラウザー側の `RealtimeSession` が Realtime イベントでセッションの構成と制御を行うため、データチャネルを作成します。これらのイベントと制御をアプリケーションサーバー側に置く必要がある場合は、ブラウザー側のピア接続のカスタマイズをアクセス制御の境界とみなさず、以下のサーバー側制御のパターンを使用してください。
 
-### Azure OpenAI の GA プロトコル対応
+### Azure OpenAI の GA プロトコル
 
-組み込みの Realtime トランスポートは GA プロトコルで送信します。カスタム URL を設定しても、セッションの更新が Azure の従来のプレビュー形式に変換されるわけではありません。非推奨のリージョン別 `realtimertc` エンドポイントは、`session.type` や `output_modalities` などの GA フィールドを拒否することがあり、その場合、サーバーは同じ更新に含まれる指示とツールを適用できなくなります。
+組み込みの Realtime トランスポートは GA プロトコルで送信します。カスタム URL を設定しても、セッション更新が Azure の旧プレビュー形式に変換されるわけではありません。非推奨のリージョン別 `realtimertc` エンドポイントでは、`session.type` や `output_modalities` などの GA フィールドが拒否される場合があり、その場合、同じ更新に含まれる指示とツールもサーバーに適用されません。
 
-Azure WebRTC については、Microsoft の [GA WebRTC セットアップガイド](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-webrtc)に従ってください。
+Azure で WebRTC を使用するには、Microsoft の [GA WebRTC セットアップガイド](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-webrtc) に従います。
 
-1. アプリケーションサーバーで、Azure リソースの `/openai/v1/realtime/client_secrets` エンドポイントから一時クライアントトークンを取得します。Azure リソースの認証情報はサーバー上に保持してください。
-2. `RealtimeSession` コンストラクターの `model` オプションを Azure のデプロイ名に設定します。`RealtimeAgent` に指示と実行可能なツールを定義します。
-3. 一時トークンを `apiKey` として、リソースの `https://<resource>.openai.azure.com/openai/v1/realtime/calls` URL とともに `session.connect()` に渡します。SDK はエージェントの設定をトランスポートに転送します。`initialSessionConfig` はトランスポートレベルのオプションであり、`RealtimeSession.connect()` のオプションではありません。
+1. アプリケーションサーバーで、Azure リソースの `/openai/v1/realtime/client_secrets` エンドポイントから一時クライアントトークンを取得します。Azure リソースの認証情報はサーバー側に保持してください。
+2. `RealtimeSession` コンストラクターの `model` オプションに Azure のデプロイ名を設定します。指示と実行可能なツールは `RealtimeAgent` に定義します。
+3. `session.connect()` に、一時トークンを `apiKey` として渡し、リソースの `https://<resource>.openai.azure.com/openai/v1/realtime/calls` URL も渡します。SDK はエージェントの構成をトランスポートに渡します。`initialSessionConfig` はトランスポートレベルのオプションであり、`RealtimeSession.connect()` のオプションではありません。
 
-Azure が発行した一時トークンが `ek_` で始まらない場合、ブラウザートランスポートのキープレフィックスチェックに対応するため、`useInsecureApiKey: true` を設定した `OpenAIRealtimeWebRTC` インスタンスを明示的に使用する必要があります。このオプションが無効にするのはプレフィックスチェックだけです。引き続き一時トークンを渡し、有効期間の長いリソースの認証情報をブラウザーコードに渡すことは絶対に避けてください。
+Azure が発行した一時トークンが `ek_` で始まらない場合、ブラウザートランスポートのキープレフィックスチェックを無効にするため、`useInsecureApiKey: true` を指定した `OpenAIRealtimeWebRTC` インスタンスを明示的に使用する必要があります。このオプションが無効にするのはプレフィックスチェックだけです。ブラウザーコードには引き続き一時トークンを渡し、長期間有効なリソースの認証情報は決して渡さないでください。
 
-GA を使用する場合は、`session.type` を削除しないでください。GA ではこのフィールドが必須です。エンドポイントとプロトコルの違いについては、Microsoft の[プレビューから GA への移行ガイド](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-preview-api-migration-guide)を参照してください。
+GA を使用する場合は、`session.type` を削除しないでください。GA ではこのフィールドが必須です。エンドポイントとプロトコルの違いについては、Microsoft の [プレビューから GA への移行ガイド](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-preview-api-migration-guide) を参照してください。
 
-### サーバー側の制御とブラウザー音声の組み合わせ
+### ブラウザーでの音声処理とサーバー側での制御
 
-アプリケーションによっては、ブラウザーでマイクからの音声キャプチャと再生を行いながら、Realtime イベント、ツール、ビジネスロジックをアプリケーションサーバーで管理する必要があります。このアーキテクチャでは、Realtime API の[統合 WebRTC インターフェース](https://developers.openai.com/api/docs/guides/realtime-webrtc#creating-a-session-via-the-unified-interface)と[サーバー側の制御](https://developers.openai.com/api/docs/guides/realtime-server-controls#with-webrtc)を組み合わせます。
+アプリケーションによっては、ブラウザーでマイク入力の取得と音声再生を行いながら、Realtime イベント、ツール、ビジネスロジックをアプリケーションサーバー側に保持する必要があります。この構成は、Realtime API の [統合 WebRTC インターフェース](https://developers.openai.com/api/docs/guides/realtime-webrtc#creating-a-session-via-the-unified-interface) と [サーバー側制御](https://developers.openai.com/api/docs/guides/realtime-server-controls#with-webrtc) を組み合わせます。
 
-1. ブラウザーは標準の WebRTC API を使って音声のみのピア接続を作成し、その SDP オファーをアプリケーションサーバーに送信します。ブラウザーは SDK の組み込み WebRTC トランスポートを使用せず、Realtime データチャネルも作成しません。
-2. アプリケーションサーバーはユーザーを認証し、SDP ポリシーを適用してから、標準の API キーを使って、オファーとサーバーが管理するセッション設定を `/v1/realtime/calls` に送信します。
+1. ブラウザーは標準の WebRTC API で音声専用のピア接続を作成し、SDP オファーをアプリケーションサーバーに送信します。ブラウザーでは SDK 組み込みの WebRTC トランスポートを使用せず、Realtime データチャネルも作成しません。
+2. アプリケーションサーバーはユーザーを認証し、SDP ポリシーを適用したうえで、標準の API キーを使用して、オファーとサーバーが管理するセッション構成を `/v1/realtime/calls` に送信します。
 3. アプリケーションサーバーは SDP アンサーを検証し、レスポンスの `Location` ヘッダーから通話 ID を読み取ります。
-4. アプリケーションサーバーは WebSocket トランスポートを使用するサーバー側の `RealtimeSession` を作成し、イベントリスナーを登録して、通話 ID を `session.connect(...)` に渡し、最初の `session.updated` イベントを待ちます。
-5. アプリケーションサーバーは SDP アンサーをブラウザーに返します。ブラウザーはそのアンサーをリモートディスクリプションとして設定し、ブラウザーと Realtime API の間で音声が直接送受信されます。
-6. アプリケーションサーバーは Realtime イベントとツールを処理します。ブラウザーにステータスの更新を送る必要がある場合、アプリケーションサーバーは元の Realtime イベントストリームを転送するのではなく、許可リストにあるアプリケーションイベントに変換して送信します。
+4. アプリケーションサーバーは WebSocket トランスポートを使ってサーバー側の `RealtimeSession` を作成し、イベントリスナーを登録します。その後、通話 ID を `session.connect(...)` に渡し、最初の `session.updated` イベントを待ちます。
+5. アプリケーションサーバーは SDP アンサーをブラウザーに返します。ブラウザーがアンサーをリモート記述として設定すると、ブラウザーと Realtime API の間で音声が直接やり取りされます。
+6. アプリケーションサーバーは Realtime イベントとツールを処理します。ブラウザーにステータスの更新が必要な場合、アプリケーションサーバーは元の Realtime イベントストリームを転送するのではなく、許可リストにあるアプリケーションイベントに変換して送信します。
 
 <Aside type="caution">
   ブラウザーコードで `createDataChannel()`
   を省略しても、アクセス制御の境界にはなりません。
-  改変されたクライアントは、自身のコードや SDP
-  オファーを変更できるためです。Realtime 通話を作成する前に、
-  アプリケーションサーバーでメディアポリシーを適用してください。
-  権限を必要とするすべてのツール操作は、`runContext.context`
-  など、信頼できる認証済みの
-  アプリケーションコンテキストまたはセッションコンテキストに基づいて認可し、
-  モデルが指定したツール引数に基づいて認可することは絶対に避けてください。
+  改変されたクライアントはコードや SDP オファーを変更できるためです。Realtime
+  通話を作成する前に、
+  アプリケーションサーバーでメディアポリシーを強制してください。権限が必要なツール操作はすべて、
+  `runContext.context`
+  などの信頼できる認証済みのアプリケーションまたはセッションのコンテキストに基づいて認可し、
+  モデルが指定したツールの引数に基づいて認可することは決してしないでください。
 </Aside>
 
-音声のみのブラウザーピア接続、サーバーで適用する SDP ポリシー、サイドバンドの `RealtimeSession`、ブラウザー向けに変換したイベント、クリーンアップ処理を備えた完全なアプリケーションについては、[`realtime-server-controlled` のコード例](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-server-controlled)を参照してください。
+音声専用のブラウザーピア接続、サーバーでの SDP ポリシーの適用、サイドバンドの `RealtimeSession`、ブラウザー向けに変換したイベント、クリーンアップ処理を備えた完全なアプリケーションについては、[`realtime-server-controlled` のコード例](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-server-controlled) を参照してください。
 
-### React Native でのアプリ管理トランスポートの使用
+### React Native でアプリが管理するトランスポート
 
-`@openai/agents-core` と `@openai/agents-realtime` は、React Native 向けのパッケージ条件を公開しているため、Metro は Node.js 組み込みモジュールを使わずに、移植可能な SDK シムを解決できます。組み込みの `OpenAIRealtimeWebRTC` は、ブラウザーの WebRTC グローバルオブジェクトと DOM 音声要素に依存するため、引き続きブラウザー向けのトランスポートです。React Native では、ネイティブ WebRTC 実装をインストールしてアプリ側で管理し、カスタムの `RealtimeTransportLayer` を介して `RealtimeSession` に接続してください。
+`@openai/agents-core` と `@openai/agents-realtime` は、Metro が Node.js の組み込みモジュールなしで移植性のある SDK シムを解決できるよう、React Native 向けのパッケージ解決条件を公開しています。組み込みの `OpenAIRealtimeWebRTC` は、ブラウザーの WebRTC グローバルと DOM の音声要素に依存するため、引き続きブラウザー専用のトランスポートです。React Native では、ネイティブ WebRTC 実装をインストールしてアプリで管理し、カスタムの `RealtimeTransportLayer` を介して `RealtimeSession` に接続します。
 
-[`examples/realtime-react-native`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-react-native) の Expo 開発ビルドのコード例では、アプリが管理する `react-native-webrtc` トランスポート、マイクの権限、音声ルーティング、サーバー側の一時トークンエンドポイントを示しています。`react-native-webrtc` にはネイティブコードが含まれるため、Expo Go はサポートされていません。標準の OpenAI API キーはサーバー上に保持し、モバイルアプリには有効期間の短い一時クライアントトークンだけを渡してください。
+[`examples/realtime-react-native`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-react-native) の Expo 開発ビルドのコード例では、アプリが管理する `react-native-webrtc` トランスポート、マイクの権限、音声ルーティング、サーバー側の一時トークン用エンドポイントを紹介しています。`react-native-webrtc` にはネイティブコードが含まれるため、Expo Go はサポートされていません。標準の OpenAI API キーはサーバー側に保持し、モバイルアプリには有効期限の短い一時クライアントトークンだけを渡してください。
 
-### サーバーのデフォルトとなる WebSocket
+### サーバーのデフォルトトランスポート: WebSocket
 
-WebRTC の代わりに WebSocket 接続を使用するには、セッションの作成時に `transport: 'websocket'` または `OpenAIRealtimeWebSocket` のインスタンスを渡します。これは、サーバー側のユースケース、テレフォニーブリッジ、カスタム音声パイプラインに適しています。
+WebRTC の代わりに WebSocket 接続を使用するには、セッションの作成時に `transport: 'websocket'` または `OpenAIRealtimeWebSocket` のインスタンスを渡します。サーバー側のユースケース、電話システムのブリッジ、カスタム音声パイプラインに適しています。
 
-WebSocket を使用する場合、`session.connect()` はソケットが開かれ、初期設定が送信された時点で完了します。対応する `session.updated` イベントは少し遅れて届くことがあるため、`connect()` の完了時点で、その更新がすでに返されているとは考えないでください。
+WebSocket を使用する場合、ソケットが開き、初期構成が送信された時点で `session.connect()` が解決します。対応する `session.updated` イベントは少し遅れて届くことがあるため、`connect()` が解決した時点で更新内容がすでに返されているとは限りません。
 
 <Code lang="typescript" code={websocketSessionExample} />
 
-元の PCM16 音声バイト列の処理には、任意の録音・再生ライブラリを使用してください。
+元の PCM16 音声データを扱うには、録音・再生ライブラリを使用します。セッションが `audio_interrupted` を発行したら、ローカルでの再生を停止し、その応答についてキューに入っている音声を破棄します。[応答の割り込み](/openai-agents-js/ja/guides/voice-agents/build#interruptions) では、実行中の関数ツールは停止しません。
 
-高度な連携向けに、`OpenAIRealtimeWebSocket` は独自のソケット実装を提供するための `createWebSocket()` を受け付けます。また、そのカスタムコネクターがソケットを接続済み状態に遷移させる役割を担う場合に使用する `skipOpenEventListeners` も受け付けます。`@openai/agents-extensions` の Cloudflare トランスポートは、これらのフックを使って構築されています。
+より高度な連携では、`OpenAIRealtimeWebSocket` に `createWebSocket()` を渡して独自のソケット実装を使用できます。また、カスタムコネクターがソケットを接続済み状態に移行させる場合は、`skipOpenEventListeners` を指定できます。`@openai/agents-extensions` の Cloudflare トランスポートは、これらのフックを利用しています。
 
-### 通話プロバイダーとテレフォニーブリッジ向けの SIP
+### 通話プロバイダーと電話システムのブリッジ向けの SIP
 
-SIP で開始された既存の Realtime 通話に `RealtimeSession` を接続するには、`OpenAIRealtimeSIP` を使用します。これは SIP に対応した軽量なトランスポートです。音声は SIP 通話自体が処理し、SDK のセッションは `callId` を使って接続します。
+SIP で開始された既存の Realtime 通話に `RealtimeSession` を接続するには、`OpenAIRealtimeSIP` を使用します。これは SIP に対応した軽量なトランスポートです。音声は SIP 通話自体で処理され、SDK のセッションは `callId` を使って接続します。
 
-1. `OpenAIRealtimeSIP.buildInitialConfig()` で初期セッション設定を生成して、着信通話を受け入れます。これにより、SIP インビテーションと後続の SDK セッションが同じデフォルト設定で開始されます。
-2. `OpenAIRealtimeSIP` トランスポートを使用する `RealtimeSession` を接続し、プロバイダーの Webhook が発行した `callId` を使って接続します。
-3. プロバイダー固有のメディア転送やイベントの橋渡しが必要な場合は、Twilio 拡張などの連携トランスポートを使用します。
+1. `OpenAIRealtimeSIP.buildInitialConfig()` で初期セッション構成を生成し、着信を受け付けます。これにより、SIP の招待と、その後の SDK セッションが同じデフォルト設定で開始されます。
+2. `OpenAIRealtimeSIP` トランスポートを使う `RealtimeSession` を、プロバイダーの Webhook で通知された `callId` を指定して通話に接続します。
+3. プロバイダー固有のメディア転送やイベントの橋渡しが必要な場合は、Twilio 拡張などの連携用トランスポートを使用します。
 
 <Aside type="caution">
-  SIP 通話の受け入れでサポートされるのは、Realtime
-  のターン検出フィールドの一部だけです。 設定に
-  `threshold`、`prefixPaddingMs`、`silenceDurationMs`（またはそれらの
-  スネークケース表記）が含まれている場合、`OpenAIRealtimeSIP.buildInitialConfig()`
-  はローカルで例外をスローします。 Realtime Calls API が、SIP
-  セッションにおけるこれらの `session.audio.input.turn_detection`
-  プロパティを拒否するためです。
+  SIP の着信受け付けでサポートされる Realtime
+  のターン検出フィールドは一部だけです。 Realtime Calls API は SIP セッションの
+  `session.audio.input.turn_detection` にこれらのプロパティを受け付けないため、
+  構成に
+  `threshold`、`prefixPaddingMs`、`silenceDurationMs`（または対応するスネークケースの名前）が含まれている場合、
+  `OpenAIRealtimeSIP.buildInitialConfig()` はローカルで例外をスローします。
 </Aside>
 
 <Code lang="typescript" code={sipTransportExample} />
 
 ### Cloudflare Workers と workerd
 
-Cloudflare Workers およびその他の workerd ランタイムでは、グローバルの `WebSocket` コンストラクターを使って外向きの WebSocket 接続を開くことができません。拡張パッケージの Cloudflare トランスポートを使用してください。このトランスポートは、内部で `fetch()` ベースのアップグレードを実行します。
+Cloudflare Workers やその他の workerd ランタイムでは、グローバルの `WebSocket` コンストラクターを使って外部への WebSocket 接続を開始できません。拡張パッケージの Cloudflare トランスポートを使用してください。このトランスポートは内部で `fetch()` を使って WebSocket にアップグレードします。
 
 <Code lang="typescript" code={cloudflareTransportExample} />
 
-セットアップの全体については、[Cloudflare 上の音声エージェント](/openai-agents-js/ja/extensions/cloudflare)を参照してください。
+セットアップの詳細については、[Cloudflare 上の音声エージェント](/openai-agents-js/ja/extensions/cloudflare) を参照してください。
 
 ### Twilio の電話通話
 
-`RealtimeSession` は、元の WebSocket を使用するか、`@openai/agents-extensions` の専用 Twilio トランスポートを使用して Twilio に接続できます。Twilio Media Streams の割り込みタイミングと音声転送を SDK に処理させたい場合は、専用トランスポートを標準の選択肢とすることをお勧めします。
+`RealtimeSession` を Twilio に接続するには、WebSocket を直接使用するか、`@openai/agents-extensions` の Twilio 専用トランスポートを使用します。Twilio Media Streams の割り込みタイミングや音声転送を SDK に任せたい場合は、専用トランスポートが適しています。
 
-セットアップの全体については、[Twilio 上の音声エージェント](/openai-agents-js/ja/extensions/twilio)を参照してください。
+セットアップの詳細については、[Twilio 上の音声エージェント](/openai-agents-js/ja/extensions/twilio) を参照してください。
 
-### 独自のトランスポートの使用
+### 独自のトランスポート
 
-別の音声対話 API を使用したい場合や、独自のカスタムトランスポート機構がある場合は、`RealtimeTransportLayer` インターフェースを実装し、`RealtimeTransportEventTypes` イベントを自分で発行できます。
+別の音声対音声 API や独自のトランスポートの仕組みを使用する場合は、`RealtimeTransportLayer` インターフェースを実装し、`RealtimeTransportEventTypes` のイベントを自前で発行できます。
+
+アダプターが `OpenAIRealtimeWebSocket` や別の `OpenAIRealtimeBase` サブクラスから `sendFunctionCallOutput()` を継承している場合は、`function_call` イベントを発行するときに両方の ID を指定してください。
+
+- `id` には、保留中の `item_update` イベントで送信した `itemId` を設定します。トランスポートはこの ID を使って `session.history` 内の呼び出しを `completed` に設定し、出力を保存します。
+- `callId` には関数呼び出し ID を設定します。トランスポートは、この ID を `function_call_output` 項目の `call_id` として送信します。
+
+ゲートウェイが両方の用途に同じ識別子を使う場合は、両方のフィールドにその値を設定します。`TransportToolCallEvent` では `id` はオプションですが、省略すると、トランスポートが出力を送信した後も履歴項目が `in_progress` のままになることがあります。これは自動で実行される呼び出しにも、手動で承認された呼び出しにも当てはまります。
 
 ## 必要に応じた元の Realtime イベントへのアクセス
 
-基盤となる Realtime API により直接的にアクセスしたい場合は、2 つの方法があります。
+基盤となる Realtime API により直接的にアクセスする方法は 2 つあります。
 
 ### 方法 1 - トランスポートレイヤーへのアクセス
 
-`RealtimeSession` のすべての機能を引き続き利用したい場合は、`session.transport` を介してトランスポートレイヤーにアクセスできます。
+`RealtimeSession` のすべての機能を引き続き利用したい場合は、`session.transport` からトランスポートレイヤーにアクセスできます。
 
-トランスポートレイヤーは、受信したすべてのイベントを `*` イベントとして発行します。また、`sendEvent()` を使って元のイベントを送信できます。`*` リスナーは、元の解析済み JSON ペイロードの構造化クローンを受け取ります。これには、現在の SDK スキーマが認識していないフィールドも含まれます。名前付きイベントおよび派生イベントのリスナーは、引き続き検証・正規化済みのイベントオブジェクトを受け取ります。これは、`session.update`、`response.create`、`response.cancel` などの低レベル操作を行うための手段です。
+トランスポートレイヤーは、受信したすべてのイベントを `*` イベントとして発行します。また、`sendEvent()` を使って元の形式のイベントを送信できます。`*` のリスナーは、パースされた元の JSON ペイロードの構造化クローンを受け取ります。これには、現行の SDK スキーマで定義されていないフィールドも含まれます。名前付きイベントや派生イベントのリスナーは、引き続き検証および正規化されたイベントオブジェクトを受け取ります。この方法を使うと、`session.update`、`response.create`、`response.cancel` などの低レベル操作を直接行えます。
 
 <Code lang="typescript" code={transportEventsExample} />
 
-### 方法 2 - トランスポートレイヤーのみの使用
+### 方法 2 - トランスポートレイヤーのみの利用
 
-ツールの自動実行、ガードレール、ローカルでの履歴管理が不要な場合は、接続と割り込みだけを管理する「軽量」クライアントとして、トランスポートレイヤーを使用することもできます。
+ツールの自動実行、ガードレール、ローカルでの履歴管理が不要な場合は、接続と割り込みだけを管理する「シン」クライアントとして、トランスポートレイヤーのみを使用できます。
 
 <Code lang="typescript" code={thinClientExample} />
