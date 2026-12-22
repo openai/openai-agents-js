@@ -218,7 +218,7 @@ SDK 提供以下辅助函数，用于返回托管工具定义：
 - 一个为每次运行创建 `Computer` 的初始化函数。
 - 一个包含 `{ create, dispose }` 的提供程序对象，用于在每次运行时执行初始化和清理。
 
-要使用 OpenAI 当前的计算机操作方式，请设置支持计算机操作的模型，例如 [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol)。如果请求显式指定模型，SDK 会发送正式发布版（GA）的内置 `computer` 工具结构。如果实际使用的模型仍由已存储的提示词或其他旧版集成指定，SDK 会出于兼容性保留旧版 `computer_use_preview` 传输结构，除非你通过 `modelSettings.toolChoice: 'computer'` 显式启用 GA 方式。
+要使用 OpenAI 当前的计算机操作方式，请设置支持计算机操作的模型，例如 [`gpt-6.1-terra`](https://developers.openai.com/api/docs/models/gpt-6.1-terra)。如果请求显式指定模型，SDK 会发送正式发布版（GA）的内置 `computer` 工具结构。如果实际使用的模型仍由已存储的提示词或其他旧版集成指定，SDK 会出于兼容性保留旧版 `computer_use_preview` 传输结构，除非你通过 `modelSettings.toolChoice: 'computer'` 显式启用 GA 方式。
 
 GA 版计算机调用可在单个 `computer_call` 中包含一批 `actions[]`。SDK 会按顺序执行这些操作，针对每个操作评估 `needsApproval`，并将最终截图作为工具输出返回。如果基于 `interruption.rawItem` 构建审批界面，请优先读取 `actions`；对于没有该字段的旧版预览项，则读取 `action`。
 

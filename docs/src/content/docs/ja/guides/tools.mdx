@@ -229,7 +229,7 @@ SDK には、組み込みツール（Hosted）の定義を返すヘルパー関�
 - 実行ごとに `Computer` を作成する初期化関数
 - 実行単位でセットアップと後処理が必要な場合に使用する、`{ create, dispose }` を持つプロバイダーオブジェクト
 
-OpenAI の現行のコンピュータ操作方式を使用するには、[`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol) など、コンピュータ操作に対応したモデルを設定します。リクエストでモデルを明示すると、SDK は一般提供（GA）版の組み込み `computer` ツール形式で送信します。実際に使用するモデルが引き続き保存済みプロンプトや旧来の連携から決まる場合、SDK は互換性のために従来の `computer_use_preview` 通信形式を維持します。ただし、`modelSettings.toolChoice: 'computer'` を使って GA 版を明示的に選択することもできます。
+OpenAI の現行のコンピュータ操作方式を使用するには、[`gpt-6.1-terra`](https://developers.openai.com/api/docs/models/gpt-6.1-terra) など、コンピュータ操作に対応したモデルを設定します。リクエストでモデルを明示すると、SDK は一般提供（GA）版の組み込み `computer` ツール形式で送信します。実際に使用するモデルが引き続き保存済みプロンプトや旧来の連携から決まる場合、SDK は互換性のために従来の `computer_use_preview` 通信形式を維持します。ただし、`modelSettings.toolChoice: 'computer'` を使って GA 版を明示的に選択することもできます。
 
 GA 版では、1 回の `computer_call` に複数のアクションを `actions[]` としてまとめられます。SDK は各アクションに対して `needsApproval` を評価し、順番に実行して、最後のスクリーンショットをツール出力として返します。`interruption.rawItem` を使って承認 UI を構築する場合は、`actions` があればそれを読み取り、従来のプレビュー版の項目では `action` を使用してください。
 
