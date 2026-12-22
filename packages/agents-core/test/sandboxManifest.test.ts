@@ -1452,6 +1452,45 @@ describe('Manifest', () => {
     expect(description).toContain('/workspace/repo/README.md');
   });
 
+  it('describes mount destinations under their logical names', () => {
+    const manifest = new Manifest({
+      root: '/workspace',
+      entries: {
+        reports: {
+          type: 'mount',
+          source: 's3://reports',
+          mountPath: 'exports',
+        },
+        data: {
+          type: 'dir',
+          children: {
+            bucket: {
+              type: 'gcs_mount',
+              bucket: 'bucket',
+              mountPath: '/mnt/shared',
+              description: 'shared data',
+            },
+            cache: { type: 'mount', source: 's3://cache' },
+            inputs: {
+              type: 'mount',
+              source: 's3://inputs',
+              mountPath: 'custom/inputs',
+            },
+          },
+        },
+      },
+    });
+
+    expect(manifest.describe(2).split('\n')).toEqual([
+      '/workspace',
+      'data/ # /workspace/data',
+      '  bucket # /mnt/shared - shared data',
+      '  cache # /workspace/data/cache',
+      '  inputs # /workspace/custom/inputs',
+      'reports # /workspace/exports',
+    ]);
+  });
+
   it('reports truncation guidance when the rendered tree is too large', () => {
     const manifest = new Manifest({
       root: '/workspace',
