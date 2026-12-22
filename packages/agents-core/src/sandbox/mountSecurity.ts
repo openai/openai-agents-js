@@ -14,7 +14,11 @@ import {
 } from './manifest';
 import { stableJsonStringify } from './shared/stableJson';
 import { validateCredentialPair } from './shared/credentials';
-import { isUnderPosixPath, normalizePosixPath } from './shared/posixPath';
+import {
+  isUnderPosixPath,
+  normalizePosixPath,
+  relativePosixPathWithinRoot,
+} from './shared/posixPath';
 import { typedMountProviderConfig } from './shared/typedMountConfig';
 
 export const REDACTED_MOUNT_CREDENTIAL_PATHS_KEY =
@@ -1198,6 +1202,49 @@ export function validateMountCredentialBoundariesAtEffectivePath(
   };
 }
 
+// Storage ownership is independent of whether a mount declaration is ephemeral.
+export function workspaceMountPaths(
+  manifest: Manifest,
+  activeTargets: Iterable<string> = [],
+  rootMount: 'independent' | 'inherited' = 'inherited',
+): Set<string> {
+  const paths = new Set<string>();
+  const add = (target: string) => {
+    const relative = relativePosixPathWithinRoot(manifest.root, target);
+    if (relative !== null) paths.add(relative);
+    else if (
+      rootMount === 'inherited' &&
+      isUnderPosixPath(manifest.root, target)
+    )
+      paths.add('');
+  };
+  const validated = validatedMountEffectivePaths.get(manifest);
+  for (const { logicalPath, mountPath } of manifest.mountTargets()) {
+    add(mountPath);
+    const effective = validated?.get(logicalPath);
+    if (effective) add(effective);
+  }
+  for (const target of activeTargets) add(target);
+  return paths;
+}
+
+export function workspaceProtectedPaths(
+  manifest: Manifest,
+  activeTargets?: Iterable<string>,
+): Set<string> {
+  return new Set([
+    ...manifest.ephemeralPersistencePaths(),
+    ...workspaceMountPaths(manifest, activeTargets),
+  ]);
+}
+
+export function validatedMountPath(
+  manifest: Manifest,
+  logicalPath: string,
+): string | undefined {
+  return validatedMountEffectivePaths.get(manifest)?.get(logicalPath);
+}
+
 export function copyValidatedMountEffectivePaths(
   target: Manifest,
   ...sources: Manifest[]
@@ -1416,6 +1463,8 @@ export function recordLiveMountCredentialAuthority(
   const authoritySource = liveMountCredentialAuthority.get(source) ?? source;
   const authority = cloneManifest(authoritySource);
   copyValidatedMountEffectivePaths(authority, authoritySource);
+  // Runner replaces the manifest while the provider keeps the same attachments.
+  copyValidatedMountEffectivePaths(target, source, target);
   liveMountCredentialAuthority.set(target, authority);
   const environmentAuthority = liveMountEnvironmentAuthority.get(source);
   if (environmentAuthority !== undefined) {

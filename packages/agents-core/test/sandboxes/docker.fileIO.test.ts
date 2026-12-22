@@ -638,8 +638,11 @@ describe.skipIf(process.platform === 'win32')(
       const first = session.close();
       const second = session.close();
       const firstFailure = expect(first).rejects.toThrow('remove failed');
+      expect(() => session.createEditor()).toThrow(/closed/);
+      await vi.waitFor(() => expect(removals).toHaveLength(1));
       removals[0]!.fail();
       await firstFailure;
+      await vi.waitFor(() => expect(removals).toHaveLength(2));
       await expect(session.readFile({ path: 'note.txt' })).rejects.toThrow(
         /closed/,
       );

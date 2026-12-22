@@ -14,12 +14,23 @@ import {
   SandboxUnsupportedFeatureError,
   SandboxWorkspaceReadNotFoundError,
 } from '../errors';
-import { chmod, mkdir, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
-import { createHash, randomUUID } from 'node:crypto';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+  stat,
+} from 'node:fs/promises';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { isAbsolute, join, posix, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Header, Pax } from 'tar';
 import {
@@ -69,6 +80,7 @@ import {
   type ReadFileArgs,
   type SandboxDirectoryEntry,
   type ViewImageArgs,
+  type WorkspaceArchiveOptions,
 } from '../session';
 import type { LocalSandboxSnapshotSpec } from './types';
 import {
@@ -116,6 +128,8 @@ import { imageOutputFromBytes, MAX_VIEW_IMAGE_BYTES } from '../shared/media';
 import {
   canReuseLocalSnapshotWorkspace,
   localSnapshotIsRestorable,
+  localSnapshotMountTargets,
+  type LocalSnapshotState,
   persistLocalSnapshot,
   restoreLocalSnapshotToWorkspace,
   serializeLocalSnapshotSpec,
@@ -210,7 +224,7 @@ export interface DockerSandboxSessionState extends UnixLocalSandboxSessionState 
 
 export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxSessionState> {
   private containerClosed = false;
-  private closeStarted = false;
+  private closeAttempt?: Promise<void>;
   private readonly mountedPathGrants: Manifest['extraPathGrants'];
 
   constructor(args: {
@@ -224,6 +238,7 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     this.mountedPathGrants = args.state.manifest.extraPathGrants.map(
       (grant) => ({ ...grant }),
     );
+    attachDockerSnapshotExcludedPaths(this.state, this.mountedPathGrants);
   }
 
   /** File APIs execute inside the container and never use the host Python backend. */
@@ -247,7 +262,7 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
 
   protected override assertSessionUsable(): void {
     super.assertSessionUsable();
-    if (this.containerClosed || this.closeStarted) {
+    if (this.closeAttempt) {
       throw new UserError('Docker sandbox session is closed.');
     }
   }
@@ -782,6 +797,43 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     return output;
   }
 
+  protected override async hydrateWorkspaceExclusive(
+    data: string | ArrayBuffer | Uint8Array,
+    options: WorkspaceArchiveOptions,
+  ): Promise<void> {
+    await withDockerWorkspaceAccess(this.state, (pauseMarker) =>
+      this.hydratePausedWorkspace(data, options, pauseMarker),
+    );
+  }
+
+  private async hydratePausedWorkspace(
+    data: string | ArrayBuffer | Uint8Array,
+    options: WorkspaceArchiveOptions,
+    pauseMarker: string,
+  ): Promise<void> {
+    // The SDK lock cannot stop background processes from changing a parent
+    // directory while the host replaces files in the bind-mounted workspace.
+    const { containerId } = this.state;
+    await setDockerWorkspacePause(containerId, 'pause');
+    try {
+      // Publish only a confirmed pause, before making any workspace changes.
+      await mkdir(pauseMarker, { mode: 0o700 });
+      this.assertSessionUsable();
+      await super.hydrateWorkspaceExclusive(data, options);
+    } catch (error) {
+      try {
+        await releaseDockerWorkspacePause(containerId, pauseMarker);
+      } catch (cleanupError) {
+        throw new SandboxLifecycleError(
+          'Docker workspace restoration failed and the container could not be unpaused.',
+          { errors: [error, cleanupError] },
+        );
+      }
+      throw error;
+    }
+    await releaseDockerWorkspacePause(containerId, pauseMarker);
+  }
+
   protected override async materializeRestoredWorkspaceMounts(): Promise<void> {
     await prepareDockerWorkspaceRoot(
       this.state.workspaceRootPath,
@@ -1124,11 +1176,27 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
   }
 
   override async close(): Promise<void> {
-    this.closeStarted = true;
+    // Queue retries after the previous attempt releases the workspace lock.
+    // Volume removal is best effort, so retry it even after a successful close.
+    this.closeAttempt = this.closeAttempt
+      ? this.closeAttempt.then(
+          () => removeDockerVolumes(this.state.dockerVolumeNames ?? []),
+          () => this.closeWorkspace(),
+        )
+      : this.closeWorkspace();
+    await this.closeAttempt;
+  }
+
+  private async closeWorkspace(): Promise<void> {
+    if (await pathExists(this.state.workspaceRootPath)) {
+      return await withDockerWorkspaceAccess(this.state, (pauseMarker) =>
+        this.closeContainerResources(pauseMarker),
+      );
+    }
     await this.closeContainerResources();
   }
 
-  private async closeContainerResources(): Promise<void> {
+  private async closeContainerResources(pauseMarker?: string): Promise<void> {
     let cleanupError: unknown;
     if (!this.containerClosed) {
       try {
@@ -1136,6 +1204,7 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
           ignoreMissing: true,
         });
         this.containerClosed = true;
+        if (pauseMarker) await clearDockerPauseMarker(pauseMarker);
       } catch (error) {
         cleanupError = error;
       }
@@ -1146,7 +1215,10 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
       cleanupError ??= error;
     }
     try {
-      await super.close();
+      // A failed restart can restore the old path during Docker cleanup.
+      // Only a close that acquired the workspace may delete it.
+      if (pauseMarker) await super.close();
+      else await super.stop();
     } catch (error) {
       cleanupError ??= error;
     }
@@ -1543,7 +1615,7 @@ export class DockerSandboxClient implements SandboxClient<
     }
     let inspection: DockerContainerReuseInspection;
     try {
-      if (!(await inspectContainerRunning(state.containerId))) {
+      if ((await inspectContainerState(state.containerId)) !== 'running') {
         return false;
       }
       inspection = await inspectRunningDockerContainerForReuse(state);
@@ -1649,7 +1721,6 @@ export class DockerSandboxClient implements SandboxClient<
     state: DockerSandboxSessionState,
     archiveLimits?: SandboxArchiveLimits | null,
   ): Promise<DockerSandboxSessionState> {
-    attachDockerSnapshotExcludedPaths(state);
     if (isRunStateSessionState(state)) {
       const trustedConfig = getRunStateSessionTrustedConfig(state);
       const resolvedOptions: DockerSandboxClientOptions = {
@@ -1684,7 +1755,10 @@ export class DockerSandboxClient implements SandboxClient<
         dockerVolumeNames: [],
         exposedPorts: undefined,
       };
-      attachDockerSnapshotExcludedPaths(trustedState);
+      attachDockerSnapshotExcludedPaths(
+        trustedState,
+        trustedState.manifest.extraPathGrants,
+      );
       if (!(await localSnapshotIsRestorable(trustedState))) {
         throw new UserError(
           'Docker sandbox resources are unavailable and no local snapshot could be restored.',
@@ -1693,16 +1767,59 @@ export class DockerSandboxClient implements SandboxClient<
       return await this.restoreSnapshotIntoNewWorkspace(
         trustedState,
         archiveLimits,
-        resolvedOptions.workspaceBaseDir,
+        { workspaceBaseDir: resolvedOptions.workspaceBaseDir },
       );
     }
-    const containerRunning = await inspectContainerRunning(state.containerId);
-    const workspaceExists = await pathExists(state.workspaceRootPath);
+    if (await pathExists(state.workspaceRootPath)) {
+      return await withDockerWorkspaceAccess(state, (pauseMarker) =>
+        this.resumeExplicitWorkspace(state, pauseMarker, archiveLimits),
+      );
+    }
+    return await this.resumeExplicitWorkspace(state, undefined, archiveLimits);
+  }
 
-    if (workspaceExists) {
+  private async resumeExplicitWorkspace(
+    state: DockerSandboxSessionState,
+    pauseMarker: string | undefined,
+    archiveLimits?: SandboxArchiveLimits | null,
+  ): Promise<DockerSandboxSessionState> {
+    const workspaceExists = pauseMarker !== undefined;
+    const status = await inspectContainerState(state.containerId);
+    if (status === 'paused') {
+      // Only the lock holder may finish an interrupted SDK restoration. Never
+      // unpause or replace an externally paused or unverified container.
+      const marker = pauseMarker
+        ? await lstat(pauseMarker).catch(() => undefined)
+        : undefined;
+      if (
+        !pauseMarker ||
+        !marker?.isDirectory() ||
+        (process.getuid && marker.uid !== process.getuid())
+      ) {
+        throw new SandboxLifecycleError(
+          'Cannot resume a paused Docker container without a verified SDK workspace pause.',
+        );
+      }
+    } else if (pauseMarker) {
+      await clearDockerPauseMarker(pauseMarker);
+    }
+    // A paused container still owns its binds. Use the same reuse and
+    // replacement checks, keeping it paused until reuse or removal.
+    const containerRunning = status === 'running' || status === 'paused';
+
+    // A recreation binds the current manifest grants, including any added
+    // after the previous container started. Leave the live session unchanged.
+    if (!workspaceExists || !containerRunning) {
+      state = { ...state };
+      attachDockerSnapshotExcludedPaths(state, state.manifest.extraPathGrants);
+    }
+    if (workspaceExists && (state.workspaceRootOwned || status !== undefined)) {
       if (containerRunning) {
         const inspection = await inspectRunningDockerContainerForReuse(state);
         if (inspection.reusable) {
+          if (status === 'paused' && pauseMarker) {
+            await releaseDockerWorkspacePause(state.containerId, pauseMarker);
+          }
           return state;
         }
         if (
@@ -1718,32 +1835,47 @@ export class DockerSandboxClient implements SandboxClient<
             'Docker sandbox container identity could not be verified. Refusing to resume or replace the running container.',
           );
         }
-        await this.cleanupDockerResources(state);
-        return await this.restartContainer(state, state.workspaceRootPath);
       }
-      if (await canReuseLocalSnapshotWorkspace(state)) {
-        await this.cleanupDockerResources(state);
-        return await this.restartContainer(state, state.workspaceRootPath);
-      }
-      if (await localSnapshotIsRestorable(state)) {
-        const restoredState = await restoreLocalSnapshotToWorkspace(
-          state,
-          state.workspaceRootPath,
-          { archiveLimits },
-        );
-        await restoreLocalWorkspaceManifestStickyPermissions(
-          restoredState.manifest,
-          restoredState.workspaceRootPath,
-        );
-        await this.cleanupDockerResources(state);
-        return await this.restartContainer(
-          restoredState,
-          restoredState.workspaceRootPath,
-        );
-      }
-    }
 
-    if (containerRunning) {
+      // Validate the checkpoint before consuming the only evidence that a
+      // borrowed directory can be handed to a new container.
+      const missingPredecessor = new UserError(
+        'Docker workspace is no longer available for reuse.',
+      );
+      let removed = false;
+      const retire = async () => {
+        if (removed) return;
+        const confirmed = await this.cleanupDockerResources(state);
+        if (status === 'paused') await clearDockerPauseMarker(pauseMarker);
+        if (!state.workspaceRootOwned && !confirmed) throw missingPredecessor;
+        removed = true;
+      };
+      try {
+        if (
+          !containerRunning &&
+          !(await canReuseLocalSnapshotWorkspace(state))
+        ) {
+          await restoreLocalSnapshotToWorkspace(
+            state,
+            state.workspaceRootPath,
+            {
+              archiveLimits,
+              beforeClear: retire,
+            },
+          );
+          await retire();
+          await restoreLocalWorkspaceManifestStickyPermissions(
+            state.manifest,
+            state.workspaceRootPath,
+          );
+        } else {
+          await retire();
+        }
+        return await this.restartExistingWorkspace(state);
+      } catch (error) {
+        if (error !== missingPredecessor) throw error;
+      }
+    } else if (containerRunning) {
       const labels = await inspectDockerContainerLabels(state.containerId);
       if (!dockerContainerIdentityMatches(state.sessionIdentity, labels)) {
         throw new UserError(
@@ -1761,16 +1893,54 @@ export class DockerSandboxClient implements SandboxClient<
         'Docker sandbox resources are unavailable and no local snapshot could be restored.',
       );
     }
-    await this.cleanupDockerResources(state);
+    return await this.restoreSnapshotIntoNewWorkspace(state, archiveLimits, {
+      replaceExisting: !workspaceExists,
+    });
+  }
 
-    return await this.restoreSnapshotIntoNewWorkspace(state, archiveLimits);
+  private async restartExistingWorkspace(
+    state: DockerSandboxSessionState,
+  ): Promise<DockerSandboxSessionState> {
+    const original = state.workspaceRootPath;
+    if (!state.workspaceRootOwned) {
+      return await this.restartContainer(state, original);
+    }
+
+    // Consume the old path before binding the successor. A saved state and
+    // its original close handler must never address the new container's files.
+    // Keep the full UUID within the 35 bytes used by the original mkdtemp name.
+    const recoveryDirectory = `oa-${randomUUID().replace(/-/gu, '')}`;
+    const next = join(dirname(original), recoveryDirectory);
+    await rename(original, next);
+    try {
+      return await this.restartContainer(state, next);
+    } catch (error) {
+      // Keep an uncertain or still-running replacement isolated.
+      if (error instanceof DockerWorkspaceInUseError) {
+        throw new SandboxLifecycleError(error.message, {
+          ...error.details,
+          recoveryDirectory,
+        });
+      }
+      try {
+        await rename(next, original);
+      } catch (rollbackError) {
+        throw new SandboxLifecycleError(
+          'Failed to restore the Docker workspace after restart failed.',
+          { recoveryDirectory, errors: [error, rollbackError] },
+        );
+      }
+      throw error;
+    }
   }
 
   private async restoreSnapshotIntoNewWorkspace(
     state: DockerSandboxSessionState,
     archiveLimits?: SandboxArchiveLimits | null,
-    workspaceBaseDir = this.options.workspaceBaseDir,
+    options?: { workspaceBaseDir?: string; replaceExisting?: boolean },
   ): Promise<DockerSandboxSessionState> {
+    const workspaceBaseDir =
+      options?.workspaceBaseDir ?? this.options.workspaceBaseDir;
     const workspaceRootPath = await mkdtemp(
       join(workspaceBaseDir ?? tmpdir(), 'openai-agents-docker-sandbox-'),
     );
@@ -1788,8 +1958,17 @@ export class DockerSandboxClient implements SandboxClient<
         restoredState.manifest,
         workspaceRootPath,
       );
+      if (options?.replaceExisting) {
+        await this.cleanupDockerResources(state);
+      }
       return await this.restartContainer(restoredState, workspaceRootPath);
     } catch (error) {
+      if (error instanceof DockerWorkspaceInUseError) {
+        throw new SandboxLifecycleError(error.message, {
+          ...error.details,
+          recoveryDirectory: basename(workspaceRootPath),
+        });
+      }
       await rm(workspaceRootPath, { recursive: true, force: true }).catch(
         () => undefined,
       );
@@ -1799,9 +1978,12 @@ export class DockerSandboxClient implements SandboxClient<
 
   private async cleanupDockerResources(
     state: DockerSandboxSessionState,
-  ): Promise<void> {
-    await removeDockerContainer(state.containerId, { ignoreMissing: true });
+  ): Promise<boolean> {
+    const removed = await removeDockerContainer(state.containerId, {
+      ignoreMissing: true,
+    });
     await removeDockerVolumes(state.dockerVolumeNames ?? []);
+    return removed;
   }
 
   private async restartContainer(
@@ -1870,7 +2052,7 @@ export class DockerSandboxClient implements SandboxClient<
         await cleanupStartedDockerContainer(cleanupToken);
       } catch (cleanupError) {
         this.failedCreateCleanupTokens.set(container.containerId, cleanupToken);
-        throw new SandboxLifecycleError(
+        throw new DockerWorkspaceInUseError(
           'Docker sandbox restart failed and cleanup could not complete.',
           { errors: [error, cleanupError] },
         );
@@ -2784,7 +2966,9 @@ async function ensureDockerAvailable(): Promise<void> {
   }
 }
 
-async function inspectContainerRunning(containerId: string): Promise<boolean> {
+async function inspectContainerState(
+  containerId: string,
+): Promise<'running' | 'paused' | 'stopped' | undefined> {
   const result = await runSandboxProcess(
     'docker',
     [
@@ -2792,7 +2976,7 @@ async function inspectContainerRunning(containerId: string): Promise<boolean> {
       '--type',
       'container',
       '--format',
-      '{{.State.Running}}{{if .State.Running}}\n{{json .HostConfig.Privileged}}\n{{json .HostConfig.CapAdd}}{{end}}',
+      '{{.State.Running}}{{if .State.Running}}\n{{.State.Paused}}\n{{json .HostConfig.Privileged}}\n{{json .HostConfig.CapAdd}}{{end}}',
       containerId,
     ],
     {
@@ -2802,7 +2986,7 @@ async function inspectContainerRunning(containerId: string): Promise<boolean> {
 
   if (result.status !== 0) {
     if (isMissingDockerContainerError(result)) {
-      return false;
+      return undefined;
     }
     throw new UserError(
       'Failed to inspect Docker sandbox container. Start a fresh sandbox session instead.',
@@ -2810,13 +2994,15 @@ async function inspectContainerRunning(containerId: string): Promise<boolean> {
   }
   const inspection = result.stdout.trim();
   if (inspection === 'false') {
-    return false;
+    return 'stopped';
   }
 
   // Only a stopped or missing container may take the restart path.
-  const [running, privileged, capAdd, ...extra] = inspection.split('\n');
+  const [running, paused, privileged, capAdd, ...extra] =
+    inspection.split('\n');
   if (
     running !== 'true' ||
+    (paused !== 'true' && paused !== 'false') ||
     privileged !== 'false' ||
     (capAdd !== 'null' && capAdd !== '[]') ||
     extra.length !== 0
@@ -2825,7 +3011,7 @@ async function inspectContainerRunning(containerId: string): Promise<boolean> {
       'Docker sandbox reuse requires a verifiable container without privileged mode or added capabilities. Start a fresh sandbox session instead.',
     );
   }
-  return true;
+  return paused === 'true' ? 'paused' : 'running';
 }
 
 // One budget covers every resource and generated parent in a manifest update.
@@ -2962,21 +3148,176 @@ async function runDockerProcess(
   };
 }
 
+// Only remove the observed acquisition. A competing worker may already have
+// published a new nonempty directory by the time the parent is removed.
+async function releaseDockerWorkspaceLock(lock: string, owner: string) {
+  await rmdir(join(lock, owner));
+  try {
+    await rmdir(lock);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOTEMPTY' && code !== 'EEXIST' && code !== 'ENOENT') {
+      throw error;
+    }
+  }
+}
+
+async function reclaimDockerWorkspaceLock(lock: string): Promise<boolean> {
+  try {
+    if (!(await lstat(lock)).isDirectory()) return false;
+    const owners = await readdir(lock);
+    if (!owners.length) {
+      // The previous owner exited between removing its marker and the lock.
+      await rmdir(lock);
+      return true;
+    }
+    if (owners.length !== 1) return false;
+    const owner = owners[0]!;
+    const match = /^([1-9a-z][0-9a-z]{0,5})-[\w-]{11}$/u.exec(owner);
+    if (!match) return false;
+    const pid = parseInt(match[1]!, 36);
+    if (pid > 0x7fffffff) return false;
+    // Workers share the local Docker host's PID namespace. Never take over
+    // based on elapsed time, a permission error, or a possibly reused PID.
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return false;
+    }
+    await releaseDockerWorkspaceLock(lock, owner);
+    return true;
+  } catch (error) {
+    // The owner or another reclaimer won the race. Retry atomic publication.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    throw error;
+  }
+}
+
+// A serialized state can be resumed through a different client or process.
+// Keep the short-lived lock outside the directory visible to the container.
+async function withDockerWorkspaceAccess<T>(
+  state: DockerSandboxSessionState,
+  operation: (pauseMarker: string) => Promise<T>,
+): Promise<T> {
+  const workspace = state.workspaceRootPath;
+  const identity = await lstat(workspace, { bigint: true });
+  if (!identity.isDirectory()) {
+    throw new UserError('Docker workspace must be a directory.');
+  }
+  // Bound the entire lock path to the original 35-byte workspace name.
+  // A hash collision only adds contention. Recheck the full identity below.
+  const key = createHash('sha256')
+    .update(`${identity.dev}:${identity.ino}`)
+    .digest('base64url')
+    .slice(0, 10);
+  const lock = join(dirname(workspace), `.lock-${key}`);
+  const owner = `${process.pid.toString(36)}-${randomBytes(8).toString('base64url')}`;
+  let directory = await mkdtemp(join(dirname(workspace), '.pending-'));
+  try {
+    // Publish the marker and directory together. A nonempty lock cannot
+    // be replaced by rename, including when two workers recover it at once.
+    await mkdir(join(directory, owner), { mode: 0o700 });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(directory, lock);
+        directory = lock;
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          code !== 'EEXIST' &&
+          code !== 'ENOTEMPTY' &&
+          code !== 'EPERM' &&
+          code !== 'EACCES'
+        ) {
+          throw error;
+        }
+        if (attempt || !(await reclaimDockerWorkspaceLock(lock))) {
+          throw new UserError(
+            'Docker workspace is busy. Retry after the current operation completes.',
+          );
+        }
+      }
+    }
+    const current = await lstat(workspace, { bigint: true });
+    if (current.dev !== identity.dev || current.ino !== identity.ino) {
+      throw new UserError('Docker workspace changed during acquisition.');
+    }
+    // The pause marker outlives the worker lock. Bind it to this workspace
+    // and container, never to a flag supplied in serialized session state.
+    const pauseKey = createHash('sha256')
+      .update(
+        JSON.stringify([
+          String(identity.dev),
+          String(identity.ino),
+          state.containerId,
+          state.sessionIdentity,
+        ]),
+      )
+      .digest('base64url')
+      .slice(0, 26);
+    return await operation(join(dirname(workspace), `.pause-${pauseKey}`));
+  } finally {
+    if (directory === lock) await releaseDockerWorkspaceLock(lock, owner);
+    else await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function clearDockerPauseMarker(marker: string): Promise<void> {
+  try {
+    await rmdir(marker);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+async function releaseDockerWorkspacePause(
+  containerId: string,
+  marker: string,
+) {
+  await setDockerWorkspacePause(containerId, 'unpause');
+  await clearDockerPauseMarker(marker);
+}
+
+async function setDockerWorkspacePause(
+  containerId: string,
+  action: 'pause' | 'unpause',
+): Promise<void> {
+  const result = await runSandboxProcess(
+    'docker',
+    [action, '--', containerId],
+    {
+      timeoutMs: DOCKER_FAST_COMMAND_TIMEOUT_MS,
+    },
+  );
+  // A zero exit confirms the transition even if the timer fired while
+  // the process pipes were draining. A confirmed pause must be released.
+  if (result.status !== 0) {
+    throw new SandboxLifecycleError(
+      `Failed to ${action} the Docker container for workspace restoration.`,
+    );
+  }
+}
+
 async function removeDockerContainer(
   containerId: string,
   options: { ignoreMissing?: boolean } = {},
-): Promise<void> {
+): Promise<boolean> {
   const result = await runSandboxProcess('docker', ['rm', '-f', containerId], {
     timeoutMs: DOCKER_CONTAINER_REMOVE_TIMEOUT_MS,
   });
   if (result.status !== 0) {
     if (options.ignoreMissing && isMissingDockerContainerError(result)) {
-      return;
+      return false;
     }
     throw new UserError(
       `Failed to remove Docker sandbox container: ${formatSandboxProcessError(result)}`,
     );
   }
+  // Docker rm -f can exit successfully without printing a name when the
+  // container is already gone. Only an echoed ID confirms its removal.
+  return result.stdout.trim() === containerId;
 }
 
 function isMissingDockerContainerError(result: SandboxProcessResult): boolean {
@@ -2985,6 +3326,10 @@ function isMissingDockerContainerError(result: SandboxProcessResult): boolean {
     message.includes('no such container') || message.includes('no such object')
   );
 }
+
+// A replacement may still have a live writer. Its bind source must stay
+// isolated until an operator has confirmed the container state.
+class DockerWorkspaceInUseError extends SandboxLifecycleError {}
 
 async function startDockerContainer(args: {
   image: string;
@@ -3065,9 +3410,11 @@ async function startDockerContainer(args: {
     },
   );
 
-  if (result.status !== 0) {
-    throw new UserError(
+  // A lost daemon response can also produce an ordinary nonzero CLI exit.
+  if (result.status !== 0 || !result.stdout.trim()) {
+    throw new DockerWorkspaceInUseError(
       `Failed to start Docker sandbox container: ${formatSandboxProcessError(result)}`,
+      { containerName },
     );
   }
 
@@ -3222,8 +3569,15 @@ async function resolveTrustedDockerPath(
 }
 
 function attachDockerSnapshotExcludedPaths(
-  state: DockerSandboxSessionState,
+  state: DockerSandboxSessionState & LocalSnapshotState,
+  mountedGrants?: Manifest['extraPathGrants'],
 ): void {
+  // Applying a grant to a live session does not add a Docker bind.
+  if (mountedGrants || !state[localSnapshotMountTargets]) {
+    state[localSnapshotMountTargets] = (
+      mountedGrants ?? state.manifest.extraPathGrants
+    ).map(({ path }) => path);
+  }
   state.snapshotExcludedPaths = dockerInternalSnapshotExcludedPaths(
     state.manifest,
   );

@@ -52,6 +52,7 @@ import {
   relativeHostPathEscapesRoot,
   sandboxPathGrantHostPath,
 } from '../../shared/hostPath';
+import { assertSafeSnapshotDestinationPath } from './snapshotFilesystem';
 import { isSandboxPathNotFoundError } from '../../shared/pathProbe';
 
 const GIT_VERSION_TIMEOUT_MS = 10_000;
@@ -67,6 +68,7 @@ const LOCAL_SOURCE_DIRECTORY_READ_FLAGS =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY;
 
 type MaterializeLocalWorkspaceOptions = {
+  reuseLocalBinds?: boolean;
   concurrencyLimits?: SandboxConcurrencyLimits;
   manifestRoot?: string;
   localSourceBaseDir?: string;
@@ -459,12 +461,53 @@ async function materializeEntries(
   );
 }
 
+// Validate every existing link before recreating a missing one or clearing siblings.
+export async function validateRetainedLocalWorkspace(
+  manifest: Manifest,
+  workspaceRootPath: string,
+): Promise<void> {
+  await assertSafeSnapshotDestinationPath(workspaceRootPath, workspaceRootPath);
+  for (const {
+    logicalPath,
+    entry,
+  } of manifest.mountTargetsForMaterialization()) {
+    await prepareLocalBindMount(workspaceRootPath, logicalPath, entry, {
+      manifestRoot: manifest.root,
+      reuseLocalBinds: true,
+    });
+  }
+}
+
 async function materializeLocalBindMountEntry(
   workspaceRootPath: string,
   logicalPath: string,
   entry: Mount | TypedMount,
   options: MaterializeLocalWorkspaceOptions,
 ): Promise<void> {
+  const prepared = await prepareLocalBindMount(
+    workspaceRootPath,
+    logicalPath,
+    entry,
+    options,
+  );
+  if (!prepared) return;
+  const { destination, mountLogicalPath, source } = prepared;
+  await createMaterializationParentDirectory(
+    workspaceRootPath,
+    destination,
+    mountLogicalPath,
+  );
+  if (!options.reuseLocalBinds)
+    await rm(destination, { recursive: true, force: true });
+  await symlink(source, destination, 'dir');
+}
+
+async function prepareLocalBindMount(
+  workspaceRootPath: string,
+  logicalPath: string,
+  entry: Mount | TypedMount,
+  options: MaterializeLocalWorkspaceOptions,
+) {
   if (!isSupportedLocalBindMount(entry)) {
     throw new SandboxUnsupportedFeatureError(
       `Local sandbox materialization only supports mount entries with an absolute source and localBindMountStrategy(): ${logicalPath || '.'}`,
@@ -502,13 +545,22 @@ async function materializeLocalBindMountEntry(
   }
 
   const destination = resolve(workspaceRootPath, mountLogicalPath);
-  await createMaterializationParentDirectory(
-    workspaceRootPath,
-    destination,
-    mountLogicalPath,
-  );
-  await rm(destination, { recursive: true, force: true });
-  await symlink(source, destination, 'dir');
+  if (options.reuseLocalBinds) {
+    await assertSafeMaterializationPath(
+      workspaceRootPath,
+      dirname(destination),
+      mountLogicalPath,
+    );
+    const existing = await readlink(destination).catch((error) => {
+      if (isSandboxPathNotFoundError(error)) return undefined;
+      throw error;
+    });
+    if (existing === source) return;
+    if (existing !== undefined) {
+      throw new UserError('Local bind target changed. Create a fresh sandbox.');
+    }
+  }
+  return { destination, mountLogicalPath, source };
 }
 
 function isSupportedLocalBindMount(

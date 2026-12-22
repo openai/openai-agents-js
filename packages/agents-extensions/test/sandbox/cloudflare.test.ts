@@ -15,7 +15,7 @@ import {
 import { CloudflareBucketMountStrategy } from '../../src/sandbox/cloudflare/mounts';
 import * as workspaceTar from '../../src/sandbox/shared/archive';
 import { resolvedRemotePathFromValidationCommand } from './remotePathValidation';
-import { makeTarArchive } from './tarFixture';
+import { makePaxRecord, makeTarArchive } from './tarFixture';
 import {
   shellWorkdirCases,
   withShellWorkdirFixture,
@@ -1901,7 +1901,7 @@ describe('CloudflareSandboxClient', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  test('retains live worker overrides without trusting copied or mutated URLs', async () => {
+  test('pins the live worker and sandbox ID without trusting copied or mutated state', async () => {
     const client = new CloudflareSandboxClient({ apiKey: 'client-key' });
     const session = await client.create(new Manifest(), {
       workerUrl: 'https://worker.example.com',
@@ -1911,15 +1911,25 @@ describe('CloudflareSandboxClient', () => {
     await expect(client.resume({ ...session.state })).rejects.toThrow(
       /trusted workerUrl/,
     );
+    resumed.state.sandboxId = 'cf_other';
+    await expect(client.resume(resumed.state)).rejects.toThrow(
+      /trusted workerUrl/,
+    );
     resumed.state.workerUrl = 'https://changed.example.test';
     await expect(client.resume(resumed.state)).rejects.toThrow(
       /trusted workerUrl/,
     );
     expect(global.fetch).not.toHaveBeenCalled();
     await resumed.running();
-    expect(vi.mocked(global.fetch).mock.calls[0][0]).toMatch(
-      /^https:\/\/worker\.example\.com\//,
-    );
+    await resumed.hydrateWorkspace(await resumed.persistWorkspace());
+    await resumed.close();
+    const url = 'https://worker.example.com/v1/sandbox/cf_test';
+    expect(vi.mocked(global.fetch).mock.calls.map(([input]) => input)).toEqual([
+      `${url}/running`,
+      `${url}/persist`,
+      `${url}/hydrate`,
+      url,
+    ]);
   });
 
   test('resumes from serialized state and deletes on close', async () => {
@@ -2371,6 +2381,352 @@ describe('CloudflareSandboxClient', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
+  test('waits for a pending bucket mount before validating hydration', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    const fetch = global.fetch;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const mounting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    global.fetch = vi.fn(async (input, init) => {
+      if (String(input).endsWith('/mount')) {
+        started();
+        await blocked;
+      }
+      return fetch(input, init);
+    }) as typeof global.fetch;
+    const applied = session.applyManifest(
+      new Manifest({
+        entries: {
+          data: {
+            type: 's3_mount',
+            bucket: 'logs',
+            mountPath: 'nested/data',
+            ephemeral: false,
+            mountStrategy: new CloudflareBucketMountStrategy(),
+          },
+        },
+      }),
+    );
+    await mounting;
+    const hydration = session.hydrateWorkspace(
+      makeTarArchive([{ name: 'nested/data/log' }]),
+    );
+    release();
+    await applied;
+    await expect(hydration).rejects.toThrow(/overlaps protected/);
+    expect(global.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/hydrate'),
+      expect.anything(),
+    );
+  });
+
+  test('round-trips ordinary files and internal links with a bucket attached', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(
+      new Manifest({
+        entries: {
+          data: {
+            type: 's3_mount',
+            bucket: 'logs',
+            mountPath: 'nested/data',
+            ephemeral: false,
+            mountStrategy: new CloudflareBucketMountStrategy(),
+          },
+        },
+      }),
+    );
+    const fetch = global.fetch;
+    const link = { name: 'nested/link', type: '2' as const, linkName: 'run' };
+    const sibling = makeTarArchive([
+      { name: 'nested/run', mode: 0o6755 },
+      link,
+    ]);
+    const external = makeTarArchive([{ ...link, linkName: '/outside' }]);
+    let download = sibling;
+    let uploaded: Uint8Array | undefined;
+    global.fetch = vi.fn(async (input, init) => {
+      if (String(input).includes('/file/tmp/')) {
+        if (init?.method === 'GET') return new Response(download);
+        if (init?.method === 'PUT') {
+          uploaded = new Uint8Array(init.body as ArrayBuffer);
+          return new Response(null, { status: 200 });
+        }
+      }
+      return fetch(input, init);
+    }) as typeof global.fetch;
+    const saved = await session.persistWorkspace();
+    expect(saved).toEqual(sibling);
+    await session.hydrateWorkspace(saved);
+    expect(uploaded).toEqual(
+      makeTarArchive([{ name: 'nested/run', mode: 0o755 }, link]),
+    );
+    // Python tarfile substitutes '?' for each non-ASCII character in the header.
+    const paxPath = (path: string) => ({
+      name: 'pax',
+      type: 'x' as const,
+      content: makePaxRecord('path', path),
+    });
+    const paxLink = (path: string, name = '?.txt') => [
+      paxPath(path),
+      { name, type: '2' as const, linkName: 'target' },
+    ];
+    const links = [...paxLink('é.txt'), ...paxLink('ø.txt')];
+    download = makeTarArchive([{ name: 'target' }, ...links]);
+    await session.hydrateWorkspace(await session.persistWorkspace());
+    expect(uploaded).toEqual(download);
+
+    download = external;
+    await expect(session.persistWorkspace()).rejects.toThrow(
+      /absolute symlink target/,
+    );
+    uploaded = undefined;
+    await expect(session.hydrateWorkspace(external)).rejects.toThrow(
+      /absolute symlink target/,
+    );
+    expect(uploaded).toBeUndefined();
+    expect(global.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/hydrate'),
+      expect.anything(),
+    );
+
+    vi.mocked(global.fetch).mockClear();
+    for (const [record, rawLink] of [
+      [
+        makePaxRecord('path', 'nested/link'),
+        { name: 'link', linkName: '../run' },
+      ],
+      [
+        makePaxRecord('linkpath', 'run'),
+        { name: 'nested/link', linkName: '/outside' },
+      ],
+    ] as const) {
+      const archive = makeTarArchive([
+        { name: 'pax', type: 'x', content: record },
+        { type: '2', ...rawLink },
+      ]);
+      await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+        /symlink target/,
+      );
+    }
+    for (const entries of [
+      paxLink('nested/data/link'),
+      paxLink('safe', 'nested/data/link'),
+    ]) {
+      await expect(
+        session.hydrateWorkspace(makeTarArchive(entries)),
+      ).rejects.toThrow(/overlaps protected/);
+    }
+    for (const entries of [
+      [...links, { name: '?.txt/child' }],
+      [{ name: '?.txt/child' }, ...links],
+      [...paxLink('é.txt'), ...paxLink('?.txt/child')],
+    ]) {
+      await expect(
+        session.hydrateWorkspace(makeTarArchive(entries)),
+      ).rejects.toThrow(/non-directory/);
+    }
+    for (const entries of [
+      [...links, ...paxLink('é.txt')],
+      [...links, { name: '?.txt' }],
+      [...links, paxPath('other'), { name: '?.txt' }],
+    ]) {
+      await expect(
+        session.hydrateWorkspace(makeTarArchive(entries)),
+      ).rejects.toThrow(/duplicate archive path/);
+    }
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  test('retains the opaque mount decision from the create request across reconnects', async () => {
+    const mounts = [{ bucket: 'logs' }];
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+      mounts,
+    });
+    const fetch = global.fetch;
+    global.fetch = vi.fn(async (input, init) => {
+      if (String(input).endsWith('/v1/sandbox')) mounts.length = 0;
+      return fetch(input, init);
+    }) as typeof global.fetch;
+    const session = await client.create(new Manifest());
+    expect(client.canReusePreservedOwnedSession(session.state)).toBe(false);
+    session.state.mounts!.length = 0;
+    const resumed = await client.resume(session.state);
+    vi.mocked(global.fetch).mockClear();
+    await expect(session.persistWorkspace()).rejects.toThrow(/opaque mounts/);
+    await expect(resumed.hydrateWorkspace(makeTarArchive([]))).rejects.toThrow(
+      /opaque mounts/,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(await client.serializeSessionState(resumed.state)).toMatchObject({
+      __openaiAgentsNonResumableMountAuthority: true,
+    });
+  });
+
+  test('refuses a direct bucket target outside the configured workspace after resolution', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    global.fetch = vi.fn(async () =>
+      sseExecResponse([
+        {
+          event: 'stdout',
+          data: Buffer.from('/srv/work/data\n').toString('base64'),
+        },
+        { event: 'exit', data: JSON.stringify({ exit_code: 0 }) },
+      ]),
+    ) as typeof global.fetch;
+    await expect(
+      session.mountBucket({
+        bucket: 'logs',
+        mountPath: 'data',
+        options: {
+          endpoint: 'https://s3.example.com',
+          provider: 's3',
+          readOnly: true,
+        },
+      }),
+    ).rejects.toThrow(/workspace root/);
+    expect(global.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/mount'),
+      expect.anything(),
+    );
+  });
+
+  test('refuses archives across live handles until an uncertain bucket is resolved', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    const fetch = global.fetch;
+    global.fetch = vi.fn(async (input, init) => {
+      if (String(input).endsWith('/mount'))
+        throw new Error('worker disconnected');
+      return fetch(input, init);
+    }) as typeof global.fetch;
+    await expect(
+      session.mountBucket({
+        bucket: 'logs',
+        mountPath: 'data',
+        options: {
+          endpoint: 'https://s3.example.com',
+          provider: 's3',
+          readOnly: true,
+        },
+      }),
+    ).rejects.toThrow();
+    const resumed = await client.resume(session.state);
+    vi.mocked(global.fetch).mockClear();
+    await expect(session.persistWorkspace()).rejects.toThrow(/uncertain/);
+    const archive = makeTarArchive([{ name: 'data/file' }]);
+    await expect(resumed.hydrateWorkspace(archive)).rejects.toThrow(
+      /uncertain/,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+    await resumed.unmountBucket('data');
+    await session.hydrateWorkspace(archive);
+  });
+
+  test('serializes hydration and direct bucket changes across clients without sharing credentials', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://shared-worker.example.com',
+      apiKey: 'first-client',
+    });
+    const other = new CloudflareSandboxClient({
+      workerUrl: 'https://shared-worker.example.com/',
+      apiKey: 'second-client',
+    });
+    const state = {
+      manifest: new Manifest(),
+      workerUrl: 'https://shared-worker.example.com',
+      sandboxId: 'cf_test',
+      environment: {},
+    };
+    const session = await client.resume(state);
+    const resumed = await other.resume({ ...state });
+    const direct = new CloudflareSandboxSession({
+      state: { ...session.state },
+      apiKey: 'direct-client',
+    });
+    const archive = makeTarArchive([{ name: 'nested/data/item' }]);
+    const fetch = global.fetch;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const hydrating = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const events: string[] = [];
+    global.fetch = vi.fn(async (input, init) => {
+      if (String(input).endsWith('/hydrate')) {
+        started();
+        await blocked;
+        events.push('hydrate');
+      }
+      if (String(input).endsWith('/mount')) events.push('mount');
+      if (String(input).includes('/file/tmp/'))
+        return new Response(makeTarArchive([]));
+      return fetch(input, init);
+    }) as typeof global.fetch;
+    const pending = resumed.hydrateWorkspace(archive);
+    await hydrating;
+    const mount = session.mountBucket({
+      bucket: 'logs',
+      mountPath: 'nested/data',
+      options: {
+        endpoint: 'https://s3.example.com',
+        provider: 's3',
+        readOnly: true,
+      },
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release();
+    await Promise.all([pending, mount]);
+    expect(events).toEqual(['hydrate', 'mount']);
+    const auth = (endpoint: string) =>
+      new Headers(
+        vi
+          .mocked(global.fetch)
+          .mock.calls.find(([url]) => String(url).endsWith(endpoint))?.[1]
+          ?.headers,
+      ).get('Authorization');
+    expect(auth('/hydrate')).toBe('Bearer second-client');
+    expect(auth('/mount')).toBe('Bearer first-client');
+    vi.mocked(global.fetch).mockClear();
+    await expect(resumed.hydrateWorkspace(archive)).rejects.toThrow(
+      /overlaps protected/,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+    await expect(direct.hydrateWorkspace(archive)).rejects.toThrow(
+      /overlaps protected/,
+    );
+    await direct.persistWorkspace();
+    await resumed.persistWorkspace();
+    expect(global.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/persist'),
+      expect.anything(),
+    );
+    await resumed.unmountBucket('nested/data');
+    await resumed.hydrateWorkspace(archive);
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/hydrate'),
+      expect.anything(),
+    );
+  });
+
   test('persists an empty tar when the workspace root is ephemeral', async () => {
     const client = new CloudflareSandboxClient({
       workerUrl: 'https://worker.example.com',
@@ -2627,6 +2983,13 @@ describe('CloudflareSandboxClient', () => {
     expect(JSON.parse(String(mountCall?.[1]?.body))).toMatchObject({
       mountPath: '/workspace/trusted-target',
     });
+    vi.mocked(global.fetch).mockClear();
+    await expect(
+      session.hydrateWorkspace(
+        makeTarArchive([{ name: 'trusted-target/file' }]),
+      ),
+    ).rejects.toThrow(/overlaps protected/);
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 
   test('forwards Cloudflare bucket provider hints for R2 custom domains', async () => {

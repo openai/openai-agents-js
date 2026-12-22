@@ -1117,6 +1117,34 @@ describe('ModalSandboxClient', () => {
     expect(sandboxExecMock).not.toHaveBeenCalled();
   });
 
+  test('prevents directory snapshots from covering a non-ephemeral workspace mount', async () => {
+    const session = await new ModalSandboxClient().create(
+      new Manifest({
+        entries: {
+          data: {
+            type: 's3_mount',
+            bucket: 'logs',
+            ephemeral: false,
+            mountStrategy: new ModalCloudBucketMountStrategy({
+              secretName: 'modal-bucket-secret',
+            }),
+          },
+        },
+      }),
+      { appName: 'sandbox-tests', workspacePersistence: 'snapshot_directory' },
+    );
+    await expect(session.persistWorkspace()).rejects.toThrow(/cannot use tar/);
+    await expect(
+      session.hydrateWorkspace(
+        encodeNativeSnapshotRef({
+          provider: 'modal_snapshot_directory',
+          snapshotId: 'im_test',
+          workspacePersistence: 'snapshot_directory',
+        }),
+      ),
+    ).rejects.toThrow(/over workspace mounts/);
+  });
+
   test('rejects tar hydration with mounts under the workspace root', async () => {
     const client = new ModalSandboxClient();
     const session = await client.create(

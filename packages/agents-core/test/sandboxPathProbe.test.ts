@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import {
   chmod,
   mkdir,
@@ -20,7 +21,15 @@ import {
   probeSandboxPathExists,
 } from '../src/sandbox/shared/pathProbe';
 import { shellQuote } from '../src/sandbox/shared/shell';
-import { runSandboxProcess } from '../src/sandbox/sandboxes/shared/runProcess';
+
+// Only this fixture interprets shell scripts. Keep it separate from the
+// SDK launcher that passes paths as individual arguments to Git and Docker.
+function runProbeScript(script: string) {
+  return spawnSync('/bin/sh', ['-c', script], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+}
 
 describe('sandbox path probes', () => {
   it('recognizes typed and filesystem not-found errors only', () => {
@@ -266,7 +275,7 @@ describe('sandbox path probes', () => {
     'retries a $name created during the fallback lookup',
     async ({ createCommand, exists }) => {
       const root = await mkdtemp(join(tmpdir(), 'agents-path-probe-race-'));
-      const path = join(root, 'created');
+      const path = join(root, "owner's file");
       const target = join(root, 'target');
       const marker = join(root, 'lookup-started');
       await writeFile(target, 'target');
@@ -285,7 +294,7 @@ describe('sandbox path probes', () => {
               command,
             ].join('\n')
           : command;
-        return await runSandboxProcess('/bin/sh', ['-c', interceptedCommand]);
+        return runProbeScript(interceptedCommand);
       };
 
       try {
@@ -310,8 +319,7 @@ describe('sandbox path probes', () => {
     await symlink('exists.txt/nested', invalid);
     await mkdir(inaccessible, { mode: 0o700 });
     await chmod(inaccessible, 0);
-    const runCommand = async (command: string) =>
-      await runSandboxProcess('/bin/sh', ['-c', command]);
+    const runCommand = async (command: string) => runProbeScript(command);
 
     try {
       await expect(

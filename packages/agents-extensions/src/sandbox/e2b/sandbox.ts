@@ -1,3 +1,7 @@
+import {
+  withExclusiveSandboxStateInspection,
+  workspaceProtectedPaths,
+} from '@openai/agents-core/sandbox/internal';
 import { UserError } from '@openai/agents-core';
 import {
   Manifest,
@@ -417,40 +421,50 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    this.assertSessionUsable();
-    if (this.state.workspacePersistence === 'snapshot') {
-      const archive = await this.persistWorkspaceViaNativeSnapshot();
-      if (archive) {
-        return archive;
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      if (this.state.workspacePersistence === 'snapshot') {
+        const archive = await this.persistWorkspaceViaNativeSnapshot();
+        if (archive) {
+          return archive;
+        }
+      } else {
+        assertTarWorkspacePersistence(
+          'E2BSandboxClient',
+          this.state.workspacePersistence,
+        );
       }
-    } else {
-      assertTarWorkspacePersistence(
-        'E2BSandboxClient',
-        this.state.workspacePersistence,
-      );
-    }
 
-    return await this.persistWorkspaceTar();
+      return await this.persistWorkspaceTar();
+    });
   }
 
   async hydrateWorkspace(
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
-    this.assertSessionUsable();
-    const snapshotRef = decodeNativeSnapshotRef(data);
-    if (snapshotRef?.provider === 'e2b') {
-      await this.replaceSandboxFromSnapshot(snapshotRef.snapshotId);
-      return;
-    }
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      const snapshotRef = decodeNativeSnapshotRef(data);
+      if (snapshotRef?.provider === 'e2b') {
+        if (this.state.manifest.mountTargets().length) {
+          throw new SandboxUnsupportedFeatureError(
+            'E2B cannot replace a mounted sandbox from a native snapshot. Use a workspace tar archive instead.',
+            { provider: 'e2b', feature: 'snapshot hydration with mounts' },
+          );
+        }
+        await this.replaceSandboxFromSnapshot(snapshotRef.snapshotId);
+        return;
+      }
 
-    if (this.state.workspacePersistence !== 'snapshot') {
-      assertTarWorkspacePersistence(
-        'E2BSandboxClient',
-        this.state.workspacePersistence,
-      );
-    }
-    await this.hydrateWorkspaceTar(data, options);
+      if (this.state.workspacePersistence !== 'snapshot') {
+        assertTarWorkspacePersistence(
+          'E2BSandboxClient',
+          this.state.workspacePersistence,
+        );
+      }
+      await this.hydrateWorkspaceTar(data, options);
+    });
   }
 
   private async persistWorkspaceViaNativeSnapshot(): Promise<
@@ -493,8 +507,15 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     });
   }
 
+  protected override activeArchiveMountPaths(): ReadonlySet<string> {
+    return new Set(this.activeMountPaths.keys());
+  }
+
   private nativeSnapshotRequiresTarFallback(): boolean {
-    return this.state.manifest.ephemeralPersistencePaths().size > 0;
+    return (
+      workspaceProtectedPaths(this.state.manifest, this.activeMountPaths.keys())
+        .size > 0
+    );
   }
 
   private async replaceSandboxFromSnapshot(snapshotId: string): Promise<void> {

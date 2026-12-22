@@ -34,6 +34,9 @@ import {
   relativePosixPathWithinRoot,
   shellQuote,
   withExclusiveSandboxManifestMutation,
+  withExclusiveSandboxStateInspection,
+  workspaceProtectedPaths,
+  workspaceMountPaths,
 } from '@openai/agents-core/sandbox/internal';
 import { posix as pathPosix } from 'node:path';
 import {
@@ -759,32 +762,43 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    if (this.state.workspacePersistence === 'snapshot_filesystem') {
-      const archive = await this.persistSnapshotFilesystem();
-      if (archive) {
-        return archive;
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      if (this.state.workspacePersistence === 'snapshot_filesystem') {
+        const archive = await this.persistSnapshotFilesystem();
+        if (archive) {
+          return archive;
+        }
+      } else if (this.state.workspacePersistence === 'snapshot_directory') {
+        const archive = await this.persistSnapshotDirectory();
+        if (archive) {
+          return archive;
+        }
+      } else {
+        assertTarWorkspacePersistence(
+          'ModalSandboxClient',
+          this.state.workspacePersistence,
+        );
       }
-    } else if (this.state.workspacePersistence === 'snapshot_directory') {
-      const archive = await this.persistSnapshotDirectory();
-      if (archive) {
-        return archive;
-      }
-    } else {
-      assertTarWorkspacePersistence(
-        'ModalSandboxClient',
-        this.state.workspacePersistence,
-      );
-    }
 
-    assertModalTarWorkspacePersistenceMountsSupported(this.state.manifest);
-    return await persistRemoteWorkspaceTar({
-      providerName: 'ModalSandboxClient',
-      manifest: this.state.manifest,
-      io: this.archiveIo(),
+      assertModalTarWorkspacePersistenceMountsSupported(this.state.manifest);
+      return await persistRemoteWorkspaceTar({
+        providerName: 'ModalSandboxClient',
+        manifest: this.state.manifest,
+        io: this.archiveIo(),
+      });
     });
   }
 
   async hydrateWorkspace(
+    data: WorkspaceArchiveData,
+    options: WorkspaceArchiveOptions = {},
+  ): Promise<void> {
+    return await withExclusiveSandboxStateInspection(this.state, () =>
+      this.hydrateWorkspaceExclusive(data, options),
+    );
+  }
+
+  private async hydrateWorkspaceExclusive(
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
@@ -802,6 +816,15 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
         snapshotRef.workspacePersistence ?? 'snapshot_directory',
         'snapshot_directory',
       );
+      if (workspaceMountPaths(this.state.manifest).size) {
+        throw new SandboxUnsupportedFeatureError(
+          'Modal cannot mount a directory snapshot over workspace mounts.',
+          {
+            provider: 'modal',
+            feature: 'snapshot_directory hydration with mounts',
+          },
+        );
+      }
       await this.restoreSnapshotDirectory(snapshotRef.snapshotId);
       return;
     }
@@ -918,7 +941,7 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
   }
 
   private nativeSnapshotRequiresTarFallback(): boolean {
-    return this.state.manifest.ephemeralPersistencePaths().size > 0;
+    return workspaceProtectedPaths(this.state.manifest).size > 0;
   }
 
   private assertExpectedSnapshotPersistence(
@@ -2096,7 +2119,7 @@ function assertModalTarWorkspacePersistenceMountsSupported(
   manifest: Manifest,
 ): void {
   const mountPaths = collectModalMountPathsWithinManifestRoot(manifest);
-  if (mountPaths.length === 0) {
+  if (!workspaceMountPaths(manifest).size) {
     return;
   }
 

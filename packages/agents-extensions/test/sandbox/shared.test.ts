@@ -1,7 +1,10 @@
 import {
   mkdtemp,
+  readdir,
+  readFile,
   mkdir,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -3172,6 +3175,530 @@ describe('remote sandbox path helpers', () => {
       }),
     ).not.toThrow();
   });
+
+  test('uses the member format for old GNU timestamps after a POSIX header', async () => {
+    const manifest = new Manifest({
+      entries: {
+        store: mount({ source: 's3://bucket/data', ephemeral: false }),
+      },
+    });
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(),
+      runCommand: vi.fn(),
+    };
+    const data = makeTarArchive([
+      { name: 'ordinary' },
+      { name: 'store/item', rawMagic: 'ustar  \0', gnuAccessTime: 1234 },
+    ]);
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        manifest,
+        providerName: 'FakeProvider',
+        io,
+        data,
+      }),
+    ).rejects.toThrow(/overlaps protected/);
+    expect(io.runCommand).not.toHaveBeenCalled();
+    expect(io.writeFile).not.toHaveBeenCalled();
+  });
+
+  test('bounds GNU long names by their declared size before remote I/O', async () => {
+    const archive = (size: number) =>
+      makeTarArchive([
+        { name: 'long-name', type: 'L', content: 'notes'.padEnd(size, '\0') },
+        { name: 'store/item' },
+      ]);
+    const limit = 1024 * 1024;
+    const options = { rejectRelPaths: ['store'], archiveLimits: null };
+    expect(() =>
+      validateWorkspaceTarArchive(archive(limit), options),
+    ).not.toThrow();
+    const data = archive(limit + 1);
+    const manifest = new Manifest({
+      entries: { store: mount({ source: 's3://bucket/data' }) },
+    });
+    const io = {
+      mkdir: vi.fn(),
+      readFile: vi.fn(),
+      writeFile: vi.fn(),
+      runCommand: vi.fn(async () => ({ status: 0, stdout: manifest.root })),
+    };
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        manifest,
+        providerName: 'FakeProvider',
+        data,
+        io,
+        archiveLimits: null,
+      }),
+    ).rejects.toThrow(/GNU long name exceeds supported header size/);
+    expect(io.writeFile).not.toHaveBeenCalled();
+    expect(io.runCommand).not.toHaveBeenCalled();
+    expect(() => validateWorkspaceTarArchive(data)).toThrow(
+      /GNU long name exceeds supported header size/,
+    );
+  });
+
+  test('restores PAX files and directories sharing a fallback name beside a mount', async () => {
+    const prefix = 'a'.repeat(100);
+    const file = (path: string, content: string, name = prefix) => [
+      { name: 'pax', type: 'x' as const, content: makePaxRecord('path', path) },
+      { name, content },
+    ];
+    const first = file(`${prefix}-one`, '1');
+    const parent = `${prefix}a`;
+    const directory = [
+      {
+        name: 'pax',
+        type: 'x' as const,
+        content: makePaxRecord('path', `${parent}/`),
+      },
+      { name: prefix, type: '5' as const, mode: 0o755 },
+    ];
+    const child = file(`${parent}/note`, '2');
+    const data = makeTarArchive([...first, ...file(`${prefix}-two`, '2')]);
+    // Python tarfile replaces non-ASCII characters in the fallback name.
+    const unicode = makeTarArchive([
+      ...file('é.txt', '1', '?.txt'),
+      ...file('ø.txt', '2', '?.txt'),
+    ]);
+    const manifest = new Manifest({
+      entries: { store: mount({ source: 's3://bucket/data' }) },
+    });
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(async () => data),
+      runCommand: vi.fn(async () => ({ status: 0, stdout: manifest.root })),
+    };
+    const options = { manifest, providerName: 'FakeProvider', io };
+    expect(() => validateWorkspaceTarArchive(data)).not.toThrow();
+    expect(() =>
+      validateWorkspaceTarArchive(data, { rejectRelPaths: [prefix] }),
+    ).toThrow(/overlaps protected/);
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        ...options,
+        data: unicode,
+        additionalMountPaths: new Set([`${manifest.root}/?.txt`]),
+      }),
+    ).rejects.toThrow(/overlaps protected/);
+    for (const entries of [
+      [...first, ...file(`${prefix}-one`, '2')],
+      [...first, { name: prefix }],
+      [{ name: prefix, type: '5' as const }, ...directory, ...child],
+      [...child, ...directory, { name: `${prefix}/other` }],
+      [...file(`${prefix}/child`, '2'), ...first],
+    ]) {
+      await expect(
+        hydrateRemoteWorkspaceTar({
+          ...options,
+          data: makeTarArchive(entries),
+        }),
+      ).rejects.toThrow(/duplicate archive path|non-directory/);
+    }
+    expect(io.runCommand).not.toHaveBeenCalled();
+    expect(io.writeFile).not.toHaveBeenCalled();
+    for (const archive of [
+      data,
+      unicode,
+      makeTarArchive([...directory, ...child]),
+      makeTarArchive([...child, ...directory]),
+    ]) {
+      io.readFile.mockResolvedValueOnce(archive);
+      const saved = await persistRemoteWorkspaceTar(options);
+      await hydrateRemoteWorkspaceTar({
+        ...options,
+        data: saved,
+        archiveLimits: { maxMembers: 2, maxExtractedBytes: 2 },
+      });
+      expect(io.writeFile).toHaveBeenLastCalledWith(
+        expect.any(String),
+        archive,
+      );
+    }
+  });
+
+  test('protects the original TAR destination if an extractor ignores a PAX path', async () => {
+    const manifest = new Manifest({
+      entries: { store: mount({ source: 's3://bucket/data' }) },
+    });
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(),
+      runCommand: vi.fn(async () => ({ status: 0, stdout: manifest.root })),
+    };
+    const options = { manifest, providerName: 'FakeProvider', io };
+    const archive = (name: string, path: string) =>
+      makeTarArchive([
+        { name: 'pax', type: 'x', content: makePaxRecord('path', path) },
+        { name, type: path === '.' ? '5' : '0', mode: 0o755 },
+      ]);
+    for (const data of [archive('store/item', 'item'), archive('store', '.')]) {
+      expect(() => validateWorkspaceTarArchive(data)).not.toThrow();
+      expect(() =>
+        validateWorkspaceTarArchive(data, { rejectRelPaths: ['store'] }),
+      ).toThrow(/overlaps protected/);
+      await expect(
+        hydrateRemoteWorkspaceTar({ ...options, data }),
+      ).rejects.toThrow(/overlaps protected/);
+    }
+    const pax = {
+      name: 'pax',
+      type: 'x' as const,
+      content: makePaxRecord('path', 'report'),
+    };
+    for (const name of ['results/note', 'results']) {
+      const data = makeTarArchive([{ name }, pax, { name: 'results' }]);
+      expect(() => validateWorkspaceTarArchive(data)).not.toThrow();
+      await expect(
+        hydrateRemoteWorkspaceTar({ ...options, data }),
+      ).rejects.toThrow(/non-directory|duplicate archive path/);
+    }
+    expect(io.runCommand).not.toHaveBeenCalled();
+    expect(io.writeFile).not.toHaveBeenCalled();
+    // One header can name a prefix of its own alternate without adding a second file.
+    const data = makeTarArchive([pax, { name: 'report/item', content: 'x' }]);
+    await hydrateRemoteWorkspaceTar({
+      ...options,
+      data,
+      archiveLimits: { maxMembers: 1, maxExtractedBytes: 1 },
+    });
+    expect(io.writeFile).toHaveBeenCalledWith(expect.any(String), data);
+  });
+
+  test('refuses ambiguous PAX composition before protected workspace replacement', async () => {
+    const manifest = new Manifest({
+      entries: { '\u09CB\u05AE': mount({ source: 's3://bucket/data' }) },
+    });
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(),
+      runCommand: vi.fn(async () => ({ status: 0, stdout: manifest.root })),
+    };
+    // libarchive can compose the vowel signs across the intervening mark.
+    const path = '\u09C7\u05AE\u09BE/item';
+    const data = makeTarArchive([
+      { name: 'pax', type: 'x', content: makePaxRecord('path', path) },
+      { name: 'safe', content: 'x' },
+    ]);
+    const options = { providerName: 'FakeProvider', manifest, io, data };
+    await expect(hydrateRemoteWorkspaceTar(options)).rejects.toThrow(
+      /ambiguous PAX path composition/,
+    );
+    expect(io.runCommand).not.toHaveBeenCalled();
+    expect(io.writeFile).not.toHaveBeenCalled();
+
+    await hydrateRemoteWorkspaceTar({ ...options, manifest: new Manifest() });
+    expect(io.writeFile).toHaveBeenCalledWith(expect.any(String), data);
+    const plain = makeTarArchive([{ name: path, content: 'x' }]);
+    await hydrateRemoteWorkspaceTar({ ...options, data: plain });
+    expect(io.writeFile).toHaveBeenLastCalledWith(expect.any(String), plain);
+  });
+
+  test('checks NFC destinations of protected PAX members before upload', async () => {
+    const manifest = new Manifest({
+      entries: {
+        café: mount({ source: 's3://bucket/data' }),
+        '\u212A-é': mount({ source: 's3://bucket/other' }),
+      },
+    });
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(),
+      runCommand: vi.fn(async () => ({ status: 0, stdout: manifest.root })),
+    };
+    const options = { manifest, providerName: 'FakeProvider', io };
+    const pax = (path: string, name: string) => [
+      { name: 'pax', type: 'x' as const, content: makePaxRecord('path', path) },
+      { name, content: 'x' },
+    ];
+    const path = 'cafe\u0301/item';
+    for (const name of ['safe', path]) {
+      const data = makeTarArchive(pax(path, name));
+      await expect(
+        hydrateRemoteWorkspaceTar({ ...options, data }),
+      ).rejects.toThrow(/overlaps protected/);
+    }
+    // An extractor can compose the accent while retaining the Kelvin sign.
+    const mixed = '\u212A-e\u0301/item';
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        ...options,
+        data: makeTarArchive(pax(mixed, 'safe')),
+      }),
+    ).rejects.toThrow(/overlaps protected/);
+    expect(() =>
+      validateWorkspaceTarArchive(makeTarArchive(pax('K/café/item', 'safe')), {
+        rootName: '\u212A',
+        rejectRelPaths: ['cafe\u0301'],
+      }),
+    ).toThrow(/overlaps protected/);
+    expect(() =>
+      validateWorkspaceTarArchive(makeTarArchive([{ name: 'K-é/item' }]), {
+        rejectRelPaths: ['\u212A-é'],
+      }),
+    ).not.toThrow();
+
+    const prefix = 'a'.repeat(98);
+    const composed = `${prefix}é`;
+    const entries = pax(`${prefix}e\u0301`, composed);
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        ...options,
+        data: makeTarArchive([
+          ...entries,
+          ...pax(`${composed}-other`, composed),
+        ]),
+      }),
+    ).rejects.toThrow(/duplicate archive path/);
+    expect(io.runCommand).not.toHaveBeenCalled();
+    expect(io.writeFile).not.toHaveBeenCalled();
+
+    const data = makeTarArchive(entries);
+    await hydrateRemoteWorkspaceTar({
+      ...options,
+      data,
+      archiveLimits: { maxMembers: 1, maxExtractedBytes: 1 },
+    });
+    expect(io.writeFile).toHaveBeenCalledWith(expect.any(String), data);
+  });
+
+  test('removes old GNU metadata and rejects empty overrides before protected extraction', async () => {
+    const manifest = new Manifest({
+      entries: {
+        '00000002322': mount({ source: 's3://bucket/data' }),
+        store: mount({ source: 's3://bucket/other' }),
+      },
+    });
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(),
+      runCommand: vi.fn(async () => ({ status: 0, stdout: manifest.root })),
+    };
+    const options = { manifest, providerName: 'FakeProvider', io };
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        ...options,
+        data: makeTarArchive([
+          { name: 'pax', type: 'x', content: makePaxRecord('path', '') },
+          { name: 'store/new', type: '5', mode: 0o755 },
+        ]),
+      }),
+    ).rejects.toThrow(/empty tar path/);
+    expect(io.writeFile).not.toHaveBeenCalled();
+    const item = { name: 'item', rawMagic: 'ustar  \0' };
+    await hydrateRemoteWorkspaceTar({
+      ...options,
+      data: makeTarArchive([
+        { ...item, gnuAccessTime: 1234 },
+        { ...item, name: 'other', gnuSparseOffset: 0 },
+      ]),
+    });
+    expect(io.writeFile).toHaveBeenCalledWith(
+      expect.any(String),
+      makeTarArchive([item, { ...item, name: 'other' }]),
+    );
+  });
+
+  test('protects literal nested destinations during capture, validation and replacement', async () => {
+    const manifest = new Manifest({
+      entries: {
+        alias: mount({
+          source: 's3://bucket/data',
+          mountPath: 'nested/store[1]',
+          ephemeral: false,
+        }),
+      },
+    });
+    const runCommand = vi.fn(async (command: string) => ({
+      status: 0,
+      stdout: command.includes('resolve-workspace-path.sh')
+        ? '/workspace\n'
+        : '',
+    }));
+    const conflict = makeTarArchive([{ name: 'nested/store[1]/item' }]);
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(async () => conflict),
+      runCommand,
+    };
+    const args = { manifest, providerName: 'FakeProvider', io };
+    await expect(
+      hydrateRemoteWorkspaceTar({ ...args, data: conflict }),
+    ).rejects.toThrow(/overlaps protected/);
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(io.writeFile).not.toHaveBeenCalled();
+    await expect(persistRemoteWorkspaceTar(args)).rejects.toThrow(
+      /overlaps protected/,
+    );
+    expect(runCommand).toHaveBeenCalledWith(
+      expect.stringContaining("--exclude='./nested/store\\[1\\]'"),
+    );
+    const data = makeTarArchive([{ name: 'nested/store1' }, { name: 'alias' }]);
+    await hydrateRemoteWorkspaceTar({ ...args, data });
+    expect(io.writeFile).toHaveBeenCalledWith(expect.any(String), data);
+    expect(runCommand).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "-path '/workspace/nested/store\\[1\\]' -prune -o ! -path '/workspace/nested' -prune",
+      ),
+    );
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'preserves a nested attachment and clears only ordinary siblings during extraction',
+    async () => {
+      const base = await realpath(
+        await mkdtemp(join(tmpdir(), 'agents-tar-restore-')),
+      );
+      tempDirs.push(base);
+      const root = join(base, 'workspace');
+      const target = join(root, 'nested/store[1]');
+      await mkdir(target, { recursive: true });
+      await writeFile(join(target, 'item'), 'external');
+      await writeFile(join(root, 'nested/store1'), 'stale');
+      const manifest = new Manifest({
+        root,
+        entries: {
+          alias: mount({
+            source: 's3://bucket/data',
+            mountPath: 'nested/store[1]',
+            ephemeral: false,
+          }),
+        },
+      });
+      const layout = join(base, 'mountinfo');
+      const record = (path: string) =>
+        `21 20 0:3 / ${path} rw - fuse storage rw\n`;
+      await writeFile(layout, record(target));
+      const options = {
+        manifest,
+        providerName: 'FakeProvider',
+        archivePath: join(base, 'workspace.tar'),
+        data: makeTarArchive([{ name: 'nested/file', content: 'saved' }]),
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile: async (path: string, content: string | Uint8Array) => {
+            await writeFile(path, content);
+          },
+          runCommand: async (command: string) => {
+            if (command.includes('resolve-workspace-path.sh'))
+              return { status: 0, stdout: root };
+            // Simulate the provider mount table without consulting the host.
+            try {
+              const { stdout, stderr } = await execFileAsync('/bin/sh', [
+                '-c',
+                command.replace('/proc/self/mountinfo', () => layout),
+              ]);
+              return { status: 0, stdout, stderr };
+            } catch {
+              return { status: 1 };
+            }
+          },
+        },
+      };
+      const otherHandle = {
+        ...options,
+        manifest: new Manifest({ root }),
+        io: { ...options.io, sharedMounts: true },
+      };
+      await expect(persistRemoteWorkspaceTar(otherHandle)).rejects.toThrow(
+        /failed to create a workspace tar/,
+      );
+      await expect(hydrateRemoteWorkspaceTar(otherHandle)).rejects.toThrow(
+        /failed to hydrate a workspace tar/,
+      );
+      expect(await readFile(join(root, 'nested/store1'), 'utf8')).toBe('stale');
+      await writeFile(layout, record(root));
+      await expect(hydrateRemoteWorkspaceTar(otherHandle)).rejects.toThrow(
+        /failed to hydrate a workspace tar/,
+      );
+      await writeFile(layout, record('/') + record(target));
+      await hydrateRemoteWorkspaceTar(options);
+      expect(await readFile(join(target, 'item'), 'utf8')).toBe('external');
+      expect(await readFile(join(root, 'nested/file'), 'utf8')).toBe('saved');
+      await expect(readFile(join(root, 'nested/store1'))).rejects.toMatchObject(
+        { code: 'ENOENT' },
+      );
+      const moved = join(root, 'moved/store[1]');
+      await rename(join(root, 'nested'), join(root, 'moved'));
+      await mkdir(target, { recursive: true });
+      await writeFile(layout, record(moved));
+      await expect(persistRemoteWorkspaceTar(options)).rejects.toThrow(
+        /failed to create a workspace tar/,
+      );
+      expect(options.io.readFile).not.toHaveBeenCalled();
+      // The attachment can also move while the provider is uploading the archive.
+      await writeFile(layout, record(target));
+      const upload = options.io.writeFile;
+      options.io.writeFile = async (path, content) => {
+        await upload(path, content);
+        await writeFile(layout, record(moved));
+      };
+      await expect(
+        hydrateRemoteWorkspaceTar({ ...options, data: makeTarArchive([]) }),
+      ).rejects.toThrow(/failed to hydrate a workspace tar/);
+      expect(await readFile(join(moved, 'item'), 'utf8')).toBe('external');
+      const saved = join(base, 'saved');
+      const external = join(saved, 'moved/store[1]');
+      options.io.writeFile = async (path, content) => {
+        await upload(path, content);
+        await rename(root, saved);
+        await symlink(external, root, 'dir');
+        await writeFile(layout, record(external));
+      };
+      await expect(hydrateRemoteWorkspaceTar(options)).rejects.toThrow(
+        /failed to hydrate a workspace tar/,
+      );
+      await expect(persistRemoteWorkspaceTar(options)).rejects.toThrow(
+        /failed to create a workspace tar/,
+      );
+      expect(await readdir(external)).toEqual(['item']);
+      expect(await readFile(join(external, 'item'), 'utf8')).toBe('external');
+    },
+  );
+
+  test.each(['/mnt/work', '/mnt'])(
+    'leaves a workspace covered by %s untouched even when hydrating an empty tar',
+    async (mountPath) => {
+      const manifest = new Manifest({
+        root: '/mnt/work',
+        entries: {
+          alias: mount({
+            source: 's3://bucket/data',
+            mountPath,
+            ephemeral: false,
+          }),
+        },
+      });
+      const io = {
+        mkdir: vi.fn(),
+        writeFile: vi.fn(),
+        readFile: vi.fn(),
+        runCommand: vi.fn(),
+      };
+      const args = { manifest, providerName: 'FakeProvider', io };
+      const data = await persistRemoteWorkspaceTar(args);
+      expect(data).toEqual(makeTarArchive([]));
+      await hydrateRemoteWorkspaceTar({ ...args, data });
+      await expect(
+        hydrateRemoteWorkspaceTar({
+          ...args,
+          data: makeTarArchive([{ name: '.', type: '5' }]),
+        }),
+      ).rejects.toThrow(/overlaps protected/);
+      expect(io.runCommand).not.toHaveBeenCalled();
+      expect(io.writeFile).not.toHaveBeenCalled();
+    },
+  );
 
   test('rejects symbolic links before hydrating tar archives', async () => {
     const writeFile = vi.fn();

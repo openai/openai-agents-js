@@ -35,6 +35,7 @@ import {
   manifestHasInContainerMounts,
   validateMountCredentialBoundaries,
   withExclusiveSandboxManifestMutation,
+  withExclusiveSandboxStateInspection,
 } from '@openai/agents-core/sandbox/internal';
 import {
   appendPtyOutput,
@@ -790,11 +791,13 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
   }
 
   private async rematerializeMountEntriesExclusive(): Promise<void> {
+    // Publish the resolved destinations only after all replacement mounts succeed.
+    const prepared = cloneManifest(this.state.manifest);
     const targets = await prepareManifestMounts(
-      this.state.manifest,
+      prepared,
       this.remotePathResolver,
       {
-        credentialBoundaryManifest: this.state.manifest,
+        credentialBoundaryManifest: prepared,
         environment: this.state.environment,
         resolveCredentialPath: async (path) =>
           await this.resolveRemoteCredentialPath(path),
@@ -822,6 +825,7 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
           revalidateMountAuthority,
         });
       }
+      copyValidatedMountEffectivePaths(this.state.manifest, prepared);
       captureLiveMountCredentialAuthority(
         this.state.manifest,
         this.state.environment,
@@ -855,12 +859,15 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    this.assertSessionUsable();
-    assertTarWorkspacePersistence('DaytonaSandboxClient', 'tar');
-    return await persistRemoteWorkspaceTar({
-      providerName: 'DaytonaSandboxClient',
-      manifest: this.state.manifest,
-      io: this.archiveIo(),
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      assertTarWorkspacePersistence('DaytonaSandboxClient', 'tar');
+      return await persistRemoteWorkspaceTar({
+        providerName: 'DaytonaSandboxClient',
+        manifest: this.state.manifest,
+        additionalMountPaths: new Set(this.activeMountPaths.keys()),
+        io: this.archiveIo(),
+      });
     });
   }
 
@@ -868,17 +875,20 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
-    this.assertSessionUsable();
-    assertTarWorkspacePersistence('DaytonaSandboxClient', 'tar');
-    await hydrateRemoteWorkspaceTar({
-      providerName: 'DaytonaSandboxClient',
-      manifest: this.state.manifest,
-      io: this.archiveIo(),
-      data,
-      archiveLimits:
-        options.archiveLimits === undefined
-          ? this.archiveLimits
-          : options.archiveLimits,
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      assertTarWorkspacePersistence('DaytonaSandboxClient', 'tar');
+      await hydrateRemoteWorkspaceTar({
+        providerName: 'DaytonaSandboxClient',
+        manifest: this.state.manifest,
+        additionalMountPaths: new Set(this.activeMountPaths.keys()),
+        io: this.archiveIo(),
+        data,
+        archiveLimits:
+          options.archiveLimits === undefined
+            ? this.archiveLimits
+            : options.archiveLimits,
+      });
     });
   }
 
