@@ -1,5 +1,8 @@
 import { nativeActionName, validateNativeAction } from './nativeToolBinding';
-import { getLocalCompactionPairKey } from './toolResultCorrelation';
+import {
+  getLocalCompactionPairKey,
+  getToolResultCorrelationForCall,
+} from './toolResultCorrelation';
 import { z } from 'zod';
 import { Agent } from '../agent';
 import { getAgentToolSourceAgent } from '../agentToolSourceRegistry';
@@ -1059,6 +1062,46 @@ async function resolveInvalidFinalOutput<
   }, isDataRedactedError(args.error));
 }
 
+// A pause divides execution steps within one model turn. The filter needs the
+// whole turn, including calls and sibling results already present at the pause.
+function restoreHandoffTurn(input: HandoffInputData, responseItems: RunItem[]) {
+  const history = input.preHandoffItems;
+  const response = new Set(responseItems);
+  let start = history.findIndex((item) => response.has(item));
+
+  // Checkpoints without current-response ownership restore separate wrappers.
+  // Anchor the retained model items at the selected handoff. Replayed calls
+  // suppressed on the first pass and resolved approvals can be absent.
+  if (start < 0) {
+    const handoffIndex = responseItems.findIndex(
+      (item) => item instanceof RunHandoffCallItem,
+    );
+    const handoff = responseItems[handoffIndex];
+    if (!(handoff instanceof RunHandoffCallItem)) return;
+    start = history.findIndex(
+      (item) =>
+        item instanceof RunHandoffCallItem &&
+        item.agent === handoff.agent &&
+        item.rawItem.callId === handoff.rawItem.callId,
+    );
+    for (let i = handoffIndex - 1; i >= 0 && start > 0; i--) {
+      const item = responseItems[i];
+      const candidate = history[start - 1];
+      if (
+        candidate.type === item.type &&
+        candidate.rawItem.type === item.rawItem.type &&
+        getToolResultCorrelationForCall(candidate.rawItem)?.id ===
+          getToolResultCorrelationForCall(item.rawItem)?.id
+      ) {
+        start--;
+      }
+    }
+  }
+  if (start >= 0) {
+    input.newItems = history.splice(start).concat(input.newItems);
+  }
+}
+
 /**
  * @internal
  * Continues a turn that was previously interrupted waiting for tool approval. Executes the now
@@ -1476,7 +1519,10 @@ export async function resolveInterruptedTurn<TContext>(
     state,
     signal,
     validateHandoffAgent,
-    beforeHandoffInputFilter,
+    beforeHandoffInputFilter: (input) => {
+      beforeHandoffInputFilter?.(input);
+      restoreHandoffTurn(input, processedResponse.newItems);
+    },
   });
   if (handoffStep) {
     return handoffStep;
