@@ -405,7 +405,8 @@ export class OpenAIResponsesCompactionSession
       : undefined;
     // Refresh after the request so rollback does not revive items that expired during the await.
     try {
-      const previousItems = await this.getAllUnderlyingSessionItems();
+      // The underlying session may clear the array returned by getItems in place.
+      const previousItems = [...(await this.getAllUnderlyingSessionItems())];
       try {
         await this.replaceUnderlyingSessionItems({
           outputItems,
