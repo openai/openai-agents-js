@@ -130,7 +130,8 @@ import {
 } from './toolOutputNormalization';
 import {
   runToolInputGuardrails,
-  runToolOutputGuardrails,
+  runFunctionToolInputGuardrails,
+  runFunctionToolOutputGuardrails,
 } from '../utils/toolGuardrails';
 import type {
   ToolInputGuardrailResult,
@@ -1185,7 +1186,7 @@ async function handleFunctionApproval<TContext>(
     let guardrailFailed = false;
     let guardrailError: unknown;
     try {
-      inputGuardrailResult = await runFunctionToolInputGuardrails({
+      inputGuardrailResult = await runToolInputGuardrails({
         guardrails: toolRun.tool.inputGuardrails,
         context: state._context,
         agent,
@@ -1258,28 +1259,6 @@ async function buildInputGuardrailRejectionResult<TContext>(
       : undefined,
   );
   return buildFunctionFailureResult(deps, toolRun, output);
-}
-
-async function runFunctionToolInputGuardrails<TContext>({
-  guardrails,
-  context,
-  agent,
-  toolCall,
-  onResult,
-}: {
-  guardrails?: ToolRunFunction<TContext>['tool']['inputGuardrails'];
-  context: RunContext<TContext>;
-  agent: Agent<TContext, any>;
-  toolCall: protocol.FunctionCallItem;
-  onResult?: (result: ToolInputGuardrailResult) => void;
-}): Promise<ToolInputGuardrailCheckResult> {
-  return runToolInputGuardrails({
-    guardrails,
-    context,
-    agent,
-    toolCall,
-    onResult,
-  });
 }
 
 async function runApprovedFunctionTool<TContext>(
@@ -1369,21 +1348,24 @@ async function runApprovedFunctionTool<TContext>(
       let inputGuardrailFailed = false;
       let inputGuardrailError: unknown;
       try {
-        inputGuardrailResult = await runFunctionToolInputGuardrails({
-          guardrails: toolRun.tool.inputGuardrails,
-          context: state._context,
-          agent,
-          toolCall: getInputGuardrailToolCall(
-            toolRun.tool,
-            getFunctionToolCallbackToolCall(
-              toolRun.toolCall,
-              redactedBeforeInputGuardrails,
+        inputGuardrailResult = await runFunctionToolInputGuardrails(
+          {
+            guardrails: toolRun.tool.inputGuardrails,
+            context: state._context,
+            agent,
+            toolCall: getInputGuardrailToolCall(
+              toolRun.tool,
+              getFunctionToolCallbackToolCall(
+                toolRun.toolCall,
+                redactedBeforeInputGuardrails,
+              ),
             ),
-          ),
-          onResult: (result) => {
-            inputGuardrailResults.push(result);
+            onResult: (result) => {
+              inputGuardrailResults.push(result);
+            },
           },
-        });
+          span,
+        );
       } catch (error) {
         inputGuardrailFailed = true;
         inputGuardrailError = error;
@@ -1542,19 +1524,22 @@ async function runApprovedFunctionTool<TContext>(
         const redactedBeforeOutputGuardrails = refreshRedaction();
         const outputGuardrailResults: ToolOutputGuardrailResult[] = [];
         try {
-          toolOutput = await runToolOutputGuardrails({
-            guardrails: toolRun.tool.outputGuardrails,
-            context: state._context,
-            agent,
-            toolCall: getFunctionToolCallbackToolCall(
-              toolRun.toolCall,
-              redactedBeforeOutputGuardrails,
-            ),
-            toolOutput: invokedToolOutput,
-            onResult: (result) => {
-              outputGuardrailResults.push(result);
+          toolOutput = await runFunctionToolOutputGuardrails(
+            {
+              guardrails: toolRun.tool.outputGuardrails,
+              context: state._context,
+              agent,
+              toolCall: getFunctionToolCallbackToolCall(
+                toolRun.toolCall,
+                redactedBeforeOutputGuardrails,
+              ),
+              toolOutput: invokedToolOutput,
+              onResult: (result) => {
+                outputGuardrailResults.push(result);
+              },
             },
-          });
+            span,
+          );
         } catch (guardrailError) {
           if (
             outputGuardrailResults.some(
