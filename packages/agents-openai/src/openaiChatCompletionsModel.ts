@@ -117,6 +117,7 @@ function reportChatCompletionFailureUsage(
   );
   const normalizedUsage = new Usage(failureUsage);
   if (span) {
+    // Only fill omitted totals on the trace copy. Preserve explicit nulls.
     if (
       failureUsage.total_tokens === undefined &&
       typeof failureUsage.input_tokens === 'number' &&

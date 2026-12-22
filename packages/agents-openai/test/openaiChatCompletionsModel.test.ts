@@ -836,26 +836,41 @@ describe('OpenAIChatCompletionsModel', () => {
   });
 
   // Use the real client to exercise HTTP 200 payload conversion at the provider boundary.
+  const counts = { prompt_tokens: 11, completion_tokens: 7 };
   it.each([
     [
       'missing',
       { error: { message: 'private provider diagnostic', code: 502 } },
-      0,
+      { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
       0,
     ],
     [
-      'empty',
-      {
-        id: 'r',
-        choices: [],
-        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
-      },
-      11,
-      7,
+      'empty with a reported total',
+      { id: 'r', choices: [], usage: { ...counts, total_tokens: 20 } },
+      { inputTokens: 11, outputTokens: 7, totalTokens: 20 },
+      20,
+    ],
+    [
+      'empty with an omitted total',
+      { id: 'r', choices: [], usage: counts },
+      { inputTokens: 11, outputTokens: 7, totalTokens: 18 },
+      18,
+    ],
+    [
+      'empty with a zero total',
+      { id: 'r', choices: [], usage: { ...counts, total_tokens: 0 } },
+      { inputTokens: 11, outputTokens: 7, totalTokens: 0 },
+      0,
+    ],
+    [
+      'empty with a null total',
+      { id: 'r', choices: [], usage: { ...counts, total_tokens: null } },
+      { inputTokens: 11, outputTokens: 7, totalTokens: 18 },
+      undefined,
     ],
   ])(
-    'rejects %s choices once and retains known usage despite a retry policy',
-    async (_label, payload, inputTokens, outputTokens) => {
+    'rejects choices (%s) once and retains known usage despite a retry policy',
+    async (_label, payload, expected, traceTotal) => {
       const processor = new RecordingProcessor();
       setTraceProcessors([processor]);
       setTracingDisabled(false);
@@ -903,21 +918,16 @@ describe('OpenAIChatCompletionsModel', () => {
         replaySafety: 'unsafe',
         responseStarted: true,
       });
-      expect(context.usage).toMatchObject({
-        requests: 1,
-        inputTokens,
-        outputTokens,
-        totalTokens: inputTokens + outputTokens,
-      });
+      expect(context.usage).toMatchObject({ requests: 1, ...expected });
       const generation = processor.spansEnded.find(
         (span) => span.spanData.type === 'generation',
       );
       expect(generation?.spanData.usage).toMatchObject({
         requests: 1,
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
-        total_tokens: inputTokens + outputTokens,
+        input_tokens: expected.inputTokens,
+        output_tokens: expected.outputTokens,
       });
+      expect(generation?.spanData.usage.total_tokens).toBe(traceTotal);
       expect(generation?.spanData).not.toHaveProperty('output');
       expect(generation?.error?.message).toBe(
         'Chat Completions response has no choices.',
