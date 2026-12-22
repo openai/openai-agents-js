@@ -492,6 +492,7 @@ export class OpenAIChatCompletionsModel implements Model {
           total_tokens: 0,
         },
       };
+      let finalEvent: protocol.StreamEventResponseCompleted | undefined;
       for await (const event of convertChatCompletionsStreamToResponses(
         response,
         stream,
@@ -508,10 +509,11 @@ export class OpenAIChatCompletionsModel implements Model {
             : {}),
         },
       )) {
-        if (
-          event.type === 'response_done' &&
-          response.usage?.total_tokens === 0
-        ) {
+        if (event.type !== 'response_done') {
+          yield event;
+          continue;
+        }
+        if (response.usage?.total_tokens === 0) {
           response.usage = {
             prompt_tokens: event.response.usage.inputTokens,
             completion_tokens: event.response.usage.outputTokens,
@@ -528,14 +530,18 @@ export class OpenAIChatCompletionsModel implements Model {
               : event.response.usage.outputTokensDetails,
           };
         }
-        if (event.type === 'response_done' && requestId) {
+        if (requestId) {
           event.response.requestId = requestId;
         }
-        yield event;
+        finalEvent = event;
       }
 
-      if (span && response && request.tracing === true) {
+      if (span && request.tracing === true) {
         span.spanData.output = [response];
+      }
+      // Consumers may close the iterator as soon as they receive response_done.
+      if (finalEvent) {
+        yield finalEvent;
       }
     } catch (error) {
       const truncatedResponse =
