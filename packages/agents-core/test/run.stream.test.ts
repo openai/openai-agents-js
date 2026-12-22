@@ -1591,6 +1591,75 @@ describe('Runner.run (streaming)', () => {
     expect(result.error).toBe(null);
   });
 
+  it('finishes disposing all computers when the reader cancels during cleanup', async () => {
+    let markDisposing!: () => void;
+    const disposing = new Promise<void>((resolve) => {
+      markDisposing = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const disposed: FakeComputer[] = [];
+    const createTool = (device: FakeComputer) =>
+      computerTool({
+        computer: {
+          create: () => device,
+          async dispose({ computer }) {
+            markDisposing();
+            await released;
+            disposed.push(computer);
+          },
+        },
+      });
+
+    const first = new FakeComputer();
+    const second = new FakeComputer();
+    const transfer = handoff(
+      new Agent({
+        name: 'Second',
+        tools: [createTool(second)],
+        model: new ScriptedModel([[fakeModelMessage('done')]]),
+      }),
+    );
+    const agent = new Agent({
+      name: 'First',
+      tools: [createTool(first)],
+      handoffs: [transfer],
+      model: new ScriptedModel([
+        [
+          {
+            ...TEST_MODEL_FUNCTION_CALL,
+            name: transfer.toolName,
+            arguments: '{}',
+          },
+        ],
+      ]),
+    });
+
+    const result = await run(agent, 'go', { stream: true });
+    const reader = (result.toStream() as any).getReader();
+    try {
+      await disposing;
+      await reader.cancel('stop');
+      expect(result.cancelled).toBe(true);
+      const nextTurn = new Promise<string>((resolve) => {
+        setImmediate(() => resolve('pending'));
+      });
+      await expect(Promise.race([result.completed, nextTurn])).resolves.toBe(
+        'pending',
+      );
+    } finally {
+      release();
+      reader.releaseLock();
+    }
+
+    await expect(result.completed).resolves.toBeUndefined();
+    expect(disposed).toHaveLength(2);
+    expect(disposed).toContain(first);
+    expect(disposed).toContain(second);
+  });
+
   it('marks inputs as sent when aborted before first stream event in server-managed conversations', async () => {
     const waitWithAbort = (ms: number, signal?: AbortSignal) =>
       new Promise<void>((resolve, reject) => {
