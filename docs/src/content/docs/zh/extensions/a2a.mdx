@@ -1,0 +1,67 @@
+---
+title: 智能体间通信（A2A）
+description: Call an independent agent or make your own agent available over the Agent2Agent protocol.
+canonicalHeadingIds:
+  - depth: 2
+    id: 'when-to-use-a2a'
+    aliases:
+      - 'a2a-的适用场景'
+  - depth: 2
+    id: 'install-the-extension'
+    aliases:
+      - '扩展安装'
+  - depth: 2
+    id: 'how-a-lookup-works'
+    aliases:
+      - '库存查询流程'
+  - depth: 2
+    id: 'supported-operations'
+    aliases:
+      - '支持的操作'
+---
+
+[Agent2Agent（A2A）](https://a2a-protocol.org/v1.0.0/topics/what-is-a2a/) 让不同应用中的智能体能够交换消息并跟踪任务进度。例如，采购智能体可以向仓库查询库存数量。仓库自行决定如何盘点库存，然后返回报告。采购智能体只需了解请求和报告的格式。
+
+| 目标 | 入门指南 |
+| --- | --- |
+| 在 TypeScript 中或通过函数工具调用远程智能体 | [客户端指南](/openai-agents-js/zh/extensions/a2a/client/) |
+| 让 A2A 客户端向基于 Agents SDK 的智能体发送请求 | [执行器指南](/openai-agents-js/zh/extensions/a2a/executor/) |
+
+两端可以独立使用。若要同时体验两端，请在一个终端中[启动仓库服务](/openai-agents-js/zh/extensions/a2a/executor/#quickstart)，然后在另一个终端中[运行库存查询](/openai-agents-js/zh/extensions/a2a/client/#quickstart)。两个代码示例均使用 Node.js 24。仓库服务使用[脚本化模型](/openai-agents-js/zh/guides/testing/)，无需 OpenAI API 密钥。
+
+## A2A 的适用场景
+
+| 谁负责执行工作？ | 集成方式 |
+| --- | --- |
+| 应用中的另一个智能体接管对话。 | [交接](/openai-agents-js/zh/guides/handoffs/) |
+| 管理智能体调用应用中的专家智能体，并撰写最终答复。 | [智能体编排](/openai-agents-js/zh/guides/multi-agent/) |
+| 智能体选择要调用的服务器端工具。 | [MCP 集成](/openai-agents-js/zh/guides/mcp/) |
+| 独立服务接收请求，并自行决定如何处理。 | A2A |
+
+这些方式可以结合使用。采购智能体可以通过函数工具发送 A2A 请求，仓库则可以通过 MCP 工具查询自己的数据库。参见 [A2A 与 MCP](https://a2a-protocol.org/v1.0.0/topics/a2a-and-mcp/)。
+
+## 扩展安装
+
+在 Node.js 项目中，安装 Agents SDK、其扩展包，以及作为可选对等依赖项的 [A2A JavaScript SDK](https://github.com/a2aproject/a2a-js)。代码示例使用 Zod 验证库存报告，并使用 tsx 运行 TypeScript。
+
+```bash
+npm install @openai/agents @openai/agents-extensions @a2a-js/sdk@^1.3.0 zod@^4
+npm install --save-dev tsx
+```
+
+从 [`@openai/agents-extensions/a2a`](/openai-agents-js/openai/agents-extensions/a2a/readme/) 导入集成。`AgentCard`、`Message`、`Part` 和 `Task` 等协议对象来自 `@a2a-js/sdk`。
+
+## 库存查询流程
+
+1. **发现服务。** 客户端读取仓库的智能体卡片，并确认卡片声明了应用所选的端点。
+2. **发送消息。** 客户端发送一条消息，其中仅包含一个文本部分，内容为 `blue mugs`。
+3. **跟踪任务。** 请求处理器分配任务 ID。执行器运行仓库智能体并发布进度。处理器存储任务及其状态。
+4. **读取产物。** 客户端收到已完成的任务。任务的产物包含一个 JSON 数据部分，表明库存中有 7 个马克杯。
+
+服务也可以直接用消息回复。如果任务需要更多输入，请将答复发送到该任务。若要在同一对话中发起新的查询，请复用 `contextId`，并让服务分配新的任务 ID。参见 [A2A 核心概念](https://a2a-protocol.org/v1.0.0/topics/key-concepts/)和[任务生命周期](https://a2a-protocol.org/v1.0.0/topics/life-of-a-task/)。
+
+## 支持的操作
+
+[客户端](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aclient/)支持[基于 JSON-RPC 的 A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/)，提供 `SendMessage`、`GetTask` 和 `CancelTask` 操作。如需流式传输订阅、推送通知、必需扩展、租户专用接口或其他绑定，请直接使用 A2A JavaScript SDK。
+
+[执行器](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aexecutor/)将智能体连接到 A2A SDK 的请求处理器。处理器负责管理公开的任务和事件。你的应用负责托管服务、验证调用方身份并保护私有运行状态。

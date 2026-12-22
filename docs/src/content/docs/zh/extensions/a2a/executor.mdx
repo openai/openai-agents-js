@@ -1,0 +1,127 @@
+---
+title: 通过 A2A 提供智能体服务
+description: Connect an Agents SDK agent to an A2A request handler, publish results, and resume tasks after approval.
+canonicalHeadingIds:
+  - depth: 2
+    id: 'quickstart'
+    aliases:
+      - '快速上手'
+  - depth: 2
+    id: 'map-messages-to-agent-input'
+    aliases:
+      - '消息到智能体输入的映射'
+  - depth: 2
+    id: 'return-results-as-artifacts'
+    aliases:
+      - '以产物形式返回执行结果'
+  - depth: 2
+    id: 'prepare-each-run'
+    aliases:
+      - '每次运行的准备工作'
+  - depth: 3
+    id: 'maintain-conversation-history'
+    aliases:
+      - '对话历史的维护'
+  - depth: 2
+    id: 'publish-progress-and-artifacts'
+    aliases:
+      - '进度和产物的发布'
+  - depth: 2
+    id: 'handle-approvals'
+    aliases:
+      - '审批处理'
+  - depth: 2
+    id: 'handle-cancellation-and-shutdown'
+    aliases:
+      - '取消与关闭'
+  - depth: 2
+    id: 'before-deploying'
+    aliases:
+      - '部署前检查'
+---
+
+import { Code } from '@astrojs/starlight/components';
+import warehouse from '../../../../../../../examples/docs/a2a/warehouse.ts?raw';
+
+使用 [`A2AExecutor`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aexecutor/) 在收到 A2A 请求时运行 `Agent`。A2A SDK 的 `DefaultRequestHandler` 负责管理公开任务。执行器将消息映射为智能体输入，运行智能体，并将执行结果作为产物发布。
+
+## 快速上手
+
+[安装扩展](/openai-agents-js/zh/extensions/a2a/#install-the-extension)，然后添加 Fastify，以提供智能体卡片和 JSON-RPC 端点。
+
+```bash
+npm install fastify@^5
+```
+
+将以下代码保存为 `warehouse.ts`。这个单用户演示支持查询蓝色马克杯的库存，以及读取已有任务。它使用预设响应、禁用追踪，并将任务保存在内存中。此服务未经身份验证，请仅在回环接口上运行，并且只使用测试数据。
+
+<Code lang="typescript" code={warehouse} title="warehouse.ts" />
+
+启动服务器并保持运行。
+
+```bash
+npx tsx warehouse.ts
+```
+
+打开[本地智能体卡片](http://127.0.0.1:8765/.well-known/agent-card.json)，查看 `inventory` 技能。在另一个终端中运行[客户端查询](/openai-agents-js/zh/extensions/a2a/client/#quickstart)。你可以重复查询。完成后，按 Ctrl+C 停止服务器。
+
+## 消息到智能体输入的映射
+
+默认情况下，执行器用换行符拼接文本部分和经过 JSON 编码的数据部分。仓库示例使用 `inputMapper(message)` 接收单个商品名称。映射函数可以返回字符串或智能体输入项数组。如果返回空结果或抛出错误，新任务会在准备阶段之前失败。从审批暂停状态恢复时，执行器会跳过此映射函数。
+
+在 `@a2a-js/sdk` 1.3.0 中，如果数据部分的顶层值为 null，JSON-RPC 解码器会在映射函数收到该部分之前丢弃其内容。请将可空值包装在对象中，例如 `{ "data": { "value": null } }`。
+
+## 以产物形式返回执行结果
+
+默认输出映射函数返回一个产物。如果两种格式都可用，字符串会转换为 `text/plain` 部分，结构化结果会转换为 `application/json` 数据部分。如果客户端只接受文本，映射函数会将结构化结果编码为 JSON 文本。如果客户端请求的格式不包含任何一种受支持的格式，执行器会让新任务在准备阶段之前失败，或让等待审批的任务保持暂停。省略 `acceptedOutputModes` 表示允许两种格式。
+
+要仅公开选定字段或返回多个产物，请在 [`A2AExecutorOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2aexecutoroptions/) 中提供 `outputMapper(result, request)`。例如，可以返回库存数量，但不公开货架位置。自定义映射函数必须遵循客户端指定的输出模式。每个产物的 ID 在任务内必须唯一，并且每个产物至少要包含一个非空部分。仅当任务已有产物时，才可以返回空数组。
+
+## 每次运行的准备工作
+
+使用 `prepare(request)` 为每次尝试获取应用数据。返回 [`A2ARunOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2arunoptions/)，其中可以包含以下任意字段。
+
+| 字段 | 用途 |
+| --- | --- |
+| `context` | 供工具使用的[本地数据](/openai-agents-js/zh/guides/context/)，例如调用方有权访问的仓库。 |
+| `session` | 提供对话历史的[会话](/openai-agents-js/zh/guides/sessions/)实例。 |
+| `hooks` | 在当前请求的 Runner 上注册事件监听器的函数。 |
+
+输入映射函数、准备回调和输出映射函数都可以是同步或异步的。请确保准备工作可以安全地重复执行。即使审批决定尚未作出，每次检查审批状态前也会执行准备工作。
+
+### 对话历史的维护
+
+当客户端[复用上下文 ID](/openai-agents-js/zh/extensions/a2a/client/#continue-a-conversation) 时，服务可以将第二个任务关联到同一段对话。若要让智能体记住第一次查询，请在 `prepare` 中验证调用方的访问权限，并为同一所有者和上下文取得同一个会话。A2A 任务存储记录公开的任务活动，与 Runner 读取的会话相互独立。
+
+## 进度和产物的发布
+
+仓库示例使用 [`withPublisher()`](/openai-agents-js/openai/agents-extensions/a2a/functions/withpublisher/) 注册 `agent_start` 监听器。该监听器调用 [`publish('Checking stock')`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2apublisher/) 发送 `WORKING` 状态更新。传入完整的 `Artifact` 即可发布中间结果。每次运行时，都应将新的发布器绑定到 `hooks` 或 `context`。在 `prepare` 中等待异步初始化完成，并确保发布器工厂函数是同步的。
+
+仅在运行期间发布。发布调用会同步将公开事件加入队列，处理器会另行存储和传递该事件。执行器以非流式方式调用 `Runner.run()`。[A2A 事件流](https://a2a-protocol.org/v1.0.0/topics/streaming-and-async/)传输任务更新和产物，不传输模型令牌。
+
+快速上手中的客户端会收到任务快照。若要查看逐条事件，请在已构建的 SDK 源码检出目录中运行[进程内流式传输示例](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/executor.ts)，命令为 `pnpm -F a2a exec tsx executor.ts`。该示例会打印 `Checking stock` 和 `7 blue mugs`，无需服务器或 API 密钥。
+
+## 审批处理
+
+如果工具需要[人工审批](/openai-agents-js/zh/guides/human-in-the-loop/)，请通过 `approvals` 提供 [`A2AApprovalHandler`](/openai-agents-js/openai/agents-extensions/a2a/interfaces/a2aapprovalhandler/)。如果没有处理器，发生中断时任务会失败。支持审批的服务还必须接受针对现有任务且经过授权的后续消息。
+
+1. **保存暂停状态。** 在 `save(request, state)` 中，将私有 `RunState` 与经过身份验证的所有者、任务、上下文及审批代次一并保存。如果持久化失败，则抛出错误。保存成功后，执行器会报告 `INPUT_REQUIRED`。
+2. **收集审批决定。** 通过可信的应用流程，对实际触发中断的操作作出批准或拒绝决定。仅凭一条写着"已批准"的消息不能获得任何权限。
+3. **检查是否已有决定。** 包含非空文本或 JSON 的[后续消息](/openai-agents-js/zh/extensions/a2a/client/#respond-to-an-input-request)会触发准备工作和 `claim(request, context)`。后续消息不会进入模型输入。若仍在等待决定，则返回 `null`。
+4. **仅恢复一次。** 验证所有权，并确认任务仍然有效。恢复可信状态，应用经过授权的决定，并以原子方式认领当前审批代次，然后返回 `RunState` 实例。恢复后的 Runner 会使用该状态中的上下文。从快照恢复时，使用 `RunState.fromStringWithContext()` 并设置 `contextStrategy: 'replace'`，以绑定新的运行时上下文。
+
+如果恢复前的准备工作或认领操作暂时失败，只有在尚未消耗审批决定、且这两个步骤都可以安全重试时，才抛出 [`A2ARetryableResumeError`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aretryableresumeerror/)。任务会保持暂停。这些步骤中的其他错误会导致任务失败。执行器不会自动重试，也不会自动释放已认领的审批代次。如果预留操作可能已成功，请先核对订单和保存的审批决定，再进行重试。
+
+## 取消与关闭
+
+[取消](/openai-agents-js/zh/extensions/a2a/client/#monitor-and-cancel-tasks)采用协作式机制。工具完成清理前，调用方就可能看到 `CANCELED`。取消或失败后，先前发布的产物和对外部系统的写入仍可能保留。请确保工具响应各自的中止信号，并在清理完成前保持共享资源可用。
+
+使用 `@a2a-js/sdk` 1.3.0 时，即使下游订阅者断开连接，也要继续迭代 `sendMessageStream()`，直到流结束或中断。过早结束迭代可能导致运行仍在继续，而处理器不再存储后续事件。如果取消操作与缓冲区中的最终事件发生竞态，请使用 `getTask()` 读取已存储的任务，确认最终状态。
+
+## 部署前检查
+
+- 在分派请求前，对调用方进行身份验证，并检查其对每个任务和上下文的访问权限。调用处理器前，检查解码后的消息角色是否为 `Role.ROLE_USER`。处理器可能在执行器检查角色之前，就已将后续消息写入历史记录。
+- 按任务串行处理发送请求，直到最终的存储更新完成；跨工作进程时也要如此。将取消请求路由到正在运行任务的工作进程，并使用同一个事件总线管理器。如果暂停任务使用的总线可能发生变化，请协调取消操作与后续消息的分派。
+- 如果任务需要在重启后保留，请替换内存任务存储。为已取消或过期的审批检查点设置失效机制。不要将凭据、检查点或工具的内部输出写入公开事件和任务历史。
+
+有关事件总线清理和取消竞态的说明，请参阅[部署和审批注意事项](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/README.md#approval-boundary)。
