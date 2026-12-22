@@ -8,6 +8,7 @@ import {
   RunItem,
 } from '../items';
 import logger from '../logger';
+import type { RunConfig } from '../run';
 import { RunState } from '../runState';
 import type { AgentInputItem } from '../types';
 import type {
@@ -21,7 +22,7 @@ import {
   runInputGuardrails,
   splitInputGuardrails,
 } from './guardrails';
-import { prepareModelInputItems } from './items';
+import { prepareModelInputItems, toAgentInputList } from './items';
 import { agentItemRangeMatches } from './sessionItems';
 import { retainedUsersForTurn } from './sessionPersistence';
 import { ensureAgentSpan } from './tracing';
@@ -145,6 +146,7 @@ type PrepareTurnOptions<
   continuingInterruptedTurn: boolean;
   serverConversationTracker?: ServerConversationTracker;
   inputGuardrailDefs: InputGuardrailDefinition[];
+  inputGuardrailInputFormat?: RunConfig['inputGuardrailInputFormat'];
   guardrailHandlers?: GuardrailHandlers;
   emitAgentStart?: (
     context: RunState<TContext, TAgent>['_context'],
@@ -167,8 +169,6 @@ export async function prepareTurn<
     preserveTurnPersistenceOnResume,
     continuingInterruptedTurn,
     serverConversationTracker,
-    inputGuardrailDefs,
-    guardrailHandlers,
     emitAgentStart,
     onAgentSpanReady,
     agentSpanParent,
@@ -216,10 +216,8 @@ export async function prepareTurn<
     cache.guardrailPrefix = undefined;
   }
   await runInputGuardrailsForTurn(
-    state,
-    inputGuardrailDefs,
+    options,
     isResumingFromInterruption,
-    guardrailHandlers,
     retainedUsers,
   );
 
@@ -402,10 +400,13 @@ async function runInputGuardrailsForTurn<
   TContext,
   TAgent extends Agent<TContext, AgentOutputType>,
 >(
-  state: RunState<TContext, TAgent>,
-  runnerGuardrails: InputGuardrailDefinition[],
+  {
+    state,
+    inputGuardrailDefs: runnerGuardrails,
+    inputGuardrailInputFormat,
+    guardrailHandlers: handlers = {},
+  }: PrepareTurnOptions<TContext, TAgent>,
   isResumingFromInterruption: boolean,
-  handlers: GuardrailHandlers = {},
   retainedUsers?: AgentInputItem[],
 ): Promise<void> {
   const guardrailInput =
@@ -441,7 +442,12 @@ async function runInputGuardrailsForTurn<
       : undefined;
   const runGroup = (group: InputGuardrailDefinition[], parallel = false) => {
     const options = {
-      input,
+      input:
+        input ??
+        (inputGuardrailInputFormat === 'input_items' &&
+        typeof state._originalInput === 'string'
+          ? toAgentInputList(state._originalInput)
+          : undefined),
       onErrorObserved: parallel
         ? handlers.onParallelError
         : handlers.onBlockingError,
