@@ -24,6 +24,7 @@ import {
   type AgentToolRun,
 } from '../agentToolRunResults';
 import {
+  getAgentToolSourceAgent,
   preparedAgentToolResumes,
   preparedAgentToolState,
 } from '../agentToolSourceRegistry';
@@ -1492,7 +1493,12 @@ async function runApprovedFunctionTool<TContext>(
             value: prepared.state,
           });
         }
-        agentToolRun = bindAgentToolRun(toolDetails);
+        agentToolRun = bindAgentToolRun(
+          toolDetails,
+          resumeState && getAgentToolSourceAgent(toolRun.tool)
+            ? state.getInterruptions()
+            : undefined,
+        );
         if (resumeState) {
           agentToolRun.resume = () =>
             takeChildComputers(state, toolRun.toolCall.callId);

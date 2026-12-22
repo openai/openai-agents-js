@@ -1,3 +1,4 @@
+import type { RunToolApprovalItem } from './items';
 import type { Agent } from './agent';
 import type {
   FunctionTool,
@@ -11,6 +12,7 @@ import type { ToolRunFunction } from './runner/types';
 
 type ChildState = RunState<any, any>;
 type AgentToolHandoffConfig = {
+  disabledPredicate?: FunctionTool<any>['isEnabled'];
   checksHandoffs: () => boolean;
   resumeContext: (
     context: RunContext<any>,
@@ -23,6 +25,7 @@ type AgentToolHandoffConfig = {
     serialized: string,
     context: RunContext<any>,
     input: unknown,
+    parentRequests: readonly RunToolApprovalItem[],
   ) => Promise<ChildState>;
 };
 

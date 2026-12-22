@@ -39,7 +39,7 @@ import type {
 import type { RunResult, StreamedRunResult } from './result';
 import { getHandoff, type Handoff } from './handoff';
 import { StreamRunOptions, RunConfig, Runner } from './run';
-import { RunState } from './runState';
+import { buildRunStateFromString, RunState } from './runState';
 import { getPublicAgent } from './agentToolConfiguration';
 import { getEnabledAgentTools } from './agentToolEnablement';
 import { selectModel } from './runner/modelSettings';
@@ -75,7 +75,10 @@ import {
   unsupportedStandardSchemaError,
 } from './utils/standardSchema';
 import { prepareOpenAIStrictToolSchema } from './utils/strictToolSchema';
-import { saveAgentToolRunResult } from './agentToolRunResults';
+import {
+  getParentRequests,
+  saveAgentToolRunResult,
+} from './agentToolRunResults';
 import {
   getPreparedAgentToolState,
   registerAgentToolSourceAgent,
@@ -928,6 +931,7 @@ export class Agent<
       serialized: string,
       context: RunContext<TContext> | undefined,
       runContext: RunContext<TContext>,
+      parentRequests: readonly RunToolApprovalItem[],
       prepared?: RunState<TContext, TAgent>,
     ) => {
       const { contextStrategy } = resumeContext(context, runContext);
@@ -945,12 +949,11 @@ export class Agent<
         prepared._context = runContext;
         return prepared;
       }
-      return RunState.fromStringWithContext<TContext, TAgent>(
-        this,
-        serialized,
-        runContext,
-        { contextStrategy },
-      );
+      return buildRunStateFromString<TContext, TAgent>(this, serialized, {
+        contextOverride: runContext,
+        contextStrategy,
+        parentRequests,
+      });
     };
     const baseTool = tool<ToolInputParametersStrict, TContext, string>({
       name: resolvedToolName,
@@ -1009,6 +1012,7 @@ export class Agent<
             details.resumeState,
             context,
             runContext,
+            getParentRequests(details) ?? [],
             getPreparedAgentToolState(details),
           );
           if (context && runInput._context !== context) {
@@ -1192,6 +1196,8 @@ export class Agent<
       },
     };
     registerAgentToolSourceAgent(agentTool, this, {
+      // Namespace copies retain the predicate unless explicitly overridden.
+      disabledPredicate: isEnabled === false ? agentTool.isEnabled : undefined,
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,
@@ -1200,11 +1206,12 @@ export class Agent<
           context,
           resolveContext(context, input)._cloneForRunStateDeserialization(),
         ),
-      restore: (serialized, context, input) =>
+      restore: (serialized, context, input, parentRequests) =>
         restore(
           serialized,
           context,
           resolveContext(context, input)._cloneForRunStateDeserialization(),
+          parentRequests,
         ),
     });
 

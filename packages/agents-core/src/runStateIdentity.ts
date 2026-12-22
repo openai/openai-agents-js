@@ -1,10 +1,13 @@
 import { Agent } from './agent';
 import { getAgentToolSource } from './agentToolSourceRegistry';
 import type { Tool } from './tool';
+import { getFunctionToolStateKey } from './toolIdentity';
 
 export type AgentIdentityMap = {
   byIdentity: Map<string, Agent<any, any>>;
   byAgent: Map<Agent<any, any>, string>;
+  ambiguousCopyNames: Set<string>;
+  relativeApprovalOwners: Set<string>;
 };
 
 type TraversedAgent = {
@@ -18,25 +21,32 @@ export function buildAgentIdentityMap(
   const identities: AgentIdentityMap = {
     byIdentity: new Map(),
     byAgent: new Map(),
+    ambiguousCopyNames: new Set(),
+    relativeApprovalOwners: new Set(),
   };
-  const copies: Agent<any, any>[] = [];
-  const visited = new Set<Agent<any, any>>();
-  // Reserve all previously reachable identities first. Even a literal name
-  // like "Booking#2" on a newly reachable agent must not renumber older ones.
-  assignAgentIdentities(
-    collectAgentGraph([initialAgent], visited, copies),
-    identities,
-    initialAgent,
-  );
-  if (copies.length) {
-    assignAgentIdentities(collectAgentGraph(copies, visited), identities);
+  // Reserve released identities before considering namespaced copies. Even a
+  // literal name like "Booking#2" must not renumber a previously reachable agent.
+  const original = collectAgentGraph(initialAgent, false);
+  assignAgentIdentities(original.agents, identities, initialAgent);
+  if (original.hasCopies) {
+    // Walk from the root so the order of parent tools cannot swap descendants.
+    const graph = collectAgentGraph(initialAgent, true);
+    assignAgentIdentities(
+      graph.agents.filter(({ agent }) => !identities.byAgent.has(agent)),
+      identities,
+    );
   }
   return identities;
 }
 
 function assignAgentIdentities(
   agents: TraversedAgent[],
-  { byIdentity, byAgent }: AgentIdentityMap,
+  {
+    byIdentity,
+    byAgent,
+    ambiguousCopyNames,
+    relativeApprovalOwners,
+  }: AgentIdentityMap,
   legacyRoot?: Agent<any, any>,
 ) {
   const groups = new Map<string, TraversedAgent[]>();
@@ -50,8 +60,7 @@ function assignAgentIdentities(
   }
 
   for (const [agentName, group] of groups) {
-    // Preserve the released ordering for the original graph. Newly reachable
-    // agents use traversal order because signatures can include mutable model state.
+    // Only the released graph uses signatures, which can contain mutable model state.
     const sortedGroup =
       !legacyRoot || group.length === 1
         ? group
@@ -67,6 +76,9 @@ function assignAgentIdentities(
             return left.index - right.index;
           });
 
+    const unstable =
+      legacyRoot &&
+      group.filter(({ agent }) => agent !== legacyRoot).length > 1;
     let nextSuffix = 0;
     for (const { agent } of sortedGroup) {
       let identity: string;
@@ -79,6 +91,12 @@ function assignAgentIdentities(
         (identity !== agent.name && literalNames.has(identity))
       );
 
+      // Only newly reachable agents could have lost their identity in an
+      // older parent checkpoint. Leave existing duplicate names alone.
+      if (!legacyRoot && identity !== agentName)
+        ambiguousCopyNames.add(agentName);
+      if (unstable && agent !== legacyRoot)
+        relativeApprovalOwners.add(identity);
       byIdentity.set(identity, agent);
       byAgent.set(agent, identity);
     }
@@ -86,11 +104,13 @@ function assignAgentIdentities(
 }
 
 function collectAgentGraph(
-  queue: Agent<any, any>[],
-  visitedAgents: Set<Agent<any, any>>,
-  copies?: Agent<any, any>[],
-): TraversedAgent[] {
+  initialAgent: Agent<any, any>,
+  includeCopies: boolean,
+) {
   const agents: TraversedAgent[] = [];
+  const visitedAgents = new Set<Agent<any, any>>();
+  const queue = [initialAgent];
+  let hasCopies = false;
 
   while (queue.length > 0) {
     const currentAgent = queue.shift()!;
@@ -103,14 +123,28 @@ function collectAgentGraph(
       else if (handoff.agent) queue.push(handoff.agent);
     }
 
+    const children = [];
     for (const tool of currentAgent.tools) {
       const source = getAgentToolSource(tool);
       if (!source) continue;
-      if (copies && source.tool !== tool) copies.push(source.agent);
-      else queue.push(source.agent);
+      if (includeCopies) {
+        children.push({
+          key: getFunctionToolStateKey(tool) ?? '',
+          agent: source.agent,
+        });
+      } else if (source.tool === tool) {
+        queue.push(source.agent);
+      } else {
+        hasCopies = true;
+      }
     }
+    // Compare the same namespace-aware keys used by dispatch, independent of locale.
+    if (children.length > 1) {
+      children.sort((a, b) => (a.key === b.key ? 0 : a.key < b.key ? -1 : 1));
+    }
+    for (const child of children) queue.push(child.agent);
   }
-  return agents;
+  return { agents, hasCopies };
 }
 
 function getAgentIdentitySignature(agent: Agent<any, any>): string {

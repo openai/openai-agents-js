@@ -477,6 +477,7 @@ export class RunContext<TContext = UnknownContext> {
   _validateApprovalInvocations(
     invocations: SerializedApprovalInvocations,
     agentsByIdentity: ReadonlyMap<string, Agent<any, any>>,
+    sharedOwners?: ReadonlySet<string>,
   ): void {
     const seenAgentIdentities = new Set<string>();
     for (const { agentIdentity, invocations: byCallId } of invocations) {
@@ -489,6 +490,9 @@ export class RunContext<TContext = UnknownContext> {
         );
       }
       seenAgentIdentities.add(agentIdentity);
+      // Shared decisions keep their live owner. A nested relative ID can
+      // refer to a different sibling, whose call IDs are independent.
+      if (sharedOwners?.has(agentIdentity)) continue;
       const agent = agentsByIdentity.get(agentIdentity)!;
       for (const [callId, fingerprint] of Object.entries(byCallId)) {
         this._validateAgentApprovalInvocation(agent, callId, fingerprint);

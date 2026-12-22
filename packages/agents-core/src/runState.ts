@@ -8,14 +8,22 @@ import { z } from 'zod';
 import { randomUUID } from '@openai/agents-core/_shims';
 import { Agent, type ToolUseBehavior } from './agent';
 import { getEnabledAgentTools } from './agentToolEnablement';
-import type { Handoff } from './handoff';
+import {
+  getHandoff,
+  getFixedHandoffTarget,
+  getStaticHandoffEnablement,
+  type Handoff,
+} from './handoff';
 import {
   getAgentToolHandoffConfig,
   preparedAgentToolResumes,
   getAgentToolSource,
   getAgentToolSourceAgent,
 } from './agentToolSourceRegistry';
-import { buildAgentIdentityMap } from './runStateIdentity';
+import {
+  type AgentIdentityMap,
+  buildAgentIdentityMap,
+} from './runStateIdentity';
 import { getToolSearchAgentName } from './runner/toolSearchAttribution';
 import { rehydrateLegacyCompactionRunItems } from './runStateLegacyCompaction';
 export { buildAgentIdentityMap } from './runStateIdentity';
@@ -155,6 +163,7 @@ import {
   getToolInvocationCallId,
   getToolInvocationFingerprint,
   getToolInvocationNameFromFingerprint,
+  stableStringify,
   type LocalToolCall,
 } from './toolInvocation';
 import {
@@ -485,6 +494,7 @@ export function clearPendingSessionWriteTerminalProducer(
 }
 
 type RunStateContextOverrideOptions<TContext> = {
+  parentRequests?: readonly RunToolApprovalItem[];
   contextOverride?: RunContext<TContext>;
   contextStrategy?: ContextOverrideStrategy;
 };
@@ -2832,6 +2842,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
         serialized,
         this._context,
         input?.result.success ? input.result.value : undefined,
+        this.getInterruptions(),
       );
       const validate = await state.#prepareChildGuardrails(
         state._lastProcessedResponse?.functions,
@@ -4050,7 +4061,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       toolOutputGuardrailResults: this._toolOutputGuardrailResults,
       currentStep: serializeCurrentStep(
         this._currentStep,
-        agentIdentity.byAgent,
+        agentIdentity,
+        this._currentAgent,
       ) as any,
       lastModelResponse: this._lastTurnResponse as any,
       generatedItems: this._generatedItems.map(
@@ -4268,7 +4280,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   }
 }
 
-async function buildRunStateFromString<
+/** @internal */
+export async function buildRunStateFromString<
   TContext,
   TAgent extends Agent<any, any>,
 >(
@@ -6518,6 +6531,301 @@ function restoreCurrentResponseInterruptionOwnership(
   });
 }
 
+function indexPendingOwners(parentRequests: readonly RunToolApprovalItem[]) {
+  // Child identities are relative to each snapshot. Match the same request
+  // to its live parent owners before considering either local or delegated work.
+  const ownersByRequest = new Map<string, Set<Agent<any, any>>>();
+  for (const { agent, rawItem } of parentRequests) {
+    const key = stableStringify([agent.name, rawItem]);
+    const owners = ownersByRequest.get(key) ?? new Set<Agent<any, any>>();
+    owners.add(agent);
+    ownersByRequest.set(key, owners);
+  }
+
+  return ownersByRequest;
+}
+
+// Bind child-relative identities once, before any context or state consumer.
+// Only a one-to-one mapping among same-name peers may change.
+function bindNestedOwners(
+  initialAgent: Agent<any, any>,
+  state: z.infer<typeof SerializedRunState>,
+  identities: AgentIdentityMap,
+  parentRequests: readonly RunToolApprovalItem[],
+  parent?: RunContext<any>,
+) {
+  if (!identities.relativeApprovalOwners.size) return;
+  if (
+    !matchNestedRoute(
+      initialAgent,
+      state,
+      identities,
+      indexPendingOwners(parentRequests),
+      parent,
+      false,
+    )
+  ) {
+    throwCurrentResponseOwnershipError('ambiguous nested handoff');
+  }
+}
+
+// A pending tool starts at its registered source. Only a recorded handoff can
+// change the active agent. Test alternative sources on private identity maps.
+function matchNestedRoute(
+  initialAgent: Agent<any, any>,
+  state: z.infer<typeof SerializedRunState>,
+  identities: AgentIdentityMap,
+  ownersByRequest: ReadonlyMap<string, Set<Agent<any, any>>>,
+  parent: RunContext<any> | undefined,
+  delegated: boolean,
+): boolean {
+  const { byAgent, byIdentity, relativeApprovalOwners } = identities;
+  const bound = new Set<string>();
+  function bind(id: string, owner: Agent<any, any>) {
+    const saved = byIdentity.get(id);
+    if (saved !== owner) {
+      const previous = byAgent.get(owner);
+      if (
+        !saved ||
+        !previous ||
+        saved.name !== owner.name ||
+        !relativeApprovalOwners.has(id) ||
+        !relativeApprovalOwners.has(previous) ||
+        bound.has(id) ||
+        bound.has(previous)
+      ) {
+        return false;
+      }
+      byIdentity.set(id, owner);
+      byAgent.set(owner, id);
+      byIdentity.set(previous, saved);
+      byAgent.set(saved, previous);
+    }
+    bound.add(id);
+    return true;
+  }
+
+  // Per-call MCP approvals are also held by the parent. A reordered tool
+  // must retain the exact original binding before registration.
+  if (parent) {
+    for (const { agentIdentity, calls } of state.mcpApprovalAgents ?? []) {
+      if (!calls.length || !relativeApprovalOwners.has(agentIdentity)) continue;
+      const matches = [...byAgent.keys()].filter(
+        (agent) =>
+          agent.name === byIdentity.get(agentIdentity)?.name &&
+          calls.every(
+            ([id, binding]) =>
+              parent._mcpApprovalCalls(agent)?.get(id)?.binding === binding,
+          ),
+      );
+      if (matches.length !== 1 || !bind(agentIdentity, matches[0]))
+        return false;
+    }
+  }
+  const current = state.currentAgent.identity ?? state.currentAgent.name;
+  const relative = relativeApprovalOwners.has(current);
+  if (!relative && !delegated) return true;
+
+  // Match local work to the parent. Propagated requests are checked in
+  // their own snapshot, where the recorded invocation determines the source.
+  const local: string[] = [];
+  const step = state.currentStep;
+  if (
+    step?.type === 'next_step_interruption' &&
+    Array.isArray(step.data.interruptions)
+  ) {
+    for (const entry of step.data.interruptions) {
+      const { data: request } = itemSchema.safeParse(entry);
+      if (
+        request?.type === 'tool_approval_item' &&
+        serializedValuesEqual(request.agent, state.currentAgent) &&
+        state.generatedItems.some((item) =>
+          serializedValuesEqual(item, request),
+        )
+      ) {
+        local.push(stableStringify([request.agent.name, request.rawItem]));
+      }
+    }
+  }
+  const children = Object.keys(state.pendingAgentToolRuns);
+  const candidates = new Set<Agent<any, any>>();
+  if (local.length || children.length) {
+    for (const [candidate, id] of byAgent) {
+      if (candidate.name !== state.currentAgent.name) continue;
+      if (relative ? !relativeApprovalOwners.has(id) : id !== current) continue;
+      if (!local.every((key) => ownersByRequest.get(key)?.has(candidate)))
+        continue;
+      const matches = children.every((key) =>
+        pendingChildTool(state, candidate, key, ownersByRequest, parent),
+      );
+      if (matches) candidates.add(candidate);
+    }
+    if (candidates.size === 1 && !bind(current, [...candidates][0]))
+      return false;
+  }
+
+  const route = recordedHandoffRoute(
+    initialAgent,
+    state,
+    identities,
+    bound,
+    candidates,
+  );
+  if (!route) return false;
+  for (const [id, agent] of route) {
+    if (!bind(id, agent)) return false;
+  }
+  return !delegated || candidates.has(byIdentity.get(current)!);
+}
+
+// A name-only checkpoint can also prove a fixed transfer. Resolve the route
+// before publishing any assignments to the caller's identity map.
+function recordedHandoffRoute(
+  initialAgent: Agent<any, any>,
+  state: z.infer<typeof SerializedRunState>,
+  {
+    byAgent,
+    byIdentity,
+    relativeApprovalOwners,
+    ambiguousCopyNames,
+  }: AgentIdentityMap,
+  bound: ReadonlySet<string> = new Set(),
+  candidates?: ReadonlySet<Agent<any, any>>,
+) {
+  // Filters can remove a transfer from model history. The SDK retains its
+  // output in the completion record, grouped by source rather than time.
+  const outputs = [...state.generatedItems];
+  for (const { invocations } of state.completedToolInvocationEvidence ?? []) {
+    for (const {
+      items: [, output],
+    } of Object.values(invocations)) {
+      if ('item' in output) outputs.push(output.item);
+    }
+  }
+  const edges = new Map<
+    string,
+    Extract<(typeof outputs)[number], { type: 'handoff_output_item' }>[]
+  >();
+  for (const item of outputs) {
+    if (item.type !== 'handoff_output_item') continue;
+    const from = item.sourceAgent.identity ?? item.sourceAgent.name;
+    const outgoing = edges.get(from) ?? [];
+    outgoing.push(item);
+    edges.set(from, outgoing);
+  }
+
+  const reachable = new Set([byAgent.get(initialAgent)!]);
+  for (const from of reachable) {
+    for (const { targetAgent } of edges.get(from) ?? []) {
+      reachable.add(targetAgent.identity ?? targetAgent.name);
+    }
+  }
+  const current = state.currentAgent.identity ?? state.currentAgent.name;
+  if (!reachable.has(current)) return;
+
+  // A fixed destination can identify an earlier custom recipient. Keep both
+  // ends of each recorded transfer together, independent of history order.
+  const choices = new Map<string, Set<Agent<any, any>>>();
+  for (const id of reachable) {
+    const saved = byIdentity.get(id);
+    if (!saved) return;
+    if (bound.has(id) || !relativeApprovalOwners.has(id)) {
+      choices.set(id, new Set([saved]));
+      continue;
+    }
+    const peers = new Set<Agent<any, any>>();
+    for (const peer of relativeApprovalOwners) {
+      const agent = byIdentity.get(peer)!;
+      if (
+        !bound.has(peer) &&
+        agent.name === saved.name &&
+        (id !== current || !candidates || candidates.has(agent))
+      )
+        peers.add(agent);
+    }
+    choices.set(id, peers);
+  }
+
+  // Each pass only removes alternatives. Require a unique one-to-one match
+  // without replaying custom callbacks or dynamic enablement predicates.
+  let changed = true;
+  let conflictingTargets = false;
+  while (changed) {
+    changed = false;
+    conflictingTargets = false;
+    for (const [from, sources] of choices) {
+      for (const item of edges.get(from) ?? []) {
+        const to = item.targetAgent.identity ?? item.targetAgent.name;
+        const targets = choices.get(to)!;
+        const matched = new Set<Agent<any, any>>();
+        for (const source of sources) {
+          const fixed = new Set<Agent<any, any>>();
+          let custom = false;
+          let unconditional: Agent<any, any> | undefined;
+          for (const entry of source.handoffs) {
+            const handoff = getHandoff(entry);
+            if (handoff.toolName !== item.rawItem.name) continue;
+            const enabled = getStaticHandoffEnablement(handoff);
+            if (enabled === false) continue;
+            const agent = getFixedHandoffTarget(handoff);
+            if (!agent) {
+              custom = true;
+              // Another registration cannot prove that a custom transfer
+              // was inactive. Keep the conflict until its source is excluded.
+              if (
+                !candidates &&
+                (ambiguousCopyNames.has(item.targetAgent.name) ||
+                  relativeApprovalOwners.has(to))
+              ) {
+                conflictingTargets = true;
+              }
+            } else if (agent.name === item.targetAgent.name) {
+              fixed.add(agent);
+              if (enabled) {
+                if (unconditional && unconditional !== agent)
+                  conflictingTargets = true;
+                unconditional = agent;
+              }
+            }
+          }
+          let viable = false;
+          for (const target of targets) {
+            if ((from === to) !== (source === target)) continue;
+            if (!custom && !fixed.has(target)) continue;
+            matched.add(target);
+            viable = true;
+          }
+          if (!viable) {
+            sources.delete(source);
+            changed = true;
+          }
+        }
+        for (const target of targets) {
+          if (!matched.has(target)) {
+            targets.delete(target);
+            changed = true;
+          }
+        }
+      }
+      if (!sources.size) return;
+      if (sources.size === 1) {
+        const [only] = sources;
+        for (const [id, peers] of choices) {
+          if (id !== from && peers.delete(only)) changed = true;
+        }
+      }
+    }
+  }
+  // Only conflicts on surviving routes count.
+  if (conflictingTargets) return;
+  const route = new Map<string, Agent<any, any>>();
+  for (const [id, agents] of choices) {
+    if (agents.size !== 1) return;
+    route.set(id, [...agents][0]);
+  }
+  return route;
+}
+
 // Child approval previews need the same isolated context as resume, without
 // rebuilding traces, replaying tool searches or publishing approval state.
 function restoreRunContext<TContext>(
@@ -6541,9 +6849,21 @@ function restoreRunContext<TContext>(
   if (schemaVersionSupportsV118State(schemaVersion)) {
     validateCurrentApprovalInvocationRecords(stateJson.context);
   }
-  const agentMap = schemaVersionSupportsAgentIdentity(schemaVersion)
-    ? buildAgentIdentityMap(initialAgent).byIdentity
-    : buildAgentMap(initialAgent);
+  const identities = schemaVersionSupportsAgentIdentity(schemaVersion)
+    ? buildAgentIdentityMap(initialAgent)
+    : undefined;
+  if (options.parentRequests && identities) {
+    bindNestedOwners(
+      initialAgent,
+      stateJson,
+      identities,
+      options.parentRequests,
+      options.contextStrategy !== 'replace'
+        ? options.contextOverride
+        : undefined,
+    );
+  }
+  const agentMap = identities?.byIdentity ?? buildAgentMap(initialAgent);
   const hasReviewedArguments = stateJson.context.approvalInvocations?.some(
     (entry) => entry.approvedMcpArguments !== undefined,
   );
@@ -6611,11 +6931,23 @@ function restoreRunContext<TContext>(
     for (const [callId, binding] of calls)
       context._registerFunctionCall(agent, callId, true, binding);
   }
+  // A nested checkpoint can contain a second copy of shared decisions.
+  // Select the authoritative owners before comparing any live fingerprints.
+  const relative =
+    options.parentRequests &&
+    contextOverride &&
+    contextStrategy === 'merge' &&
+    schemaVersionSupportsV118State(schemaVersion)
+      ? identities?.relativeApprovalOwners
+      : undefined;
+  const includeOwner = ({ agentIdentity }: { agentIdentity: string }) =>
+    !relative?.has(agentIdentity);
+  const functions = stateJson.context.functionApprovals ?? [];
+  const invocations = stateJson.context.approvalInvocations ?? [];
   if (contextOverride) {
     // Check the reverse direction too. An ordinary saved decision must never
     // authorize a pending MCP call in the caller's live context.
-    for (const { agentIdentity, approvals } of stateJson.context
-      .functionApprovals ?? []) {
+    for (const { agentIdentity, approvals } of functions.filter(includeOwner)) {
       const agent = agentMap.get(agentIdentity);
       if (!agent || !contextOverride._mcpApprovalCalls(agent)) continue;
       for (const record of Object.values(approvals)) {
@@ -6626,15 +6958,9 @@ function restoreRunContext<TContext>(
       }
     }
   }
-  context._validateFunctionApprovalOwners(
-    stateJson.context.functionApprovals ?? [],
-    agentMap,
-  );
+  context._validateFunctionApprovalOwners(functions, agentMap);
   if (schemaVersionSupportsV118State(schemaVersion)) {
-    context._validateApprovalInvocations(
-      stateJson.context.approvalInvocations ?? [],
-      agentMap,
-    );
+    context._validateApprovalInvocations(invocations, agentMap, relative);
   }
   if (contextOverride) {
     if (contextStrategy === 'merge') {
@@ -6645,8 +6971,32 @@ function restoreRunContext<TContext>(
             stateJson.context.hostedMcpApprovals ?? {},
           );
         }
+        // Relative IDs can change as models run. Verify that the live
+        // context already holds the decisions before ignoring those copies.
+        if (relative?.size && identities) {
+          const live = contextOverride._toJSONForRunState(identities.byAgent);
+          for (const saved of functions) {
+            if (includeOwner(saved)) continue;
+            const calls = invocations.find(
+              (entry) => entry.agentIdentity === saved.agentIdentity,
+            );
+            const name = agentMap.get(saved.agentIdentity)?.name;
+            if (
+              !calls ||
+              !live.approvalInvocations?.some(
+                (entry) =>
+                  agentMap.get(entry.agentIdentity)?.name === name &&
+                  Object.entries(calls.invocations).every(
+                    ([id, fingerprint]) =>
+                      entry.invocations[id] === fingerprint,
+                  ),
+              )
+            )
+              throwCurrentResponseOwnershipError('ambiguous nested approval');
+          }
+        }
         context._mergeFunctionApprovals(
-          stateJson.context.functionApprovals ?? [],
+          functions.filter(includeOwner),
           agentMap,
         );
         context._mergeLegacyFunctionApprovals(
@@ -6654,7 +7004,7 @@ function restoreRunContext<TContext>(
         );
         if (schemaVersionSupportsV118State(schemaVersion)) {
           context._mergeApprovalInvocations(
-            stateJson.context.approvalInvocations ?? [],
+            invocations.filter(includeOwner),
             agentMap,
           );
         }
@@ -6717,6 +7067,8 @@ function restoreRunContext<TContext>(
   return {
     schemaVersion,
     agentMap,
+    ambiguousCopyNames: identities?.ambiguousCopyNames,
+    relative,
     context,
     savedMcpCalls,
     generatedItems,
@@ -6734,6 +7086,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   const {
     schemaVersion,
     agentMap,
+    ambiguousCopyNames,
+    relative,
     context,
     savedMcpCalls,
     generatedItems,
@@ -6966,7 +7320,10 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
       deserializeInterruptions(
         stateJson.currentStep.data?.interruptions,
         agentMap,
-        state._currentAgent,
+        state,
+        ambiguousCopyNames,
+        relative,
+        options.parentRequests,
       ),
     );
     for (const item of interruptions) {
@@ -7341,7 +7698,8 @@ function serializeRunItem(
 
 function serializeCurrentStep(
   currentStep: NextStep | undefined,
-  agentIdentityKeys: ReadonlyMap<Agent<any, any>, string>,
+  { byAgent: agentIdentityKeys, ambiguousCopyNames }: AgentIdentityMap,
+  currentAgent: Agent<any, any>,
 ): NextStep | undefined {
   if (!currentStep) {
     return undefined;
@@ -7357,11 +7715,21 @@ function serializeCurrentStep(
   }
   if (currentStep.type === 'next_step_interruption') {
     const interruptions = Array.isArray(currentStep.data?.interruptions)
-      ? currentStep.data.interruptions.map((item: unknown) =>
-          item instanceof RunToolApprovalItem
-            ? serializeRunItem(item, agentIdentityKeys)
-            : item,
-        )
+      ? currentStep.data.interruptions.map((item: unknown) => {
+          if (!(item instanceof RunToolApprovalItem)) return item;
+          const saved = serializeRunItem(item, agentIdentityKeys);
+          // Older writers omitted unregistered namespace copies. Distinguish
+          // a known propagated owner even when its identity is its bare name.
+          if (
+            item.agent !== currentAgent &&
+            ambiguousCopyNames.has(item.agent.name) &&
+            saved.type === 'tool_approval_item'
+          ) {
+            const identity = agentIdentityKeys.get(item.agent);
+            if (identity) saved.agent.identity = identity;
+          }
+          return saved;
+        })
       : currentStep.data?.interruptions;
     return {
       ...currentStep,
@@ -7576,6 +7944,10 @@ function deserializeInterruptionItem(
   serializedItem: unknown,
   agentMap: Map<string, Agent<any, any>>,
   currentAgent: Agent<any, any>,
+  resolvePendingOwner: (
+    item: RunToolApprovalItem,
+    reference: SerializedAgentReference,
+  ) => void,
 ): RunToolApprovalItem | undefined {
   if (serializedItem instanceof RunToolApprovalItem) {
     return serializedItem;
@@ -7589,12 +7961,14 @@ function deserializeInterruptionItem(
         agentMap,
         currentAgent,
       );
-      return new RunToolApprovalItem(
+      const approval = new RunToolApprovalItem(
         parsed.data.rawItem,
         mappedAgent,
         parsed.data.toolName,
         parsed.data.functionToolStateKey,
       );
+      resolvePendingOwner(approval, parsed.data.agent);
+      return approval;
     }
 
     const item = deserializeItem(parsed.data, agentMap);
@@ -7668,14 +8042,161 @@ function deserializeInterruptionItem(
 function deserializeInterruptions(
   serializedInterruptions: unknown,
   agentMap: Map<string, Agent<any, any>>,
-  currentAgent: Agent<any, any>,
+  state: RunState<any, any>,
+  ambiguousCopyNames: ReadonlySet<string> | undefined,
+  relative: ReadonlySet<string> | undefined,
+  parentRequests: readonly RunToolApprovalItem[] = [],
 ): RunToolApprovalItem[] {
   if (!Array.isArray(serializedInterruptions)) {
     return [];
   }
 
+  // Older parents omitted copy identities. Nested snapshots can also have
+  // relative identities that no longer match the live parent's owners.
+  const claimedLocalApprovals = new Set<RunItem>();
+  function resolvePendingOwner(
+    item: RunToolApprovalItem,
+    { name, identity }: SerializedAgentReference,
+  ) {
+    if (!state._pendingAgentToolRuns.size) return;
+    const shared = relative?.has(identity ?? name);
+    if (!shared && (identity || !ambiguousCopyNames?.has(name))) return;
+    const { rawItem } = item;
+    const callId = getToolInvocationCallId(rawItem);
+    // Only local approvals are appended to the parent's generated items.
+    // A completed call can have the same ID and input as a descendant.
+    const parent = state._currentAgent;
+    const local =
+      (!shared || item.agent === parent) &&
+      parent.name === name &&
+      callId &&
+      !state._completedToolInvocations.get(parent)?.has(callId) &&
+      state._generatedItems.find(
+        (saved) =>
+          saved instanceof RunToolApprovalItem &&
+          saved.agent === parent &&
+          serializedValuesEqual(saved.rawItem, rawItem),
+      );
+    if (local) {
+      if (claimedLocalApprovals.has(local))
+        throwCurrentResponseOwnershipError('ambiguous nested approval');
+      claimedLocalApprovals.add(local);
+      item.agent = parent;
+      return;
+    }
+
+    // Match the approval to a pending invocation, not a child-relative
+    // suffix. Older suffixes can change when model counters reset.
+    const matches: Agent<any, any>[] = [];
+    const pending = Array.from(
+      getPendingAgentToolRuns(state),
+      ([key, run]) => ({
+        serialized: state._pendingAgentToolRuns.get(key)!,
+        source: getAgentToolSourceAgent(run.tool),
+      }),
+    );
+    while (pending.length) {
+      const { serialized, source } = pending.pop()!;
+      const { data: child } = SerializedRunState.safeParse(
+        readChildSnapshot(serialized),
+      );
+      const step = child?.currentStep;
+      if (
+        !source ||
+        !child ||
+        step?.type !== 'next_step_interruption' ||
+        !Array.isArray(step.data.interruptions)
+      )
+        continue;
+      for (const entry of step.data.interruptions) {
+        const { data: request } = itemSchema.safeParse(entry);
+        if (
+          request?.type !== 'tool_approval_item' ||
+          request.agent.name !== name ||
+          !serializedValuesEqual(request.rawItem, rawItem)
+        )
+          continue;
+        const graph = buildAgentIdentityMap(source);
+        if (shared)
+          bindNestedOwners(
+            source,
+            child,
+            graph,
+            parentRequests,
+            state._context,
+          );
+        const owners = [...graph.byAgent.keys()].filter(
+          (owner) => owner.name === name,
+        );
+        if (owners.length === 1) {
+          matches.push(owners[0]);
+          continue;
+        }
+
+        // Use the route's live recipient. Only saved completion records
+        // still use the original child-relative identity.
+        const id = child.currentAgent.identity ?? child.currentAgent.name;
+        const current = shared
+          ? graph.byIdentity.get(id)
+          : recordedHandoffRoute(source, child, graph)?.get(id);
+        if (!current)
+          throwCurrentResponseOwnershipError('ambiguous nested approval');
+        if (
+          serializedValuesEqual(request.agent, child.currentAgent) &&
+          child.generatedItems.some((saved) =>
+            serializedValuesEqual(saved, request),
+          ) &&
+          !child.completedToolInvocations?.some(
+            (record) =>
+              record.agentIdentity === id &&
+              callId &&
+              typeof record.invocations[callId] === 'string',
+          )
+        ) {
+          matches.push(current);
+          continue;
+        }
+        // Relative suffixes can change when the model is rebuilt. Only the
+        // parent can corroborate them in a shared context.
+        if (
+          !shared &&
+          graph.relativeApprovalOwners.has(request.agent.identity ?? name)
+        )
+          throwCurrentResponseOwnershipError('ambiguous nested approval');
+        // Follow the actual pending calls through intermediate wrappers.
+        const ownersByRequest = indexPendingOwners(parentRequests);
+        for (const [key, next] of Object.entries(child.pendingAgentToolRuns)) {
+          const bound = pendingChildTool(
+            child,
+            current,
+            key,
+            ownersByRequest,
+            state._context,
+          );
+          if (!bound)
+            throwCurrentResponseOwnershipError('ambiguous nested approval');
+          pending.push({ serialized: next, source: bound.source });
+        }
+        break;
+      }
+    }
+    // Shared decisions are already bound by the parent. Identical pending
+    // calls can coexist when the mapped owner has that exact request.
+    if (shared && matches.includes(item.agent)) return;
+    if (matches.length !== 1)
+      throwCurrentResponseOwnershipError('ambiguous nested approval');
+    item.agent = matches[0];
+  }
+
   return serializedInterruptions
-    .map((item) => deserializeInterruptionItem(item, agentMap, currentAgent))
+    .map((item) =>
+      deserializeInterruptionItem(
+        item,
+        agentMap,
+        state._currentAgent,
+        resolvePendingOwner,
+      ),
+    )
     .filter(
       (item): item is RunToolApprovalItem =>
         item instanceof RunToolApprovalItem,
@@ -7865,7 +8386,7 @@ async function rebindInterruptionFunctionToolStateKeys<TContext>(
       { run: functionCall, saved: serialized?.functions[index] },
     ]),
   );
-  const pendingRuns = getPendingAgentToolRuns(state);
+  const pendingRuns = new Map(getPendingAgentToolRuns(state));
   const childTools = new Map<string, Tool<any>[]>();
   const childSearches = new Map<
     string,
@@ -7878,7 +8399,7 @@ async function rebindInterruptionFunctionToolStateKeys<TContext>(
     key: string,
   ) {
     const pending = findPendingMcpRecipients(
-      state._pendingAgentToolRuns.values(),
+      state._pendingAgentToolRuns,
       state._context,
       agent,
       call,
@@ -7903,7 +8424,8 @@ async function rebindInterruptionFunctionToolStateKeys<TContext>(
     // against its own agent graph before deciding whether the owner is unique.
     const owners = pending.flatMap(({ recipient, path }) => {
       const run = pendingRuns.get(path[0]);
-      const owner = run && restoreChildApprovalContext(state, run, path);
+      const owner =
+        run && restoreChildApprovalContext(state, run, path, interruptions);
       if (owner && owner.agent !== agent) return [];
       return [{ recipient, owner, path }];
     });
@@ -7911,7 +8433,8 @@ async function rebindInterruptionFunctionToolStateKeys<TContext>(
     const [{ recipient, owner, path }] = owners;
     if (owners.length !== 1 || !owner) return null;
     const { context, generatedItems } = owner;
-    const leaf = path[path.length - 1];
+    // Equal child snapshots can belong to distinct invocations.
+    const leaf = JSON.stringify(path);
 
     // The saved binding identifies the recipient, but strict conversion is local
     // configuration. Use the enabled tool's current parser in either direction.
@@ -8024,7 +8547,7 @@ async function rebindInterruptionFunctionToolStateKeys<TContext>(
         .filter(
           ([, run]) => getAgentToolSourceAgent(run.tool) === interruption.agent,
         )
-        .map(([serialized]) => serialized);
+        .map(([key]) => state._pendingAgentToolRuns.get(key)!);
       stateKey = findNestedInterruptionFunctionToolStateKey(
         directChildren,
         interruption,
@@ -8073,16 +8596,70 @@ function getPendingAgentToolRunKey(toolName: string, callId: string): string {
   return `${toolName}:${callId}`;
 }
 
+// Resolve the configured tool without invoking input parsers or resuming it.
+function pendingChildTool(
+  child: z.infer<typeof SerializedRunState>,
+  current: Agent<any, any>,
+  pendingKey: string,
+  ownersByRequest: ReadonlyMap<string, Set<Agent<any, any>>>,
+  parent: RunContext<any> | undefined,
+) {
+  const calls = child.lastProcessedResponse?.functions.filter(
+    ({ toolCall, tool }) => {
+      const key = getSerializedFunctionToolStateKey(toolCall, tool);
+      if (!key) return false;
+      const id = getPendingAgentToolRunKey(key, toolCall.callId);
+      return (child.pendingAgentToolRunAliases[id] ?? id) === pendingKey;
+    },
+  );
+  if (calls?.length !== 1) return;
+  const [call] = calls;
+  const key = getSerializedFunctionToolStateKey(call.toolCall, call.tool);
+  const next = SerializedRunState.safeParse(
+    readChildSnapshot(child.pendingAgentToolRuns[pendingKey]),
+  ).data;
+  if (!next) return;
+  // Ownership needs one destination. A preview that consumes tool-specific
+  // parsing or configuration additionally needs a unique registration.
+  const registrations = new Map<Agent<any, any>, FunctionTool<any>[]>();
+  for (const tool of current.tools) {
+    if (tool.type !== 'function' || getFunctionToolStateKey(tool) !== key)
+      continue;
+    const source = getAgentToolSource(tool);
+    if (!source || source.config.disabledPredicate === tool.isEnabled) continue;
+    const tools = registrations.get(source.agent) ?? [];
+    tools.push(tool);
+    registrations.set(source.agent, tools);
+  }
+  const matches = [...registrations.keys()].filter((source) => {
+    const graph = buildAgentIdentityMap(source);
+    return ownersByRequest.size
+      ? matchNestedRoute(source, next, graph, ownersByRequest, parent, true)
+      : !!recordedHandoffRoute(source, next, graph);
+  });
+  if (matches.length !== 1) return;
+  const [source] = matches;
+  const tools = registrations.get(source)!;
+  return {
+    source,
+    tool: tools.length === 1 ? tools[0] : undefined,
+    toolCall: call.toolCall,
+  };
+}
+
 function restoreChildApprovalContext<TContext>(
   state: RunState<TContext, Agent<any, any>>,
   run: ToolRunFunction<TContext>,
   path: string[],
+  parentRequests: readonly RunToolApprovalItem[],
 ) {
   try {
     // Follow the matched invocations without resuming unrelated tools or searches.
     let context: RunContext<any> = state._context;
     let { tool, toolCall } = run;
-    for (const [index, serialized] of path.entries()) {
+    let serialized = state._pendingAgentToolRuns.get(path[0]);
+    for (const index of path.keys()) {
+      if (!serialized) return;
       const source = getAgentToolSourceAgent(tool);
       const config = getAgentToolHandoffConfig(tool);
       if (!source || !config) return;
@@ -8094,14 +8671,13 @@ function restoreChildApprovalContext<TContext>(
       const input =
         retained ?? prepareFunctionToolInput(tool, toolCall.arguments);
       if (input && !input.result.success) return;
-      const restored = restoreRunContext(
-        source,
-        child,
-        config.resumeContext(
+      const restored = restoreRunContext(source, child, {
+        ...config.resumeContext(
           context,
           input?.result.success ? input.result.value : undefined,
         ),
-      );
+        parentRequests,
+      });
       context = restored.context;
       const current = resolveSerializedAgent(
         child.currentAgent,
@@ -8110,30 +8686,17 @@ function restoreChildApprovalContext<TContext>(
       const next = path[index + 1];
       if (!next) return { agent: current, child, ...restored };
 
-      const calls = child.lastProcessedResponse?.functions.filter(
-        ({ toolCall, tool }) => {
-          const key = getSerializedFunctionToolStateKey(toolCall, tool);
-          if (!key) return false;
-          const id = getPendingAgentToolRunKey(key, toolCall.callId);
-          return (
-            child.pendingAgentToolRuns[
-              child.pendingAgentToolRunAliases[id] ?? id
-            ] === next
-          );
-        },
+      serialized = child.pendingAgentToolRuns[next];
+      const bound = pendingChildTool(
+        child,
+        current,
+        next,
+        indexPendingOwners(parentRequests),
+        context,
       );
-      if (calls?.length !== 1) return;
-      const [call] = calls;
-      const key = getSerializedFunctionToolStateKey(call.toolCall, call.tool);
-      const candidates = current.tools.filter(
-        (candidate): candidate is FunctionTool<any> =>
-          candidate.type === 'function' &&
-          getFunctionToolStateKey(candidate) === key &&
-          !!getAgentToolSourceAgent(candidate),
-      );
-      if (candidates.length !== 1) return;
-      tool = candidates[0];
-      toolCall = call.toolCall;
+      if (!bound?.tool) return;
+      tool = bound.tool;
+      toolCall = bound.toolCall;
     }
   } catch {
     // Leave unresolvable paths unverified. Resume still checks the live recipient.
@@ -8161,18 +8724,20 @@ type PendingMcpRecipient = {
 };
 
 function findPendingMcpRecipients(
-  pendingStates: Iterable<string>,
+  pendingStates: ReadonlyMap<string, string>,
   context: RunContext<any>,
   agent: Agent<any, any>,
   call: protocol.FunctionCallItem,
   key: string,
 ): PendingMcpRecipient[] {
   const binding = context._mcpApprovalCalls(agent)?.get(call.callId)?.binding;
-  const pending = Array.from(pendingStates, (serialized) => [serialized]);
+  const pending = Array.from(pendingStates, ([id, serialized]) => ({
+    path: [id],
+    serialized,
+  }));
   const matches: PendingMcpRecipient[] = [];
   while (pending.length) {
-    const path = pending.pop()!;
-    const serialized = path[path.length - 1];
+    const { path, serialized } = pending.pop()!;
     const child = pendingMcpApproval.safeParse(readChildSnapshot(serialized));
     if (!child.success) continue;
     const {
@@ -8196,8 +8761,8 @@ function findPendingMcpRecipients(
       )
     )
       continue;
-    for (const nested of Object.values(pendingAgentToolRuns))
-      pending.push([...path, nested]);
+    for (const [id, nested] of Object.entries(pendingAgentToolRuns))
+      pending.push({ path: [...path, id], serialized: nested });
     if (currentAgent.name !== agent.name) continue;
     // Sibling agents can share a name and call ID. The per-call binding
     // follows the approval across snapshots with different agent identities.
@@ -8221,10 +8786,9 @@ function findPendingMcpRecipients(
   return matches;
 }
 
-function getPendingAgentToolRuns<TContext>(
+function* getPendingAgentToolRuns<TContext>(
   state: RunState<TContext, Agent<any, any>>,
 ) {
-  const serializedPendingStates = new Map<string, ToolRunFunction<TContext>>();
   for (const functionCall of state._lastProcessedResponse?.functions ?? []) {
     if (!getAgentToolSourceAgent(functionCall.tool)) {
       continue;
@@ -8234,16 +8798,17 @@ function getPendingAgentToolRuns<TContext>(
       functionCall.availableFunctionTools ?? [functionCall.tool],
     );
     for (const stateKey of stateKeys) {
-      const serializedState = state.getPendingAgentToolRun(
+      const id = getPendingAgentToolRunKey(
         stateKey,
         functionCall.toolCall.callId,
       );
-      if (serializedState) {
-        serializedPendingStates.set(serializedState, functionCall);
+      const key = state._pendingAgentToolRunAliases.get(id) ?? id;
+      if (state._pendingAgentToolRuns.has(key)) {
+        yield [key, functionCall] as const;
+        break;
       }
     }
   }
-  return serializedPendingStates;
 }
 
 function findNestedInterruptionFunctionToolStateKey(
