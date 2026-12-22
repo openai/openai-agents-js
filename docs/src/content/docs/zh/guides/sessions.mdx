@@ -23,6 +23,7 @@ canonicalHeadingIds:
       - '运行器的会话使用方式'
       - '运行器如何使用会话'
       - '运行器使用会话的方式'
+      - '运行器的会话处理流程'
   - depth: 3
     id: 'inspecting-and-editing-history'
     aliases:
@@ -39,6 +40,7 @@ canonicalHeadingIds:
       - '自定义存储'
       - '接入自己的存储'
       - '自有存储的接入'
+      - '自定义存储后端'
   - depth: 3
     id: 'make-custom-persistence-atomic-and-idempotent'
     aliases:
@@ -52,12 +54,15 @@ canonicalHeadingIds:
       - '使用运行上下文界定自定义会话范围'
       - '使用运行上下文限定自定义会话的作用域'
       - '基于运行上下文的自定义会话作用域'
+      - '自定义会话的运行上下文作用域'
+      - '基于运行上下文的自定义会话隔离'
   - depth: 3
     id: 'control-how-history-and-new-items-merge'
     aliases:
       - '历史记录与新项目的合并控制'
       - '控制历史记录与新条目的合并方式'
       - '历史记录与新条目的合并控制'
+      - '历史记录与新条目的合并方式'
   - depth: 2
     id: 'resumable-runs'
     aliases:
@@ -68,12 +73,14 @@ canonicalHeadingIds:
     aliases:
       - '审批与可恢复运行的处理'
       - '处理审批与可恢复运行'
+      - '审批与运行恢复'
   - depth: 2
     id: 'advanced-history-compaction'
     aliases:
       - '高级历史记录压缩'
       - '高级功能历史记录压缩'
       - '进阶历史记录压缩'
+      - '高级用法历史记录压缩'
   - depth: 3
     id: 'compact-openai-responses-history-automatically'
     aliases:
@@ -85,6 +92,7 @@ canonicalHeadingIds:
       - '低延迟流式传输的手动压缩'
       - '面向低延迟流式传输的手动压缩'
       - '用于低延迟流式传输的手动压缩'
+      - '低延迟流式传输中的手动压缩'
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -98,150 +106,154 @@ import manualCompactionSession from '../../../../../../examples/docs/sessions/re
 import memorySessionExample from '../../../../../../examples/docs/sessions/memorySession.ts?raw';
 import resumableRunExample from '../../../../../../examples/docs/sessions/resumableRun.ts?raw';
 
-会话为 Agents SDK 提供了一个**持久化记忆层**。向 `Runner.run` 提供任何实现了 `Session` 接口的对象，SDK 就会处理其余工作。使用会话时，运行器会自动：
+会话为 Agents SDK 提供了一个**持久化记忆层**。将任何实现了 `Session` 接口的对象传给 `Runner.run`，其余工作由 SDK 处理。传入会话后，运行器会自动：
 
-1. 获取之前存储的对话条目，并将其添加到下一轮输入的开头。
-2. 在每次运行完成后，持久化新的用户输入和助手输出。
-3. 保持会话可用，以供后续轮次使用，无论你是使用新的用户文本调用运行器，还是从中断的 `RunState` 恢复运行。
+1. 获取先前保存的对话条目，并将它们放在下一轮输入之前。
+2. 在每次运行完成后持久化新的用户输入和助手输出。
+3. 保留会话以供后续轮次使用，无论您是用新的用户文本调用运行器，还是从中断的 `RunState` 恢复运行。
 
-这样就无需手动调用 `toInputList()`，也不必在各轮之间拼接历史记录。TypeScript SDK 内置了两种实现：用于 Conversations API 的 `OpenAIConversationsSession` 和用于本地开发的 `MemorySession`。由于它们共用 `Session` 接口，你可以接入自己的存储后端。如果想了解 Conversations API 之外的方案，可以查看 `examples/memory/` 下的会话后端代码示例（Prisma、基于文件的存储等）。使用 OpenAI Responses 模型时，可以通过 `OpenAIResponsesCompactionSession` 包装任意会话，借助 [`responses.compact`](https://platform.openai.com/docs/api-reference/responses/compact) 自动压缩已存储的对话历史记录。
+这样就不必手动调用 `toInputList()`，也不必在轮次之间自行拼接历史记录。TypeScript SDK 内置了两种实现：使用 Conversations API 的 `OpenAIConversationsSession`，以及面向本地开发的 `MemorySession`。两者都实现了 `Session` 接口，因此您可以接入自己的存储后端。如果想了解 Conversations API 之外的实现，可以参考 `examples/memory/` 下的会话后端代码示例（Prisma、文件存储等）。使用 OpenAI Responses 模型时，可以用 `OpenAIResponsesCompactionSession` 包装任意会话，通过 [`responses.compact`](https://platform.openai.com/docs/api-reference/responses/compact) 自动压缩已保存的对话历史。
 
-> 提示：要运行本页的 `OpenAIConversationsSession` 代码示例，请设置 `OPENAI_API_KEY` 环境变量。
+> 提示：要运行本页的 `OpenAIConversationsSession` 示例，请设置 `OPENAI_API_KEY` 环境变量。
 
-如果希望 SDK 为你管理客户端记忆，请使用会话。如果已经通过 `conversationId` 或 `previousResponseId` 使用 OpenAI 管理的服务器端状态，通常无需再为同一份对话历史记录使用会话。
+如果希望由 SDK 管理客户端记忆，请使用会话。如果已经通过 `conversationId` 或 `previousResponseId` 使用 OpenAI 服务器管理的状态，通常不需要再为同一份对话历史使用会话。
 
 ---
 
-## 入门指南
+## 入门
 
 ### 快速开始
 
-使用 `OpenAIConversationsSession` 将记忆与 [Conversations API](https://platform.openai.com/docs/api-reference/conversations) 同步，也可以换用任何其他 `Session` 实现。
+使用 `OpenAIConversationsSession` 将记忆与 [Conversations API](https://platform.openai.com/docs/api-reference/conversations) 同步，也可以换用其他 `Session` 实现。
 
 <Code
   lang="typescript"
   code={sessionsQuickstart}
-  title="使用 Conversations API 作为会话记忆"
+  title="将 Conversations API 用作会话记忆"
 />
 
-复用同一个会话实例，可以确保智能体在每一轮开始前都收到完整的对话历史记录，并自动持久化新条目。切换到其他 `Session` 实现时，无需更改其他代码。
+复用同一个会话实例，可确保智能体在每轮开始前收到完整的对话历史，并自动持久化新条目。切换到其他 `Session` 实现时，无需修改其余代码。
 
-对于本地演示、测试或进程内的聊天状态，`MemorySession` 提供相同的接口，无需与 OpenAI 通信：
+对于本地演示、测试或仅在当前进程中保留的聊天状态，`MemorySession` 提供相同的接口，但不会向 OpenAI 发起请求：
 
 <Code
   lang="typescript"
   code={memorySessionExample}
-  title="使用 MemorySession 管理本地状态"
+  title="使用 MemorySession 保存本地状态"
 />
 
 `OpenAIConversationsSession` 构造函数选项：
 
 | 选项 | 类型 | 说明 |
 | --- | --- | --- |
-| `conversationId` | `string` | 复用现有对话，而不是按需创建新对话。 |
-| `client` | `OpenAIClient` | 会话在构造时选择用于 Conversations API 请求的客户端。如果传入了 `client`，则使用该客户端；否则使用通过 `setDefaultOpenAIClient()` 设置的默认客户端。如果两者都未设置，会话会创建一个客户端。 |
-| `apiKey` | `string` | 新客户端的 API 密钥。默认使用通过 `setDefaultOpenAIKey()` 设置的密钥，其次使用 `OPENAI_API_KEY`。 |
-| `baseURL` | `string` | 新客户端的基础 URL。 |
-| `organization` | `string` | 新客户端的 OpenAI 组织 ID。 |
-| `project` | `string` | 新客户端的 OpenAI 项目 ID。 |
+| `conversationId` | `string` | 复用现有对话，而不是在需要时创建新对话。 |
+| `client` | `OpenAIClient` | 会话在构造时确定用于发起 Conversations API 请求的客户端。优先使用传入的 `client`，否则使用通过 `setDefaultOpenAIClient()` 设置的默认客户端。如果两者都未设置，会话会创建一个客户端。 |
+| `apiKey` | `string` | 新客户端使用的 API 密钥。默认优先使用通过 `setDefaultOpenAIKey()` 设置的密钥，其次使用 `OPENAI_API_KEY`。 |
+| `baseURL` | `string` | 新客户端使用的基础 URL。 |
+| `organization` | `string` | 新客户端使用的 OpenAI 组织 ID。 |
+| `project` | `string` | 新客户端使用的 OpenAI 项目 ID。 |
 
-使用现有客户端时，会话会忽略 `apiKey`、`baseURL`、`organization` 和 `project`。要读写某个租户的对话历史记录，请传入为该租户配置的 OpenAI 客户端，例如 `new OpenAIConversationsSession({ client: tenantClient })`。请为模型请求单独配置[模型](/openai-agents-js/zh/guides/models#provider-options-reference)提供程序。
+使用现有客户端时，会话会忽略 `apiKey`、`baseURL`、`organization` 和 `project`。要读写某个租户的对话历史，请传入为该租户配置的 OpenAI 客户端，例如 `new OpenAIConversationsSession({ client: tenantClient })`。模型请求所用的[模型](/openai-agents-js/zh/guides/models#provider-options-reference)提供方需要单独配置。
 
-要提前创建对话，请调用 `await startOpenAIConversationsSession(tenantClient)`。构造会话时，将返回的 ID 作为 `conversationId`，并将同一个 `tenantClient` 作为 `client` 传入。
+要提前创建对话，请调用 `await startOpenAIConversationsSession(tenantClient)`。构造会话时，将返回的 ID 作为 `conversationId` 传入，并将同一个 `tenantClient` 作为 `client` 传入。
 
 `MemorySession` 构造函数选项：
 
 | 选项 | 类型 | 说明 |
 | --- | --- | --- |
-| `sessionId` | `string` | 用于日志或测试的稳定标识符。默认自动生成。 |
-| `initialItems` | `AgentInputItem[]` | 使用现有历史记录初始化会话。 |
-| `logger` | `Logger` | 替换用于调试输出的日志记录器。 |
+| `sessionId` | `string` | 用于日志或测试的固定标识符。默认自动生成。 |
+| `initialItems` | `AgentInputItem[]` | 用现有历史条目初始化会话。 |
+| `logger` | `Logger` | 替换用于输出调试信息的日志记录器。 |
 
-`MemorySession` 将所有内容存储在本地进程内存中，因此会在进程退出时重置。
+`MemorySession` 将所有条目保存在本地进程的内存中，进程退出后这些条目就会丢失。
 
 ---
 
 ## 会话的核心行为
 
-### 运行器如何使用会话
+### 运行器的会话处理流程
 
-- **每次运行前**，运行器会检索会话历史记录，将其与新一轮的输入合并，并将合并后的列表传给智能体。
-- **非流式运行结束后**，运行器会使用 `session.addItems()` 保存新输入和生成的条目。
-- **对于流式运行**，运行器会先写入用户输入，并在本轮完成后追加流式输出。
-- **从 `RunResult.state` 恢复时**（用于审批或其他中断情况），请继续传入同一个 `session`。恢复的轮次会被添加到记忆中，无需重新准备输入。
+- **每次运行前**，运行器会获取会话历史，将其与新一轮输入合并，再把合并后的列表传给智能体。
+- **非流式运行结束后**，运行器会调用 `session.addItems()` 保存新输入和生成的条目。
+- **在流式运行中**，运行器会先写入用户输入，再在该轮结束后追加流式输出。
+- **从 `RunResult.state` 恢复运行时**（例如遇到审批或其他中断），请继续传入同一个 `session`。恢复后，该轮次会添加到记忆中，无需重新准备输入。
 
-[交接](/openai-agents-js/zh/guides/handoffs/#input-filters)中的输入过滤器会影响本地会话保存哪些工具调用及其结果。
+[交接过滤器](/openai-agents-js/zh/guides/handoffs/#input-filters)可能会影响本地会话保存哪些工具调用和结果。
 
-当输出护栏拒绝用于结束运行的函数工具结果时，运行器不会将被拒绝的原始结果添加到新的会话历史记录中。对于可识别的函数调用与结果对，运行器会持久化一个可安全重放的占位符；对于归属不明确的当前响应尾部条目，则会将其省略，而不是存储无法确认归属的输出。此保护机制不会撤销外部工具的副作用，也不会删除应用在会话处理流程之外存储的数据。
+当输出护栏拒绝一个作为最终输出的函数工具结果时，运行器不会把被拒绝的原始结果加入新的会话历史。如果能识别匹配的函数调用与结果，运行器会持久化一个可安全重放的占位条目；如果无法确认当前响应末尾条目的归属，则会省略这部分条目，而不是保存归属不明的输出。这项保护不会撤销工具已经产生的外部副作用，也不会删除应用在会话处理流程之外保存的数据。
 
 ---
 
 ### 历史记录的查看与编辑
 
-会话提供了简单的 CRUD 辅助方法，便于你构建"撤销""清空聊天"或审计功能。
+会话提供了简单的 CRUD 方法，可用于实现"撤销""清空聊天记录"或审计等功能。
 
-<Code lang="typescript" code={manageHistory} title="读取和编辑已存储的条目" />
+<Code lang="typescript" code={manageHistory} title="读取和编辑已保存的条目" />
 
-`session.getItems()` 返回已存储的 `AgentInputItem[]`。调用 `popItem()` 可以移除最后一个条目，方便用户在你重新运行智能体之前进行更正。
+`session.getItems()` 返回已保存的 `AgentInputItem[]`。调用 `popItem()` 可移除最后一个条目，方便用户在重新运行智能体前更正输入。
 
 ---
 
 ## 自定义存储与合并行为
 
-### 接入自己的存储
+### 自定义存储后端
 
-实现 `Session` 接口，即可使用 Redis、DynamoDB、SQLite 或其他数据存储来支持记忆功能。只需实现五个异步方法。
+实现 `Session` 接口，即可使用 Redis、DynamoDB、SQLite 或其他数据存储作为记忆后端。只需实现五个异步方法。
 
 <Code lang="typescript" code={customSession} title="自定义内存会话实现" />
 
-自定义会话让你可以实施保留策略、添加加密，或在持久化每轮对话之前为其附加元数据。
+自定义会话支持执行数据保留策略、添加加密，也可以在持久化之前为每一轮对话附加元数据。
 
-### 确保自定义持久化的原子性和幂等性
+### 自定义持久化的原子性与幂等性
 
-对于能够以原子方式更新历史记录并记录操作标识符的后端，请实现可选的 `SessionHistoryTransactionAwareSession` 接口。其 `applyHistoryTransaction(...)` 方法会接收一个稳定的 `operationId`，以及以下两种事务形式之一：
+如果后端能以原子方式更新历史记录并保存操作标识符，可以实现可选的 `SessionHistoryTransactionAwareSession` 接口。其 `applyHistoryTransaction(...)` 方法接收一个固定的 `operationId`，以及以下两种事务之一：
 
-- `append_items` 追加一组历史记录条目。
-- `replace_suffix` 仅在当前存储的尾部条目仍与预期一致时，替换该段尾部条目。
+- `append_items` 追加一组历史条目。
+- `replace_suffix` 仅当当前存储的历史末尾仍与预期匹配时，才替换该部分条目。
 
-请在同一个后端事务中持久化操作标识符和历史记录变更。使用相同事务重复提交同一个操作标识符时，必须成功，但不能重复应用该事务。如果复用同一个标识符却提交了不同内容，或者在预期的尾部条目已发生变化后应用 `replace_suffix`，则必须失败，且不得更改历史记录。这样，运行器就能在重试和可恢复的输出护栏流程中，安全地协调已持久化的输出。
+在同一个后端事务中持久化操作标识符和对历史记录的修改。使用相同的操作标识符重复提交同一事务时，调用必须成功，但不能重复应用修改。如果使用同一标识符提交不同内容，或在预期的历史末尾已发生变化后执行 `replace_suffix`，操作必须失败，且不得更改历史记录。这样，运行器就能在重试和可恢复的输出护栏流程中安全地协调已持久化的输出。
 
-`MemorySession` 实现了这一约定，可供参考。现有 `Session` 实现即使不实现此接口也仍然有效，但不会启用支持事务的持久化路径。
+`MemorySession` 实现了这一约定，可作为参考。现有的 `Session` 实现无需实现该接口仍然有效，但不会使用支持事务的持久化流程。
 
-### 使用运行上下文限定自定义会话的作用域
+### 基于运行上下文的自定义会话隔离
 
-当自定义会话需要当前的 `RunContext` 来进行存储路由或获取元数据时，请实现 `RunContextAwareSession<TContext>`，并将 `acceptsRunContext` 设置为 `true`。运行器会将同一个上下文实例传给运行期间的所有历史记录操作，包括流式持久化和恢复后的运行。仅实现 `Session` 的会话会保留现有的方法签名，调用时不会传入额外参数。
+如果自定义会话需要使用当前 `RunContext` 进行存储路由或获取元数据，请实现 `RunContextAwareSession<TContext>` 并将 `acceptsRunContext` 设为 `true`。运行器会将同一个上下文实例传给一次运行中的所有历史记录操作，包括流式传输期间的持久化操作以及恢复运行时的操作。仅实现 `Session` 的会话保留原有的方法签名，调用时不会传入额外参数。
 
 <Code
   lang="typescript"
   code={contextAwareSession}
-  title="使用运行上下文对会话历史记录进行分区"
+  title="按运行上下文划分会话历史"
 />
 
-`OpenAIResponsesCompactionSession` 不会将运行上下文转发给底层会话。如果需要结合使用这些功能，请为每个上下文作用域维护一个独立的压缩会话实例。
+`OpenAIResponsesCompactionSession` 不会将运行上下文转发给底层会话。如果同时使用这两项功能，请为每个上下文作用域单独创建一个压缩会话实例。
 
 ---
 
-### 控制历史记录与新条目的合并方式
+### 历史记录与新条目的合并方式
 
-当你传入 `AgentInputItem` 数组作为运行输入时，请提供一个 `sessionInputCallback`，以确定性的方式将这些条目与已存储的历史记录合并。运行器会加载现有历史记录，在**调用模型之前**调用你的回调，并将返回的数组作为本轮的完整输入传给模型。这个钩子非常适合用于裁剪旧条目、对工具结果去重，或仅突出你希望模型看到的上下文。
+默认情况下，运行器会将会话历史放在新输入之前。要自定义合并方式，请传入 `sessionInputCallback`。该回调通过两个独立的数组分别接收历史记录和新输入。如果新输入是字符串，运行器会先将其转换为用户消息，再调用回调。任何 `callModelInputFilter` 都会在合并之后运行。
+
+按固定条目数截取历史可能会拆开一个轮次。例如，模型可能收到工具结果，却收不到产生该结果的调用。向推理模型重放函数调用时，请将相关的[推理条目](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context)、调用和结果放在一起，并保留原有顺序。
+
+如果应用保存的是完整轮次，并且可以省略较早的对话，可以参考此示例。仅当每轮都恰好包含一条用户消息和一条已完成的助手回复，且两者都只有一个文本部分时，回调才只保留最近四轮。否则，它会保留收到的全部历史记录。
 
 <Code
   lang="typescript"
   code={sessionInputCallback}
-  title="使用 sessionInputCallback 截断历史记录"
+  title="使用 sessionInputCallback 保留最近四轮文本对话"
 />
 
-对于字符串输入，运行器会自动合并历史记录，因此回调是可选的。只有当本轮输入已经是条目数组时，回调才会运行。
+运行器加载历史记录后，回调才会筛选要传给模型的上下文。从模型输入中省略较早的消息，不会将这些消息从会话中删除。
 
-如果你还使用了 `conversationId` 或 `previousResponseId`，请在回调结果中至少保留一个当前轮次的新条目。这些由服务器管理状态的 API 依赖当前轮次的增量数据。如果回调丢弃了所有新条目，SDK 会恢复原始的新输入并记录一条警告，而不是发送空的增量数据。
+如果同时使用 `conversationId` 或 `previousResponseId`，请确保回调返回的结果中至少保留当前轮次的一个新条目。这些由服务器管理状态的 API 依赖当前轮次的增量输入。如果回调丢弃了所有新条目，SDK 会恢复原始的新输入并记录一条警告，而不是发送空的增量输入。
 
 ---
 
-## 可恢复的运行
+## 可恢复运行
 
-### 审批与可恢复运行的处理
+### 审批与运行恢复
 
-人工干预流程通常会暂停运行以等待审批：
+人机协作流程通常会暂停运行以等待审批：
 
 <Code
   lang="typescript"
@@ -249,62 +261,62 @@ import resumableRunExample from '../../../../../../examples/docs/sessions/resuma
   title="使用同一个会话恢复运行"
 />
 
-从之前的 `RunState` 恢复时，新一轮会追加到同一份记忆记录中，以维护单一的对话历史记录。大多数人工干预（HITL）审批检查点都通过 `RunState` 完成状态的保存与恢复，同时由会话保持对话历史记录的完整性。
+从先前的 `RunState` 恢复时，新轮次会追加到同一份记忆记录中，以保留一份连续的对话历史。大多数人机协作（HITL）审批检查点都可以通过 `RunState` 保存并恢复，同时由会话保持对话历史的完整性。
 
-当已获批准的函数工具结果可能成为最终输出时，输出护栏会施加更严格的边界。在 SDK 能够确认归属的情况下，当前的 `RunState` 模式会精确记录当前响应中生成条目的归属，使受支持的、涉及输出的审批检查点能够在保留完整会话历史记录的情况下恢复运行。SDK 会在进一步产生模型、工具或会话副作用之前验证该归属。对于旧版快照，以及归属信息缺失、无效或不明确的检查点，SDK 仍会出于安全考虑拒绝继续执行。当 SDK 报告这种情况时，请使用安全输入开始新的运行；不要通过重放原始条目来绕过此限制。
+如果获批后执行的函数工具所返回的结果可能成为最终输出，输出护栏会施加更严格的限制。当 SDK 能够确切判定生成条目是否属于当前响应时，当前版本的 `RunState` 模式会准确记录这种归属关系，使受支持且会产生输出的审批检查点能够在保留完整会话历史的情况下恢复。SDK 会先验证条目归属，再执行任何会对模型、工具或会话产生副作用的操作。对于旧版快照，以及归属信息缺失、无效或不明确的检查点，SDK 仍会拒绝恢复。如果 SDK 报告了这种情况，请使用安全的输入开始新一次运行，不要通过重放原始条目来绕过限制。
 
 ---
 
 ## 进阶：历史记录压缩
 
-### 自动压缩 OpenAI Responses 历史记录
+### OpenAI Responses 历史记录的自动压缩
 
-`OpenAIResponsesCompactionSession` 可以装饰任意 `Session`，并使用 OpenAI Responses API 将较长的已存储历史记录替换为更短的等效对话条目列表。每轮持久化后，运行器都会将最新的 `responseId` 传给 `runCompaction`；当你的决策钩子返回 true 时，该方法会调用 `responses.compact`。根据 `compactionMode` 的不同，请求会基于最新的 Responses API 响应链或会话的当前条目构建。默认触发器会在累积至少 10 个非用户条目时进行压缩；你可以覆盖 `shouldTriggerCompaction`，根据 token 数量或自定义启发式规则来决定何时压缩。压缩返回后，装饰器会清空底层会话，并用缩减后的条目列表重新写入，因此请避免将其与 `OpenAIConversationsSession` 搭配使用，后者采用不同的服务器端历史记录管理流程。
+`OpenAIResponsesCompactionSession` 可以包装任意 `Session`，并通过 OpenAI Responses API 将较长的已存历史替换为更短的等效对话条目列表。每轮持久化后，运行器都会将最新的 `responseId` 传给 `runCompaction`。如果判断是否触发压缩的钩子返回 `true`，`runCompaction` 就会调用 `responses.compact`。根据 `compactionMode` 的设置，压缩请求会基于最新的 Responses API 响应链或会话中的当前条目构建。默认情况下，累计至少 10 个非用户条目就会触发压缩；您可以重写 `shouldTriggerCompaction`，改为按 token 数量或自定义规则判断。压缩返回结果后，包装器会清空底层会话，再写入压缩后的条目列表。因此，请避免将它与 `OpenAIConversationsSession` 搭配使用，后者采用不同的服务器端历史管理流程。
 
 <Code
   lang="typescript"
   code={responsesCompactionSession}
-  title="使用 OpenAIResponsesCompactionSession 装饰会话"
+  title="用 OpenAIResponsesCompactionSession 包装会话"
 />
 
 `OpenAIResponsesCompactionSession` 构造函数选项：
 
 | 选项 | 类型 | 说明 |
 | --- | --- | --- |
-| `client` | `OpenAIClient` | 用于 `responses.compact` 的客户端。如果省略，会话会使用通过 `setDefaultOpenAIClient()` 设置的客户端，或使用环境凭据创建一个客户端。`setDefaultOpenAIKey()` 不适用。 |
-| `underlyingSession` | `Session` | 用于存储的底层会话，将被清空并写入压缩后的条目。默认为用于演示的内存会话，且不能是 `OpenAIConversationsSession`。 |
-| `model` | `OpenAI.ResponsesModel` | 用于压缩请求的模型。默认为 SDK 当前的默认 OpenAI 模型。 |
-| `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | 控制压缩使用服务器端响应链还是本地输入条目。 |
-| `maxRollbackItems` | `number` | 回滚快照中可存储的最大条目数。省略则不限制快照大小。请使用小于 `Number.MAX_SAFE_INTEGER` 的正整数。 |
-| `shouldTriggerCompaction` | `(context) => boolean \| Promise<boolean>` | 自定义触发钩子，依据包括 `responseId`、`compactionMode`、候选条目和当前会话条目。 |
+| `client` | `OpenAIClient` | 用于调用 `responses.compact` 的客户端。如果省略，会话会使用通过 `setDefaultOpenAIClient()` 设置的客户端，或使用环境中的凭据创建客户端。`setDefaultOpenAIKey()` 在此处不生效。 |
+| `underlyingSession` | `Session` | 底层会话存储，压缩后会先清空再写入压缩后的条目。默认使用适合演示的内存会话，不能使用 `OpenAIConversationsSession`。 |
+| `model` | `OpenAI.ResponsesModel` | 压缩请求使用的模型。默认为 SDK 当前的默认 OpenAI 模型。 |
+| `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | 控制压缩时使用服务器端响应链还是本地输入条目。 |
+| `maxRollbackItems` | `number` | 回滚快照中可保存的最大条目数。省略时不限制快照大小。请使用小于 `Number.MAX_SAFE_INTEGER` 的正整数。 |
+| `shouldTriggerCompaction` | `(context) => boolean \| Promise<boolean>` | 自定义触发钩子，可根据 `responseId`、`compactionMode`、候选条目和当前会话条目判断是否触发压缩。 |
 
-如果你已经通过 Responses API 的响应 ID 串联各轮对话，`compactionMode: 'previous_response_id'` 会很有用。`compactionMode: 'input'` 则根据当前会话条目重新构建压缩请求，适用于响应链不可用，或希望以底层会话内容作为权威数据源的情况。
+`compactionMode: 'previous_response_id'` 适用于已经使用 Responses API 响应 ID 串联各轮对话的情况。`compactionMode: 'input'` 则根据当前会话条目重新构建压缩请求，适用于响应链不可用，或希望以底层会话的内容为准的情况。
 
 `runCompaction(args)` 选项：
 
 | 选项 | 类型 | 说明 |
 | --- | --- | --- |
-| `responseId` | `string` | 用于 `previous_response_id` 模式的最新 Responses API 响应 ID。 |
-| `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | 可选，用于在单次调用中覆盖已配置的模式。 |
-| `store` | `boolean` | 表示上一次运行是否存储了服务器端状态。 |
-| `force` | `boolean` | 绕过 `shouldTriggerCompaction`。历史记录安全检查仍然适用。 |
+| `responseId` | `string` | `previous_response_id` 模式使用的最新 Responses API 响应 ID。 |
+| `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | 可选，仅在本次调用中覆盖已配置的模式。 |
+| `store` | `boolean` | 表示上一次运行是否在服务器端保存了状态。 |
+| `force` | `boolean` | 跳过 `shouldTriggerCompaction`。历史记录安全检查仍然适用。 |
 
-`OpenAIResponsesCompactionSession` 会串行执行通过同一个包装器实例发起的修改操作。对 `runCompaction()`、`addItems()`、`popItem()` 和 `clearSession()` 的调用会按调用顺序执行，且在某个操作被拒绝后队列仍会继续处理，因此后续的包装器修改操作不会与替换或回滚交错执行。成功的替换或回滚会使包装器缓存的历史记录与底层会话保持一致。如果替换和恢复都失败，请先恢复底层会话，再继续操作。这一顺序保证不会协调其他包装器实例，也不会协调对 `underlyingSession` 的直接修改；请在应用中协调这些访问路径。
+`OpenAIResponsesCompactionSession` 会将通过同一个包装器实例发起的修改操作串行执行。`runCompaction()`、`addItems()`、`popItem()` 和 `clearSession()` 按调用顺序执行。即使某个操作失败，队列也会继续处理后续操作，因此后续修改不会与替换或回滚交错执行。替换或回滚成功后，包装器缓存的历史记录会与底层会话保持一致。如果替换和恢复都失败，请先修复底层会话，再继续操作。这项顺序保证不涵盖其他包装器实例，也不涵盖对 `underlyingSession` 的直接修改；请在应用中自行协调这些访问路径。
 
-自动压缩还会验证当前运行是否仍拥有其读取的历史记录快照。如果另一个操作在自动压缩开始前更改了包装器的历史记录，SDK 会保留较新的历史记录，并跳过此次压缩尝试。后续运行或显式调用 `runCompaction()` 可以压缩更新后的历史记录。
+自动压缩还会验证此次运行读取的历史快照是否仍然有效。如果在自动压缩开始前，另一项操作更改了包装器的历史记录，SDK 会保留较新的历史记录，并跳过本次压缩。后续运行或显式调用 `runCompaction()` 时，可以压缩更新后的历史记录。
 
-#### 用于低延迟流式传输的手动压缩
+#### 低延迟流式传输的手动压缩
 
-压缩会清空并重新写入底层会话，因此 SDK 会等待压缩完成后才将流式运行标记为完成。如果压缩开销较大，`result.completed` 可能会在最后一个输出 token 之后仍保持待完成状态数秒。若要实现低延迟流式传输或更快的轮次切换，请禁用自动压缩，并在各轮之间（或空闲时）自行调用 `runCompaction`。
+压缩会清空并重写底层会话，因此 SDK 会等到压缩结束后才将流式运行标记为完成。如果压缩耗时较长，最后一个输出 token 发出后，`result.completed` 可能仍有几秒处于待完成状态。要降低流式传输延迟或更快开始下一轮，请禁用自动压缩，并在轮次之间或空闲时自行调用 `runCompaction`。
 
 <Code
   lang="typescript"
   code={manualCompactionSession}
-  title="禁用自动压缩并在各轮之间进行压缩"
+  title="禁用自动压缩并在轮次之间手动压缩"
 />
 
-使用 `runCompaction({ force: true })` 可以在归档或交接对话之前请求压缩。如果会话检测到 `input` 模式下的手动压缩会遗漏已存储的条目，它会抛出 `UserError`，并保持历史记录不变。请重试该调用。如果错误持续出现，请确保底层会话在调用 `getItems()` 且未指定数量限制时返回完整的历史记录。
+使用 `runCompaction({ force: true })`，可在归档或移交对话之前请求压缩。如果会话检测到在 `input` 模式下手动压缩会遗漏已保存的条目，它会抛出 `UserError`，并保持历史记录不变。请重试该调用。如果错误仍然存在，请确认调用 `getItems()` 时不传入数量限制，底层会话就会返回完整的历史记录。
 
-`maxRollbackItems` 限制了替换历史记录失败时，会话可保存用于恢复的条目数量。它不会截断已存储的历史记录或模型输入。会话会在调用压缩 API 之前检查此限制，并在替换历史记录之前再次检查。如果快照超出限制，即使是强制调用也会抛出 `UserError`，并保持已存储的历史记录不变。
+`maxRollbackItems` 限制会话可为替换失败后的恢复操作保存多少条目。它不会截断已保存的历史记录或模型输入。会话会在调用压缩 API 前检查此限制，并在替换历史记录之前再次检查。如果快照超出限制，即使强制压缩也会抛出 `UserError`，并保持已保存的历史记录不变。
 
-通过 `DEBUG=openai-agents:openai:compaction` 启用调试日志，即可追踪压缩决策。
+设置 `DEBUG=openai-agents:openai:compaction` 可启用调试日志，追踪压缩决策。

@@ -6,14 +6,17 @@ canonicalHeadingIds:
     id: 'export-loop-lifecycle'
     aliases:
       - '导出循环生命周期'
+      - '导出循环的生命周期'
   - depth: 2
     id: 'traces-and-spans'
     aliases:
       - '追踪与跨度'
+      - '追踪记录与跨度'
   - depth: 2
     id: 'default-tracing'
     aliases:
       - '默认追踪'
+      - '默认追踪行为'
   - depth: 3
     id: 'voice-agent-tracing'
     aliases:
@@ -24,14 +27,18 @@ canonicalHeadingIds:
     aliases:
       - '更高层级的追踪'
       - '高层级追踪'
+      - '上层追踪记录'
   - depth: 2
     id: 'creating-traces'
     aliases:
       - '追踪创建'
+      - '追踪记录的创建'
+      - '追踪的创建'
   - depth: 2
     id: 'creating-spans'
     aliases:
       - '跨度创建'
+      - '跨度的创建'
   - depth: 2
     id: 'sensitive-data'
     aliases:
@@ -54,7 +61,7 @@ import { Aside, Code } from '@astrojs/starlight/components';
 import customTraceExample from '../../../../../../examples/docs/custom-trace.ts?raw';
 import cloudflareWorkers from '../../../../../../examples/docs/tracing/cloudflareWorkers.ts?raw';
 
-Agents SDK 内置了追踪功能，可全面记录智能体运行期间的事件：LLM 生成、工具调用、交接、护栏，甚至自定义事件。借助[追踪控制面板](https://platform.openai.com/traces)，您可以在开发和生产环境中调试、可视化和监控工作流。
+Agents SDK 内置追踪功能，可全面记录智能体运行期间发生的事件，包括 LLM 生成、工具调用、交接、护栏，甚至自定义事件。通过[追踪仪表板](https://platform.openai.com/traces)，你可以在开发和生产环境中调试、可视化和监控工作流。
 
 <Aside type="note">
 
@@ -62,20 +69,26 @@ Agents SDK 内置了追踪功能，可全面记录智能体运行期间的事件
 
 在服务器环境中，有两种方式可以禁用追踪：
 
-1. 设置环境变量 `OPENAI_AGENTS_DISABLE_TRACING=1`，全局禁用追踪
-2. 在 `new Runner(...)` 中将 [`RunConfig.tracingDisabled`](/openai-agents-js/openai/agents-core/type-aliases/runconfig/#tracingdisabled) 设置为 `true`，禁用该 runner 的追踪
+1. 将环境变量 `OPENAI_AGENTS_DISABLE_TRACING=1`，即可全局禁用追踪。
+2. 在 `new Runner(...)` 中将 [`RunConfig.tracingDisabled`](/openai-agents-js/openai/agents-core/type-aliases/runconfig/#tracingdisabled) 设为 `true`，即可禁用该运行器的追踪。
 
-**_对于在零数据保留（ZDR）政策下使用 OpenAI API 的组织，追踪功能不可用。_**
+**_使用 OpenAI API 且实行零数据保留（ZDR）政策的组织无法使用追踪功能。_**
 
 </Aside>
 
-## 导出循环生命周期
+## 导出循环的生命周期
 
-在受支持的服务器运行时中，追踪会定期导出。在某些运行时（包括 Cloudflare Workers）中，虽然追踪本身仍然启用，但自动导出循环不可用。在这些环境中，您应在请求生命周期内调用 `getGlobalTraceProvider().forceFlush()`，以便在运行时被销毁之前导出队列中的追踪。
+`@openai/agents` 中的默认 `BatchTraceProcessor` 会在每条追踪开始时将其加入队列，并在每个跨度结束时将其加入队列。处理器可以在不同批次中导出一条追踪及其跨度。
 
-此建议不适用于浏览器，因为浏览器中的追踪默认禁用。
+在受支持的服务器运行时中，处理器会定期批量导出；如果队列大小超过阈值，则会提前导出。长时间运行的工作进程通常可以依赖这种后台导出机制。
 
-例如，在 Cloudflare Worker 中，您应将代码放入 `try/catch/finally` 块中，并将 `forceFlush()` 与 `waitUntil` 配合使用，确保在 worker 退出之前导出追踪。
+要在作业结束时刷新队列，请等待 `run()` 及其外层的 `withTrace()` 调用（如有）完成。对于流式传输运行，还要等待 `stream.completed`。然后调用 `await getGlobalTraceProvider().forceFlush()`。刷新不包括仍未结束的跨度。
+
+默认处理器会尝试导出调用 `forceFlush()` 时已在队列中的项。该调用会等待这些导出尝试以及已经在进行的导出结束。即使数据未能送达，Promise 也可能正常兑现。如果缺少某个跨度，请检查 SDK 日志中是否有导出错误或序列化警告。
+
+此说明不适用于浏览器，因为浏览器默认禁用追踪。
+
+在 Cloudflare Workers 中，追踪默认启用，但自动导出循环不可用。请在请求处理程序的 `finally` 块中，将 `forceFlush()` 返回的 Promise 传给 `ctx.waitUntil()`。这样，即使请求失败，导出器也有时间完成导出。
 
 <Code
   lang="typescript"
@@ -85,90 +98,94 @@ Agents SDK 内置了追踪功能，可全面记录智能体运行期间的事件
 
 ## 追踪与跨度
 
-- **追踪**表示一个"工作流"的单次端到端操作，由多个跨度组成。追踪具有以下属性：
-  - `workflow_name`：逻辑工作流或应用的名称。例如"代码生成"或"客户服务"。
-  - `trace_id`：追踪的唯一 ID。如果未提供，则自动生成。格式必须为 `trace_<32_alphanumeric>`。
-  - `group_id`：可选的分组 ID，用于关联同一对话中的多个追踪。例如，您可以使用聊天线程 ID。
-  - `disabled`：如果为 True，则不会记录该追踪。
+- **追踪**表示工作流中的一次端到端操作，由多个跨度组成。追踪具有以下属性：
+  - `workflow_name`：工作流或应用的逻辑名称，例如"代码生成"或"客户服务"。
+  - `trace_id`：追踪的唯一 ID。如果未传入此值，系统会自动生成。必须采用 `trace_<32_alphanumeric>` 格式。
+  - `group_id`：可选的分组 ID，用于关联同一对话中的多条追踪。例如，可以使用聊天线程 ID。
+  - `disabled`：如果为 `true`，则不会记录这条追踪。
   - `metadata`：追踪的可选元数据。
-- **跨度**表示具有开始和结束时间的操作。跨度包含：
+- **跨度**表示具有开始和结束时间的操作。跨度包含以下字段：
   - `started_at` 和 `ended_at` 时间戳。
-  - `trace_id`，表示其所属的追踪
-  - `parent_id`，指向此跨度的父跨度（如果有）
-  - `span_data`，包含跨度的相关信息。例如，`AgentSpanData` 包含智能体的相关信息，`GenerationSpanData` 包含 LLM 生成的相关信息，等等。
+  - `trace_id`：标识该跨度所属的追踪。
+  - `parent_id`：指向该跨度的父跨度（如果有）。
+  - `span_data`：跨度相关信息。例如，`AgentSpanData` 包含智能体信息，`GenerationSpanData` 包含 LLM 生成信息等。
 
 ## 默认追踪
 
 默认情况下，SDK 会追踪以下内容：
 
-- 整个 `run()` 或 `Runner.run()` 包含在一个 `Trace` 中。
-- 每次顶层 runner 调用包含在一个 `TaskSpan` 中。
-- 每次智能体运行包含在一个 `AgentSpan` 中。
-- 智能体循环的每次迭代包含在一个 `TurnSpan` 中。
-- LLM 生成包含在一个 `GenerationSpan` 中。
-- 每次函数工具调用包含在一个 `FunctionSpan` 中。
-- 护栏包含在一个 `GuardrailSpan` 中。
-- 交接包含在一个 `HandoffSpan` 中。
+- 整个 `run()` 或 `Runner.run()` 调用由一个 `Trace` 包裹。
+- 每次顶层运行器调用由一个 `TaskSpan` 包裹。
+- 智能体每次运行都由一个 `AgentSpan` 包裹。
+- 智能体循环的每次迭代都由一个 `TurnSpan` 包裹。
+- 每次 LLM 生成都由一个 `GenerationSpan` 包裹。
+- 每次函数工具调用都由一个 `FunctionSpan` 包裹。
+- 每次护栏执行都由一个 `GuardrailSpan` 包裹。
+- 每次交接都由一个 `HandoffSpan` 包裹。
 
-默认层级结构为 `TaskSpan` → `AgentSpan` → `TurnSpan`，模型和工具操作嵌套在轮次之下。任务跨度汇总该次调用的请求和 token 用量。每个轮次跨度记录轮次编号、智能体名称，以及输入、输出、缓存输入和缓存写入的 token 数量。
+默认层级为 `TaskSpan` → `AgentSpan` → `TurnSpan`，模型和工具操作嵌套在轮次跨度下。任务跨度汇总该次调用的请求和 token 用量。每个轮次跨度记录轮次编号、智能体名称，以及输入、输出、缓存输入和缓存写入的 token 数量。
 
-任务跨度和轮次跨度默认启用。在 `Runner` 或单次运行中设置 `tracing: { includeTaskAndTurnSpans: false }`，即可省略这一额外的层级结构。单次运行的追踪选项会覆盖 runner 级别的设置。
+任务跨度和轮次跨度默认启用。要省略这些额外层级，可在 `Runner` 或单次运行上设置 `tracing: { includeTaskAndTurnSpans: false }`。单次运行的追踪选项优先于运行器级别的设置。
 
-默认情况下，追踪名称为"Agent workflow"。您可以在使用 `withTrace` 时设置此名称，也可以通过 [`RunConfig.workflowName`](/openai-agents-js/openai/agents-core/type-aliases/runconfig/#workflowname) 配置名称和其他属性。
+追踪的默认名称为"Agent workflow"。你可以使用 `withTrace` 设置名称，也可以通过 [`RunConfig.workflowName`](/openai-agents-js/openai/agents-core/type-aliases/runconfig/#workflowname) 等配置项设置名称及其他属性。
 
-此外，您可以设置[自定义追踪处理器](#custom-tracing-processors)，将追踪推送到其他目标位置（作为替代目标或附加目标）。
+此外，你还可以设置[自定义追踪处理器](#custom-tracing-processors)，将追踪发送到其他目的地，以替代或补充默认目的地。
 
 ### 语音智能体追踪
 
-如果您将 `RealtimeAgent` 和 `RealtimeSession` 与默认的 OpenAI Realtime API 配合使用，追踪会在 Realtime API 端自动进行，除非您在 `RealtimeSession` 上使用 `tracingDisabled: true` 或通过 `OPENAI_AGENTS_DISABLE_TRACING` 环境变量将其禁用。
+如果你使用 `RealtimeAgent` 和 `RealtimeSession` 并连接到默认的 OpenAI Realtime API，追踪会自动在 Realtime API 端进行。你可以在 `RealtimeSession` 上设置 `tracingDisabled: true`，或使用环境变量 `OPENAI_AGENTS_DISABLE_TRACING` 禁用追踪。
 
-更多详情，请参阅[语音智能体概述](/openai-agents-js/zh/guides/voice-agents)。
+有关详情，请参阅[语音智能体概述](/openai-agents-js/zh/guides/voice-agents)。
 
 ## 高层级追踪
 
-有时，您可能希望将多次 `run()` 调用纳入同一个追踪。您可以将整个代码放入 `withTrace()` 中来实现。
+有时，你可能希望将多次 `run()` 调用归入同一条追踪。为此，可以用 `withTrace()` 包裹整段代码。
 
 <Code lang="typescript" code={customTraceExample} />
 
-1. 由于两次 `run` 调用都包含在一个 `withTrace()` 中，因此各次运行会成为整体追踪的一部分，而不是创建两个追踪。
+1. 由于两次 `run` 调用都由同一个 `withTrace()` 包裹，这两次运行会归入同一条整体追踪，而不是分别创建两条追踪。
 
-## 追踪创建
+## 追踪的创建
 
-您可以使用 [`withTrace()`](/openai-agents-js/openai/agents-core/functions/withtrace/) 函数创建追踪。也可以使用 `getGlobalTraceProvider().createTrace()` 手动创建新追踪，并将其传入 `withTrace()`。
+你可以使用 [`withTrace()`](/openai-agents-js/openai/agents-core/functions/withtrace/) 函数创建追踪。也可以用 `getGlobalTraceProvider().createTrace()` 手动创建一条新追踪，再将其传给 `withTrace()`。
 
-当前追踪通过 [Node.js `AsyncLocalStorage`](https://nodejs.org/api/async_context.html#class-asynclocalstorage) 或相应环境的 polyfill 进行跟踪。这意味着它能够自动支持并发。
+当前追踪通过 [Node.js 的 `AsyncLocalStorage`](https://nodejs.org/api/async_context.html#class-asynclocalstorage) 或相应环境的兼容实现进行跟踪，因此自动支持并发。
 
-## 跨度创建
+## 跨度的创建
 
-您可以使用各种 `create*Span()` 方法创建跨度，例如 `createTaskSpan()`、`createTurnSpan()`、`createGenerationSpan()` 和 `createFunctionSpan()`。相应的辅助函数（例如 `withTaskSpan()` 和 `withTurnSpan()`）会为回调创建跨度并管理其生命周期。通常，您不需要手动创建跨度。您可以使用 [`createCustomSpan()`](/openai-agents-js/openai/agents-core/functions/createcustomspan/) 函数跟踪自定义跨度信息。
+SDK 会自动将新跨度嵌套在活动追踪的当前跨度下。`withTaskSpan()` 和 `withTurnSpan()` 等辅助函数会管理回调执行前后的跨度生命周期。你也可以使用 `createTaskSpan()`、`createTurnSpan()`、`createGenerationSpan()` 和 `createFunctionSpan()` 手动管理跨度。
 
-跨度会自动归属于当前追踪，并嵌套在最近的当前跨度之下。当前跨度通过 [Node.js `AsyncLocalStorage`](https://nodejs.org/api/async_context.html#class-asynclocalstorage) 或相应环境的 polyfill 进行跟踪。
+要用自定义跨度记录一次运行，请先使用 `withTrace()` 启动一条追踪，或复用现有的活动追踪。在追踪内，使用 `await` 等待 `withCustomSpan()`。将异步回调作为第一个参数传入，并将 `{ data: { name: "Answer question" } }` 之类的选项作为第二个参数传入。在回调中使用 `await` 等待 `runner.run()`，这样 SDK 就会将此次运行嵌套在自定义跨度下。
+
+如果没有活动追踪，`withCustomSpan()` 会在执行回调前拒绝，因此运行不会开始。如果未指定父级且没有活动追踪，较底层的 [`createCustomSpan()`](/openai-agents-js/openai/agents-core/functions/createcustomspan/) 会返回一个不执行任何操作的跨度。
 
 ## 敏感数据
 
-某些跨度可能会捕获潜在的敏感数据。
+某些跨度可能会记录敏感数据。
 
-`createGenerationSpan()` 会存储 LLM 生成的输入和输出，`createFunctionSpan()` 会存储函数调用的输入和输出。这些内容可能包含敏感数据，因此您可以通过 [`RunConfig.traceIncludeSensitiveData`](/openai-agents-js/openai/agents-core/type-aliases/runconfig/#traceincludesensitivedata) 禁用此类数据的捕获。
+`createGenerationSpan()` 会存储 LLM 生成的输入和输出，`createFunctionSpan()` 会存储函数调用的输入和输出。这些内容可能包含敏感数据，因此你可以通过 [`RunConfig.traceIncludeSensitiveData`](/openai-agents-js/openai/agents-core/type-aliases/runconfig/#traceincludesensitivedata) 禁止记录此类数据。
+
+将 `traceIncludeSensitiveData` 设为 `false` 不会对自定义跨度的名称或你在 `options.data.data` 中提供的任何数据进行脱敏。请勿在这两个字段中填入敏感值。
 
 ## OpenAI 追踪导出器
 
-在受支持的服务器运行时中，默认追踪配置已会将数据导出到 OpenAI。如果追踪导出需要使用与 `OPENAI_API_KEY` 不同的凭据，请使用 `setTracingExportApiKey()`。
+在受支持的服务器运行时中，默认追踪配置已将追踪导出到 OpenAI。如果追踪导出需要使用不同于 `OPENAI_API_KEY` 的凭据，请使用 `setTracingExportApiKey()`。
 
-如果您需要自定义数据接收行为，请自行实例化 [`OpenAITracingExporter`](/openai-agents-js/openai/agents-openai/classes/openaitracingexporter)，并通过 `setTraceProcessors(...)` 或 `addTraceProcessor(...)` 安装。该导出器支持 `apiKey`、`endpoint`、`organization`、`project`、`maxRetries`、`baseDelay` 和 `maxDelay`。
+如果需要自定义数据接收行为，请自行实例化 [`OpenAITracingExporter`](/openai-agents-js/openai/agents-openai/classes/openaitracingexporter)，并使用 `setTraceProcessors(...)` 或 `addTraceProcessor(...)` 安装。该导出器支持 `apiKey`、`endpoint`、`organization`、`project`、`maxRetries`、`baseDelay` 和 `maxDelay`。
 
-如果您替换了默认处理器，之后又想恢复使用带批处理器的默认 OpenAI 导出器，请调用 [`setDefaultOpenAITracingExporter()`](/openai-agents-js/openai/agents-openai/functions/setdefaultopenaitracingexporter/)。
+如果替换了默认处理器，之后又想恢复使用批处理器的默认 OpenAI 导出器，请调用 [`setDefaultOpenAITracingExporter()`](/openai-agents-js/openai/agents-openai/functions/setdefaultopenaitracingexporter/)。
 
 ## 自定义追踪处理器
 
-追踪的高层架构如下：
+追踪的整体架构如下：
 
-- 初始化时，我们会创建一个全局的 [`TraceProvider`](/openai-agents-js/openai/agents-core/classes/traceprovider)，它负责创建追踪，可通过 [`getGlobalTraceProvider()`](/openai-agents-js/openai/agents-core/functions/getglobaltraceprovider/) 访问。
-- 我们为 `TraceProvider` 配置一个 [`BatchTraceProcessor`](/openai-agents-js/openai/agents-core/classes/batchtraceprocessor/)，它会将追踪和跨度批量发送到 [`OpenAITracingExporter`](/openai-agents-js/openai/agents-openai/classes/openaitracingexporter/)，再由导出器将跨度和追踪批量导出到 OpenAI 后端。
+- 初始化时，SDK 会创建一个全局 [`TraceProvider`](/openai-agents-js/openai/agents-core/classes/traceprovider)，负责创建追踪。你可以通过 [`getGlobalTraceProvider()`](/openai-agents-js/openai/agents-core/functions/getglobaltraceprovider/) 访问它。
+- SDK 为 `TraceProvider` 配置一个 [`BatchTraceProcessor`](/openai-agents-js/openai/agents-core/classes/batchtraceprocessor/)，将追踪和跨度分批发送给 [`OpenAITracingExporter`](/openai-agents-js/openai/agents-openai/classes/openaitracingexporter/)。导出器再将这些追踪和跨度分批导出到 OpenAI 后端。
 
-要自定义此默认配置，将追踪发送到其他后端或附加后端，或修改导出器的行为，您有两种选择：
+如果你想自定义默认配置，将追踪发送到其他后端作为替代或补充，或者修改导出器的行为，有两种方式：
 
-1. [`addTraceProcessor()`](/openai-agents-js/openai/agents-core/functions/addtraceprocessor) 允许您添加一个**额外的**追踪处理器，在追踪和跨度就绪时接收它们。这样，除了将追踪发送到 OpenAI 后端，您还可以进行自己的处理。
-2. [`setTraceProcessors()`](/openai-agents-js/openai/agents-core/functions/settraceprocessors) 允许您用自己的追踪处理器**替换**默认处理器。这意味着，除非您包含一个负责发送数据到 OpenAI 后端的 `TracingProcessor`，否则追踪不会发送到 OpenAI 后端。
+1. [`addTraceProcessor()`](/openai-agents-js/openai/agents-core/functions/addtraceprocessor) 允许你**额外添加**一个追踪处理器，在追踪和跨度就绪时接收它们。这样，你可以在将追踪发送到 OpenAI 后端的同时自行处理这些数据。
+2. [`setTraceProcessors()`](/openai-agents-js/openai/agents-core/functions/settraceprocessors) 允许你用自己的追踪处理器**替换**默认处理器。除非你加入一个会向 OpenAI 后端发送追踪的 `TracingProcessor`，否则追踪不会发送到 OpenAI 后端。
 
 ## 外部追踪处理器列表
 

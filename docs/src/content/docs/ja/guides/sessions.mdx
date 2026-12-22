@@ -22,6 +22,7 @@ canonicalHeadingIds:
       - 'ランナーによるセッションの利用'
       - 'ランナーによるセッションの使用方法'
       - 'ランナーによるセッションの利用方法'
+      - 'ランナーによるセッションの使用'
   - depth: 3
     id: 'inspecting-and-editing-history'
     aliases:
@@ -30,11 +31,13 @@ canonicalHeadingIds:
     id: 'custom-storage-and-merge-behavior'
     aliases:
       - 'カスタムストレージとマージ動作'
+      - 'カスタムストレージとマージの動作'
   - depth: 3
     id: 'bring-your-own-storage'
     aliases:
       - '独自ストレージの利用'
       - '独自ストレージの使用'
+      - '独自のストレージの利用'
   - depth: 3
     id: 'make-custom-persistence-atomic-and-idempotent'
     aliases:
@@ -42,10 +45,12 @@ canonicalHeadingIds:
       - 'カスタム永続化の原子性と冪等性'
       - 'カスタム永続化のアトミック性と冪等性の確保'
       - 'カスタム永続化の原子性と冪等性の確保'
+      - 'カスタム永続化のアトミック性と冪等性'
   - depth: 3
     id: 'scope-custom-sessions-with-the-run-context'
     aliases:
       - '実行コンテキストによるカスタムセッションのスコープ設定'
+      - '実行コンテキストによるカスタムセッションのスコープ分け'
   - depth: 3
     id: 'control-how-history-and-new-items-merge'
     aliases:
@@ -53,6 +58,7 @@ canonicalHeadingIds:
       - '履歴と新規項目のマージ制御'
       - '履歴と新しい項目のマージ方法の制御'
       - '履歴と新しいアイテムのマージ方法の制御'
+      - '履歴と新規アイテムのマージ方法'
   - depth: 2
     id: 'resumable-runs'
     aliases:
@@ -67,6 +73,7 @@ canonicalHeadingIds:
       - '高度な機能履歴の圧縮'
       - '応用履歴の圧縮'
       - '応用-履歴の圧縮'
+      - '高度な機能-履歴の圧縮'
   - depth: 3
     id: 'compact-openai-responses-history-automatically'
     aliases:
@@ -78,6 +85,7 @@ canonicalHeadingIds:
       - '低レイテンシーストリーミング向けの手動圧縮'
       - '低レイテンシーのストリーミングのための手動圧縮'
       - '低レイテンシーのストリーミング向けの手動圧縮'
+      - '低遅延ストリーミングのための手動圧縮'
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -91,17 +99,17 @@ import manualCompactionSession from '../../../../../../examples/docs/sessions/re
 import memorySessionExample from '../../../../../../examples/docs/sessions/memorySession.ts?raw';
 import resumableRunExample from '../../../../../../examples/docs/sessions/resumableRun.ts?raw';
 
-セッションは、Agents SDK に **永続的なメモリレイヤー** を提供します。`Session` インターフェースを実装したオブジェクトを `Runner.run` に渡すだけで、残りの処理は SDK が行います。セッションがある場合、ランナーは自動的に次の処理を行います。
+セッションは、Agents SDK に **永続的なメモリレイヤー** を提供します。`Session` インターフェースを実装した任意のオブジェクトを `Runner.run` に渡すだけで、残りの処理は SDK が行います。セッションが指定されている場合、ランナーは次の処理を自動で行います。
 
-1. 保存済みの会話項目を取得し、次のターンの先頭に追加します。
+1. 保存済みの会話アイテムを取得し、次のターンの入力の先頭に追加します。
 2. 各実行の完了後に、新しいユーザー入力とアシスタント出力を永続化します。
-3. 新しいユーザーテキストでランナーを呼び出す場合も、中断された `RunState` から再開する場合も、後続のターンでセッションを引き続き利用できるようにします。
+3. 新しいユーザーテキストでランナーを呼び出す場合も、中断した `RunState` から再開する場合も、以降のターンで同じセッションを利用できるようにします。
 
-これにより、`toInputList()` を手動で呼び出したり、ターン間で履歴をつなぎ合わせたりする必要がなくなります。TypeScript SDK には、Conversations API 用の `OpenAIConversationsSession` と、ローカル開発向けの `MemorySession` という 2 つの実装が付属しています。どちらも `Session` インターフェースを共有しているため、独自のストレージバックエンドに差し替えることができます。Conversations API 以外の実装の参考として、`examples/memory/` にあるセッションバックエンドのコード例（Prisma、ファイルベースなど）をご覧ください。OpenAI Responses モデルを使用する場合は、任意のセッションを `OpenAIResponsesCompactionSession` でラップすると、[`responses.compact`](https://platform.openai.com/docs/api-reference/responses/compact) を通じて保存済みの会話履歴を自動的に圧縮できます。
+これにより、ターンのたびに `toInputList()` を手動で呼び出したり、履歴をつなぎ合わせたりする必要がなくなります。TypeScript SDK には、Conversations API 用の `OpenAIConversationsSession` と、ローカル開発向けの `MemorySession` の 2 つの実装が用意されています。どちらも同じ `Session` インターフェースを実装しているため、独自のストレージバックエンドを組み込むこともできます。Conversations API 以外の実装については、`examples/memory/` にある Prisma やファイルベースなどのセッションバックエンドのサンプルコードを参照してください。OpenAI Responses モデルを使用する場合は、任意のセッションを `OpenAIResponsesCompactionSession` でラップすると、[`responses.compact`](https://platform.openai.com/docs/api-reference/responses/compact) を通じて保存済みの会話履歴を自動的に圧縮できます。
 
-> ヒント：このページの `OpenAIConversationsSession` のコード例を実行するには、環境変数 `OPENAI_API_KEY` を設定してください。
+> ヒント: このページの `OpenAIConversationsSession` のコード例を実行するには、環境変数 `OPENAI_API_KEY` を設定してください。
 
-クライアント側のメモリ管理を SDK に任せたい場合は、セッションを使用してください。すでに `conversationId` または `previousResponseId` を使って OpenAI のサーバー管理の状態を利用している場合、通常は同じ会話履歴に対してセッションも併用する必要はありません。
+SDK にクライアント側のメモリを管理させたい場合は、セッションを使用します。`conversationId` や `previousResponseId` を使って OpenAI のサーバー側で状態を管理している場合、通常は同じ会話履歴に対してセッションを併用する必要はありません。
 
 ---
 
@@ -109,7 +117,7 @@ import resumableRunExample from '../../../../../../examples/docs/sessions/resuma
 
 ### クイックスタート
 
-`OpenAIConversationsSession` を使用すると、[Conversations API](https://platform.openai.com/docs/api-reference/conversations) とメモリを同期できます。また、ほかの任意の `Session` 実装に差し替えることもできます。
+`OpenAIConversationsSession` を使ってメモリを [Conversations API](https://platform.openai.com/docs/api-reference/conversations) と同期できます。また、任意の `Session` 実装に置き換えることもできます。
 
 <Code
   lang="typescript"
@@ -117,100 +125,100 @@ import resumableRunExample from '../../../../../../examples/docs/sessions/resuma
   title="Conversations API をセッションメモリとして使用"
 />
 
-同じセッションインスタンスを再利用することで、エージェントは各ターンの前に会話履歴全体を受け取り、新しい項目は自動的に永続化されます。別の `Session` 実装に切り替えても、ほかのコードを変更する必要はありません。
+同じセッションインスタンスを再利用すると、各ターンの前に会話履歴全体がエージェントに渡され、新しいアイテムが自動的に永続化されます。別の `Session` 実装に切り替えても、ほかのコードを変更する必要はありません。
 
-ローカルのデモ、テスト、プロセス内のチャット状態には、OpenAI と通信せずに同じインターフェースを提供する `MemorySession` を使用できます。
+ローカルデモやテスト、プロセス内でのチャット状態の管理には、OpenAI にアクセスせずに同じインターフェースを提供する `MemorySession` を使用できます。
 
 <Code
   lang="typescript"
   code={memorySessionExample}
-  title="ローカルの状態に MemorySession を使用"
+  title="MemorySession によるローカル状態の管理"
 />
 
-`OpenAIConversationsSession` コンストラクターのオプション：
+`OpenAIConversationsSession` のコンストラクターオプション:
 
-| オプション | 型 | 備考 |
+| オプション | 型 | 説明 |
 | --- | --- | --- |
-| `conversationId` | `string` | 会話を遅延作成する代わりに、既存の会話を再利用します。 |
-| `client` | `OpenAIClient` | セッションは構築時に、Conversations API リクエスト用のクライアントを選択します。`client` が渡された場合はそれを使用し、渡されなかった場合は `setDefaultOpenAIClient()` で設定されたデフォルトにフォールバックします。どちらも設定されていない場合、セッションがクライアントを作成します。 |
-| `apiKey` | `string` | 新しいクライアントの API キーです。デフォルトでは `setDefaultOpenAIKey()` で設定されたキーを使用し、次に `OPENAI_API_KEY` を使用します。 |
+| `conversationId` | `string` | 必要になった時点で会話を作成する代わりに、既存の会話を再利用します。 |
+| `client` | `OpenAIClient` | セッションは、構築時に Conversations API リクエスト用のクライアントを選択します。`client` が指定されていればそれを使い、指定されていなければ `setDefaultOpenAIClient()` で設定したデフォルトを使います。どちらも設定されていなければ、セッションがクライアントを作成します。 |
+| `apiKey` | `string` | 新しいクライアントの API キーです。デフォルトでは `setDefaultOpenAIKey()` で設定したキーを使い、それがなければ `OPENAI_API_KEY` を使います。 |
 | `baseURL` | `string` | 新しいクライアントのベース URL です。 |
 | `organization` | `string` | 新しいクライアントの OpenAI 組織 ID です。 |
 | `project` | `string` | 新しいクライアントの OpenAI プロジェクト ID です。 |
 
-既存のクライアントを使用する場合、セッションは `apiKey`、`baseURL`、`organization`、`project` を無視します。テナントの会話履歴を読み書きするには、`new OpenAIConversationsSession({ client: tenantClient })` のように、そのテナント用に設定した OpenAI クライアントを渡してください。モデルリクエスト用の[モデル](/openai-agents-js/ja/guides/models#provider-options-reference)プロバイダーは、別途設定してください。
+既存のクライアントを使用する場合、セッションは `apiKey`、`baseURL`、`organization`、`project` を無視します。テナントの会話履歴を読み書きするには、`new OpenAIConversationsSession({ client: tenantClient })` のように、そのテナント用に設定した OpenAI クライアントを渡します。モデルへのリクエストに使用するプロバイダーは、[モデル](/openai-agents-js/ja/guides/models#provider-options-reference)のガイドに従って別途設定してください。
 
-会話を事前に作成するには、`await startOpenAIConversationsSession(tenantClient)` を呼び出します。セッションを構築する際は、返された ID を `conversationId` として、同じ `tenantClient` を `client` として渡してください。
+あらかじめ会話を作成するには、`await startOpenAIConversationsSession(tenantClient)` を呼び出します。セッションを構築する際に、返された ID を `conversationId` として、同じ `tenantClient` を `client` として渡します。
 
-`MemorySession` コンストラクターのオプション：
+`MemorySession` のコンストラクターオプション:
 
-| オプション | 型 | 備考 |
+| オプション | 型 | 説明 |
 | --- | --- | --- |
-| `sessionId` | `string` | ログやテスト用の固定識別子です。デフォルトでは自動生成されます。 |
-| `initialItems` | `AgentInputItem[]` | 既存の履歴でセッションを初期化します。 |
+| `sessionId` | `string` | ログやテストに使う固定の識別子です。デフォルトでは自動生成されます。 |
+| `initialItems` | `AgentInputItem[]` | セッションの初期履歴として既存のアイテムを設定します。 |
 | `logger` | `Logger` | デバッグ出力に使用するロガーを上書きします。 |
 
-`MemorySession` はすべてをローカルプロセスのメモリに保存するため、プロセスが終了するとリセットされます。
+`MemorySession` はすべてのデータをローカルプロセスのメモリに保存するため、プロセスが終了するとリセットされます。
 
 ---
 
 ## セッションの基本動作
 
-### ランナーによるセッションの使用方法
+### ランナーによるセッションの利用
 
-- **各実行の前に** セッション履歴を取得し、新しいターンの入力とマージして、結合したリストをエージェントに渡します。
-- **ストリーミングを使用しない実行の後に** ランナーは `session.addItems()` を使用して、新しい入力と生成された項目を保存します。
-- **ストリーミングを使用する実行では** 最初にユーザー入力を書き込み、ターンが完了するとストリーミングされた出力を追加します。
-- **`RunResult.state` から再開する場合** （承認やその他の中断時）は、同じ `session` を引き続き渡してください。入力を再準備せずに、再開したターンがメモリに追加されます。
+- **各実行の前** に、ランナーはセッション履歴を取得して新しいターンの入力とマージし、結合したリストをエージェントに渡します。
+- **非ストリーミング実行の後** に、ランナーは `session.addItems()` を使って新しい入力と生成されたアイテムを保存します。
+- **ストリーミング実行** では、ランナーはまずユーザー入力を書き込み、ターンが完了した時点でストリーミングされた出力を追加します。
+- **`RunResult.state` から再開する場合**（承認やその他の中断からの再開）は、引き続き同じ `session` を渡してください。入力を再準備することなく、再開したターンがメモリに追加されます。
 
-[ハンドオフ](/openai-agents-js/ja/guides/handoffs/#input-filters)のフィルターは、ローカルセッションに保存されるツール呼び出しと結果に影響する場合があります。
+[ハンドオフフィルター](/openai-agents-js/ja/guides/handoffs/#input-filters)は、ローカルセッションに保存されるツール呼び出しとその結果に影響する場合があります。
 
-出力ガードレールが実行の終端となる関数ツールの結果を拒否した場合、ランナーは拒否された元の結果を新しいセッション履歴に追加しません。ランナーは、対応関係を認識できた関数呼び出しと結果のペアについては、リプレイしても安全なプレースホルダーを永続化します。また、帰属を証明できない出力を保存するのではなく、現在のレスポンスの曖昧な末尾部分を省略します。この保護機能は、外部ツールの副作用を取り消したり、アプリケーションがセッションパイプラインの外部に保存したデータを消去したりするものではありません。
+最終出力となる関数ツールの結果を出力ガードレールが拒否した場合、ランナーは拒否された元の結果を新しいセッション履歴に追加しません。ランナーは、対応関係を確認できる関数呼び出しと結果の組については、安全にリプレイできるプレースホルダーを永続化します。現在のレスポンスの末尾に帰属が曖昧なアイテムがある場合は、帰属を証明できない出力を保存せず、その末尾部分を除外します。この保護機能は、ツールが外部に及ぼした副作用を取り消したり、アプリケーションがセッションの処理経路外で保存したデータを消去したりするものではありません。
 
 ---
 
 ### 履歴の確認と編集
 
-セッションはシンプルな CRUD ヘルパーを提供しており、「元に戻す」「チャットをクリア」、監査などの機能を構築できます。
+セッションにはシンプルな CRUD ヘルパーが用意されており、「元に戻す」「チャットを消去」といった機能や監査機能を実装できます。
 
 <Code
   lang="typescript"
   code={manageHistory}
-  title="保存済み項目の読み取りと編集"
+  title="保存済みアイテムの読み取りと編集"
 />
 
-`session.getItems()` は、保存済みの `AgentInputItem[]` を返します。`popItem()` を呼び出すと最後の項目を削除できます。これは、エージェントを再実行する前にユーザーが修正する場合に便利です。
+`session.getItems()` は、保存されている `AgentInputItem[]` を返します。`popItem()` を呼び出すと最後のアイテムを削除できます。ユーザーが入力を訂正してからエージェントを再実行する場合などに便利です。
 
 ---
 
-## カスタムストレージとマージ動作
+## カスタムストレージとマージの動作
 
-### 独自ストレージの利用
+### 独自のストレージの利用
 
 `Session` インターフェースを実装すると、Redis、DynamoDB、SQLite、その他のデータストアをメモリの保存先として使用できます。必要なのは 5 つの非同期メソッドだけです。
 
 <Code
   lang="typescript"
   code={customSession}
-  title="カスタムのインメモリセッション実装"
+  title="カスタムインメモリセッションの実装"
 />
 
-カスタムセッションでは、保持ポリシーの適用、暗号化の追加、各会話ターンへのメタデータの付与を、永続化前に行えます。
+カスタムセッションを使うと、保持ポリシーを適用したり、暗号化を追加したり、会話の各ターンにメタデータを付けてから永続化したりできます。
 
-### カスタム永続化のアトミック性と冪等性の確保
+### カスタム永続化のアトミック性と冪等性
 
-履歴の更新と操作識別子の記録をアトミックに行えるバックエンドでは、オプションの `SessionHistoryTransactionAwareSession` インターフェースを実装してください。その `applyHistoryTransaction(...)` メソッドは、固定の `operationId` と、次の 2 つの形式のいずれかのトランザクションを受け取ります。
+履歴の更新と操作識別子の記録をアトミックに行えるバックエンドでは、オプションの `SessionHistoryTransactionAwareSession` インターフェースを実装してください。`applyHistoryTransaction(...)` メソッドは、変化しない `operationId` と、次の 2 種類のいずれかのトランザクションを受け取ります。
 
-- `append_items` は、履歴項目のグループを追加します。
-- `replace_suffix` は、現在保存されている末尾部分が期待する末尾部分と一致する場合にのみ、その部分を置き換えます。
+- `append_items` は、一連の履歴アイテムを末尾に追加します。
+- `replace_suffix` は、現在保存されている履歴の末尾が想定どおりの場合に限り、その末尾を置き換えます。
 
-操作識別子と履歴の変更は、同じバックエンドトランザクション内で永続化してください。同じ操作識別子と同じトランザクションを繰り返し適用した場合、二重に適用することなく成功する必要があります。異なる内容で識別子を再利用した場合や、期待する末尾部分が変更された後に `replace_suffix` を適用した場合は、履歴を変更せずに失敗する必要があります。これにより、ランナーは再試行や再開可能な出力ガードレールのフローを通じて、永続化された出力の整合性を安全に保つことができます。
+操作識別子の記録と履歴の変更は、同じバックエンドトランザクション内で永続化してください。同じ操作識別子と同じトランザクションが再度渡された場合は、変更を二重に適用せずに成功する必要があります。同じ識別子が異なる内容で再利用された場合や、想定していた末尾が変わった後に `replace_suffix` が適用された場合は、履歴を変更せずに失敗する必要があります。これにより、ランナーは再試行時や、再開可能な出力ガードレールのフローで、永続化された出力の整合性を安全に保てます。
 
-`MemorySession` は、参照実装としてこの契約を実装しています。既存の `Session` 実装は、この契約がなくても引き続き有効ですが、トランザクション対応の永続化処理は利用しません。
+`MemorySession` は、リファレンスとしてこの契約を実装しています。既存の `Session` 実装はこのインターフェースがなくても引き続き使用できますが、トランザクション対応の永続化処理は利用しません。
 
-### 実行コンテキストによるカスタムセッションのスコープ設定
+### 実行コンテキストによるカスタムセッションのスコープ分け
 
-カスタムセッションで、ストレージのルーティングやメタデータのためにアクティブな `RunContext` が必要な場合は、`RunContextAwareSession<TContext>` を実装し、`acceptsRunContext` を `true` に設定してください。ランナーは、ストリーミング中の永続化や再開された実行を含め、実行中のすべての履歴操作に同じコンテキストインスタンスを渡します。`Session` のみを実装するセッションは、既存のメソッドシグネチャを維持し、追加の引数なしで呼び出されます。
+ストレージの振り分けやメタデータの処理に現在の `RunContext` が必要な場合は、`RunContextAwareSession<TContext>` を実装し、`acceptsRunContext` を `true` に設定します。ランナーは、ストリーミング時の永続化や再開した実行を含め、実行中のすべての履歴操作に同じコンテキストインスタンスを渡します。`Session` のみを実装するセッションでは、既存のメソッドシグネチャが維持され、追加の引数なしで呼び出されます。
 
 <Code
   lang="typescript"
@@ -218,23 +226,27 @@ import resumableRunExample from '../../../../../../examples/docs/sessions/resuma
   title="実行コンテキストによるセッション履歴の分割"
 />
 
-`OpenAIResponsesCompactionSession` は、内部のセッションに実行コンテキストを転送しません。これらの機能を組み合わせる場合は、コンテキストのスコープごとに 1 つの圧縮セッションインスタンスを使用してください。
+`OpenAIResponsesCompactionSession` は、ラップしたセッションに実行コンテキストを転送しません。両方の機能を組み合わせる場合は、コンテキストのスコープごとに圧縮セッションのインスタンスを 1 つ用意してください。
 
 ---
 
-### 履歴と新しい項目のマージ方法の制御
+### 履歴と新規アイテムのマージ方法
 
-実行の入力として `AgentInputItem` の配列を渡す場合は、保存済みの履歴と決定論的にマージするための `sessionInputCallback` を指定してください。ランナーは既存の履歴を読み込み、**モデル呼び出しの前に** コールバックを呼び出し、返された配列をそのターンの完全な入力としてモデルに渡します。このフックは、古い項目の削除、ツール結果の重複排除、モデルに見せたいコンテキストだけを強調する処理に適しています。
+デフォルトでは、ランナーはセッション履歴を新しい入力の先頭に追加します。マージ方法をカスタマイズするには、`sessionInputCallback` を渡します。コールバックは、履歴と新しい入力をそれぞれ別の配列として受け取ります。入力として文字列を渡した場合、ランナーはコールバックを呼び出す前に、その文字列をユーザーメッセージに変換します。`callModelInputFilter` が設定されている場合は、マージの後に実行されます。
+
+アイテム数を固定すると、ターンの途中で履歴が切れることがあります。たとえば、ツールの結果だけがモデルに渡され、その結果を生成した呼び出しが渡されない場合があります。推論モデルで関数呼び出しをリプレイする場合は、関連する[推論アイテム](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context)、呼び出し、結果をひとまとまりにし、元の順序を保ってください。
+
+アプリケーションがターンを完全な形で保存しており、古いやり取りを省略できる場合は、次のコード例を使用してください。このコールバックは、すべてのターンが、テキストパートを 1 つだけ含むユーザーメッセージ 1 件と、それに続く、テキストパートを 1 つだけ含む完了済みのアシスタント応答 1 件で構成されている場合に限り、直近 4 ターンを残します。それ以外の場合は、受け取った履歴全体を保持します。
 
 <Code
   lang="typescript"
   code={sessionInputCallback}
-  title="sessionInputCallback による履歴の切り詰め"
+  title="sessionInputCallback で直近 4 件のテキストのやり取りを保持"
 />
 
-文字列入力の場合、ランナーは履歴を自動的にマージするため、コールバックはオプションです。コールバックは、ターンの入力がすでに項目の配列である場合にのみ実行されます。
+コールバックは、ランナーが履歴を読み込んだ後に、コンテキストに含めるアイテムを選択します。古いメッセージをモデル入力から除外しても、セッションからは削除されません。
 
-`conversationId` または `previousResponseId` も使用している場合は、現在のターンの新しい項目を少なくとも 1 つ、コールバックの結果に残してください。これらのサーバー管理の API は、現在のターンの差分に依存します。コールバックがすべての新しい項目を削除した場合、SDK は空の差分を送信する代わりに、元の新しい入力を復元し、警告をログに記録します。
+`conversationId` または `previousResponseId` も使用している場合は、現在のターンの新しいアイテムを少なくとも 1 つ、コールバックの返り値に含めてください。これらのサーバー管理 API は、現在のターンの差分に依存します。コールバックが新しいアイテムをすべて除外した場合、SDK は空の差分を送信する代わりに、元の新しい入力を復元して警告をログに記録します。
 
 ---
 
@@ -242,70 +254,70 @@ import resumableRunExample from '../../../../../../examples/docs/sessions/resuma
 
 ### 承認と再開可能な実行の処理
 
-人間の介入（HITL）を伴うフローでは、承認を待つために実行を一時停止することがよくあります。
+人間の介入（HITL）のフローでは、承認を待つ間、実行を一時停止することがよくあります。
 
 <Code
   lang="typescript"
   code={resumableRunExample}
-  title="同じセッションで実行を再開"
+  title="同じセッションを使用した実行の再開"
 />
 
-以前の `RunState` から再開すると、新しいターンが同じメモリレコードに追加され、単一の会話履歴が保持されます。人間の介入（HITL）における承認チェックポイントの多くは、`RunState` を介して中断と再開を行い、その間もセッションが会話履歴を完全な状態に保ちます。
+以前の `RunState` から再開すると、新しいターンは同じメモリレコードに追加され、会話履歴が 1 つに保たれます。人間の介入（HITL）による承認チェックポイントの大半は、`RunState` を通じて保存・復元でき、その間もセッションは会話履歴を完全な状態に保ちます。
 
-承認された関数ツールの結果が最終出力になり得る場合、出力ガードレールはより厳格な境界を設けます。現在の `RunState` スキーマは、SDK が証明できる場合に、現在のレスポンスで生成された項目の正確な帰属を記録します。これにより、サポート対象の出力を伴う承認チェックポイントでは、セッション履歴を保持したまま再開できます。SDK は、モデル、ツール、セッションにさらなる副作用が生じる前に、その帰属を検証します。古いスナップショットや、帰属が欠落している、無効である、または曖昧であるチェックポイントでは、引き続き安全側に倒して処理を拒否します。SDK がこの状態を報告した場合は、安全な入力から新しい実行を開始してください。元の項目をリプレイして回避しないでください。
+承認済みの関数ツールの結果が最終出力になり得る場合、出力ガードレールはより厳格な制約を適用します。現行の `RunState` スキーマは、SDK が帰属を証明できる場合に、生成アイテムのうちどれが現在のレスポンスに属するかを正確に記録します。これにより、出力を伴う対応済みの承認チェックポイントは、セッション履歴を保持したまま再開できます。SDK は、モデル、ツール、セッションに追加の副作用が発生する前に、その帰属を検証します。古いスナップショットや、帰属情報が欠落している、無効である、または曖昧なチェックポイントは、引き続き安全側に倒して再開を拒否します。SDK がこの状態を報告した場合は、安全な入力で新しい実行を開始してください。元のアイテムをリプレイしてこの制約を回避しないでください。
 
 ---
 
-## 応用：履歴の圧縮
+## 高度な機能: 履歴の圧縮
 
 ### OpenAI Responses の履歴の自動圧縮
 
-`OpenAIResponsesCompactionSession` は、任意の `Session` をデコレートし、OpenAI Responses API を使用して、保存済みの長い履歴を、それと同等の内容を持つ短い会話項目リストに置き換えます。各ターンの永続化後、ランナーは最新の `responseId` を `runCompaction` に渡します。`runCompaction` は、判定フックが true を返すと `responses.compact` を呼び出します。`compactionMode` に応じて、リクエストは最新の Responses API チェーン、またはセッションの現在の項目から構築されます。デフォルトのトリガーは、ユーザー以外の項目が 10 件以上蓄積すると圧縮を行います。トークン数やカスタムのヒューリスティクスに基づいて判断するには、`shouldTriggerCompaction` を上書きしてください。圧縮結果が返ると、デコレーターは内部のセッションをクリアし、削減された項目リストで書き換えます。そのため、異なるサーバー管理の履歴フローを使用する `OpenAIConversationsSession` との併用は避けてください。
+`OpenAIResponsesCompactionSession` は任意の `Session` をラップし、OpenAI Responses API を使って、長い保存済み履歴を、内容が同等でより短い会話アイテムのリストに置き換えます。各ターンの永続化後に、ランナーは最新の `responseId` を `runCompaction` に渡します。圧縮の要否を判定するフックが true を返すと、`runCompaction` は `responses.compact` を呼び出します。`compactionMode` に応じて、最新の Responses API のレスポンスチェーン、またはセッション内の現在のアイテムからリクエストを組み立てます。デフォルトでは、ユーザー由来ではないアイテムが 10 件以上蓄積すると、圧縮が実行されます。トークン数や独自のヒューリスティクスに基づいて判定するには、`shouldTriggerCompaction` を上書きしてください。圧縮結果が返ると、デコレーターはラップしたセッションを消去し、圧縮後のアイテムリストで書き直します。そのため、サーバー側で別の方法により履歴を管理する `OpenAIConversationsSession` との併用は避けてください。
 
 <Code
   lang="typescript"
   code={responsesCompactionSession}
-  title="OpenAIResponsesCompactionSession によるセッションのデコレート"
+  title="OpenAIResponsesCompactionSession によるセッションのラップ"
 />
 
-`OpenAIResponsesCompactionSession` コンストラクターのオプション：
+`OpenAIResponsesCompactionSession` のコンストラクターオプション:
 
-| オプション | 型 | 備考 |
+| オプション | 型 | 説明 |
 | --- | --- | --- |
-| `client` | `OpenAIClient` | `responses.compact` 用のクライアントです。省略した場合、セッションは `setDefaultOpenAIClient()` で設定されたクライアントを使用するか、環境の認証情報を使ってクライアントを作成します。`setDefaultOpenAIKey()` は適用されません。 |
-| `underlyingSession` | `Session` | 圧縮された項目でクリアおよび書き換えを行う、基盤となるセッションストアです。デフォルトはデモ用のインメモリセッションで、`OpenAIConversationsSession` は指定できません。 |
+| `client` | `OpenAIClient` | `responses.compact` に使用するクライアントです。省略すると、`setDefaultOpenAIClient()` で設定されたクライアントを使用します。設定されていなければ、環境の認証情報を使ってクライアントを作成します。`setDefaultOpenAIKey()` の設定は適用されません。 |
+| `underlyingSession` | `Session` | 履歴を消去し、圧縮済みアイテムで書き直す対象のセッションストアです。デフォルトはデモ用のインメモリセッションです。`OpenAIConversationsSession` は指定できません。 |
 | `model` | `OpenAI.ResponsesModel` | 圧縮リクエストに使用するモデルです。デフォルトは、SDK の現在のデフォルト OpenAI モデルです。 |
-| `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | 圧縮にサーバー上のレスポンスチェーンを使うか、ローカルの入力項目を使うかを制御します。 |
-| `maxRollbackItems` | `number` | ロールバックスナップショットに保存する項目の最大数です。省略するとスナップショットは無制限になります。`Number.MAX_SAFE_INTEGER` より小さい正の整数を使用してください。 |
-| `shouldTriggerCompaction` | `(context) => boolean \| Promise<boolean>` | `responseId`、`compactionMode`、候補項目、現在のセッション項目に基づくカスタムのトリガーフックです。 |
+| `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | 圧縮にサーバー側のレスポンスチェーンを使うか、ローカルの入力アイテムを使うかを制御します。 |
+| `maxRollbackItems` | `number` | ロールバック用のスナップショットに保存できるアイテムの最大数です。省略すると上限はありません。`Number.MAX_SAFE_INTEGER` 未満の正の整数を指定してください。 |
+| `shouldTriggerCompaction` | `(context) => boolean \| Promise<boolean>` | `responseId`、`compactionMode`、候補アイテム、現在のセッションアイテムに基づいて圧縮の要否を判定するカスタムフックです。 |
 
-`compactionMode: 'previous_response_id'` は、すでに Responses API のレスポンス ID を使ってターンを連鎖させている場合に便利です。一方、`compactionMode: 'input'` は、現在のセッション項目から圧縮リクエストを再構築します。これは、レスポンスチェーンが利用できない場合や、内部のセッションの内容を信頼できる唯一の情報源にしたい場合に役立ちます。
+`compactionMode: 'previous_response_id'` は、すでに Responses API のレスポンス ID でターンを連結している場合に便利です。一方、`compactionMode: 'input'` は、セッション内の現在のアイテムから圧縮リクエストを組み立てます。レスポンスチェーンを利用できない場合や、ラップしたセッションの内容を正としたい場合に便利です。
 
-`runCompaction(args)` のオプション：
+`runCompaction(args)` のオプション:
 
-| オプション | 型 | 備考 |
+| オプション | 型 | 説明 |
 | --- | --- | --- |
-| `responseId` | `string` | `previous_response_id` モードで使用する、最新の Responses API レスポンス ID です。 |
-| `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | 設定済みのモードを呼び出しごとに上書きするオプションです。 |
-| `store` | `boolean` | 直前の実行でサーバーの状態が保存されたかどうかを示します。 |
-| `force` | `boolean` | `shouldTriggerCompaction` をバイパスします。履歴の安全性チェックは引き続き適用されます。 |
+| `responseId` | `string` | `previous_response_id` モードで使用する最新の Responses API レスポンス ID です。 |
+| `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | 設定済みのモードを呼び出し単位で上書きするオプションです。 |
+| `store` | `boolean` | 直前の実行でサーバー側に状態を保存したかどうかを示します。 |
+| `force` | `boolean` | `shouldTriggerCompaction` による判定をスキップします。履歴の安全性チェックは引き続き適用されます。 |
 
-`OpenAIResponsesCompactionSession` は、同じラッパーインスタンスを通じて発行された変更操作を直列化します。`runCompaction()`、`addItems()`、`popItem()`、`clearSession()` の呼び出しは呼び出し順に実行され、操作が拒否された後もキューの処理は継続します。そのため、後続のラッパー経由の変更操作が、置換やロールバックと入り交じることはありません。置換またはロールバックが成功すると、ラッパーがキャッシュする履歴と内部のセッションの整合性が保たれます。置換と復元の両方が失敗した場合は、続行する前に内部のセッションを復旧してください。この順序保証は、別のラッパーインスタンスや `underlyingSession` の直接変更を調整するものではありません。これらのアクセス経路は、アプリケーション側で調整してください。
+`OpenAIResponsesCompactionSession` は、同じラッパーインスタンスを経由する変更操作を直列化します。`runCompaction()`、`addItems()`、`popItem()`、`clearSession()` は呼び出し順に実行され、操作が失敗してもキューの処理は続きます。そのため、後続の変更操作が履歴の置き換えやロールバックの途中に割り込むことはありません。置き換えまたはロールバックが成功すると、ラッパーのキャッシュ済み履歴と、ラップしたセッションの履歴との整合性が保たれます。置き換えと復元の両方が失敗した場合は、処理を続ける前に、ラップしたセッションを復旧してください。この順序の保証は、別のラッパーインスタンスや `underlyingSession` への直接の変更には及びません。それらのアクセス経路はアプリケーション側で調整してください。
 
-自動圧縮では、その実行が読み取った履歴スナップショットへの所有権を引き続き持っていることも検証します。自動圧縮が始まる前に別の操作がラッパーの履歴を変更した場合、SDK は新しい履歴を保持し、その圧縮試行をスキップします。更新された履歴は、後続の実行または明示的な `runCompaction()` 呼び出しで圧縮できます。
+自動圧縮では、実行が読み込んだ履歴のスナップショットが、引き続きその実行に属することも確認します。自動圧縮が始まる前に別の操作がラッパーの履歴を変更した場合、SDK は新しい履歴を保持し、その回の圧縮をスキップします。更新された履歴は、後続の実行や明示的な `runCompaction()` 呼び出しで圧縮できます。
 
-#### 低レイテンシーのストリーミングのための手動圧縮
+#### 低遅延ストリーミングのための手動圧縮
 
-圧縮では内部のセッションをクリアして書き換えるため、SDK は圧縮の完了を待ってからストリーミング実行を完了させます。圧縮の負荷が高い場合、最後の出力トークンの後も `result.completed` が数秒間保留状態になることがあります。低レイテンシーのストリーミングや、より素早いターンの切り替えが必要な場合は、自動圧縮を無効にし、ターンの合間（またはアイドル時）に自分で `runCompaction` を呼び出してください。
+圧縮では、ラップしたセッションを消去して書き直すため、SDK は圧縮が完了するまでストリーミング実行を完了させません。圧縮の負荷が高い場合、最後の出力トークンが届いてからも `result.completed` が数秒間保留になることがあります。ストリーミングの遅延を抑えたり、次のターンに素早く移ったりするには、自動圧縮を無効にし、ターンの合間やアイドル時に `runCompaction` を手動で呼び出してください。
 
 <Code
   lang="typescript"
   code={manualCompactionSession}
-  title="自動圧縮を無効にしてターンの合間に圧縮"
+  title="自動圧縮の無効化とターン間での圧縮"
 />
 
-会話をアーカイブまたはハンドオフする前に圧縮を要求するには、`runCompaction({ force: true })` を使用してください。`input` モードでの手動圧縮によって保存済みの項目が欠落するとセッションが検出した場合、`UserError` をスローし、履歴はそのまま保持されます。呼び出しを再試行してください。エラーが続く場合は、制限なしで `getItems()` を呼び出したときに、基盤となるセッションが履歴全体を返すことを確認してください。
+会話をアーカイブしたり引き継いだりする前に圧縮をリクエストするには、`runCompaction({ force: true })` を使用します。`input` モードで手動圧縮を行うと保存済みアイテムが欠落することをセッションが検出した場合、`UserError` をスローし、履歴は変更しません。呼び出しを再試行してください。エラーが解消しない場合は、制限を指定せずに `getItems()` を呼び出すと、ラップしたセッションが履歴全体を返すことを確認してください。
 
-`maxRollbackItems` は、履歴の置換が失敗した場合の復旧用にセッションが保存できる項目数を制限します。保存済みの履歴やモデル入力を切り詰めるものではありません。セッションは、圧縮 API を呼び出す前と、履歴を置き換える前に、この制限を確認します。スナップショットが制限を超える場合、強制呼び出しであっても `UserError` をスローし、保存済みの履歴はそのまま保持されます。
+`maxRollbackItems` は、履歴の置き換えに失敗した場合の復旧に備えて、セッションが保存できるアイテム数の上限を指定します。保存済み履歴やモデル入力を切り詰めるものではありません。セッションは、圧縮 API を呼び出す前と、履歴を置き換える前の両方で上限を確認します。スナップショットが上限を超えている場合、圧縮を強制する呼び出しでも `UserError` がスローされ、保存済み履歴は変更されません。
 
-圧縮の判断を追跡するには、`DEBUG=openai-agents:openai:compaction` でデバッグログを有効にしてください。
+圧縮の判定をトレースするには、`DEBUG=openai-agents:openai:compaction` を設定してデバッグログを有効にしてください。

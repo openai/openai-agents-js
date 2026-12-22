@@ -31,6 +31,7 @@ canonicalHeadingIds:
     aliases:
       - '中断'
       - '打断'
+      - '响应中断'
   - depth: 3
     id: 'text-input'
     aliases:
@@ -79,6 +80,7 @@ canonicalHeadingIds:
     id: 'approval-before-tool-execution'
     aliases:
       - '工具执行前审批'
+      - '工具执行前的审批'
   - depth: 3
     id: 'guardrails'
     aliases:
@@ -87,6 +89,7 @@ canonicalHeadingIds:
     id: 'conversation-state-and-delegation'
     aliases:
       - '对话状态与委派'
+      - '对话状态与委托'
   - depth: 3
     id: 'conversation-history-management'
     aliases:
@@ -100,6 +103,7 @@ canonicalHeadingIds:
     aliases:
       - '通过工具委派'
       - '通过工具进行委派'
+      - '通过工具委托'
 ---
 
 import { Aside, Code } from '@astrojs/starlight/components';
@@ -123,12 +127,12 @@ import turnDetectionExample from '../../../../../../../examples/docs/voice-agent
 
 <Aside type="caution">
 
-尽早确定架构：
+请尽早选定架构：
 
-- `OpenAIRealtimeWebRTC` 是最简单的浏览器方案，会为您处理音频输入和输出。其内置连接还使用数据通道传输 Realtime 事件。如果浏览器应仅承载音频，而由应用服务器负责 Realtime 事件、工具和业务逻辑，请参阅[由服务器端控制的浏览器音频](/openai-agents-js/zh/guides/voice-agents/transport#browser-audio-with-server-side-controls)。
-- `OpenAIRealtimeWebSocket` 提供更多控制权，但您必须自行管理音频采集和播放。
-- 函数工具与 `RealtimeSession` 在同一环境中运行。如果会话在浏览器中运行，工具也在浏览器中运行。
-- Realtime 交接会保留同一个实时会话的模型。只有在会话尚未产生音频输出时，才能更改音色。如果需要不同的后端模型，请通过工具委派，而不是交接。
+- `OpenAIRealtimeWebRTC` 是最简单的浏览器方案，可自动处理音频输入和输出。其内置连接还使用数据通道传输 Realtime 事件。如果希望浏览器只传输音频，由应用服务器负责 Realtime 事件、工具和业务逻辑，请参阅[浏览器音频与服务器端控制](/openai-agents-js/zh/guides/voice-agents/transport#browser-audio-with-server-side-controls)。
+- `OpenAIRealtimeWebSocket` 提供更多控制，但需要自行处理音频采集和播放。
+- 函数工具与 `RealtimeSession` 在同一环境中运行。如果会话在浏览器中运行，工具也会在浏览器中运行。
+- Realtime 交接不会更改当前会话所用的模型。只有在会话尚未输出音频时才能更改音色。如果需要使用不同的后端模型，请通过工具委托，而不是使用交接。
 
 </Aside>
 
@@ -136,107 +140,115 @@ import turnDetectionExample from '../../../../../../../examples/docs/voice-agent
 
 ### 音频处理
 
-某些传输层（如默认的 `OpenAIRealtimeWebRTC`）会自动为您处理音频输入和输出。对于其他传输机制（如 `OpenAIRealtimeWebSocket`），您必须自行处理会话音频：
+某些传输机制（如默认的 `OpenAIRealtimeWebRTC`）会自动处理音频输入和输出。使用 `OpenAIRealtimeWebSocket` 等其他传输机制时，需要自行处理会话音频：
 
 <Code lang="typescript" code={handleAudioExample} />
 
-如果底层传输支持静音，`session.muted` 会返回当前静音状态，`session.mute(true | false)` 则用于切换麦克风采集状态。`OpenAIRealtimeWebSocket` 未实现静音功能：`session.muted` 返回 `null`，而 `session.mute()` 会抛出异常。因此，使用 WebSocket 时，您应自行暂停采集，并停止调用 `sendAudio()`，直到需要重新启用麦克风。
+如果底层传输支持静音，`session.muted` 会报告当前静音状态，`session.mute(true | false)` 可关闭或开启麦克风采集。`OpenAIRealtimeWebSocket` 未实现静音功能：`session.muted` 返回 `null`，调用 `session.mute()` 会抛出异常。因此，使用 WebSocket 时，应在应用端暂停采集并停止调用 `sendAudio()`，直到需要重新开启麦克风。
 
 ### 会话配置
 
-在创建 [`RealtimeSession`](/openai-agents-js/openai/agents-realtime/classes/realtimesession/) 时配置会话本身，通常通过 `model` 选项和 `config` 对象进行。`connect(...)` 用于处理连接时的事项，例如凭据、端点 URL 以及关联现有 Realtime 通话，而不是设置任意会话字段。
+创建 [`RealtimeSession`](/openai-agents-js/openai/agents-realtime/classes/realtimesession/) 时配置会话本身，通常使用 `model` 选项和 `config` 对象。`connect(...)` 用于处理连接时的事项，例如提供凭据、指定端点 URL 或接入现有 Realtime 通话，而不是设置任意会话字段。
 
 <Code lang="typescript" code={configureSessionExample} />
 
-在底层，SDK 会将此配置规范化为 Realtime [`session.update`](https://developers.openai.com/api/reference/resources/realtime/client-events/#session.update) 的结构。如果需要使用的原始会话字段在 [RealtimeSessionConfig](/openai-agents-js/openai/agents-realtime/type-aliases/realtimesessionconfig/) 中没有对应属性，请使用 `providerData`，或通过 `session.transport.sendEvent(...)` 发送原始 `session.update`。
+SDK 会在内部将此配置转换为 Realtime [`session.update`](https://developers.openai.com/api/reference/resources/realtime/client-events/#session.update) 所需的结构。如果需要设置某个在 [RealtimeSessionConfig](/openai-agents-js/openai/agents-realtime/type-aliases/realtimesessionconfig/) 中没有对应属性的原始会话字段，可以使用 `providerData`，也可以通过 `session.transport.sendEvent(...)` 发送原始 `session.update` 事件。
 
-建议使用包含 `outputModalities`、`audio.input` 和 `audio.output` 的新版 SDK 配置结构。为保持向后兼容，SDK 仍会对 `modalities`、`inputAudioFormat`、`outputAudioFormat`、`inputAudioTranscription` 和 `turnDetection` 等旧版别名进行规范化处理，但新代码应使用此处展示的嵌套 `audio` 结构。
+建议使用包含 `outputModalities`、`audio.input` 和 `audio.output` 的新版 SDK 配置结构。为保持向后兼容，SDK 仍会转换旧版别名，如 `modalities`、`inputAudioFormat`、`outputAudioFormat`、`inputAudioTranscription` 和 `turnDetection`，但新代码应使用此处所示的嵌套 `audio` 结构。
 
-对于支持推理的 Realtime 模型（如 `gpt-realtime-2.1`），请在会话配置中设置 `reasoning.effort`。更高的推理强度可能会增加延迟和 token 用量。如果想控制模型是否可以并行调用多个工具，也可以设置 `parallelToolCalls`。
+对于 `gpt-realtime-2.1` 等支持推理的 Realtime 模型，可在会话配置中设置 `reasoning.effort`。较高的推理强度可能增加延迟和 token 用量。如果需要控制模型能否并行调用多个工具，还可以设置 `parallelToolCalls`。
 
-对于输入转录，`audio.input.transcription` 支持正式发布的转录模型及其上下文选项。使用 `gpt-live-transcribe` 可实现低延迟流式转录；其 `delay` 设置用于在更快获得部分转录文本与最终转录质量之间进行权衡。`gpt-live-transcribe` 和 `gpt-transcribe` 都接受自由格式的 `prompt`、字面形式的 `keywords` 和 `languages` 数组。这些模型使用 `languages`；接受单一语言提示的旧版转录模型则继续使用单数形式的 `language` 字段。有关各模型的具体工作流程，请参阅官方的[转录上下文指南](https://developers.openai.com/api/docs/guides/transcription/#improve-transcription-quality)和 [Realtime 转录指南](https://developers.openai.com/api/docs/guides/realtime-transcription/)。
+对于输入转录，`audio.input.transcription` 支持已正式发布（GA）的转录模型及其上下文选项。使用 `gpt-live-transcribe` 可进行低延迟流式转录；其 `delay` 设置用于在更快返回部分转录和提高最终转录质量之间取舍。`gpt-live-transcribe` 和 `gpt-transcribe` 都接受自由文本 `prompt`、按原样提供的 `keywords`，以及 `languages` 数组。这些模型使用 `languages`；只接受一种语言提示的旧版转录模型仍使用单数形式的 `language` 字段。有关各模型的具体用法，请参阅官方的[转录上下文指南](https://developers.openai.com/api/docs/guides/transcription/#improve-transcription-quality)和 [Realtime 转录指南](https://developers.openai.com/api/docs/guides/realtime-transcription/)。
 
-对于语音到语音会话，通常选择 `outputModalities: ['audio']`，这样可以同时获得音频输出和转录文本。只有在需要纯文本响应时，才切换到 `['text']`。
+对于语音到语音会话，通常使用 `outputModalities: ['audio']`，这样既能获得音频输出，也能获得转录文本。只有需要纯文本响应时，才切换到 `['text']`。
 
-对于 [RealtimeSessionConfig](/openai-agents-js/openai/agents-realtime/type-aliases/realtimesessionconfig/) 中尚无对应参数的新参数，可以使用 `providerData`。传入 `providerData` 的所有内容都会作为原始 `session` 对象的一部分转发。
+对于 [RealtimeSessionConfig](/openai-agents-js/openai/agents-realtime/type-aliases/realtimesessionconfig/) 中还没有对应项的新参数，可以使用 `providerData`。传入 `providerData` 的所有内容都会作为原始 `session` 对象的一部分转发。
 
-在构造时还可以设置以下 `RealtimeSession` 选项：
+构造 `RealtimeSession` 时，还可以设置以下选项：
 
 | 选项 | 类型 | 用途 |
 | --- | --- | --- |
 | `context` | `TContext` | 合并到会话上下文中的额外本地上下文。 |
-| `historyStoreAudio` | `boolean` | 在本地历史记录快照中存储音频数据（默认禁用）。 |
-| `outputGuardrails` | `RealtimeOutputGuardrail[]` | 会话的输出护栏（参阅[护栏](#guardrails)）。 |
-| `outputGuardrailSettings` | `{ debounceTextLength?: number }` | 护栏运行频率。默认值为 `100`；使用 `-1` 表示仅在完整文本可用时运行一次。 |
+| `historyStoreAudio` | `boolean` | 在本地历史记录快照中存储音频数据（默认关闭）。 |
+| `outputGuardrails` | `RealtimeOutputGuardrail[]` | 会话的输出护栏（参见[护栏](#guardrails)）。 |
+| `outputGuardrailSettings` | `{ debounceTextLength?: number }` | 护栏检查频率。默认为 `100`；设为 `-1` 时，仅在完整文本可用后运行一次。 |
 | `tracingDisabled` | `boolean` | 禁用会话追踪。 |
-| `groupId` | `string` | 对跨会话或后端运行的追踪进行分组。需要设置 `workflowName`。 |
-| `traceMetadata` | `Record<string, any>` | 附加到会话追踪的自定义元数据。需要设置 `workflowName`。 |
-| `workflowName` | `string` | 追踪工作流的易读名称。 |
-| `automaticallyTriggerResponseForMcpToolCalls` | `boolean` | MCP 工具调用完成时自动触发模型响应（默认值为 `true`）。 |
-| `toolErrorFormatter` | `ToolErrorFormatter` | 自定义返回给模型的工具审批拒绝消息。 |
-| `toolExecution` | `RealtimeToolExecutionConfig` | 本地实时函数工具在 SDK 端的执行设置。设置 `preApprovalInputGuardrails: true` 可在发出待审批请求之前运行输入护栏。 |
+| `groupId` | `string` | 将多个会话或后端运行的追踪记录归为一组。需要设置 `workflowName`。 |
+| `traceMetadata` | `Record<string, any>` | 附加到会话追踪记录的自定义元数据。需要设置 `workflowName`。 |
+| `workflowName` | `string` | 便于识别的追踪工作流名称。 |
+| `automaticallyTriggerResponseForMcpToolCalls` | `boolean` | 在 MCP 工具调用完成后自动触发模型响应（默认值：`true`）。 |
+| `toolErrorFormatter` | `ToolErrorFormatter` | 自定义工具调用未获批准时返回给模型的拒绝消息。 |
+| `toolExecution` | `RealtimeToolExecutionConfig` | 本地 Realtime 函数工具在 SDK 端的执行设置。设置 `preApprovalInputGuardrails: true` 可在发出审批请求前运行输入护栏。 |
+
+`RealtimeSession` 会浅拷贝 `context` 对象自身的可枚举属性，并加入会话历史记录。如果直接将类实例作为 `context` 传入，副本不会包含该类的原型方法，即使 TypeScript 允许调用这些方法也是如此。
+
+要让动态指令和函数工具仍能使用这些方法，请将实例放在普通对象中。例如，传入 `context: { tenant: new Tenant() }`，然后通过 `runContext.context.tenant.label()` 调用原实例的方法。
 
 `connect(...)` 选项：
 
 | 选项 | 类型 | 用途 |
 | --- | --- | --- |
-| `apiKey` | `string \| (() => string \| Promise<string>)` | 此连接使用的 API 密钥（或延迟加载函数）。 |
-| `model` | `OpenAIRealtimeModels \| string` | 包含在传输层选项类型中。对于 `RealtimeSession`，请在构造函数中设置模型；直接使用底层传输时，也可以在连接时指定模型。 |
+| `apiKey` | `string \| (() => string \| Promise<string>)` | 此连接使用的 API 密钥（或延迟加载该密钥的函数）。 |
+| `model` | `OpenAIRealtimeModels \| string` | 此选项定义在传输层的选项类型中。使用 `RealtimeSession` 时，请在构造函数中设置模型；直接使用传输层时，也可以在连接时指定模型。 |
 | `url` | `string` | 可选的自定义 Realtime 端点 URL。 |
-| `callId` | `string` | 将 WebSocket 传输作为带外连接关联到现有 Realtime 通话，包括通过 WebRTC 或 SIP 建立的通话。 |
+| `callId` | `string` | 通过 WebSocket 传输建立旁路连接，接入现有 Realtime 通话，包括通过 WebRTC 或 SIP 建立的通话。 |
 
 ### 对话生命周期
 
-`RealtimeSession` 构建在持久的 Realtime 连接之上。它维护对话历史记录的本地副本、监听传输事件、运行工具和输出护栏，并使当前智能体配置与传输层保持同步。
+`RealtimeSession` 建立在长时间保持的 Realtime 连接之上。它保留一份本地对话历史记录、监听传输事件、运行工具和输出护栏，并让传输层与当前智能体的配置保持同步。
 
-底层 API 的行为仍然很重要：
+仍需留意底层 API 的行为：
 
-- 连接成功后，首先会收到 `session.created` 事件，后续配置更改会产生 `session.updated`。
-- 大多数会话属性可以随时更改，但 `model` 无法在对话中途更改，`voice` 只能在会话产生音频输出之前更改。此外，应提前确定追踪设置，因为 Realtime API 不允许在启用追踪后对其进行修改。
-- Realtime API 目前将单次会话限制为 60 分钟。
-- 输入音频转录是异步进行的，因此最新话语的转录文本可能在响应生成已开始后才到达。
+- 连接成功时会先收到 `session.created` 事件，后续配置变更会产生 `session.updated` 事件。
+- 大多数会话属性都可以在会话期间更改，但不能在对话中途更改 `model`，且只有在会话尚未输出音频时才能更改 `voice`。是否启用追踪以及如何配置，应提前决定，因为 Realtime API 不允许在启用后再修改追踪设置。
+- Realtime API 目前将单次会话的时长限制为 60 分钟。
+- 输入音频转录是异步的，因此最新一句话的转录文本可能在响应已经开始生成后才到达。
 
-在 SDK 层面，`await session.connect()` 意味着"传输已就绪，可以开始对话"，但具体时点因传输方式而异：
+在 SDK 层，`await session.connect()` 表示"传输层已就绪，可以开始对话"，但具体何时就绪取决于所用的传输机制：
 
-- 在默认的浏览器 WebRTC 传输中，SDK 会在数据通道打开后立即发送初始 `session.update`，并尝试等待对应的 `session.updated` 事件到达后，再让 `connect()` 完成。WebRTC 传输等待此确认，是为了避免音频在您的 instructions、tools 和模态设置生效之前到达服务器。如果始终未收到该确认，`connect()` 会在短暂超时后完成。
-- 在默认的服务器端 WebSocket 传输中，套接字打开且初始配置发送后，`connect()` 就会完成。因此，对应的 `session.updated` 事件可能会在 `connect()` 完成后才到达。
+- 在默认的浏览器 WebRTC 传输中，SDK 会在数据通道打开后立即发送初始 `session.update`，并尝试等到收到对应的 `session.updated` 事件后再让 `connect()` 完成。WebRTC 传输会等待此确认，以免音频在指令、工具和模态配置生效前到达服务器。如果始终未收到确认，`connect()` 会在短暂超时后完成。
+- 在默认的服务器端 WebSocket 传输中，套接字打开且初始配置发出后，`connect()` 就会完成。因此，对应的 `session.updated` 事件可能在 `connect()` 完成后才到达。
 
-如果需要了解原始事件模型，请结合本页阅读官方 [Realtime 对话指南](https://developers.openai.com/api/docs/guides/realtime-conversations/)。
+如果需要了解原始事件模型，请结合本页阅读官方的 [Realtime 对话指南](https://developers.openai.com/api/docs/guides/realtime-conversations/)。
 
 ## 交互流程
 
 ### 轮次检测与语音活动检测
 
-默认情况下，Realtime 会话使用内置的语音活动检测（VAD），让 API 判断用户何时开始或停止说话，以及何时创建响应。SDK 通过 `audio.input.turnDetection` 提供此功能。
+默认情况下，Realtime 会话使用内置的语音活动检测（VAD），让 API 判断用户何时开始和停止说话，以及何时创建响应。SDK 通过 `audio.input.turnDetection` 提供这项配置。
 
 <Code lang="typescript" code={turnDetectionExample} />
 
-两种常见模式如下：
+常见的两种模式是：
 
-- `semantic_vad`，旨在提供更自然的轮次边界，当用户听起来还没说完时，可以多等待一会儿。
-- `server_vad`，主要基于阈值进行判断，并提供 `threshold`、`prefixPaddingMs`、`silenceDurationMs` 和 `idleTimeoutMs` 等设置。
+- `semantic_vad`：力求更自然地判断轮次边界。如果用户听起来还没说完，可能会多等一会儿。
+- `server_vad`：主要根据阈值判断，提供 `threshold`、`prefixPaddingMs`、`silenceDurationMs` 和 `idleTimeoutMs` 等设置。
 
-如果想自行管理轮次边界，请将 `audio.input.turnDetection` 设置为 `null`。官方[语音活动检测指南](https://developers.openai.com/api/docs/guides/realtime-vad/)和 [Realtime 对话指南](https://developers.openai.com/api/docs/guides/realtime-conversations/#voice-activity-detection)更详细地介绍了底层行为。
+如果想自行管理轮次边界，请将 `audio.input.turnDetection` 设为 `null`。有关底层行为的详细说明，请参阅官方的[语音活动检测指南](https://developers.openai.com/api/docs/guides/realtime-vad/)和 [Realtime 对话指南](https://developers.openai.com/api/docs/guides/realtime-conversations/#voice-activity-detection)。
 
-### 中断
+### 响应中断
 
-启用 VAD 后，在智能体说话时开口可以中断当前响应。在 WebSocket 传输中，SDK 会监听 `input_audio_buffer.speech_started`，将助手音频截断至用户实际听到的位置，并发出 `audio_interrupted` 事件。在 WebSocket 配置中自行管理播放时，该事件尤其有用。
+启用 VAD 后，用户在智能体说话时开口，可以打断当前响应。如果应用播放的是来自 WebSocket 会话的音频，请在会话发出 `audio_interrupted` 时停止播放，并丢弃被打断响应中尚未播放的音频。
 
 <Code lang="typescript" code={audioInterruptedExample} />
 
-如果想提供手动停止按钮，请自行调用 `interrupt()`：
+要添加停止按钮，请调用 `session.interrupt()`，请求取消正在生成的响应。此示例假设应用已经在播放来自 WebSocket 会话的音频。
 
 <Code lang="typescript" code={sessionInterruptExample} />
 
-WebRTC 和 WebSocket 都会停止正在生成的响应，但底层机制因传输方式而异。WebRTC 会为您清空缓冲的输出音频。在 WebSocket 配置中，您仍需自行停止本地播放；当传输层返回对应的截断和对话事件时，本地历史记录才会更新。
+WebRTC 会自动清除已缓冲的输出音频。使用 WebSocket 时，SDK 在收到 `input_audio_buffer.speech_started` 事件或应用调用 `session.interrupt()` 时，会根据已过去的时间估算音频截断位置。本地历史记录在收到对应事件后更新。如果在任何音频到达之前调用 `session.interrupt()`，SDK 可以请求取消响应，而不发出 `audio_interrupted` 事件。
+
+**中断响应不会取消正在运行的函数工具，也不会撤销它已产生的影响。**
+
+例如，可以在提交每笔退款前为其分配一个操作 ID。如果用户要求停止退款，请确认收到请求，并使用该 ID 向后端查询退款状态。即使后端暂时没有记录，工具仍有可能提交退款。请在确认结果后再告知用户或重试。
 
 ### 文本输入
 
-如果想将键入的输入或额外的结构化用户内容发送到实时对话中，请使用 `sendMessage()`。
+要向实时对话发送键入的内容或其他结构化用户内容，请使用 `sendMessage()`。
 
 <Code lang="typescript" code={sendMessageExample} />
 
-这适用于混合文本和语音的 UI、带外上下文注入，或将语音输入与明确键入的澄清内容结合使用。
+这适用于同时支持文本和语音的界面、通过独立渠道补充上下文，或用明确的书面说明来补充口头输入。
 
 ### 图像输入
 
@@ -244,141 +256,146 @@ Realtime 语音到语音会话也可以包含图像。在 SDK 中，使用 `addI
 
 <Code lang="typescript" code={addImageExample} />
 
-传入 `triggerResponse: false` 后，您可以将图像与后续的文本或音频轮次合并，再要求模型响应。这与官方 [Realtime 对话图像输入指南](https://developers.openai.com/api/docs/guides/realtime-conversations/#image-inputs)中的方式一致。
+传入 `triggerResponse: false`，即可先添加图像，等后续文本或音频轮次到来后，再让模型一并响应。此用法与官方 [Realtime 对话中的图像输入指南](https://developers.openai.com/api/docs/guides/realtime-conversations/#image-inputs)一致。
 
 ### 手动响应控制
 
-在 SDK 的较高层级，`sendMessage()` 和 `addImage()` 默认会为您触发响应。当您使用原始传输事件、按住说话流程或自定义审核／验证步骤时，手动响应控制就很重要。
+在较高层的 SDK 接口中，`sendMessage()` 和 `addImage()` 默认会自动触发响应。处理原始传输事件、实现按键通话流程或加入自定义审核或验证步骤时，可以手动控制响应。
 
 <Code lang="typescript" code={transportEventsExample} />
 
-有两种常见情况：
+常见的两种情况是：
 
-1. 如果通过 `audio.input.turnDetection = null` 完全禁用 VAD，则需要您自行提交音频轮次，然后发送 `response.create`。
-2. 如果保留 VAD，但设置 `turnDetection.interruptResponse = false` 和 `turnDetection.createResponse = false`，API 仍会检测轮次，但由您负责创建响应。
+1. 如果通过 `audio.input.turnDetection = null` 完全禁用 VAD，就需要自行提交每轮音频，然后发送 `response.create`。
+2. 如果保留 VAD，但将 `turnDetection.interruptResponse` 和 `turnDetection.createResponse` 都设为 `false`，API 仍会检测轮次，但由应用决定何时创建响应。
 
-如果希望在模型响应之前检查或审核用户输入，可以保持 VAD 启用，同时将 `turnDetection.interruptResponse` 和 `turnDetection.createResponse` 都设置为 `false`。此配置与官方 [Realtime 对话中关于禁用自动响应的指南](https://developers.openai.com/api/docs/guides/realtime-conversations/#keep-vad-but-disable-automatic-responses)一致。
+如果想在模型响应前检查或审核用户输入，可以保留 VAD，同时将 `turnDetection.interruptResponse` 和 `turnDetection.createResponse` 都设为 `false`。此配置与官方 Realtime 对话指南中[禁用自动响应](https://developers.openai.com/api/docs/guides/realtime-conversations/#keep-vad-but-disable-automatic-responses)的说明一致。
 
 ## 智能体能力
 
 ### 交接
 
-与常规智能体类似，您可以通过交接将一个智能体拆分为多个智能体，并在它们之间进行编排，以提高性能并更好地界定问题范围。
+与普通智能体一样，您可以通过交接将任务拆分给多个智能体，并在它们之间进行编排，以提升性能并更清楚地界定各自负责的问题。
 
 <Code lang="typescript" code={multiAgentsExample} />
 
-与常规智能体不同，语音智能体的交接行为略有差异。执行交接时，正在进行的会话会直接更新为新智能体的配置。因此，新智能体会自动获得当前对话历史记录的访问权限，且目前不会应用输入过滤器。
+与普通智能体不同，语音智能体在交接时会直接将当前会话更新为新的智能体配置。因此，新智能体会自动获得当前对话的历史记录，目前不会应用输入过滤器。
 
-由于会话持续进行，该会话的模型在交接期间不会改变。音色更改遵循底层 Realtime API 的规则：只有在会话尚未产生音频输出时才能更改。Realtime 交接主要用于在同一会话中切换 `RealtimeAgent` 配置；如果需要使用其他模型，例如 `gpt-6.2-sol` 这样的推理模型，或委派给非实时的后端智能体，请使用[通过工具委派](#delegation-through-tools)。
+由于交接不会结束当前会话，会话所用的模型也不会改变。音色变更仍受底层 Realtime API 的约束：只有在会话尚未输出音频时才能更改。Realtime 交接主要用于在同一会话内切换 `RealtimeAgent` 配置。如果需要使用其他模型（例如 `gpt-6.2-sol` 这样的推理模型），或委托给非实时后端智能体，请使用[通过工具委托](#delegation-through-tools)。
 
 ### 工具
 
-与常规智能体一样，语音智能体可以调用工具来执行操作。Realtime 支持**函数工具**（在本地执行）和**托管 MCP 工具**（由 Realtime API 远程执行）。您可以使用与常规智能体相同的 `tool()` 辅助函数来定义函数工具。
+与普通智能体一样，语音智能体也可以调用工具来执行操作。Realtime 支持**函数工具**（在本地执行）和**托管 MCP 工具**（由 Realtime API 远程执行）。定义函数工具时，可以使用与普通智能体相同的 `tool()` 辅助函数。
 
-仅适用于 Responses 的工具选项不适用于语音智能体。函数工具的 `outputSchema` 和包含 `'programmatic'` 的 `allowedCallers` 值会被拒绝，托管 MCP 工具上的程序化调用方也会被拒绝。请在 Realtime 会话中使用可直接调用的函数工具或托管 MCP 工具，或将需要程序化工具调用的工作委派给 Responses 智能体。
+仅适用于 Responses 的工具选项不能用于语音智能体。函数工具的 `outputSchema` 以及包含 `'programmatic'` 的 `allowedCallers` 值均不受支持，托管 MCP 工具也不支持程序化调用方。请在 Realtime 会话中使用可直接调用的函数工具或托管 MCP 工具，或将需要程序化工具调用的工作委托给 Responses 智能体。
 
 <Code lang="typescript" code={defineToolExample} />
 
 #### 函数工具
 
-函数工具与您的 `RealtimeSession` 在同一环境中运行。这意味着，如果会话在浏览器中运行，工具也会在浏览器中执行。如果需要执行敏感操作，请在工具内部调用后端，让服务器执行需要特权的工作。
+函数工具与 `RealtimeSession` 在同一环境中运行。这意味着，如果会话在浏览器中运行，工具也会在浏览器中执行。如果需要执行敏感操作，请在工具中调用后端，由服务器执行需要特权的操作。
 
-这样，浏览器端工具就可以作为连接服务器端逻辑的轻量级反向通道。例如，[`examples/realtime-next`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-next) 代码示例在浏览器中定义了 `refundBackchannel` 工具，将请求和当前对话历史记录转发给服务器上的 `handleRefundRequest(...)`。在服务器上，独立的 `Runner` 可以使用其他智能体或模型评估退款请求，然后将结果返回给语音会话。
+这样，浏览器端工具就可以充当通往服务器端逻辑的轻量转发层。例如，[`examples/realtime-next`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-next) 在浏览器中定义了 `refundBackchannel` 工具，将请求和当前对话历史记录转发给服务器上的 `handleRefundRequest(...)`。服务器可以通过单独的 `Runner` 使用其他智能体或模型评估退款请求，再将结果返回给语音会话。
+
+`RealtimeSession` 将 `details` 作为最后一个参数传给 `agent_tool_start` 和 `agent_tool_end` 的监听器。在 TypeScript 中，读取 `details.toolCall.callId` 前，请检查 `details.toolCall.type === 'function_call'`。如果传输层未提供调用 ID，或发送的是空字符串，则 SDK 会在有条目 ID 时使用该 ID。
+
+请在同一连接、同一智能体的范围内按调用 ID 匹配事件。并发调用可能使用相同的工具名称和参数，却以不同的顺序完成。没有匹配 ID 的事件不要配对。
+
+拒绝工具审批请求后，即使函数没有运行，会话也可能发出这两个事件。任何一个事件都不能证明函数已运行或执行成功。
 
 #### 托管 MCP 工具
 
-托管 MCP 工具可以通过 `hostedMcpTool` 配置，并在远程执行。MCP 工具的可用性发生变化时，会话会发出 `mcp_tools_changed` 事件。要防止会话在 MCP 工具调用完成后自动触发模型响应，请设置 `automaticallyTriggerResponseForMcpToolCalls: false`。
+可以使用 `hostedMcpTool` 配置托管 MCP 工具。这些工具在远程执行。MCP 工具的可用性发生变化时，会话会发出 `mcp_tools_changed` 事件。若不希望会话在 MCP 工具调用完成后自动触发模型响应，请设置 `automaticallyTriggerResponseForMcpToolCalls: false`。
 
-当前经过筛选的 MCP 工具列表也可以通过 `session.availableMcpTools` 获取。该属性和 `mcp_tools_changed` 事件仅反映当前智能体上已启用的托管 MCP 服务器，并且已应用智能体配置中的所有 `allowed_tools` 过滤条件。
+也可以通过 `session.availableMcpTools` 获取当前筛选后的 MCP 工具列表。该属性和 `mcp_tools_changed` 事件都只反映当前智能体启用的托管 MCP 服务器提供的工具，并且已应用智能体配置中的所有 `allowed_tools` 筛选条件。
 
-如果将安全的服务器选择、请求头和审批都视为连接前配置，托管 MCP 的设置过程会更容易理解。在 `RealtimeSession.connect()` 打开传输连接之前，SDK 会解析当前智能体的托管 MCP 工具定义，并将支持的 MCP 字段包含在发送给 Realtime API 的初始会话配置中。
+配置托管 MCP 时，最好在连接前选定可信的服务器并配置请求头和审批规则。在 `RealtimeSession.connect()` 打开传输连接之前，SDK 会解析当前智能体的托管 MCP 工具定义，并将受支持的 MCP 字段纳入发送给 Realtime API 的初始会话配置。
 
-在浏览器 WebRTC 应用中，尤其需要在 `connect()` 之前提供安全的托管 MCP 配置。临时客户端机密始终由您的服务器签发，因此，所有必须保密的托管 MCP 凭据或自定义 `headers` 都应在服务器端的 `POST /v1/realtime/client_secrets` 请求中，作为初始 `session` 负载的一部分附加。不要将长期凭据放在浏览器代码中，并打算在 `connect()` 启动后再添加它们。
+在浏览器 WebRTC 应用中，连接前完成托管 MCP 的安全配置尤为重要。短期客户端密钥始终由您的服务器签发，因此，任何必须保密的托管 MCP 凭据或自定义 `headers` 都应放入服务器端 `POST /v1/realtime/client_secrets` 请求的初始 `session` 载荷中。不要把长期有效的凭据放进浏览器代码，并打算在开始调用 `connect()` 后再将它们添加到会话。
 
-在 Realtime API 层面，后续的 `session.update` 调用仍然可以更改工具和其他可变会话字段，SDK 本身也会在当前智能体发生变化时发送 `session.update`。不过，在浏览器应用中，应将安全的托管 MCP 初始化视为服务器端的连接前工作，并使浏览器端的 `RealtimeSession` 配置与服务器签发时使用的配置保持一致。
+在 Realtime API 层，后续的 `session.update` 调用仍可以更改工具及其他可变的会话字段。当前智能体切换时，SDK 本身也会发送 `session.update`。不过，在浏览器应用中，仍应在服务器端于连接前完成托管 MCP 的安全初始化，并确保浏览器端的 `RealtimeSession` 配置与服务器签发客户端密钥时使用的配置保持一致。
 
 #### 后台结果
 
-工具执行期间，智能体无法处理用户的新请求。一种改善体验的方法是指示智能体在即将执行工具时进行说明，或说一些特定短语，为执行工具争取时间。
+工具执行期间，智能体无法处理用户的新请求。为了改善体验，可以指示智能体在即将调用工具时先告知用户，或说一句简短的话，让用户知道需要稍等。
 
-如果希望函数工具完成后不立即触发另一次模型响应，请返回 `@openai/agents/realtime` 中的 `backgroundResult(output)`。这会将工具输出发回会话，同时让您自行控制响应的触发。
+如果希望函数工具在完成后不立即触发新的模型响应，请返回 `@openai/agents/realtime` 提供的 `backgroundResult(output)`。这样会将工具输出返回给会话，但何时触发响应仍由应用控制。
 
 #### 超时
 
-函数工具的超时选项（`timeoutMs`、`timeoutBehavior`、`timeoutErrorFunction`）在 Realtime 会话中的工作方式相同。使用默认的 `error_as_result` 时，超时消息会作为工具输出发送。使用 `raise_exception` 时，会话会发出带有 [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror) 的 `error` 事件，且不会为该调用发送工具输出。
+函数工具的超时选项（`timeoutMs`、`timeoutBehavior`、`timeoutErrorFunction`）在 Realtime 会话中的行为相同。使用默认的 `error_as_result` 时，超时消息会作为工具输出发送。使用 `raise_exception` 时，会话会发出包含 [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror) 的 `error` 事件，且不会为该次调用发送工具输出。
 
 #### 对话历史记录访问
 
-除了智能体调用特定工具时传入的参数，您还可以访问 Realtime 会话所跟踪的当前对话历史记录快照。如果需要根据当前对话状态执行更复杂的操作，或计划[通过工具委派](#delegation-through-tools)，这会很有用。
+除了访问智能体调用某个工具时传入的参数，工具还可以读取 Realtime 会话所维护的当前对话历史记录快照。如果需要根据对话的当前状态执行更复杂的操作，或者计划[通过工具委托](#delegation-through-tools)，这会很有用。
 
 <Code lang="typescript" code={toolHistoryExample} />
 
 <Aside type="note">
-  传入的历史记录是工具调用时的 历史记录快照。用户最后一句话的转录文本可能
-  尚不可用。
+  传入的是工具调用时的历史记录快照。用户最后一句话的转录文本可能尚不可用。
 </Aside>
 
-#### 工具执行前审批
+#### 工具执行前的审批
 
 如果定义工具时设置了 `needsApproval: true`，智能体会在执行工具前发出 `tool_approval_requested` 事件。
 
-通过监听此事件，您可以向用户显示 UI，让其批准或拒绝工具调用。
+监听此事件，即可在界面中让用户批准或拒绝工具调用。
 
-使用 `await session.approve(request.approvalItem)` 或 `await session.reject(request.approvalItem)` 处理请求。对于函数工具，您可以传入 `{ alwaysApprove: true }` 或 `{ alwaysReject: true }`，在会话剩余期间对重复调用沿用同一决定；也可以使用 `session.reject(request.approvalItem, { message: '...' })`，针对该次调用向模型返回自定义拒绝消息。托管 MCP 审批不支持持续沿用批准／拒绝决定；请改用托管 MCP 的 `allowedTools` 配置来限制这些工具。
+使用 `await session.approve(request.approvalItem)` 或 `await session.reject(request.approvalItem)` 处理请求。对于函数工具，可以传入 `{ alwaysApprove: true }` 或 `{ alwaysReject: true }`，在当前会话剩余时间内对此工具的后续调用沿用同一决定。也可以通过 `session.reject(request.approvalItem, { message: '...' })` 向模型返回针对该次调用的自定义拒绝消息。托管 MCP 工具的审批不支持持续批准或拒绝；请改用托管 MCP 的 `allowedTools` 配置限制可用工具。
 
-如果未传入针对单次调用的拒绝 `message`，会话会回退到 `toolErrorFormatter`（如果已配置），再回退到 SDK 默认的拒绝文本。
+如果未为单次调用传入拒绝 `message`，会话会优先使用 `toolErrorFormatter`（如果已配置），否则使用 SDK 的默认拒绝文本。
 
-默认情况下，函数工具的输入护栏在批准后、工具执行前运行。如果向 `new RealtimeSession(...)` 传入 `toolExecution: { preApprovalInputGuardrails: true }`，本地函数工具的输入护栏还会在会话发出 `tool_approval_requested` 之前运行。如果护栏拒绝调用，拒绝消息会作为工具输出发回，并跳过审批事件。如果护栏允许调用，仍会发出审批事件，且护栏会在 `session.approve(...)` 之后、执行之前再次运行。
+默认情况下，函数工具的输入护栏在审批通过后、工具执行前运行。如果在 `new RealtimeSession(...)` 中传入 `toolExecution: { preApprovalInputGuardrails: true }`，本地函数工具的输入护栏也会在会话发出 `tool_approval_requested` 事件前运行。如果护栏拒绝该调用，拒绝消息会作为工具输出返回，且不会发出审批事件。如果护栏允许该调用，会话仍会发出审批事件，并在调用 `session.approve(...)` 后、工具执行前再次运行护栏。
 
 <Code lang="typescript" code={toolApprovalEventExample} />
 
 <Aside type="note">
-  语音智能体在等待工具调用审批期间， 无法处理用户的新请求。
+  语音智能体在等待工具调用获得批准时，无法处理用户的新请求。
 </Aside>
 
 ### 护栏
 
-护栏提供了一种监控智能体所说内容是否违反规则、并立即截断响应的方法。这些检查针对智能体响应的输出流运行。在纯文本会话中，SDK 会评估增量输出文本。在音频会话中，它使用输出音频的转录文本及其增量，因此关键前提是转录文本可用，而不是单独的文本输出模态。
+护栏用于检查智能体已输出的内容是否违反一组规则，并在违规时立即中断响应。这些检查针对智能体响应的输出流运行。在纯文本会话中，SDK 检查增量输出的文本。在音频会话中，SDK 使用输出音频的转录文本及其增量，因此关键前提是转录文本可用，而不是另行启用文本输出模态。
 
-您提供的护栏会在模型响应返回过程中异步运行，让您能够根据预定义的分类触发条件（例如"提及某个特定禁用词"）截断响应。
+您提供的护栏会在模型返回响应的过程中异步运行，因此可以在满足预设判定条件时中断响应，例如"提到某个禁用词"。
 
-护栏触发时，会话会发出 `guardrail_tripped` 事件。该事件还提供一个 `details` 对象，其中包含触发护栏的 `itemId`。
+护栏触发时，会话会发出 `guardrail_tripped` 事件。该事件还会提供一个 `details` 对象，其中包含触发护栏的 `itemId`。
 
 <Code lang="typescript" code={guardrailsExample} />
 
-默认情况下，护栏每隔 100 个字符运行一次，并在最终转录文本可用时再次运行。由于说出文本所需的时间通常比生成转录文本更长，这通常可以让护栏在用户听到不安全输出之前将其截断。
+默认情况下，护栏每累计 100 个字符运行一次，并在最终转录文本可用时再运行一次。由于朗读文本通常比生成转录文本慢，护栏往往能在用户听到不安全内容之前中断输出。
 
-如果想修改此行为，可以向会话传入 `outputGuardrailSettings` 对象。
+如果需要调整此行为，可以向会话传入 `outputGuardrailSettings` 对象。
 
-如果只想在响应结束时对完整生成的转录文本评估一次，请设置 `debounceTextLength: -1`。
+如果只想在响应结束时检查一次完整转录文本，请设置 `debounceTextLength: -1`。
 
 <Code lang="typescript" code={guardrailSettingsExample} />
 
-## 对话状态与委派
+## 对话状态与委托
 
 ### 对话历史记录管理
 
-`RealtimeSession` 会自动维护本地 `history` 快照，跟踪用户消息、助手输出、工具调用和截断状态。您可以在 UI 中呈现它，在工具内部检查它，或在需要更正或删除条目时更新它。
+`RealtimeSession` 会自动维护本地 `history` 快照，记录用户消息、助手输出、工具调用和截断状态。您可以在界面中展示这些记录，在工具内查看它们，也可以在需要更正或删除条目时更新它们。
 
-对话发生变化时，会话会发出 `history_updated` 事件。如果需要请求更改历史记录，请使用 `updateHistory()`。它会要求传输层对当前历史记录进行差异比较，并发送必要的删除／创建事件；相应的对话事件返回后，本地 `session.history` 视图才会更新。
+对话发生变化时，会话会发出 `history_updated` 事件。如果需要请求修改历史记录，请使用 `updateHistory()`。该方法会让传输层比较现有记录与请求的新记录，并发送必要的删除或创建事件；本地的 `session.history` 会在收到相应的对话事件后更新。
 
 <Code lang="typescript" code={updateHistoryExample} />
 
 #### 限制
 
-1. 目前无法在函数工具调用完成后编辑该调用。
-2. 历史记录中的助手文本取决于可用的转录文本，包括 `output_audio.transcript`。
+1. 使用 OpenAI 内置传输机制时，`updateHistory()` 可以保留或移除现有函数调用，但不能添加或编辑调用。将已保存的历史记录传入新会话，也无法恢复这些调用或其结果。
+2. 历史记录中的助手文本取决于可用的转录内容，包括 `output_audio.transcript`。
 3. 因中断而被截断的响应不会保留最终转录文本。
-4. 最好将输入音频转录视为用户所说内容的大致参考，而不是模型如何解读音频的精确记录。
+4. 输入音频的转录文本适合用来大致了解用户说了什么，但不能精确反映模型对音频的理解。
 
-### 通过工具委派
+### 通过工具委托
 
-![通过工具委派](https://cdn.openai.com/API/docs/diagram-speech-to-speech-agent-tools.png)
+![通过工具委托](https://cdn.openai.com/API/docs/diagram-speech-to-speech-agent-tools.png)
 
-通过将对话历史记录与工具调用结合，您可以将对话委派给另一个后端智能体，以执行更复杂的操作，然后将执行结果返回给用户。
+通过将对话历史记录与工具调用结合，可以将对话委托给另一个后端智能体来执行更复杂的操作，再将结果返回给用户。
 
 <Code lang="typescript" code={delegationAgentExample} />
 
-下面的代码在服务器上运行，本例通过 Next.js Server Action 执行。
+下面的代码在服务器上运行。本示例使用 Next.js Server Action。
 
 <Code lang="typescript" code={serverAgentExample} />
