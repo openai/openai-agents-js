@@ -923,7 +923,13 @@ export class Agent<
       const contextStrategy = resumeState?.contextStrategy ?? 'merge';
       if (contextStrategy === 'preferSerialized') return {};
       if (contextStrategy === 'merge' && context && runContext !== context) {
-        runContext._mergeApprovalState(context);
+        // A reused child context can retain the previous turn's decision.
+        // Start with the parent's live decisions and fill only missing ones.
+        const merged = context._cloneForRunStateDeserialization();
+        merged._mergeApprovalState(runContext, {
+          preserveCurrentDefault: true,
+        });
+        runContext._replaceApprovalState(merged);
       }
       return { contextOverride: runContext, contextStrategy };
     };
@@ -937,12 +943,18 @@ export class Agent<
       const { contextStrategy } = resumeContext(context, runContext);
       if (!contextStrategy) {
         return (
-          prepared ?? RunState.fromString<TContext, TAgent>(this, serialized)
+          prepared ??
+          buildRunStateFromString<TContext, TAgent>(this, serialized, {
+            parentRequests,
+          })
         );
       }
       if (prepared) {
-        // Publish approval changes only when this invocation actually starts.
-        runContext._mergeApprovalState(prepared._context);
+        // The caller can change a default after preparation. Import this
+        // checkpoint with the same precedence as an ordinary serialized run.
+        runContext._mergeApprovalState(prepared._context, {
+          preserveCurrentDefault: true,
+        });
         if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
           runContext.toolInput = prepared._context.toolInput;
         }
@@ -1196,8 +1208,6 @@ export class Agent<
       },
     };
     registerAgentToolSourceAgent(agentTool, this, {
-      // Namespace copies retain the predicate unless explicitly overridden.
-      disabledPredicate: isEnabled === false ? agentTool.isEnabled : undefined,
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,

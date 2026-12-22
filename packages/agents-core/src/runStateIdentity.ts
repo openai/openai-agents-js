@@ -1,6 +1,6 @@
 import { Agent } from './agent';
 import { getAgentToolSource } from './agentToolSourceRegistry';
-import { getStaticHandoffEnablement } from './handoff';
+import { getHandoff } from './handoff';
 import type { Tool } from './tool';
 import { getFunctionToolStateKey } from './toolIdentity';
 
@@ -9,11 +9,16 @@ export type AgentIdentityMap = {
   byAgent: Map<Agent<any, any>, string>;
   ambiguousCopyNames: Set<string>;
   relativeApprovalOwners: Set<string>;
-  ambiguousApprovalOwners: Set<Agent<any, any>>;
+  // Proof is required for a saved ID even when route binding swaps its live agent.
+  unresolvedApprovalIds: Set<string>;
 };
 
-type TraversedAgent = {
+type AgentRoute = {
   agent: Agent<any, any>;
+  path: string;
+};
+
+type TraversedAgent = AgentRoute & {
   index: number;
   deferred: boolean;
 };
@@ -26,7 +31,7 @@ export function buildAgentIdentityMap(
     byAgent: new Map(),
     ambiguousCopyNames: new Set(),
     relativeApprovalOwners: new Set(),
-    ambiguousApprovalOwners: new Set(),
+    unresolvedApprovalIds: new Set(),
   };
   // Reserve released identities before considering namespaced copies. Even a
   // literal name like "Booking#2" must not renumber a previously reachable agent.
@@ -58,7 +63,7 @@ function assignAgentIdentities(
     byAgent,
     ambiguousCopyNames,
     relativeApprovalOwners,
-    ambiguousApprovalOwners,
+    unresolvedApprovalIds,
   }: AgentIdentityMap,
   legacyRoot?: Agent<any, any>,
   copies?: ReadonlySet<Agent<any, any>>,
@@ -93,36 +98,45 @@ function assignAgentIdentities(
     const unstable =
       legacyRoot &&
       group.filter(({ agent }) => agent !== legacyRoot).length > 1;
-    // A plain registration reserves a released ID for a copied source.
-    // Rebuilding the graph can reorder even unequal signatures. Require
-    // route evidence for every peer that could have held the same ID.
-    const mixed =
+    // A released ordinal can name either a copied source registered through
+    // a plain alias or its parent reached through a plain router tool. Both
+    // require independent route evidence before restoring their approvals.
+    const needsRoute =
       unstable &&
-      group.some(({ agent }) => agent !== legacyRoot && copies?.has(agent));
+      group.some(
+        ({ agent }) =>
+          agent !== legacyRoot &&
+          (copies?.has(agent) ||
+            agent.tools.some((tool) => {
+              const source = getAgentToolSource(tool);
+              return source && source.tool !== tool;
+            })),
+      );
     // Once the unique routes are exhausted, remaining namesakes have no
     // stable ordering. Their ordinals cannot identify an approval owner.
     const ambiguous = group.filter((entry) => entry.deferred).length > 1;
-    let nextSuffix = 0;
-    for (const { agent, deferred } of sortedGroup) {
-      let identity: string;
-      do {
-        identity =
-          nextSuffix === 0 ? agentName : `${agentName}#${nextSuffix + 1}`;
-        nextSuffix += 1;
-      } while (
+    if (!legacyRoot && (group.length > 1 || byIdentity.has(agentName))) {
+      ambiguousCopyNames.add(agentName);
+    }
+    let nextSuffix = 2;
+    for (const { agent, deferred, path } of sortedGroup) {
+      // A new sibling can change any ordinal, even under canonical ordering.
+      // Only the released graph keeps the historic name-based allocation.
+      const base = legacyRoot ? agentName : path;
+
+      let identity = base;
+      while (
         byIdentity.has(identity) ||
         (identity !== agent.name && literalNames.has(identity))
-      );
+      ) {
+        identity = `${base}#${nextSuffix++}`;
+      }
 
-      // Only newly reachable agents could have lost their identity in an
-      // older parent checkpoint. Leave existing duplicate names alone.
-      if (!legacyRoot && identity !== agentName)
-        ambiguousCopyNames.add(agentName);
       if (unstable && agent !== legacyRoot) {
         relativeApprovalOwners.add(identity);
-        if (mixed) ambiguousApprovalOwners.add(agent);
+        if (needsRoute) unresolvedApprovalIds.add(identity);
       }
-      if (ambiguous && deferred) ambiguousApprovalOwners.add(agent);
+      if (ambiguous && deferred) unresolvedApprovalIds.add(identity);
       byIdentity.set(identity, agent);
       byAgent.set(agent, identity);
     }
@@ -135,8 +149,8 @@ function collectAgentGraph(
 ) {
   const agents: TraversedAgent[] = [];
   const visitedAgents = new Set<Agent<any, any>>();
-  const queue = [initialAgent];
-  const deferred: Agent<any, any>[] = [];
+  const queue: AgentRoute[] = [{ agent: initialAgent, path: '' }];
+  const deferred: AgentRoute[] = [];
   const copies = new Set<Agent<any, any>>();
   let deferredPath = false;
 
@@ -158,20 +172,23 @@ function collectAgentGraph(
 
   while (queue.length || deferred.length) {
     if (!queue.length) deferredPath = true;
-    const currentAgent = queue.shift() ?? deferred.shift()!;
+    const { agent: currentAgent, path } = queue.shift() ?? deferred.shift()!;
     if (visitedAgents.has(currentAgent)) continue;
     visitedAgents.add(currentAgent);
     agents.push({
       agent: currentAgent,
+      path,
       index: agents.length,
       deferred: deferredPath,
     });
 
     if (includeCopies) {
-      enqueueGraphChildren(currentAgent, queue, deferred, copies);
+      enqueueGraphChildren(currentAgent, path, queue, deferred, copies);
       continue;
     }
-    visitOriginalChildren(currentAgent, (child) => queue.push(child));
+    visitOriginalChildren(currentAgent, (child) =>
+      queue.push({ agent: child, path }),
+    );
   }
   // A copied tool may delegate again. Its descendants can also have
   // released IDs through a plain alias. The set terminates cycles.
@@ -186,43 +203,34 @@ function collectAgentGraph(
 // destination by all its registrations without evaluating enablement callbacks.
 function enqueueGraphChildren(
   parent: Agent<any, any>,
-  queue: Agent<any, any>[],
-  deferred: Agent<any, any>[],
+  path: string,
+  queue: AgentRoute[],
+  deferred: AgentRoute[],
   copies: Set<Agent<any, any>>,
 ) {
+  // Current enablement governs future calls. It cannot identify the owner
+  // of a completed call when two registrations share the same path.
   const routes = new Map<Agent<any, any>, string[]>();
   function add(
     target: Agent<any, any>,
     kind: 'handoff' | 'tool',
     key: string | undefined,
-    disabled: boolean,
   ) {
     const keys = routes.get(target) ?? [];
-    keys.push(JSON.stringify([disabled, kind, key]));
+    keys.push(JSON.stringify([kind, key]));
     routes.set(target, keys);
   }
 
   for (const entry of parent.handoffs) {
-    const target = entry instanceof Agent ? entry : entry.agent;
-    if (!target) continue;
-    add(
-      target,
-      'handoff',
-      entry instanceof Agent ? undefined : entry.toolName,
-      !(entry instanceof Agent) && getStaticHandoffEnablement(entry) === false,
-    );
+    const { agent, toolName } = getHandoff(entry);
+    if (agent) add(agent, 'handoff', toolName);
   }
   for (const tool of parent.tools) {
     if (tool.type !== 'function') continue;
     const source = getAgentToolSource(tool);
     if (!source) continue;
     if (source.tool !== tool) copies.add(source.agent);
-    add(
-      source.agent,
-      'tool',
-      getFunctionToolStateKey(tool),
-      source.config.disabledPredicate === tool.isEnabled,
-    );
+    add(source.agent, 'tool', getFunctionToolStateKey(tool));
   }
   const children = Array.from(routes, ([agent, keys]) => ({
     agent,
@@ -234,18 +242,89 @@ function enqueueGraphChildren(
     const tied =
       children[index - 1]?.key === child.key ||
       children[index + 1]?.key === child.key;
-    (tied ? deferred : queue).push(child.agent);
+    (tied ? deferred : queue).push({
+      agent: child.agent,
+      path: path + child.key,
+    });
+  }
+}
+
+// Bound the released signature across all registration orders. Sorting
+// the fixed projections in both directions gives the extrema without
+// enumerating permutations. A mutable field ends both known prefixes.
+function approvalOrderBounds(agent: Agent<any, any>) {
+  const fields = getAgentIdentityFields(agent);
+  let low = '';
+  let high = '';
+  for (const [key, value] of Object.entries(fields).sort(compareIdentityKeys)) {
+    if (value === undefined) continue;
+    const field = JSON.stringify(key) + ':';
+    low += field;
+    high += field;
+    if (Array.isArray(value) && value.length) {
+      if (key === 'handoffs' || key === 'tools') {
+        const entries = value.map(stableStringify).sort();
+        low += '[' + entries.join(',') + '],';
+        high += '[' + entries.reverse().join(',') + '],';
+        continue;
+      }
+      const start = key === 'capabilities' ? '[' : '[{';
+      return { low: low + start, high: high + start };
+    }
+    if (
+      !Array.isArray(value) &&
+      value !== null &&
+      typeof value === 'object' &&
+      key !== 'mcpConfig' &&
+      key !== 'modelSettings'
+    ) {
+      return { low: low + '{', high: high + '{' };
+    }
+    const fixed = stableStringify(value) + ',';
+    low += fixed;
+    high += fixed;
+  }
+  return { low, high };
+}
+
+// A shared prefix can still be ordered either way by its unknown suffix.
+function strictlyBefore(high: string, low: string) {
+  return high < low && !low.startsWith(high);
+}
+
+export function markUnstableApprovalIds(identities: AgentIdentityMap) {
+  type Bounds = ReturnType<typeof approvalOrderBounds>;
+  const groups = new Map<string, Map<string, Bounds>>();
+  for (const id of identities.relativeApprovalOwners) {
+    const agent = identities.byIdentity.get(id)!;
+    const group = groups.get(agent.name) ?? new Map<string, Bounds>();
+    const bounds = approvalOrderBounds(agent);
+    for (const [peerId, peer] of group) {
+      if (
+        !strictlyBefore(bounds.high, peer.low) &&
+        !strictlyBefore(peer.high, bounds.low)
+      ) {
+        identities.unresolvedApprovalIds.add(peerId);
+        identities.unresolvedApprovalIds.add(id);
+      }
+    }
+    group.set(id, bounds);
+    groups.set(agent.name, group);
   }
 }
 
 function getAgentIdentitySignature(agent: Agent<any, any>): string {
+  return stableStringify(getAgentIdentityFields(agent));
+}
+
+function getAgentIdentityFields(agent: Agent<any, any>) {
   const sandboxAgent = agent as Agent<any, any> & {
     defaultManifest?: unknown;
     baseInstructions?: unknown;
     capabilities?: unknown[];
     runAs?: unknown;
   };
-  return stableStringify({
+  return {
     type: agent.constructor?.name,
     name: agent.name,
     handoffDescription: agent.handoffDescription,
@@ -275,7 +354,7 @@ function getAgentIdentitySignature(agent: Agent<any, any>): string {
     baseInstructions: summarizeIdentityValue(sandboxAgent.baseInstructions),
     capabilities: sandboxAgent.capabilities?.map(summarizeIdentityValue),
     runAs: summarizeIdentityValue(sandboxAgent.runAs),
-  });
+  };
 }
 
 function summarizeToolIdentity(tool: Tool<any>): unknown {
@@ -346,6 +425,13 @@ function normalizeForIdentity(
   return normalized;
 }
 
+function compareIdentityKeys(
+  [left]: [string, unknown],
+  [right]: [string, unknown],
+) {
+  return left.localeCompare(right);
+}
+
 function stableStringify(value: unknown): string {
   return JSON.stringify(value, (_key, currentValue) => {
     if (
@@ -357,7 +443,7 @@ function stableStringify(value: unknown): string {
     }
     return Object.fromEntries(
       Object.entries(currentValue as Record<string, unknown>).sort(
-        ([left], [right]) => left.localeCompare(right),
+        compareIdentityKeys,
       ),
     );
   });

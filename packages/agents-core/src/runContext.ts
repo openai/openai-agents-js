@@ -704,6 +704,18 @@ export class RunContext<TContext = UnknownContext> {
     }
   }
 
+  /** @internal Check a saved decision against its live owner and exact call. */
+  _hasApprovalInvocation(
+    agent: Agent<any, any>,
+    callId: string,
+    fingerprint: string,
+  ): boolean {
+    return (
+      this.#approvalInvocations.get(agent)?.get(callId)?.fingerprint ===
+      fingerprint
+    );
+  }
+
   /**
    * Fail closed when an agent-local call ID with a per-call decision is reused.
    * @internal
@@ -843,9 +855,12 @@ export class RunContext<TContext = UnknownContext> {
    *
    * @param approvals - The approvals map to merge.
    */
-  _mergeApprovals(approvals: Record<string, ApprovalRecord>) {
+  _mergeApprovals(
+    approvals: Record<string, ApprovalRecord>,
+    preserveCurrentDefault = false,
+  ) {
     for (const [toolName, incoming] of Object.entries(approvals)) {
-      this.#setApprovalRecord(toolName, incoming);
+      this.#setApprovalRecord(toolName, incoming, preserveCurrentDefault);
     }
   }
 
@@ -856,7 +871,10 @@ export class RunContext<TContext = UnknownContext> {
   }
 
   /** @internal */
-  _mergeHostedMcpApprovals(approvals: Record<string, ApprovalRecord>) {
+  _mergeHostedMcpApprovals(
+    approvals: Record<string, ApprovalRecord>,
+    preserveCurrentDefault = false,
+  ) {
     for (const [stateKey, incoming] of Object.entries(approvals)) {
       if (!getHostedMcpApprovalIdentityFromStateKey(stateKey)) {
         continue;
@@ -864,7 +882,9 @@ export class RunContext<TContext = UnknownContext> {
       const current = this.#hostedMcpApprovals.get(stateKey);
       this.#hostedMcpApprovals.set(
         stateKey,
-        current ? mergeApprovalRecords(current, incoming) : incoming,
+        current
+          ? mergeApprovalRecords(current, incoming, { preserveCurrentDefault })
+          : incoming,
       );
     }
   }
@@ -898,9 +918,14 @@ export class RunContext<TContext = UnknownContext> {
    */
   _mergeLegacyFunctionApprovals(
     approvals: Record<string, ApprovalRecord>,
+    preserveCurrentDefault = false,
   ): void {
     for (const [toolName, incoming] of Object.entries(approvals)) {
-      this.#setLegacyFunctionApprovalRecord(toolName, incoming);
+      this.#setLegacyFunctionApprovalRecord(
+        toolName,
+        incoming,
+        preserveCurrentDefault,
+      );
     }
   }
 
@@ -974,58 +999,49 @@ export class RunContext<TContext = UnknownContext> {
    * Merge all approval state from another live context.
    * @internal
    */
-  _mergeApprovalState(source: RunContext<TContext>): void {
-    this.#mergeMcpCalls(source);
-    this.#mergeLiveApprovalInvocations(source.#approvalInvocations);
-    this.#mergeLiveToolApprovals(source.#toolApprovalsByAgent);
-    for (const [toolName, incoming] of source.#approvals) {
-      this.#setApprovalRecord(toolName, incoming);
-    }
-    for (const [stateKey, incoming] of source.#hostedMcpApprovals) {
-      this._mergeHostedMcpApprovals({ [stateKey]: incoming });
-    }
-    for (const [agent, approvalsByTool] of source.#functionApprovalState
-      .approvalsByAgent) {
-      for (const [toolName, incoming] of approvalsByTool) {
-        this.#setFunctionApprovalRecord(agent, toolName, incoming);
-      }
-    }
-    for (const [toolName, incoming] of source.#functionApprovalState
-      .legacyApprovals) {
-      this.#setLegacyFunctionApprovalRecord(toolName, incoming);
-    }
-  }
-
-  /**
-   * Merges canonicalized legacy approvals without replacing existing exact
-   * non-function records that use the same legacy name.
-   * @internal
-   */
-  _mergeApprovalStatePreservingExactKeys(
+  _mergeApprovalState(
     source: RunContext<TContext>,
-    exactToolNames: ReadonlySet<string>,
+    {
+      preserveCurrentDefault = false,
+      exactToolNames,
+    }: {
+      preserveCurrentDefault?: boolean;
+      exactToolNames?: ReadonlySet<string>;
+    } = {},
   ): void {
     this.#mergeMcpCalls(source);
     this.#mergeLiveApprovalInvocations(source.#approvalInvocations);
     this.#mergeLiveToolApprovals(source.#toolApprovalsByAgent);
     for (const [toolName, incoming] of source.#approvals) {
-      if (exactToolNames.has(toolName) && this.#approvals.has(toolName)) {
+      // A migrated function key must not overwrite an exact non-function record.
+      if (exactToolNames?.has(toolName) && this.#approvals.has(toolName))
         continue;
-      }
-      this.#setApprovalRecord(toolName, incoming);
+      this.#setApprovalRecord(toolName, incoming, preserveCurrentDefault);
     }
     for (const [stateKey, incoming] of source.#hostedMcpApprovals) {
-      this._mergeHostedMcpApprovals({ [stateKey]: incoming });
+      this._mergeHostedMcpApprovals(
+        { [stateKey]: incoming },
+        preserveCurrentDefault,
+      );
     }
     for (const [agent, approvalsByTool] of source.#functionApprovalState
       .approvalsByAgent) {
       for (const [toolName, incoming] of approvalsByTool) {
-        this.#setFunctionApprovalRecord(agent, toolName, incoming);
+        this.#setFunctionApprovalRecord(
+          agent,
+          toolName,
+          incoming,
+          preserveCurrentDefault,
+        );
       }
     }
     for (const [toolName, incoming] of source.#functionApprovalState
       .legacyApprovals) {
-      this.#setLegacyFunctionApprovalRecord(toolName, incoming);
+      this.#setLegacyFunctionApprovalRecord(
+        toolName,
+        incoming,
+        preserveCurrentDefault,
+      );
     }
   }
 
@@ -2137,15 +2153,22 @@ export class RunContext<TContext = UnknownContext> {
   #setLegacyFunctionApprovalRecord(
     toolName: string,
     incoming: ApprovalRecord,
+    preserveCurrentDefault = false,
   ): void {
     const current = this.#functionApprovalState.legacyApprovals.get(toolName);
     this.#functionApprovalState.legacyApprovals.set(
       toolName,
-      current ? mergeApprovalRecords(current, incoming) : incoming,
+      current
+        ? mergeApprovalRecords(current, incoming, { preserveCurrentDefault })
+        : incoming,
     );
   }
 
-  #setApprovalRecord(toolName: string, incoming: ApprovalRecord): void {
+  #setApprovalRecord(
+    toolName: string,
+    incoming: ApprovalRecord,
+    preserveCurrentDefault = false,
+  ): void {
     const candidates = getApprovalToolNameCandidates(toolName, false);
     const existingEntries = candidates
       .map((candidate) => this.#approvals.get(candidate))
@@ -2156,7 +2179,9 @@ export class RunContext<TContext = UnknownContext> {
       undefined,
     );
     const merged = mergedExisting
-      ? mergeApprovalRecords(mergedExisting, incoming)
+      ? mergeApprovalRecords(mergedExisting, incoming, {
+          preserveCurrentDefault,
+        })
       : incoming;
     const targetKey =
       candidates.find((candidate) => this.#approvals.has(candidate)) ??

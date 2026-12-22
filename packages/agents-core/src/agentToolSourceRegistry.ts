@@ -12,7 +12,6 @@ import type { ToolRunFunction } from './runner/types';
 
 type ChildState = RunState<any, any>;
 type AgentToolHandoffConfig = {
-  disabledPredicate?: FunctionTool<any>['isEnabled'];
   checksHandoffs: () => boolean;
   resumeContext: (
     context: RunContext<any>,
