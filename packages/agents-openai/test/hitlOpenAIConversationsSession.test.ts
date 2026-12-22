@@ -154,6 +154,76 @@ describe('OpenAIConversationsSession HITL scenario', () => {
     },
   );
 
+  it('recognizes a committed compaction boundary after Conversations loses the acknowledgement', async () => {
+    const previous = {
+      type: 'message',
+      id: 'msg_previous',
+      role: 'user',
+      content: [{ type: 'input_text', text: 'previous' }],
+    };
+    const history: Array<Record<string, unknown>> = [previous];
+    const create = vi.fn(
+      async (_id: string, { items }: { items: typeof history }) => {
+        if (items[0]?.type === 'compaction') {
+          history.push(
+            { ...items[0], id: 'cmp_stored' },
+            {
+              ...items[1],
+              id: 'msg_stored',
+              type: 'message',
+              content: [{ type: 'input_text', text: items[1].content }],
+            },
+          );
+          throw new Error('Acknowledgement lost');
+        }
+        history.push(...items);
+      },
+    );
+    const session = new OpenAIConversationsSession({
+      conversationId: 'conv-compaction',
+      client: {
+        conversations: {
+          items: {
+            create,
+            list: (_id: string, { order }: { order: string }) =>
+              order === 'desc' ? history.slice().reverse() : history.slice(),
+          },
+        },
+      } as any,
+    });
+    const failure = new Error('stream failed');
+    const agent = new Agent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        modelError(failure),
+        [assistantMessage('done')],
+      ]),
+    });
+    const result = await run(
+      agent,
+      [
+        {
+          type: 'compaction',
+          id: 'cmp_input',
+          encrypted_content: 'ciphertext',
+        },
+        { role: 'user', content: 'retained' },
+      ],
+      { session, stream: true },
+    );
+    await expect(result.completed).rejects.toBe(failure);
+    expect(() => result.state.toString()).toThrow('streamed input');
+    const resumed = await run(agent, result.state, { session });
+    expect(resumed.finalOutput).toBe('done');
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(await session.getItems()).toMatchObject([
+      previous,
+      { type: 'compaction', encrypted_content: 'ciphertext' },
+      { role: 'user', content: [{ type: 'input_text', text: 'retained' }] },
+      { role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+    ]);
+  });
+
   it('recovers the selected file URL after a conversation append loses its acknowledgement', async () => {
     const url = 'https://example.com/report.pdf';
     const file = tool({

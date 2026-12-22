@@ -24,6 +24,7 @@ import {
   clearPendingSessionWriteTerminalProducer,
   getPendingSessionWriteAppendItems,
   pendingStreamInputs,
+  type PendingStreamInput,
   RunState,
   type PendingSessionWrite,
 } from '../runState';
@@ -94,6 +95,8 @@ export type ResumedSessionWritePreparation = {
 };
 
 const SESSION_LIMIT_UNSET = Symbol('sessionLimitUnset');
+// A default read window can hide items that a replacement would clear.
+const FULL_HISTORY_LIMIT = Number.MAX_SAFE_INTEGER;
 
 export type SessionCompactionState = {
   session: Session;
@@ -795,26 +798,65 @@ async function reconcileStreamInput(
   }
   assertPendingWriteSessionCapability(session, state);
   checkCancellation(state._context);
-  const storedItems = await getSessionItems(session, state._context);
+  const storedItems = await getSessionItems(
+    session,
+    state._context,
+    pending.operation === 'append' ? SESSION_LIMIT_UNSET : FULL_HISTORY_LIMIT,
+  );
   const currentItems = comparableStoredItems(session, storedItems);
   if (
     !sessionItemArraysMatch(
       getComparablePendingWriteItems(session, pending.items),
-      pending.evidence.comparableAppendItems,
+      pending.comparableItems,
     )
   ) {
     throw new UserError(
       'Session persistence comparison changed while streamed input was pending.',
     );
   }
-  if (needsSessionAppend(currentItems, pending.evidence)) {
-    checkCancellation(state._context);
-    await addSessionItems(
-      session,
-      structuredClone(pending.items),
-      state._context,
-      getSessionCompactionState(session, state),
-    );
+  const { operation, beforeItems, comparableItems } = pending;
+  if (operation === 'append') {
+    if (
+      needsSessionAppend(currentItems, {
+        beforeItems,
+        comparableAppendItems: comparableItems,
+      })
+    ) {
+      checkCancellation(state._context);
+      await addSessionItems(
+        session,
+        structuredClone(pending.items),
+        state._context,
+        getSessionCompactionState(session, state),
+      );
+    }
+  } else {
+    // A native replacement can keep the old records behind a new replay boundary.
+    const native = operation === 'replaceWithCompaction';
+    const committed =
+      sessionItemArraysMatch(currentItems, comparableItems) ||
+      (native &&
+        sessionItemArraysMatch(currentItems, [
+          ...beforeItems,
+          ...comparableItems,
+        ]));
+    if (!committed) {
+      if (
+        native !== Boolean(session.replaceHistoryWithCompaction) ||
+        !sessionItemArraysMatch(currentItems, beforeItems)
+      ) {
+        throw new UserError(
+          'Session history changed or replacement support differs since the failed streamed input write.',
+        );
+      }
+      await replaceSessionItemsWithRecovery(
+        session,
+        storedItems,
+        structuredClone(pending.items),
+        state._context,
+        pending.items,
+      );
+    }
   }
   markSessionHistoryTransactionInputPersisted(state);
   pendingStreamInputs.delete(state);
@@ -2052,13 +2094,51 @@ export async function saveStreamInputToSession(
   const compactedInput = trimToLatestCompaction(sanitizedInput);
   assertPersistableCompactionBoundary(compactedInput);
   if (compactedInput[0]?.type === 'compaction') {
-    const previousItems = await getSessionItems(session, runContext);
-    await replaceSessionItemsWithRecovery(
-      session,
-      previousItems,
-      compactedInput,
-      runContext,
-    );
+    // Recovery needs the identity and history from before a destructive clear.
+    let sessionId = '';
+    if (state) {
+      try {
+        sessionId = await session.getSessionId();
+      } catch {
+        // A successful replacement does not require recovery evidence.
+      }
+    }
+    let pending: PendingStreamInput | null = null;
+    try {
+      const previousItems = await getSessionItems(
+        session,
+        runContext,
+        FULL_HISTORY_LIMIT,
+      );
+      // Immediate rollback can verify a partial add even without a Session ID.
+      let inputSnapshot: AgentInputItem[] = [];
+      try {
+        inputSnapshot = structuredClone(compactedInput);
+        if (sessionId) {
+          pending = {
+            sessionId,
+            operation: session.replaceHistoryWithCompaction
+              ? 'replaceWithCompaction'
+              : 'replace',
+            items: inputSnapshot,
+            beforeItems: comparableStoredItems(session, previousItems),
+            comparableItems: comparableStoredItems(session, compactedInput),
+          };
+        }
+      } catch {
+        // Without a comparable snapshot, a failed replacement cannot be retried.
+      }
+      await replaceSessionItemsWithRecovery(
+        session,
+        previousItems,
+        compactedInput,
+        runContext,
+        inputSnapshot,
+      );
+    } catch (error) {
+      if (state) pendingStreamInputs.set(state, pending);
+      throw error;
+    }
     return;
   }
   checkCancellation(runContext);
@@ -2090,7 +2170,15 @@ export async function saveStreamInputToSession(
     // if the caller resumes this state, regardless of when the stream stops.
     pendingStreamInputs.set(
       state,
-      sessionId && evidence ? { sessionId, items, evidence } : null,
+      sessionId && evidence
+        ? {
+            sessionId,
+            items,
+            operation: 'append',
+            beforeItems: evidence.beforeItems,
+            comparableItems: evidence.comparableAppendItems,
+          }
+        : null,
     );
     throw error;
   }
@@ -2898,6 +2986,7 @@ async function replaceSessionItemsWithRecovery(
   previousItems: AgentInputItem[],
   replacementItems: AgentInputItem[],
   runContext?: RunContext<any>,
+  streamInputSnapshot?: AgentInputItem[],
 ): Promise<void> {
   checkCancellation(runContext);
   assertValidCompactionItems(trimToLatestCompaction(previousItems));
@@ -2933,17 +3022,31 @@ async function replaceSessionItemsWithRecovery(
     return;
   }
 
+  // A Session may clear the array returned by getItems in place. Keep the
+  // raw records for rollback, including metadata omitted during comparison.
+  const rollbackItems = streamInputSnapshot
+    ? previousItems.slice()
+    : previousItems;
+
+  // A failed clear can only account for an empty store. Once the add starts,
+  // only a partial prefix of the original input can be rolled back. A Session
+  // may consume the array passed to addItems, so compare the detached snapshot.
+  let attemptedInput: AgentInputItem[] | undefined = streamInputSnapshot
+    ? []
+    : undefined;
   try {
     await clearSession(session, runContext);
     if (replacementItems.length > 0) {
+      attemptedInput = streamInputSnapshot;
       await addSessionItems(session, replacementItems, runContext);
     }
   } catch (error) {
     await restoreSessionItemsAfterFailedReplacement(
       session,
-      previousItems,
+      rollbackItems,
       error,
       runContext,
+      attemptedInput,
     );
     throw error;
   }
@@ -2953,15 +3056,33 @@ async function restoreSessionItemsAfterFailedReplacement(
   session: Session,
   previousItems: AgentInputItem[],
   replacementError: unknown,
-  runContext?: RunContext<any>,
+  runContext: RunContext<any> | undefined,
+  attemptedInput?: AgentInputItem[],
 ): Promise<void> {
+  let needsClear = true;
   try {
-    const currentItems = await getSessionItems(session, runContext);
-    if (
-      currentItems.length === previousItems.length &&
-      agentItemRangeMatches(currentItems, previousItems, 0)
-    ) {
-      return;
+    const currentItems = await getSessionItems(
+      session,
+      runContext,
+      attemptedInput ? FULL_HISTORY_LIMIT : SESSION_LIMIT_UNSET,
+    );
+    if (sessionItemArraysMatch(currentItems, previousItems)) return;
+    if (attemptedInput) {
+      // Leave completed writes and unrelated history for live reconciliation.
+      needsClear = currentItems.length > 0;
+      if (needsClear) {
+        if (currentItems.length >= attemptedInput.length) return;
+        const prefix = attemptedInput.slice(0, currentItems.length);
+        if (
+          !sessionItemArraysMatch(currentItems, prefix) &&
+          !sessionItemArraysMatch(
+            comparableStoredItems(session, currentItems),
+            comparableStoredItems(session, prefix),
+          )
+        ) {
+          return;
+        }
+      }
     }
   } catch (inspectionError) {
     logModelAndToolActionWarning(
@@ -2969,10 +3090,11 @@ async function restoreSessionItemsAfterFailedReplacement(
       'Failed to inspect session history after compaction replacement failed.',
       inspectionError,
     );
+    if (attemptedInput) return;
   }
 
   try {
-    await clearSession(session, runContext);
+    if (needsClear) await clearSession(session, runContext);
     if (previousItems.length > 0) {
       await addSessionItems(session, previousItems, runContext);
     }
