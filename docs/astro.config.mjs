@@ -21,6 +21,8 @@ const [realtimeStarlightTypeDoc, realtimeTypeDocSidebarGroup] =
   createStarlightTypeDocPlugin();
 const [extensionsStarlightTypeDoc, extensionsTypeDocSidebarGroup] =
   createStarlightTypeDocPlugin();
+const [a2aStarlightTypeDoc, a2aTypeDocSidebarGroup] =
+  createStarlightTypeDocPlugin();
 
 const typeDocConfig = {
   useCodeBlocks: true,
@@ -76,6 +78,13 @@ const plugins = [
     output: 'openai/agents-extensions',
     tsconfig: '../packages/agents-extensions/tsconfig.json',
     typeDoc: typeDocConfig,
+  }),
+  a2aStarlightTypeDoc({
+    sidebar: { label: '@openai/agents-extensions/a2a' },
+    entryPoints: ['../packages/agents-extensions/src/a2a/index.ts'],
+    output: 'openai/agents-extensions/a2a',
+    tsconfig: '../packages/agents-extensions/tsconfig.json',
+    typeDoc: { ...typeDocConfig, name: '@openai/agents-extensions/a2a' },
   }),
   starlightLlmsTxt({
     projectName: 'OpenAI Agents SDK (TypeScript)',
@@ -353,6 +362,15 @@ const sidebar = [
         },
       },
       {
+        label: 'Agent2Agent (A2A)',
+        collapsed: true,
+        items: [
+          { label: 'Overview', link: '/guides/a2a' },
+          { label: 'Client', link: '/guides/a2a/client' },
+          { label: 'Executor', link: '/guides/a2a/executor' },
+        ],
+      },
+      {
         label: 'Tracing',
         link: '/guides/tracing',
         translations: {
@@ -465,7 +483,7 @@ const sidebar = [
         label: '@openai/agents-extensions',
         collapsed: true,
         // Add the generated public sidebar group to the sidebar.
-        items: [extensionsTypeDocSidebarGroup],
+        items: [extensionsTypeDocSidebarGroup, a2aTypeDocSidebarGroup],
       },
     ],
   },
