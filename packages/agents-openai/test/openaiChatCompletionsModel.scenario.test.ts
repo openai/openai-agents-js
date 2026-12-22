@@ -452,6 +452,32 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 
+  it('derives a missing streamed total without changing raw usage', async () => {
+    const usage = { prompt_tokens: 11, completion_tokens: 7 };
+    const terminal = makeChunk({ content: 'done' }, usage);
+    terminal.choices[0].finish_reason = 'stop';
+    const agent = new Agent({
+      name: 'Usage',
+      model: streamedModel([terminal]),
+      modelSettings: { preserveRawUsage: true },
+    });
+
+    const result = await new Runner().run(agent, 'hello', { stream: true });
+    await result.completed;
+
+    expect(result.rawResponses[0].rawUsage).toEqual({
+      prompt_tokens: 11,
+      completion_tokens: 7,
+    });
+    expect(result.runContext.usage).toMatchObject({
+      requests: 1,
+      inputTokens: 11,
+      outputTokens: 7,
+      totalTokens: 18,
+      requestUsageEntries: [{ totalTokens: 18 }],
+    });
+  });
+
   it('preserves usage reported on a non-final chunk when the terminal chunk has no usage', async () => {
     // Some OpenAI-compatible providers or gateways may emit a later chunk
     // without usage after reporting usage: usage arrives on a non-final
@@ -748,6 +774,16 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
       'reported',
       { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
       { requests: 1, inputTokens: 11, outputTokens: 7, totalTokens: 18 },
+    ],
+    [
+      'missing the total',
+      { prompt_tokens: 11, completion_tokens: 7 },
+      { requests: 1, inputTokens: 11, outputTokens: 7, totalTokens: 18 },
+    ],
+    [
+      'explicitly zero in total',
+      { prompt_tokens: 11, completion_tokens: 7, total_tokens: 0 },
+      { requests: 1, inputTokens: 11, outputTokens: 7, totalTokens: 0 },
     ],
     [
       'omitted',
