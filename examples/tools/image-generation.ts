@@ -26,7 +26,13 @@ async function main() {
     modelSettings: { toolChoice: 'required' },
     instructions:
       'Use the image generation tool to create or edit the requested image.',
-    tools: [imageGenerationTool({ quality: 'low' })],
+    tools: [
+      imageGenerationTool({
+        model: 'gpt-image-2.6-flare',
+        // For more detail, try gpt-image-2.6-sunburst with xhigh or max quality.
+        quality: 'low',
+      }),
+    ],
   });
 
   await withTrace('Image generation example', async () => {
