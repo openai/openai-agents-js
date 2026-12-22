@@ -9,6 +9,7 @@ import hostedExample from '../../../../../examples/docs/mcp/hosted.ts?raw';
 import hostedStreamExample from '../../../../../examples/docs/mcp/hostedStream.ts?raw';
 import hostedHITLExample from '../../../../../examples/docs/mcp/hostedHITL.ts?raw';
 import hostedConnectorExample from '../../../../../examples/docs/mcp/hostedConnector.ts?raw';
+import listRemoteToolsExample from '../../../../../examples/docs/mcp/listRemoteTools.ts?raw';
 import streamableHttpExample from '../../../../../examples/docs/mcp/streamableHttp.ts?raw';
 import stdioExample from '../../../../../examples/docs/mcp/stdio.ts?raw';
 import toolFilterExample from '../../../../../examples/docs/mcp/tool-filter.ts?raw';
@@ -140,7 +141,17 @@ Notes:
 
 ## 2. Streamable HTTP MCP servers
 
-When your Agent talks directly to a Streamable HTTP MCP server—local or remote—instantiate `MCPServerStreamableHttp` with the server `url`, `name`, and any optional settings:
+In Node.js, call `listTools()` on a connected MCP server to get the tool definitions without calling a tool or a model. The `listRemoteTools` helper below extracts the names and calls `close()` in `finally`, even if listing fails.
+
+<Code
+  lang="typescript"
+  code={listRemoteToolsExample}
+  title="List remote tools without running an agent"
+/>
+
+Pass `listRemoteTools` the URL of a trusted Streamable HTTP server that accepts anonymous requests. The function contacts the server without sending an MCP token and requires no OpenAI API key.
+
+To let an agent use the tools, pass the server to the agent's `mcpServers` option and keep the connection open until the run finishes.
 
 <Code
   lang="typescript"
