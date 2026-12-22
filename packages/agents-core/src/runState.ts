@@ -439,18 +439,19 @@ export function getPendingSessionWriteAppendItems(
   return normalizeItemsForSessionPersistence([...inputPrefix, ...ownedItems]);
 }
 
-// Only the original live state can authorize recovery of an input-only append.
+// Only the original live state can authorize recovery of an input-only write.
 // A null entry blocks unsafe retries without retaining unverifiable input.
+export type PendingStreamInput = {
+  sessionId: string;
+  items: AgentInputItem[];
+  operation: 'append' | 'replace' | 'replaceWithCompaction';
+  beforeItems: AgentInputItem[];
+  comparableItems: AgentInputItem[];
+};
+
 export const pendingStreamInputs = new WeakMap<
   RunState<any, any>,
-  {
-    sessionId: string;
-    items: AgentInputItem[];
-    evidence: {
-      beforeItems: AgentInputItem[];
-      comparableAppendItems: AgentInputItem[];
-    };
-  } | null
+  PendingStreamInput | null
 >();
 
 type PendingSessionWriteTerminalProducer = {

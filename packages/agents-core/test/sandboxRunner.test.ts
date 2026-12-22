@@ -8019,6 +8019,48 @@ describe('sandbox runner integration', () => {
     },
   );
 
+  it('keeps the sandbox for a cancelled stream that needs to retry compaction input', async () => {
+    const client = new FakeSandboxClient();
+    const controller = new AbortController();
+    const session = new MemorySession({ initialItems: [user('previous')] });
+    const failure = new Error('clear failed');
+    vi.spyOn(session, 'clearSession').mockRejectedValueOnce(failure);
+    const input: AgentInputItem[] = [
+      { type: 'compaction', id: 'cmp_cancel', encrypted_content: 'ciphertext' },
+      user('retained'),
+    ];
+    const agent = new SandboxAgent({
+      name: 'SandboxWorker',
+      model: new ScriptedModel([
+        modelStreamResponder(() => {
+          controller.abort();
+          throw new DOMException('stopped', 'AbortError');
+        }),
+        [fakeModelMessage('done')],
+      ]),
+    });
+    const result = await run(agent, input, {
+      stream: true,
+      session,
+      signal: controller.signal,
+      sandbox: { client },
+    });
+    await expect(result.completed).rejects.toBe(failure);
+    expect(result.cancelled).toBe(true);
+    expect(client.closeCalls).toEqual([]);
+    const resumed = await run(agent, result.state, {
+      session,
+      sandbox: { client },
+    });
+    expect(resumed.finalOutput).toBe('done');
+    expect(await session.getItems()).toMatchObject([
+      ...input,
+      fakeModelMessage('done'),
+    ]);
+    expect(client.createCalls).toHaveLength(1);
+    expect(client.closeCalls).toEqual(['session-1']);
+  });
+
   it.each([
     { committed: false, cancelAfterRejection: false },
     { committed: true, cancelAfterRejection: false },
