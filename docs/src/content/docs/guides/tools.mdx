@@ -7,6 +7,7 @@ import { Code } from '@astrojs/starlight/components';
 import toolsFunctionExample from '../../../../../examples/docs/tools/functionTools.ts?raw';
 import toolsHostedToolsExample from '../../../../../examples/docs/tools/hostedTools.ts?raw';
 import localBuiltInToolsExample from '../../../../../examples/docs/tools/localBuiltInTools.ts?raw';
+import previewApplyDiffExample from '../../../../../examples/docs/tools/previewApplyDiff.ts?raw';
 import computerSafetyChecksExample from '../../../../../examples/docs/tools/computerSafetyChecks.ts?raw';
 import nonStrictSchemaTools from '../../../../../examples/docs/tools/nonStrictSchemaTools.ts?raw';
 import optionalToolParameters from '../../../../../examples/docs/tools/optionalToolParameters.ts?raw';
@@ -155,6 +156,18 @@ See `examples/tools/local-shell.ts`, `examples/tools/container-shell-skill-ref.t
 #### Apply-patch tool specifics
 
 `applyPatchTool()` mirrors the local approval flow from `shellTool()`: use `needsApproval` to pause before file edits and `onApproval` when you want an app-level callback to auto-approve or reject.
+
+In your editor's `updateFile` method, use `applyDiff(original, operation.diff)` to preview an edit. The function returns the proposed file contents without writing to disk. Compare the result with the original and save it only if the changes are what you intended.
+
+Both functions below return `5`. To change only `readTimeout`, include its declaration and any intervening lines as consecutive context below `@@`. Prefix each unchanged line with one space, keeping the original indentation.
+
+<Code
+  lang="typescript"
+  code={previewApplyDiffExample}
+  title="Preview a change to readTimeout"
+/>
+
+Repeated lines alone do not guarantee an error. In a patch with multiple sections, a named anchor such as `@@ setup` can match both before and after the previous edit. If continuing from the previous edit and searching from the later anchor yield equally strong matches at different positions, `applyDiff` throws an `Ambiguous anchor` error. Leave the file unchanged and request a patch with enough context to identify a single match.
 
 ---
 
