@@ -115,13 +115,21 @@ function reportChatCompletionFailureUsage(
   const failureUsage = toResponseUsage(
     usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   );
+  const normalizedUsage = new Usage(failureUsage);
   if (span) {
+    if (
+      failureUsage.total_tokens === undefined &&
+      typeof failureUsage.input_tokens === 'number' &&
+      typeof failureUsage.output_tokens === 'number'
+    ) {
+      failureUsage.total_tokens = normalizedUsage.totalTokens;
+    }
     span.spanData.usage = chatCompletionUsageForTracing(
       failureUsage,
       request.tracing,
     );
   }
-  reportModelFailureUsage(request, error, new Usage(failureUsage));
+  reportModelFailureUsage(request, error, normalizedUsage);
 }
 
 function normalizeRequestId(requestId: unknown): string | undefined {
