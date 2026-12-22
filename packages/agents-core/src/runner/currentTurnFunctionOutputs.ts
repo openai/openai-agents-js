@@ -125,7 +125,7 @@ export function getCurrentTurnFunctionOutputs(
   return outputs;
 }
 
-function hasPendingHandoff(state: RunState<any, any>): boolean {
+export function hasPendingHandoff(state: RunState<any, any>): boolean {
   const processed = state._lastProcessedResponse;
   if (!processed) return false;
   return processed.handoffs.some(
