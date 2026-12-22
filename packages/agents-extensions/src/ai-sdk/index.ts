@@ -962,18 +962,23 @@ export class AiSdkModel implements Model {
 
       const currentParts = parts;
       parts = [];
-      const originalLengths = currentParts.map((part) => part.text.length);
       const transformedText = await this.#transformOutputText(
         currentParts.map((part) => part.text).join(''),
         request,
         stream,
       );
       let offset = 0;
+      let originalEnd = 0;
       for (const [index, part] of currentParts.entries()) {
-        const end =
+        originalEnd += part.text.length;
+        let end =
           index === currentParts.length - 1
             ? transformedText.length
-            : Math.min(transformedText.length, offset + originalLengths[index]);
+            : Math.min(transformedText.length, originalEnd);
+        // Keep a surrogate pair together without shifting later boundaries.
+        if ((transformedText.codePointAt(end - 1) ?? 0) > 0xffff) {
+          end++;
+        }
         part.text = transformedText.slice(offset, end);
         offset = end;
       }
