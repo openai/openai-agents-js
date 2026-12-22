@@ -362,15 +362,6 @@ const sidebar = [
         },
       },
       {
-        label: 'Agent2Agent (A2A)',
-        collapsed: true,
-        items: [
-          { label: 'Overview', link: '/guides/a2a' },
-          { label: 'Client', link: '/guides/a2a/client' },
-          { label: 'Executor', link: '/guides/a2a/executor' },
-        ],
-      },
-      {
         label: 'Tracing',
         link: '/guides/tracing',
         translations: {
@@ -405,6 +396,15 @@ const sidebar = [
               zh: 'AI SDK 集成',
               ko: 'AI SDK 연동',
             },
+          },
+          {
+            label: 'Agent2Agent (A2A)',
+            collapsed: true,
+            items: [
+              { label: 'Overview', link: '/extensions/a2a' },
+              { label: 'Client', link: '/extensions/a2a/client' },
+              { label: 'Executor', link: '/extensions/a2a/executor' },
+            ],
           },
           {
             label: 'Voice Agents on Twilio',

@@ -12,7 +12,7 @@ Use [`A2AClient`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aclie
 
 ## Quickstart
 
-[Install the extension](/openai-agents-js/guides/a2a/#install-the-extension) and [start the warehouse](/openai-agents-js/guides/a2a/executor/#quickstart). Save the following code as `lookup.ts` in the same project. This warehouse returns a task with one stock report. Check the task state and validate the data before using the count.
+[Install the extension](/openai-agents-js/extensions/a2a/#install-the-extension) and [start the warehouse](/openai-agents-js/extensions/a2a/executor/#quickstart). Save the following code as `lookup.ts` in the same project. This warehouse returns a task with one stock report. Check the task state and validate the data before using the count.
 
 <Code lang="typescript" code={lookup} title="lookup.ts" />
 
@@ -54,7 +54,7 @@ A successful RPC can return a failed task. Check for `'parts' in reply` first, t
 
 For a new request in the same conversation, pass the previous reply's `contextId` to `sendMessage()` if available. For example, after counting blue mugs, a warehouse might accept a [second lookup for green mugs](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/conversation.ts). Each lookup can create its own task.
 
-Save identifiers with the service and authenticated user that own them. The service controls [which history the agent sees](/openai-agents-js/guides/a2a/executor/#maintain-conversation-history). A shared context ID alone does not supply previous messages to the model.
+Save identifiers with the service and authenticated user that own them. The service controls [which history the agent sees](/openai-agents-js/extensions/a2a/executor/#maintain-conversation-history). A shared context ID alone does not supply previous messages to the model.
 
 ## Respond to an input request
 
@@ -62,7 +62,7 @@ Suppose a warehouse asks which site to check. After verifying that the task belo
 
 <Code lang="typescript" code={followUp} title="followUp.ts" />
 
-`continueTask()` first calls `GetTask` to check for `INPUT_REQUIRED` and verify or recover the context. The service can change state between that read and the send. Serialize competing answers and inspect the new reply. For [approval pauses](/openai-agents-js/guides/a2a/executor/#handle-approvals), the executor checks for an independently authorized decision.
+`continueTask()` first calls `GetTask` to check for `INPUT_REQUIRED` and verify or recover the context. The service can change state between that read and the send. Serialize competing answers and inspect the new reply. For [approval pauses](/openai-agents-js/extensions/a2a/executor/#handle-approvals), the executor checks for an independently authorized decision.
 
 ## Monitor and cancel tasks
 

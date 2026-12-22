@@ -10,7 +10,7 @@ Use [`A2AExecutor`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aex
 
 ## Quickstart
 
-[Install the extension](/openai-agents-js/guides/a2a/#install-the-extension), then add Fastify to serve the Agent Card and JSON-RPC endpoint.
+[Install the extension](/openai-agents-js/extensions/a2a/#install-the-extension), then add Fastify to serve the Agent Card and JSON-RPC endpoint.
 
 ```bash
 npm install fastify@^5
@@ -26,7 +26,7 @@ Start the server and leave it running.
 npx tsx warehouse.ts
 ```
 
-Open [the local Agent Card](http://127.0.0.1:8765/.well-known/agent-card.json) to check the `inventory` skill. Run the [client lookup](/openai-agents-js/guides/a2a/client/#quickstart) in another terminal. You can repeat the lookup. Stop the server with Ctrl+C when you finish.
+Open [the local Agent Card](http://127.0.0.1:8765/.well-known/agent-card.json) to check the `inventory` skill. Run the [client lookup](/openai-agents-js/extensions/a2a/client/#quickstart) in another terminal. You can repeat the lookup. Stop the server with Ctrl+C when you finish.
 
 ## Map messages to agent input
 
@@ -54,7 +54,7 @@ The input mapper, preparation callback, and output mapper can be synchronous or 
 
 ### Maintain conversation history
 
-When the client [reuses a context ID](/openai-agents-js/guides/a2a/client/#continue-a-conversation), the service can associate a second task with the same conversation. To let the agent recall the first lookup, verify the caller's access and resolve the same session for that owner and context in `prepare`. The A2A task store records public work separately from the session the Runner reads.
+When the client [reuses a context ID](/openai-agents-js/extensions/a2a/client/#continue-a-conversation), the service can associate a second task with the same conversation. To let the agent recall the first lookup, verify the caller's access and resolve the same session for that owner and context in `prepare`. The A2A task store records public work separately from the session the Runner reads.
 
 ## Publish progress and artifacts
 
@@ -70,14 +70,14 @@ For a tool that requires [human approval](/openai-agents-js/guides/human-in-the-
 
 1. **Save the pause.** In `save(request, state)`, store the private `RunState` with the authenticated owner, task, context, and approval generation. Throw if persistence fails. The executor reports `INPUT_REQUIRED` after a successful save.
 2. **Collect a decision.** Approve or reject the actual interruption through a trusted application flow. A message saying "approved" grants no authority.
-3. **Check for a decision.** A [follow-up](/openai-agents-js/guides/a2a/client/#respond-to-an-input-request) with nonempty text or JSON triggers preparation and `claim(request, context)`. The follow-up stays out of the model input. Return `null` while the decision is pending.
+3. **Check for a decision.** A [follow-up](/openai-agents-js/extensions/a2a/client/#respond-to-an-input-request) with nonempty text or JSON triggers preparation and `claim(request, context)`. The follow-up stays out of the model input. Return `null` while the decision is pending.
 4. **Resume once.** Verify ownership and task liveness. Restore trusted state, apply the authorized decision, and atomically claim the current generation before returning the `RunState` instance. The resumed Runner uses the context in that state. Use `RunState.fromStringWithContext()` with `contextStrategy: 'replace'` to bind fresh runtime context when restoring a snapshot.
 
 If a temporary failure occurs during resume preparation or claim, throw [`A2ARetryableResumeError`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aretryableresumeerror/) only when no decision was consumed and both steps can safely repeat. The task stays paused. Other errors in these steps fail the task. The executor never automatically retries or releases a claim. If a reservation might have succeeded, reconcile the order and saved decision before retrying.
 
 ## Handle cancellation and shutdown
 
-[Cancellation](/openai-agents-js/guides/a2a/client/#monitor-and-cancel-tasks) is cooperative. A caller can see `CANCELED` before a tool finishes cleanup. Previously published artifacts and external writes can survive cancellation or failure. Have tools honor their abort signals and keep shared resources open until cleanup finishes.
+[Cancellation](/openai-agents-js/extensions/a2a/client/#monitor-and-cancel-tasks) is cooperative. A caller can see `CANCELED` before a tool finishes cleanup. Previously published artifacts and external writes can survive cancellation or failure. Have tools honor their abort signals and keep shared resources open until cleanup finishes.
 
 With `@a2a-js/sdk` 1.3.0, drain `sendMessageStream()` through completion or interruption even if a downstream subscriber disconnects. Ending iteration early can stop the handler from storing later events while the run continues. If cancellation races with a buffered final event, read the stored task with `getTask()` to confirm the final state.
 
