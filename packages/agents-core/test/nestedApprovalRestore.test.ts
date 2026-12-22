@@ -44,9 +44,8 @@ describe('nested approval restoration', () => {
     }
   }
 
-  function specialist() {
+  function specialist(model: ScriptedModel = new CountingModel()) {
     const execute = vi.fn(async () => 'booked');
-    const model = new CountingModel();
     const agent = new Agent({
       name: 'Booking',
       model,
@@ -153,36 +152,436 @@ describe('nested approval restoration', () => {
     },
   );
 
-  it('keeps a saved grant on its namespace when tools are reordered', async () => {
-    const runner = new Runner({ tracingDisabled: true });
-    const initial = createGraph();
-    initial.model.enqueue([bookingCall('dinner')], [bookingCall('lunch')]);
-    initial.dinner.model.enqueue([call('book', 'first')], [message('Booked')]);
-    const first = await runner.run(initial.manager, 'Start');
-    first.state.approve(first.interruptions[0], { alwaysApprove: true });
-    const paused = await runner.run(initial.manager, first.state);
-    expect(initial.dinner.execute).toHaveBeenCalledTimes(1);
-    expect(paused.interruptions[0].agent).toBe(initial.manager);
+  it.each(['disabled', 'conditional'])(
+    'keeps a saved grant on its namespace when tools are reordered (%s alias)',
+    async (alias) => {
+      const runner = new Runner({ tracingDisabled: true });
+      function graph() {
+        const result = createGraph();
+        result.manager.tools.push(
+          ...toolNamespace({
+            name: 'dinner',
+            description: 'Dinner',
+            tools: [
+              result.lunch.agent.asTool({
+                toolName: 'booking',
+                toolDescription: 'Inactive booking',
+                isEnabled: alias === 'disabled' ? false : () => false,
+              }),
+            ],
+          }),
+        );
+        return result;
+      }
+      const initial = graph();
+      initial.model.enqueue([bookingCall('dinner')], [bookingCall('lunch')]);
+      initial.dinner.model.enqueue(
+        [call('book', 'first')],
+        [message('Booked')],
+      );
+      const first = await runner.run(initial.manager, 'Start');
+      first.state.approve(first.interruptions[0], { alwaysApprove: true });
+      const paused = await runner.run(initial.manager, first.state);
+      expect(initial.dinner.execute).toHaveBeenCalledTimes(1);
+      expect(paused.interruptions[0].agent).toBe(initial.manager);
 
-    const { manager, model, lunch } = createGraph();
-    manager.tools.reverse();
-    model.enqueue([message('Done')]);
-    lunch.model.enqueue([call('book', 'second')], [message('Booked')]);
+      const { manager, model, lunch, dinner } = graph();
+      manager.tools.reverse();
+      model.enqueue(
+        [
+          functionCall(
+            'booking',
+            { input: 'again' },
+            { namespace: 'dinner', callId: 'again' },
+          ),
+        ],
+        [message('Done')],
+      );
+      dinner.model.enqueue([call('book', 'repeat')], [message('Booked')]);
+      lunch.model.enqueue([call('book', 'second')], [message('Booked')]);
+      const restored = await RunState.fromString(
+        manager,
+        paused.state.toString(),
+      );
+      // Approving the outer lunch call must still leave its inner tool pending.
+      restored.approve(restored.getInterruptions()[0]);
+      const resumed = await runner.run(manager, restored);
+      expect(lunch.execute).not.toHaveBeenCalled();
+      expect(resumed.interruptions).toHaveLength(1);
+      expect(resumed.interruptions[0].agent).toBe(lunch.agent);
+      resumed.state.approve(resumed.interruptions[0]);
+      const done = await runner.run(manager, resumed.state);
+      expect(done.finalOutput).toBe('Done');
+      expect(lunch.execute).toHaveBeenCalledTimes(1);
+      expect(dinner.execute).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(['function', 'shell'])(
+    'refuses pending and granted %s approvals without a distinguishable owner route',
+    async (kind) => {
+      function graph() {
+        const { manager, model, dinner, lunch } = createGraph();
+        const shell = new FakeShell();
+        if (kind === 'shell') {
+          for (const child of [dinner, lunch]) {
+            child.agent.tools = [shellTool({ shell, needsApproval: true })];
+          }
+        }
+        let second = false;
+        manager.tools = toolNamespace({
+          name: 'reservations',
+          description: 'Reservations',
+          tools: [dinner, lunch].map(({ agent }, index) =>
+            agent.asTool({
+              toolName: 'booking',
+              toolDescription: 'Book a table',
+              isEnabled: () => second === (index === 1),
+              needsApproval: index === 1,
+            }),
+          ),
+        });
+        return {
+          manager,
+          model,
+          dinner,
+          lunch,
+          shell,
+          switchOwner: () => {
+            second = true;
+          },
+        };
+      }
+      const runner = new Runner({ tracingDisabled: true });
+      const start = graph();
+      start.model.enqueue(
+        [bookingCall('reservations')],
+        [
+          functionCall(
+            'booking',
+            { input: 'later' },
+            { namespace: 'reservations', callId: 'next' },
+          ),
+        ],
+      );
+      start.dinner.model.enqueue(
+        [
+          kind === 'function'
+            ? call('book', 'first')
+            : {
+                type: 'shell_call',
+                callId: 'first',
+                action: { commands: ['echo local'] },
+              },
+        ],
+        [message('Booked')],
+      );
+      start.dinner.agent.on('agent_tool_end', start.switchOwner);
+      const first = await runner.run(start.manager, 'Start');
+      expect(first.interruptions[0].agent).toBe(start.dinner.agent);
+      const pending = graph();
+      pending.manager.tools.reverse();
+      await expect(
+        RunState.fromString(pending.manager, first.state.toString()),
+      ).rejects.toThrow(/ambiguous nested approval/i);
+      expect(pending.dinner.execute).not.toHaveBeenCalled();
+      expect(pending.lunch.execute).not.toHaveBeenCalled();
+      expect(pending.shell.calls).toHaveLength(0);
+
+      first.state.approve(first.interruptions[0], {
+        alwaysApprove: kind === 'function',
+      });
+      const paused = await runner.run(start.manager, first.state);
+      if (kind === 'function')
+        expect(start.dinner.execute).toHaveBeenCalledOnce();
+      else expect(start.shell.calls).toHaveLength(1);
+      expect(paused.interruptions[0].agent).toBe(start.manager);
+      const fresh = graph();
+      fresh.switchOwner();
+      fresh.manager.tools.reverse();
+      await expect(
+        RunState.fromString(fresh.manager, paused.state.toString()),
+      ).rejects.toThrow(/ambiguous nested approval/i);
+      expect(fresh.lunch.execute).not.toHaveBeenCalled();
+      expect(fresh.shell.calls).toHaveLength(0);
+    },
+  );
+
+  it('uses the pending invocation to identify a mixed registration', async () => {
+    function graph() {
+      const result = createGraph();
+      for (const [index, child] of [result.dinner, result.lunch].entries()) {
+        result.manager.tools.push(
+          child.agent.asTool({
+            toolName: 'alias_' + index,
+            toolDescription: 'Plain alias',
+            isEnabled: false,
+          }),
+        );
+      }
+      return result;
+    }
+
+    const runner = new Runner({ tracingDisabled: true });
+    const start = graph();
+    start.model.enqueue([bookingCall('dinner')]);
+    start.dinner.model.enqueue([call('book', 'inner')]);
+    const first = await runner.run(start.manager, 'Start');
+    const fresh = graph();
+    fresh.manager.tools.reverse();
     const restored = await RunState.fromString(
-      manager,
-      paused.state.toString(),
+      fresh.manager,
+      first.state.toString(),
     );
-    // Approving the outer lunch call must still leave its inner tool pending.
-    restored.approve(restored.getInterruptions()[0]);
-    const resumed = await runner.run(manager, restored);
-    expect(lunch.execute).not.toHaveBeenCalled();
-    expect(resumed.interruptions).toHaveLength(1);
-    expect(resumed.interruptions[0].agent).toBe(lunch.agent);
-    resumed.state.approve(resumed.interruptions[0]);
-    const done = await runner.run(manager, resumed.state);
-    expect(done.finalOutput).toBe('Done');
-    expect(lunch.execute).toHaveBeenCalledTimes(1);
+    const [request] = restored.getInterruptions();
+    expect(request.agent).toBe(fresh.dinner.agent);
+    restored.approve(request);
+    const approved = await RunState.fromString(
+      fresh.manager,
+      restored.toString(),
+    );
+    fresh.dinner.model.enqueue([message('Booked')]);
+    fresh.model.enqueue([message('Done')]);
+    const result = await runner.run(fresh.manager, approved);
+    expect(result.finalOutput).toBe('Done');
+    expect(fresh.dinner.execute).toHaveBeenCalledOnce();
+    expect(fresh.lunch.execute).not.toHaveBeenCalled();
   });
+
+  it('restores a mixed registration identified by a recorded handoff', async () => {
+    function graph() {
+      const selected = specialist();
+      const other = specialist();
+      const model = new ScriptedModel();
+      const root = new Agent({
+        name: 'Router',
+        model,
+        handoffs: [
+          handoff(selected.agent, { toolNameOverride: 'selected' }),
+          handoff(other.agent, { toolNameOverride: 'other' }),
+        ],
+        tools: toolNamespace({
+          name: 'reservations',
+          description: 'Reservations',
+          tools: [
+            selected.agent.asTool({
+              toolName: 'booking',
+              toolDescription: 'Book',
+            }),
+          ],
+        }),
+      });
+      return { root, model, selected, other };
+    }
+    const runner = new Runner({ tracingDisabled: true });
+    const start = graph();
+    start.model.enqueue([call('selected', 'forward')]);
+    start.selected.model.enqueue([call('book', 'first')]);
+    const first = await runner.run(start.root, 'Start');
+    first.state.approve(first.interruptions[0]);
+    const fresh = graph();
+    fresh.root.handoffs.reverse();
+    const restored = await RunState.fromString(
+      fresh.root,
+      first.state.toString(),
+    );
+    expect(restored.currentAgent).toBe(fresh.selected.agent);
+    fresh.selected.model.enqueue([message('Booked')]);
+    const result = await runner.run(fresh.root, restored);
+    expect(result.finalOutput).toBe('Booked');
+    expect(fresh.selected.execute).toHaveBeenCalledOnce();
+    expect(fresh.other.execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'distinct parents',
+    'same name',
+    'local pause',
+    'ambiguous parent',
+    'repeated parent',
+    'tied aliases',
+    'distinct aliases',
+    'delegated aliases',
+  ])(
+    'checks the parent of a completed grant after handoffs are reordered (%s)',
+    async (scenario) => {
+      const sameName = scenario !== 'distinct parents';
+      const ambiguous = scenario === 'ambiguous parent';
+      const mixed = scenario.endsWith('aliases');
+      const repeat = scenario === 'repeated parent';
+      const localPause =
+        scenario === 'local pause' || ambiguous || mixed || repeat;
+      function graph() {
+        const dinner = specialist(new ScriptedModel());
+        const lunch = specialist(new ScriptedModel());
+        if (scenario === 'distinct aliases') {
+          dinner.agent.instructions = 'Dinner reservations';
+          lunch.agent.instructions = 'Lunch reservations';
+        }
+        function parent(name: string, child: Agent, needsApproval: boolean) {
+          const target =
+            scenario === 'delegated aliases'
+              ? new Agent({
+                  name: 'Relay',
+                  model: new ScriptedModel([
+                    [call('transfer_to_Booking', 'forward')],
+                  ]),
+                  handoffs: [child],
+                })
+              : child;
+          const model = new ScriptedModel();
+          const agent = new Agent({
+            name,
+            model,
+            tools: toolNamespace({
+              name: 'reservations',
+              description: 'Reservations',
+              tools: [
+                target.asTool({
+                  toolName: 'booking',
+                  toolDescription: 'Book a table',
+                  needsApproval,
+                }),
+              ],
+            }),
+          });
+          if (mixed) {
+            agent.tools.push(
+              target.asTool({
+                toolName: 'alias',
+                toolDescription: 'Plain alias',
+                isEnabled: false,
+              }),
+            );
+          }
+          if (localPause) {
+            agent.tools.push(
+              tool({
+                name: 'checkpoint',
+                description: 'Continue the reservation',
+                parameters: z.object({}),
+                needsApproval: true,
+                execute: async () => 'continued',
+              }),
+            );
+          }
+          return { agent, model };
+        }
+        const a = parent(sameName ? 'Manager' : 'Dinner', dinner.agent, false);
+        const b = parent(
+          sameName ? 'Manager' : 'Lunch',
+          lunch.agent,
+          !localPause,
+        );
+
+        const model = new ScriptedModel();
+        const lunchTransfer = handoff(b.agent, { toolNameOverride: 'lunch' });
+        const select = vi.fn(async () => (repeat ? a.agent : b.agent));
+        const root = new Agent({
+          name: 'Router',
+          model,
+          handoffs: sameName
+            ? [
+                handoff(a.agent, { toolNameOverride: 'dinner' }),
+                ambiguous
+                  ? lunchTransfer.clone({ onInvokeHandoff: select })
+                  : lunchTransfer,
+              ]
+            : [a.agent, b.agent],
+        });
+        if (repeat) {
+          root.handoffs.push(
+            handoff(a.agent, { toolNameOverride: 'revisit' }).clone({
+              onInvokeHandoff: select,
+            }),
+          );
+        }
+        a.agent.handoffs = [sameName ? root : b.agent];
+        b.agent.handoffs = [sameName ? root : a.agent];
+        if (!mixed)
+          root.tools = toolNamespace({
+            name: 'unused',
+            description: 'Unused',
+            tools: [dinner, lunch].map(({ agent }) =>
+              agent.asTool({
+                toolName: 'booking',
+                toolDescription: 'Inactive',
+                isEnabled: false,
+              }),
+            ),
+          });
+        return { root, model, a, b, dinner, lunch, select };
+      }
+      const booking = (callId: string) =>
+        functionCall(
+          'booking',
+          { input: 'book' },
+          { namespace: 'reservations', callId },
+        );
+      const runner = new Runner({ tracingDisabled: true });
+      const start = graph();
+      if (sameName) {
+        start.model.enqueue([call('dinner', 'first')]);
+        if (repeat) start.model.enqueue([call('revisit', 'again')]);
+        start.model.enqueue([call('lunch', 'lunch')]);
+      } else {
+        start.model.enqueue([call('transfer_to_Dinner', 'first')]);
+      }
+      start.a.model.enqueue(
+        [booking('one')],
+        [call(sameName ? 'transfer_to_Router' : 'transfer_to_Lunch', 'next')],
+      );
+      if (repeat) start.a.model.enqueue([call('transfer_to_Router', 'back')]);
+      start.dinner.model.enqueue([call('book', 'dinner')], [message('Booked')]);
+      start.b.model.enqueue([
+        localPause ? call('checkpoint', 'pause') : booking('two'),
+      ]);
+      const first = await runner.run(start.root, 'Start', { maxTurns: 15 });
+      expect(first.interruptions[0].agent).toBe(start.dinner.agent);
+      first.state.approve(first.interruptions[0], { alwaysApprove: true });
+      const paused = await runner.run(start.root, first.state);
+      expect(start.dinner.execute).toHaveBeenCalledOnce();
+      expect(paused.interruptions[0].agent).toBe(start.b.agent);
+
+      const fresh = graph();
+      fresh.root.handoffs.reverse();
+      fresh.root.tools.reverse();
+      const restore = RunState.fromString(fresh.root, paused.state.toString());
+      if (mixed) {
+        await expect(restore).rejects.toThrow(/ambiguous nested approval/i);
+        expect(fresh.lunch.execute).not.toHaveBeenCalled();
+        expect(fresh.dinner.execute).not.toHaveBeenCalled();
+        return;
+      }
+      if (ambiguous) {
+        await expect(restore).rejects.toThrow(/ambiguous nested handoff/i);
+        expect(fresh.select).not.toHaveBeenCalled();
+        return;
+      }
+      const restored = await restore;
+      expect(fresh.select).not.toHaveBeenCalled();
+      fresh.lunch.model.enqueue([call('book', 'lunch')], [message('Booked')]);
+      expect(restored.getInterruptions()[0].agent).toBe(fresh.b.agent);
+      if (localPause) fresh.b.model.enqueue([booking('two')]);
+      fresh.b.model.enqueue([
+        call(sameName ? 'transfer_to_Router' : 'transfer_to_Dinner', 'return'),
+      ]);
+      if (sameName) fresh.model.enqueue([call('dinner', 'return-dinner')]);
+      fresh.a.model.enqueue([booking('three')], [message('Done')]);
+      fresh.dinner.model.enqueue([call('book', 'repeat')], [message('Booked')]);
+      restored.approve(restored.getInterruptions()[0]);
+      const next = await runner.run(fresh.root, restored);
+      expect(fresh.dinner.execute).not.toHaveBeenCalled();
+      expect(fresh.lunch.execute).not.toHaveBeenCalled();
+      expect(next.interruptions).toHaveLength(1);
+      expect(next.interruptions[0].agent).toBe(fresh.lunch.agent);
+      next.state.approve(next.interruptions[0]);
+      const done = await runner.run(fresh.root, next.state);
+      expect(done.finalOutput).toBe('Done');
+      expect(fresh.lunch.execute).toHaveBeenCalledOnce();
+      expect(fresh.dinner.execute).toHaveBeenCalledOnce();
+    },
+  );
 
   it.each([false, true])(
     'checks name-only v0.25.0 approvals against pending children (parallel: %s)',
@@ -887,6 +1286,79 @@ describe('nested approval restoration', () => {
     },
   );
 
+  it.each([false, true])(
+    'resumes after replacing the outer context (further handoff: %s)',
+    async (onward) => {
+      const selected = specialist();
+      const idle = specialist();
+      selected.agent.instructions = 'Selected';
+      idle.agent.instructions = 'Unused';
+      const confirm = vi.fn(async () => 'confirmed');
+      const recipient = onward ? specialist() : selected;
+      if (onward) {
+        recipient.agent.name = 'Final';
+        selected.agent.handoffs = [
+          handoff(recipient.agent, { toolNameOverride: 'finish' }),
+        ];
+      }
+      recipient.agent.tools.push(
+        tool({
+          name: 'confirm',
+          description: 'Confirm the reservation',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: confirm,
+        }),
+      );
+      selected.model.enqueue([call('book', 'first')]);
+      if (onward) selected.model.enqueue([call('finish', 'finish')]);
+      recipient.model.enqueue(
+        [call('confirm', 'second')],
+        [message('Confirmed')],
+      );
+      const relay = new Agent({
+        name: 'Relay',
+        model: new ScriptedModel([[call('forward', 'forward')]]),
+        handoffs: [
+          handoff(selected.agent, { toolNameOverride: 'forward' }),
+          handoff(idle.agent, { toolNameOverride: 'unused' }),
+        ],
+      });
+      const manager = new Agent({
+        name: 'Manager',
+        model: new ScriptedModel([
+          [functionCall('delegate', { input: 'book' }, { callId: 'outer' })],
+          [message('Done')],
+        ]),
+        tools: [
+          relay.asTool({ toolName: 'delegate', toolDescription: 'Delegate' }),
+        ],
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const first = await runner.run(manager, 'Start');
+      first.state.approve(first.interruptions[0]);
+      const second = await runner.run(manager, first.state);
+      expect(selected.execute).toHaveBeenCalledOnce();
+      expect(confirm).not.toHaveBeenCalled();
+      const restored = await RunState.fromStringWithContext(
+        manager,
+        second.state.toString(),
+        new RunContext(),
+        { contextStrategy: 'replace' },
+      );
+      const [request] = restored.getInterruptions();
+      expect(request.agent).toBe(recipient.agent);
+      expect(request.rawItem).toMatchObject({ callId: 'second' });
+      restored.approve(request);
+      const done = await runner.run(manager, restored);
+      expect(done.finalOutput).toBe('Done');
+      expect(selected.execute).toHaveBeenCalledOnce();
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(idle.model.lastCall).toBeUndefined();
+      expect(idle.execute).not.toHaveBeenCalled();
+    },
+  );
+
   it('uses the recorded fixed recipient after rebuilding a legacy graph', async () => {
     function graph() {
       const { manager, model, dinner } = createGraph();
@@ -1021,6 +1493,10 @@ describe('nested approval restoration', () => {
     const first = new Agent({ name: 'Billing', instructions: 'A' });
     const second = new Agent({ name: 'Billing', instructions: 'B' });
     const specialist = new Agent({ name: 'Billing#2' });
+    const idle = new Agent({ name: 'Idle' });
+    first.tools.push(
+      idle.asTool({ toolName: 'idle', toolDescription: 'Unused' }),
+    );
     const manager = new Agent({
       name: 'Manager',
       handoffs: [first, second],

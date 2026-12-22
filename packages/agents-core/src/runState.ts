@@ -6545,13 +6545,68 @@ function indexPendingOwners(parentRequests: readonly RunToolApprovalItem[]) {
   return ownersByRequest;
 }
 
-// Bind child-relative identities once, before any context or state consumer.
+function pendingRequests(state: z.infer<typeof SerializedRunState>) {
+  const step = state.currentStep;
+  if (
+    step?.type !== 'next_step_interruption' ||
+    !Array.isArray(step.data.interruptions)
+  )
+    return [];
+  return step.data.interruptions.flatMap((entry) => {
+    const { data: request } = itemSchema.safeParse(entry);
+    if (request?.type !== 'tool_approval_item') return [];
+    return [
+      {
+        id: request.agent.identity ?? request.agent.name,
+        key: stableStringify([request.agent.name, request.rawItem]),
+        local:
+          serializedValuesEqual(request.agent, state.currentAgent) &&
+          state.generatedItems.some((item) =>
+            serializedValuesEqual(item, request),
+          ),
+      },
+    ];
+  });
+}
+
+// Propagated requests have an independent path through the saved calls.
+// A missing path or equal requests on different owners cannot prove a grant.
+function pendingRouteOwners(
+  state: z.infer<typeof SerializedRunState>,
+  current: Agent<any, any>,
+) {
+  const owners = new Map<string, Set<Agent<any, any>>>();
+  const work = [{ state, current }];
+  while (work.length) {
+    const parent = work.pop()!;
+    for (const key of Object.keys(parent.state.pendingAgentToolRuns)) {
+      const child = pendingChildTool(
+        parent.state,
+        parent.current,
+        key,
+        new Map(),
+        undefined,
+      );
+      if (!child) return;
+      for (const item of pendingRequests(child.state)) {
+        if (!item.local) continue;
+        const matches = owners.get(item.key) ?? new Set<Agent<any, any>>();
+        matches.add(child.current);
+        owners.set(item.key, matches);
+      }
+      work.push(child);
+    }
+  }
+  return owners;
+}
+
+// Bind relative identities once, before any context or state consumer.
 // Only a one-to-one mapping among same-name peers may change.
-function bindNestedOwners(
+function bindApprovalOwners(
   initialAgent: Agent<any, any>,
   state: z.infer<typeof SerializedRunState>,
   identities: AgentIdentityMap,
-  parentRequests: readonly RunToolApprovalItem[],
+  parentRequests?: readonly RunToolApprovalItem[],
   parent?: RunContext<any>,
 ) {
   if (!identities.relativeApprovalOwners.size) return;
@@ -6560,8 +6615,8 @@ function bindNestedOwners(
       initialAgent,
       state,
       identities,
-      indexPendingOwners(parentRequests),
-      parent,
+      parentRequests && indexPendingOwners(parentRequests),
+      parentRequests ? parent : undefined,
       false,
     )
   ) {
@@ -6575,7 +6630,7 @@ function matchNestedRoute(
   initialAgent: Agent<any, any>,
   state: z.infer<typeof SerializedRunState>,
   identities: AgentIdentityMap,
-  ownersByRequest: ReadonlyMap<string, Set<Agent<any, any>>>,
+  ownersByRequest: ReadonlyMap<string, Set<Agent<any, any>>> | undefined,
   parent: RunContext<any> | undefined,
   delegated: boolean,
 ): boolean {
@@ -6624,32 +6679,33 @@ function matchNestedRoute(
   }
   const current = state.currentAgent.identity ?? state.currentAgent.name;
   const relative = relativeApprovalOwners.has(current);
-  if (!relative && !delegated) return true;
+  // A parent keeps its delegated approvals across turns. Resolve the saved
+  // handoff even when the current pause is for an unrelated local tool.
+  // Direct setCurrentAgent checkpoints can have no approvals or transfers.
+  const hasApprovals =
+    state.currentStep?.type === 'next_step_interruption' ||
+    state.context.functionApprovals?.length ||
+    state.context.approvalInvocations?.length;
+  const needsRecipient =
+    delegated ||
+    (relative &&
+      (ownersByRequest !== undefined ||
+        (!!hasApprovals &&
+          [...byAgent.keys()].some(
+            (agent) =>
+              agent.name === state.currentAgent.name &&
+              agent.tools.some(getAgentToolSource),
+          ))));
 
   // Match local work to the parent. Propagated requests are checked in
   // their own snapshot, where the recorded invocation determines the source.
-  const local: string[] = [];
-  const step = state.currentStep;
-  if (
-    step?.type === 'next_step_interruption' &&
-    Array.isArray(step.data.interruptions)
-  ) {
-    for (const entry of step.data.interruptions) {
-      const { data: request } = itemSchema.safeParse(entry);
-      if (
-        request?.type === 'tool_approval_item' &&
-        serializedValuesEqual(request.agent, state.currentAgent) &&
-        state.generatedItems.some((item) =>
-          serializedValuesEqual(item, request),
-        )
-      ) {
-        local.push(stableStringify([request.agent.name, request.rawItem]));
-      }
-    }
-  }
+  const requests = pendingRequests(state);
+  const local = requests
+    .filter((request) => request.local)
+    .map((request) => request.key);
   const children = Object.keys(state.pendingAgentToolRuns);
   const candidates = new Set<Agent<any, any>>();
-  if (local.length || children.length) {
+  if (ownersByRequest && needsRecipient && (local.length || children.length)) {
     for (const [candidate, id] of byAgent) {
       if (candidate.name !== state.currentAgent.name) continue;
       if (relative ? !relativeApprovalOwners.has(id) : id !== current) continue;
@@ -6669,13 +6725,39 @@ function matchNestedRoute(
     state,
     identities,
     bound,
-    candidates,
+    ownersByRequest && needsRecipient ? candidates : undefined,
   );
-  if (!route) return false;
+  // Keep the released identity mapping outside delegated approvals when
+  // there is no recorded route to refine it.
+  if (!route) return !needsRecipient;
   for (const [id, agent] of route) {
     if (!bind(id, agent)) return false;
   }
-  return !delegated || candidates.has(byIdentity.get(current)!);
+  if (delegated && !candidates.has(byIdentity.get(current)!)) return false;
+
+  const unresolved = requests.filter(
+    ({ id, local }) =>
+      !local &&
+      !route.has(id) &&
+      relativeApprovalOwners.has(id) &&
+      identities.ambiguousApprovalOwners.has(byIdentity.get(id)!),
+  );
+  if (unresolved.length) {
+    const owners = pendingRouteOwners(state, byIdentity.get(current)!);
+    for (const { id, key } of unresolved) {
+      const matches = owners?.get(key);
+      if (matches?.size !== 1 || !bind(id, [...matches][0])) return false;
+      route.set(id, byIdentity.get(id)!);
+    }
+  }
+
+  // The recorded route has resolved these identities. Validate and merge
+  // their invocations normally even if the parent context was replaced.
+  for (const [id, owner] of route) {
+    relativeApprovalOwners.delete(id);
+    identities.ambiguousApprovalOwners.delete(owner);
+  }
+  return true;
 }
 
 // A name-only checkpoint can also prove a fixed transfer. Resolve the route
@@ -6750,9 +6832,13 @@ function recordedHandoffRoute(
   // without replaying custom callbacks or dynamic enablement predicates.
   let changed = true;
   let conflictingTargets = false;
+  const customTargets = new Set<string>();
+  const fixedTargets = new Set<string>();
   while (changed) {
     changed = false;
     conflictingTargets = false;
+    customTargets.clear();
+    fixedTargets.clear();
     for (const [from, sources] of choices) {
       for (const item of edges.get(from) ?? []) {
         const to = item.targetAgent.identity ?? item.targetAgent.name;
@@ -6770,14 +6856,12 @@ function recordedHandoffRoute(
             const agent = getFixedHandoffTarget(handoff);
             if (!agent) {
               custom = true;
-              // Another registration cannot prove that a custom transfer
-              // was inactive. Keep the conflict until its source is excluded.
               if (
                 !candidates &&
                 (ambiguousCopyNames.has(item.targetAgent.name) ||
                   relativeApprovalOwners.has(to))
               ) {
-                conflictingTargets = true;
+                customTargets.add(to);
               }
             } else if (agent.name === item.targetAgent.name) {
               fixed.add(agent);
@@ -6788,6 +6872,9 @@ function recordedHandoffRoute(
               }
             }
           }
+          // A separate fixed visit proves the same saved destination. A
+          // competing registration for this custom call does not.
+          if (!custom && fixed.size === 1) fixedTargets.add(to);
           let viable = false;
           for (const target of targets) {
             if ((from === to) !== (source === target)) continue;
@@ -6818,6 +6905,9 @@ function recordedHandoffRoute(
   }
   // Only conflicts on surviving routes count.
   if (conflictingTargets) return;
+  for (const id of customTargets) {
+    if (!fixedTargets.has(id)) return;
+  }
   const route = new Map<string, Agent<any, any>>();
   for (const [id, agents] of choices) {
     if (agents.size !== 1) return;
@@ -6852,8 +6942,10 @@ function restoreRunContext<TContext>(
   const identities = schemaVersionSupportsAgentIdentity(schemaVersion)
     ? buildAgentIdentityMap(initialAgent)
     : undefined;
-  if (options.parentRequests && identities) {
-    bindNestedOwners(
+  const functions = stateJson.context.functionApprovals ?? [];
+  const invocations = stateJson.context.approvalInvocations ?? [];
+  if (identities) {
+    bindApprovalOwners(
       initialAgent,
       stateJson,
       identities,
@@ -6863,8 +6955,19 @@ function restoreRunContext<TContext>(
         : undefined,
     );
   }
+  const ambiguousApprovalOwners = identities?.ambiguousApprovalOwners;
+  if (identities && ambiguousApprovalOwners?.size) {
+    // Both function defaults and exact per-call decisions carry an owner.
+    // Do not bind either record to an agent identified only by its ordinal.
+    for (const { agentIdentity } of [...functions, ...invocations]) {
+      const owner = identities.byIdentity.get(agentIdentity);
+      if (owner && ambiguousApprovalOwners.has(owner)) {
+        throwCurrentResponseOwnershipError('ambiguous nested approval');
+      }
+    }
+  }
   const agentMap = identities?.byIdentity ?? buildAgentMap(initialAgent);
-  const hasReviewedArguments = stateJson.context.approvalInvocations?.some(
+  const hasReviewedArguments = invocations.some(
     (entry) => entry.approvedMcpArguments !== undefined,
   );
   if (schemaVersion === CURRENT_SCHEMA_VERSION) {
@@ -6942,8 +7045,6 @@ function restoreRunContext<TContext>(
       : undefined;
   const includeOwner = ({ agentIdentity }: { agentIdentity: string }) =>
     !relative?.has(agentIdentity);
-  const functions = stateJson.context.functionApprovals ?? [];
-  const invocations = stateJson.context.approvalInvocations ?? [];
   if (contextOverride) {
     // Check the reverse direction too. An ordinary saved decision must never
     // authorize a pending MCP call in the caller's live context.
@@ -7068,6 +7169,7 @@ function restoreRunContext<TContext>(
     schemaVersion,
     agentMap,
     ambiguousCopyNames: identities?.ambiguousCopyNames,
+    ambiguousApprovalOwners,
     relative,
     context,
     savedMcpCalls,
@@ -7087,6 +7189,7 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     schemaVersion,
     agentMap,
     ambiguousCopyNames,
+    ambiguousApprovalOwners,
     relative,
     context,
     savedMcpCalls,
@@ -7327,6 +7430,11 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
       ),
     );
     for (const item of interruptions) {
+      // Check the resolved owner, including name-only requests recovered
+      // from a pending child, before offering the caller a new decision.
+      if (ambiguousApprovalOwners?.has(item.agent)) {
+        throwCurrentResponseOwnershipError('ambiguous nested approval');
+      }
       if (item.rawItem.type !== 'function_call') continue;
       const { callId } = item.rawItem;
       if (savedMcpCalls.get(item.agent)?.has(callId)) {
@@ -8118,7 +8226,7 @@ function deserializeInterruptions(
           continue;
         const graph = buildAgentIdentityMap(source);
         if (shared)
-          bindNestedOwners(
+          bindApprovalOwners(
             source,
             child,
             graph,
@@ -8631,17 +8739,25 @@ function pendingChildTool(
     tools.push(tool);
     registrations.set(source.agent, tools);
   }
-  const matches = [...registrations.keys()].filter((source) => {
+  const matches: { source: Agent<any, any>; current: Agent<any, any> }[] = [];
+  const id = next.currentAgent.identity ?? next.currentAgent.name;
+  for (const source of registrations.keys()) {
     const graph = buildAgentIdentityMap(source);
-    return ownersByRequest.size
-      ? matchNestedRoute(source, next, graph, ownersByRequest, parent, true)
-      : !!recordedHandoffRoute(source, next, graph);
-  });
+    if (ownersByRequest.size) {
+      if (matchNestedRoute(source, next, graph, ownersByRequest, parent, true))
+        matches.push({ source, current: graph.byIdentity.get(id)! });
+    } else {
+      const target = recordedHandoffRoute(source, next, graph)?.get(id);
+      if (target) matches.push({ source, current: target });
+    }
+  }
   if (matches.length !== 1) return;
-  const [source] = matches;
+  const [{ source, current: recipient }] = matches;
   const tools = registrations.get(source)!;
   return {
     source,
+    state: next,
+    current: recipient,
     tool: tools.length === 1 ? tools[0] : undefined,
     toolCall: call.toolCall,
   };
