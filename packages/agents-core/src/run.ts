@@ -375,6 +375,15 @@ export type RunConfig = {
   inputGuardrails?: InputGuardrail[];
 
   /**
+   * How initial agent and runner input guardrails receive prepared strings.
+   * Both streaming and non-streaming runs preserve strings by default.
+   * Use 'input_items' to pass a single user message in an array instead.
+   * Prepared arrays, including session history, stay unchanged. This option
+   * does not affect model or result input, staged input, or handoff checks.
+   */
+  inputGuardrailInputFormat?: 'preserve' | 'input_items';
+
+  /**
    * A list of output guardrails to run on the final output of the run.
    */
   outputGuardrails?: OutputGuardrail<AgentOutputType<unknown>>[];
@@ -685,6 +694,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       handoffInputFilter: config.handoffInputFilter,
       runHandoffInputGuardrails: config.runHandoffInputGuardrails,
       inputGuardrails: config.inputGuardrails,
+      inputGuardrailInputFormat: config.inputGuardrailInputFormat,
       outputGuardrails: config.outputGuardrails,
       tracingDisabled: config.tracingDisabled ?? false,
       traceIncludeSensitiveData: config.traceIncludeSensitiveData ?? true,
@@ -1932,6 +1942,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               continuingInterruptedTurn: wasContinuingInterruptedTurn,
               serverConversationTracker,
               inputGuardrailDefs: this.inputGuardrailDefs,
+              inputGuardrailInputFormat: this.config.inputGuardrailInputFormat,
               guardrailHandlers: {
                 onParallelPromise: guardrailTracker.setPromise,
                 onParallelError: guardrailTracker.setError,
@@ -3007,6 +3018,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             continuingInterruptedTurn: wasContinuingInterruptedTurn,
             serverConversationTracker,
             inputGuardrailDefs: this.inputGuardrailDefs,
+            inputGuardrailInputFormat: this.config.inputGuardrailInputFormat,
             guardrailHandlers: {
               onParallelPromise: guardrailTracker.setPromise,
               onParallelTripwire: guardrailTracker.markTripwireTriggered,
