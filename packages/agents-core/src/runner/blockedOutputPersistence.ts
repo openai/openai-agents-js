@@ -361,12 +361,15 @@ export function assertResumedSessionOutputGuardrailSafety(
     state,
     hasOutputGuardrail,
   );
-  let restoredSelection: CurrentRunItemSelection | undefined;
+  const responseOutput = shouldDefer
+    ? getResponseOutput(currentResponse(state))
+    : undefined;
+  const selection = responseOutput
+    ? currentRunItemSelection(state, responseOutput)
+    : undefined;
+  const restoredSelection =
+    state._serializedCurrentStep !== undefined ? selection : undefined;
   if (state._serializedCurrentStep !== undefined && shouldDefer) {
-    const responseOutput = getResponseOutput(currentResponse(state));
-    restoredSelection = responseOutput
-      ? currentRunItemSelection(state, responseOutput)
-      : undefined;
     if (
       !responseOutput ||
       responseOutput.some((item) => item.type !== 'function_call') ||
@@ -397,6 +400,15 @@ export function assertResumedSessionOutputGuardrailSafety(
     return;
   }
   if (!shouldDefer || state._currentTurnPersistedItemCount <= 0) {
+    return;
+  }
+  // An earlier answer and its follow-up can already be saved even when
+  // the entire response awaiting approval was deferred for output checks.
+  if (
+    selection?.proven &&
+    state._currentTurnPersistedItemCount <=
+      state._generatedItems.length - selection.primary.length
+  ) {
     return;
   }
   const currentCallIds = new Set(

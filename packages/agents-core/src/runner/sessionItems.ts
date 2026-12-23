@@ -1,3 +1,6 @@
+import { RunInputItem, type RunItem } from '../items';
+import { UserError } from '../errors';
+import type { RunState } from '../runState';
 import { trySnapshotAgentItems } from '../memory/memorySession';
 import type { AgentInputItem } from '../types';
 import {
@@ -293,11 +296,12 @@ function canonicalStoredBlock(
   return block;
 }
 
+export function sessionReconciliationKey(value: unknown): string {
+  return JSON.stringify(sortSessionReconciliationValue(value));
+}
+
 function sessionValuesMatch(left: unknown, right: unknown): boolean {
-  return (
-    JSON.stringify(sortSessionReconciliationValue(left)) ===
-    JSON.stringify(sortSessionReconciliationValue(right))
-  );
+  return sessionReconciliationKey(left) === sessionReconciliationKey(right);
 }
 
 export function sessionItemArraysMatch(
@@ -453,4 +457,68 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   }
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+// Handoff filters can remove persisted tools while retaining a user item.
+// A numeric offset from the old history no longer describes that prefix.
+export function rebaseSessionHandoff(
+  state: RunState<any, any>,
+  retained: RunItem[],
+) {
+  if (!state._currentTurnPersistedItemCount) return;
+  const original = state._generatedItems;
+  if (
+    original.length === retained.length &&
+    original.every((item, i) => item === retained[i])
+  )
+    return;
+
+  // Reserve surviving originals on both sides of the persistence boundary
+  // before matching any rebuilt items. Equal answers can be distinct turns.
+  const saved = new Set(
+    original.slice(0, state._currentTurnPersistedItemCount),
+  );
+  const originals = new Set(original);
+  const retainedObjects = new Set(retained);
+  const key = (item: RunItem) => {
+    if (item instanceof RunInputItem) return 'input:' + item.inputId;
+    if (item.type === 'message_output_item' && item.rawItem.id) {
+      return 'answer:' + item.rawItem.id;
+    }
+    return item.type + ':' + sessionReconciliationKey(item.rawItem);
+  };
+  const available = new Map<string, RunItem[]>();
+  for (const item of original) {
+    const identity = key(item);
+    const occurrences = available.get(identity) ?? [];
+    if (!retainedObjects.has(item)) occurrences.push(item);
+    available.set(identity, occurrences);
+  }
+
+  let count = 0;
+  for (const [index, item] of retained.entries()) {
+    let source: RunItem | undefined;
+    if (originals.has(item)) {
+      if (retainedObjects.delete(item)) source = item;
+    } else {
+      const matches = available.get(key(item));
+      if (!matches) continue;
+      // Equal copies are interchangeable only on the same side of the
+      // persistence boundary. Mixed candidates still require identity.
+      const firstSaved = saved.has(matches[0]);
+      const match = matches.every(
+        (candidate) => saved.has(candidate) === firstSaved,
+      )
+        ? 0
+        : matches.findIndex((candidate) => candidate.rawItem === item.rawItem);
+      if (match >= 0) [source] = matches.splice(match, 1);
+    }
+    if (!source || (saved.has(source) && count !== index)) {
+      throw new UserError(
+        'The handoff filter must keep saved Session input in an unambiguous prefix before new items.',
+      );
+    }
+    if (saved.has(source)) count++;
+  }
+  state._currentTurnPersistedItemCount = count;
 }

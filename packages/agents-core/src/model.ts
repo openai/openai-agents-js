@@ -703,6 +703,9 @@ export type ModelResponse = {
  * The base interface for calling an LLM.
  */
 export interface Model {
+  /** Opt in to safe request cancellation with steer. Use defer when tool results must arrive first. */
+  getLiveInputMode?(): 'queue' | 'defer' | 'steer';
+
   /**
    * Whether this adapter lets a supplied prompt select the model unless
    * `overridePromptModel` is true. Defaults to false when omitted.

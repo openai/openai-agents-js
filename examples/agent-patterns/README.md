@@ -42,6 +42,10 @@ This directory contains small scripts that demonstrate different agent patterns.
   ```bash
   pnpm examples:input-guardrails
   ```
+- `live-input.ts` – Queue a follow-up during a streamed run and publish only the last answer. This example uses a scripted model with tracing disabled and needs no API key. A queue belongs to one active run. Unread messages stay in memory across approval pauses and turn limits. Pass the queue again on resume or drain it with `takePendingInput()` after the run stops.
+  ```bash
+  pnpm -F agent-patterns start:live-input
+  ```
 - `llm-as-a-judge.ts` – Write and grade a story outline for up to five rounds. Stop when the judge approves it. If no outline passes, show the last draft as unapproved.
   ```bash
   pnpm -F agent-patterns start:llm-as-a-judge
@@ -80,3 +84,9 @@ This directory contains small scripts that demonstrate different agent patterns.
 ## Runtime requirements
 
 Use Node.js 22.18 or later within the 22.x line, Node.js 24.x, or Node.js 26 or later. The following commands execute TypeScript directly with Node.js: `start:agents-as-tools`, `start:agents-as-tools-conditional`, `start:agents-as-tools-structured`, `start:agents-as-tools-streaming`, `start:background-booking`, `start:deterministic`, `start:forcing-tool-use`, `start:human-in-the-loop-stream`, `start:human-in-the-loop`, `start:input-guardrails`, `start:llm-as-a-judge`, `start:output-guardrails`, `start:parallelization`, `start:persistent-reasoning`, `start:runnable-citations`, `start:routing`, `start:streamed`, `start:streaming-guardrails`.
+
+## Sending live input from another process
+
+See the [run input queue examples](../run-input-queue/README.md) to compare `addInput()` and `steer()` in regular and streamed runs. Choose in-memory delivery, SQLite, Redis Pub/Sub or Redis polling.
+
+For just the final revision, run `pnpm -F agent-patterns start:remote-input sqlite stream` after building the SDK. Omit `stream` for a regular run. Replace `sqlite` with `local`, `redis` or `polling`. Redis needs a disposable primary. No OpenAI API key is required.

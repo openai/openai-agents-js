@@ -22,7 +22,11 @@ import {
   runInputGuardrails,
   splitInputGuardrails,
 } from './guardrails';
-import { prepareModelInputItems, toAgentInputList } from './items';
+import {
+  extractOutputItemsFromRunItems,
+  prepareModelInputItems,
+  toAgentInputList,
+} from './items';
 import { agentItemRangeMatches } from './sessionItems';
 import { retainedUsersForTurn } from './sessionPersistence';
 import { ensureAgentSpan } from './tracing';
@@ -38,8 +42,12 @@ type GuardrailHandlers = {
 };
 
 type PreparedTurn = {
-  turnInput: AgentInputItem[];
-  replayedRetainedUsers: boolean;
+  checkInput: () => Promise<void>;
+  selectInput: (pending: RunInputItem[]) => {
+    turnInput: AgentInputItem[];
+    replayedRetainedUsers: boolean;
+    selectedPending: RunInputItem[];
+  };
   pendingInputItems: RunInputItem[];
   pendingInputSourceItems: AgentInputItem[];
 };
@@ -107,7 +115,7 @@ function getPreparedOriginalInput<
   return normalized;
 }
 
-function getPreparedPendingInputItem<
+export function getPreparedPendingInputItem<
   TContext,
   TAgent extends Agent<TContext, AgentOutputType>,
 >(
@@ -148,11 +156,7 @@ type PrepareTurnOptions<
   inputGuardrailDefs: InputGuardrailDefinition[];
   inputGuardrailInputFormat?: RunConfig['inputGuardrailInputFormat'];
   guardrailHandlers?: GuardrailHandlers;
-  emitAgentStart?: (
-    context: RunState<TContext, TAgent>['_context'],
-    agent: TAgent,
-    turnInput: AgentInputItem[],
-  ) => void;
+  checkWithLiveInput?: boolean;
   onAgentSpanReady?: (turn: number, agentName: string) => void;
   agentSpanParent?: Span<any> | Trace;
 };
@@ -169,7 +173,6 @@ export async function prepareTurn<
     preserveTurnPersistenceOnResume,
     continuingInterruptedTurn,
     serverConversationTracker,
-    emitAgentStart,
     onAgentSpanReady,
     agentSpanParent,
   } = options;
@@ -207,19 +210,25 @@ export async function prepareTurn<
   onAgentSpanReady?.(state._currentTurn, state._currentAgent.name);
 
   const pendingInputSourceItems = [...state._pendingInput];
-  const retainedUsers = retainedUsersForTurn(state, isResumedState);
+  // A handoff has a completed source response. A steered first request
+  // can consume a turn without completing the original activation.
+  const resetReplay =
+    isResumedState ||
+    (state._noActiveAgentRun && state._modelResponses.length > 0);
+  const retainedUsers = retainedUsersForTurn(state, resetReplay);
   const cache = preparedInputIdentityByRunState.get(state);
-  if (
-    cache &&
-    (isResumedState || (state._noActiveAgentRun && state._currentTurn > 1))
-  ) {
+  if (cache && resetReplay) {
     cache.guardrailPrefix = undefined;
   }
-  await runInputGuardrailsForTurn(
-    options,
-    isResumingFromInterruption,
-    retainedUsers,
-  );
+  // Live admission checks staged items and queued text after selecting the receiver.
+  const checkInput = () =>
+    runInputGuardrailsForTurn(
+      options,
+      isResumingFromInterruption,
+      pendingInputSourceItems,
+      retainedUsers,
+    );
+  if (!options.checkWithLiveInput) await checkInput();
 
   const pendingInputOccurrences = new WeakMap<object, number>();
   const pendingInputItems = pendingInputSourceItems.map((item) => {
@@ -232,55 +241,63 @@ export async function prepareTurn<
     }
     return getPreparedPendingInputItem(state, item, occurrenceIndex);
   });
-  const generatedItemsForTurn = generatedItems.concat(pendingInputItems);
-  const preparedOriginalInput = getPreparedOriginalInput(state, input);
+  // Select only after the receiving model accepts or defers the batch.
+  // Compaction can trim earlier tool results and normalization can copy items.
+  const selectInput = (pending: RunInputItem[]) => {
+    const generatedItemsForTurn = generatedItems.concat(pending);
+    const preparedOriginalInput = getPreparedOriginalInput(state, input);
 
-  const selectedInput = serverConversationTracker
-    ? serverConversationTracker.prepareInput(
-        preparedOriginalInput,
-        generatedItemsForTurn,
-        getManagedConversationSupplementalItems(state),
-        pendingInputItems,
-      )
-    : prepareModelInputItems(
-        preparedOriginalInput,
-        generatedItemsForTurn,
-        state._reasoningItemIdPolicy,
-      );
+    const selectedInput = serverConversationTracker
+      ? serverConversationTracker.prepareInput(
+          preparedOriginalInput,
+          generatedItemsForTurn,
+          getManagedConversationSupplementalItems(state),
+          pending,
+        )
+      : prepareModelInputItems(
+          preparedOriginalInput,
+          generatedItemsForTurn,
+          state._reasoningItemIdPolicy,
+        );
 
-  const replayedRetainedUsers =
-    !!retainedUsers && selectedInput[0] === preparedOriginalInput[0];
-  let turnInput = replayedRetainedUsers
-    ? [...retainedUsers, ...selectedInput]
-    : selectedInput;
-  // RunState clones caller input. Restore only a matching prefix when
-  // normal preparation still selected its original marker.
-  const prefix = cache?.guardrailPrefix;
-  if (
-    prefix &&
-    !serverConversationTracker &&
-    selectedInput[0] === preparedOriginalInput[prefix.length - 1] &&
-    agentItemRangeMatches(preparedOriginalInput, prefix, 0)
-  ) {
-    turnInput = [
-      ...preparedOriginalInput.slice(0, prefix.length - 1),
-      ...selectedInput,
-    ];
-  }
+    const replayedRetainedUsers =
+      !!retainedUsers && selectedInput[0] === preparedOriginalInput[0];
+    let turnInput = replayedRetainedUsers
+      ? [...retainedUsers, ...selectedInput]
+      : selectedInput;
+    // RunState clones caller input. Restore only a matching prefix when
+    // normal preparation still selected its original marker.
+    const prefix = cache?.guardrailPrefix;
+    if (
+      prefix &&
+      !serverConversationTracker &&
+      selectedInput[0] === preparedOriginalInput[prefix.length - 1] &&
+      agentItemRangeMatches(preparedOriginalInput, prefix, 0)
+    ) {
+      turnInput = [
+        ...preparedOriginalInput.slice(0, prefix.length - 1),
+        ...selectedInput,
+      ];
+    }
 
-  if (state._noActiveAgentRun) {
-    state._currentAgent.emit(
-      'agent_start',
-      state._context,
-      state._currentAgent,
-      turnInput,
-    );
-    emitAgentStart?.(state._context, state._currentAgent, turnInput);
-  }
-
+    // Normalization can remove output-only metadata. Use the same cached
+    // model items for admission, preserving the original queue until receipt.
+    const selectedPending = options.checkWithLiveInput
+      ? extractOutputItemsFromRunItems(
+          pending,
+          state._reasoningItemIdPolicy,
+        ).map((raw, index) => {
+          const item = pending[index];
+          return raw === item.rawItem
+            ? item
+            : new RunInputItem(raw, item.agent, item.inputId);
+        })
+      : pending;
+    return { turnInput, replayedRetainedUsers, selectedPending };
+  };
   return {
-    turnInput,
-    replayedRetainedUsers,
+    checkInput,
+    selectInput,
     pendingInputItems,
     pendingInputSourceItems,
   };
@@ -396,6 +413,13 @@ export async function checkHandoffInput(
   }
 }
 
+export function formatGuardrailText(
+  text: string,
+  format: RunConfig['inputGuardrailInputFormat'],
+): string | AgentInputItem[] {
+  return format === 'input_items' ? toAgentInputList(text) : text;
+}
+
 async function runInputGuardrailsForTurn<
   TContext,
   TAgent extends Agent<TContext, AgentOutputType>,
@@ -407,10 +431,11 @@ async function runInputGuardrailsForTurn<
     guardrailHandlers: handlers = {},
   }: PrepareTurnOptions<TContext, TAgent>,
   isResumingFromInterruption: boolean,
+  pending: AgentInputItem[],
   retainedUsers?: AgentInputItem[],
 ): Promise<void> {
   const guardrailInput =
-    state._pendingInput.length > 0 ? state.pendingInput : undefined;
+    pending.length > 0 ? structuredClone(pending) : undefined;
   if (
     guardrailInput === undefined &&
     (state._currentTurn !== 1 || isResumingFromInterruption)
@@ -444,9 +469,8 @@ async function runInputGuardrailsForTurn<
     const options = {
       input:
         input ??
-        (inputGuardrailInputFormat === 'input_items' &&
-        typeof state._originalInput === 'string'
-          ? toAgentInputList(state._originalInput)
+        (typeof state._originalInput === 'string'
+          ? formatGuardrailText(state._originalInput, inputGuardrailInputFormat)
           : undefined),
       onErrorObserved: parallel
         ? handlers.onParallelError
@@ -494,12 +518,11 @@ function beginTurn<TContext, TAgent extends Agent<TContext, AgentOutputType>>(
   // Only resume an already-counted turn when its model work is still in progress.
   if (!resumingTurnInProgress) {
     state._currentTurn++;
-    // Resumed approval work may have persisted items after the run-entry snapshot.
-    // Keep those offsets even when the checkpoint initially had none.
+    // Live admissions and resumed approvals may have already saved a prefix.
+    // Preserve it even if preparation fails before the next model request.
     if (
-      !options.isResumedState ||
-      (!options.preserveTurnPersistenceOnResume &&
-        state._currentTurnPersistedItemCount === 0)
+      !options.preserveTurnPersistenceOnResume &&
+      (!options.isResumedState || state._currentTurnPersistedItemCount === 0)
     ) {
       state.resetTurnPersistence();
     } else if (

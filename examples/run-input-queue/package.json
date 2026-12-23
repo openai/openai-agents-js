@@ -1,0 +1,19 @@
+{
+  "private": true,
+  "name": "run-input-queue",
+  "type": "module",
+  "dependencies": {
+    "@openai/agents": "workspace:*",
+    "@openai/agents-extensions": "workspace:*",
+    "ioredis": "^5.11.1"
+  },
+  "scripts": {
+    "build-check": "tsc --noEmit",
+    "start:local": "node local.ts",
+    "start:sqlite": "node sqlite-queue.ts",
+    "start:redis": "node redis-queue.ts"
+  },
+  "engines": {
+    "node": "^22.18.0 || ^24.0.0 || >=26.0.0"
+  }
+}

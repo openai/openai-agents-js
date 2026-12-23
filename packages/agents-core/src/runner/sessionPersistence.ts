@@ -1,3 +1,4 @@
+import { sha256 } from '../utils/sha256';
 import type { SingleStepResult } from './steps';
 import { hasHistoryOverride } from './providerRecords';
 import { checkCancellation } from '../runner/cooperativeCancellation';
@@ -34,7 +35,7 @@ import {
   type PendingSessionWrite,
 } from '../runState';
 import type { RunContext } from '../runContext';
-import { RunItem } from '../items';
+import { RunItem, type RunInputItem } from '../items';
 import { AgentInputItem } from '../types';
 import { ModelItem } from '../types/protocol';
 import { Usage } from '../usage';
@@ -70,6 +71,7 @@ import {
   getRetainedUserMessages,
   normalizeItemsForSessionPersistence,
   sessionItemArraysMatch,
+  sessionReconciliationKey,
   storedToolOutputMatches,
 } from './sessionItems';
 
@@ -80,7 +82,20 @@ export type PreparedInputWithSessionResult = {
   sessionItems?: AgentInputItem[];
 };
 
+type SessionInputSnapshot = {
+  items: AgentInputItem[] | undefined;
+  inputReceipt?: Set<string | number>;
+  following?: Map<AgentInputItem, RunItem>;
+};
+
 export type SessionPersistenceOptions = {
+  inputReceipt?: Set<string | number>;
+  /** @internal Recover an unconfirmed live admission with the original state. */
+  liveAdmission?: {
+    snapshot?: SessionInputSnapshot;
+    beforeWrite: () => void;
+    onUncertain?: () => void;
+  };
   runCompaction?: boolean;
   compactionMode?: OpenAIResponsesCompactionArgs['compactionMode'];
   outputBlocked?: boolean;
@@ -153,12 +168,11 @@ export function bindRunSessionState(
 
 export function retainedUsersForTurn(
   state: RunState<any, any>,
-  isResumedState: boolean,
+  resetReplay: boolean,
 ) {
   const binding = sessionCompactionStates.get(state);
   if (!binding?.retainedUsers) return;
-  // A new agent starts with the history selected by its handoff.
-  if (isResumedState || (state._noActiveAgentRun && state._currentTurn > 1)) {
+  if (resetReplay) {
     binding.retainedUsers = undefined;
   }
   return binding.retainedUsers;
@@ -851,6 +865,22 @@ function assertPendingWriteSessionCapability(
   }
 }
 
+type StreamInputReceipt = Pick<
+  PendingStreamInput,
+  'admittedRange' | 'inputReceipt'
+>;
+
+// Use identical windows for the baseline and the recovery read. A Session
+// with a default limit may hide the previous tail after a successful append.
+function inputWriteHistoryLimit(
+  replace: boolean,
+  receipt?: StreamInputReceipt,
+): number | typeof SESSION_LIMIT_UNSET {
+  return replace || receipt?.admittedRange || receipt?.inputReceipt
+    ? FULL_HISTORY_LIMIT
+    : SESSION_LIMIT_UNSET;
+}
+
 async function reconcileStreamInput(
   state: RunState<any, any>,
   session: Session | undefined,
@@ -877,7 +907,7 @@ async function reconcileStreamInput(
   const storedItems = await getSessionItems(
     session,
     state._context,
-    pending.operation === 'append' ? SESSION_LIMIT_UNSET : FULL_HISTORY_LIMIT,
+    inputWriteHistoryLimit(pending.operation !== 'append', pending),
   );
   const currentItems = comparableStoredItems(session, storedItems);
   if (
@@ -934,6 +964,9 @@ async function reconcileStreamInput(
       );
     }
   }
+  if (pending.admittedRange)
+    commitSessionPersistenceState({ state, ...pending.admittedRange });
+  if (pending.inputReceipt) state._sessionInputReceipt = pending.inputReceipt;
   markSessionHistoryTransactionInputPersisted(state);
   pendingStreamInputs.delete(state);
 }
@@ -1150,24 +1183,26 @@ export async function prepareSessionHistoryTransactionsForRun(
   await assertBlockedSessionSuffixMatches(session, state);
 }
 
+// A transaction-bound approval can only resume on its live state. Tie the
+// candidate receipt to that exact prefix so replacing or clearing the binding
+// retires both. Once journaled, the receipt travels in the serialized state.
+const heldInputReceipts = new WeakMap<AgentInputItem[], Set<string | number>>();
+
 export function captureSessionHistoryTransactionInputItems(
   session: Session | undefined,
   state: RunState<any, any>,
-  items: AgentInputItem[] | undefined,
+  snapshot: SessionInputSnapshot | undefined,
 ): void {
-  if (session === undefined) {
-    state._currentTurnSessionHistoryTransactionInputItems =
-      normalizeItemsForSessionPersistence(items ?? []);
+  if (
+    session &&
+    (!isSessionHistoryTransactionAwareSession(session) ||
+      state._currentTurnSessionHistoryTransactionSessionId === undefined)
+  )
     return;
-  }
-  if (!isSessionHistoryTransactionAwareSession(session)) {
-    return;
-  }
-  if (state._currentTurnSessionHistoryTransactionSessionId === undefined) {
-    return;
-  }
-  state._currentTurnSessionHistoryTransactionInputItems =
-    normalizeItemsForSessionPersistence(items ?? []);
+  const items = normalizeItemsForSessionPersistence(snapshot?.items ?? []);
+  state._currentTurnSessionHistoryTransactionInputItems = items;
+  if (items.length && snapshot?.inputReceipt)
+    heldInputReceipts.set(items, snapshot.inputReceipt);
 }
 
 export function markSessionHistoryTransactionInputPersisted(
@@ -1459,6 +1494,8 @@ async function persistSessionRunItemPlan(options: {
     await persistRunItemsToSession({
       session,
       state,
+      inputReceipt: persistenceOptions.inputReceipt,
+      liveAdmission: persistenceOptions.liveAdmission,
       newRunItems: persistencePlan.runItemsToPersist,
       runItemsToReplace: persistencePlan.runItemsToReplace,
       processedRunItemCount: persistencePlan.processedRunItemCount,
@@ -1503,7 +1540,23 @@ class SessionReconciliationRecoveryError extends Error {
 }
 
 type PersistedInputOccurrence =
-  { type: 'owned'; index: number } | { type: 'injected'; item: AgentInputItem };
+  | { type: 'owned'; index: number }
+  | {
+      type: 'injected';
+      item: AgentInputItem;
+      position: number;
+      digest?: string;
+    };
+
+async function fingerprintInjections(
+  injections: Extract<PersistedInputOccurrence, { type: 'injected' }>[],
+) {
+  await Promise.all(
+    injections.map(async (entry) => {
+      entry.digest = await sha256(sessionReconciliationKey(entry.item));
+    }),
+  );
+}
 
 type PreparedOwnedSource = {
   item: AgentInputItem;
@@ -1516,6 +1569,7 @@ type PreparedOwnedSourcePosition = {
 };
 
 export type SessionPersistenceTracker = {
+  readonly tracksLiveInput: boolean;
   setPreparedItems: (
     items?: AgentInputItem[],
     preparedInput?: string | AgentInputItem[],
@@ -1527,14 +1581,20 @@ export type SessionPersistenceTracker = {
   recordTurnItems: (
     sourceItems: (AgentInputItem | undefined)[],
     filteredItems?: AgentInputItem[],
-  ) => void;
+  ) => void | Promise<void>;
   getItemsForPersistence: () => AgentInputItem[] | undefined;
+  getPendingInput: (
+    state: RunState<any, any>,
+    pending?: RunInputItem[],
+  ) => SessionInputSnapshot;
+  recordSentInput: (state: RunState<any, any>) => boolean;
   buildPersistInputOnce: (
     serverManagesConversation: boolean,
   ) => ((state?: RunState<any, any>) => Promise<void>) | undefined;
 };
 
 export function createSessionPersistenceTracker(options: {
+  tracksLiveInput?: boolean;
   session?: Session;
   runContext?: RunContext<any>;
   compactionState?: SessionCompactionState;
@@ -1544,6 +1604,10 @@ export function createSessionPersistenceTracker(options: {
   resumedSessionInputItems?: AgentInputItem[];
 }): SessionPersistenceTracker | undefined {
   class SessionPersistenceTrackerImpl implements SessionPersistenceTracker {
+    readonly tracksLiveInput =
+      !!options.tracksLiveInput ||
+      (!!options.resumedSessionInputItems &&
+        heldInputReceipts.has(options.resumedSessionInputItems));
     private readonly session?: Session;
     private readonly runContext?: RunContext<any>;
     private readonly hasCallModelInputFilter: boolean;
@@ -1555,6 +1619,12 @@ export function createSessionPersistenceTracker(options: {
     private initialSourcePositions: PreparedOwnedSourcePosition[] | undefined;
     private ownedFilteredItems = new Map<number, AgentInputItem>();
     private persistedInputOrder: PersistedInputOccurrence[] = [];
+    private processedBySource?: Map<AgentInputItem, AgentInputItem>;
+    private filterSources: (AgentInputItem | undefined)[] = [];
+    private sent?: {
+      items: AgentInputItem[];
+      inputReceipt?: Set<string | number>;
+    };
     private persistedInput = false;
 
     constructor() {
@@ -1624,10 +1694,17 @@ export function createSessionPersistenceTracker(options: {
         this.initialSourcePositions,
         { validateReplacements: false },
       );
+      // Use the same occurrence mapping for generated items as for the task
+      // when a sandbox capability clones the context before filtering.
+      this.processedBySource =
+        this.tracksLiveInput && this.hasCallModelInputFilter
+          ? new Map()
+          : undefined;
       this.preparedSources = mapPreparedSourcesAfterContextProcessing(
         preparedItems,
         processedItems,
         findPreparedSourcePositions(preparedItems, preparedSources),
+        { processedBySource: this.processedBySource },
       );
     };
 
@@ -1647,9 +1724,18 @@ export function createSessionPersistenceTracker(options: {
           ownedFilteredItems: this.ownedFilteredItems,
           persistedInputOrder: this.persistedInputOrder,
         });
+        if (this.tracksLiveInput) this.filterSources = sourceItems;
         this.ownedFilteredItems = next.ownedFilteredItems;
         this.persistedInputOrder = next.persistedInputOrder;
         this.filteredSnapshot = next.filteredSnapshot;
+        if (this.tracksLiveInput && this.session) {
+          // Snapshot only occurrence fingerprints. Filters can add private
+          // context that was never part of the caller's RunState input.
+          const injections = next.persistedInputOrder.filter(
+            (entry) => entry.type === 'injected',
+          );
+          if (injections.length) return fingerprintInjections(injections);
+        }
         return;
       }
 
@@ -1674,6 +1760,123 @@ export function createSessionPersistenceTracker(options: {
       return this.originalSnapshot;
     };
 
+    // Compute membership, order and a candidate receipt from one retained
+    // suffix. Only a successful write or reconciliation publishes the receipt.
+    getPendingInput = (
+      state: RunState<any, any>,
+      pending: RunInputItem[] = [],
+    ): SessionInputSnapshot => {
+      const saved = state._sessionInputReceipt;
+      if (!this.session || !this.tracksLiveInput)
+        return { items: this.getItemsForPersistence() };
+
+      const generated = state._generatedItems;
+      const persisted = state._currentTurnPersistedItemCount;
+      const retained = trimToLatestCompaction(generated);
+      const compacted = retained[0]?.rawItem.type === 'compaction';
+      const start = compacted ? generated.length - retained.length : persisted;
+      const inputReceipt = new Set(saved);
+      if (compacted && start >= persisted) {
+        // Task ownership survives replacement. A discarded injection cannot
+        // satisfy an equal addition in the replacement history.
+        for (const key of inputReceipt) {
+          if (typeof key === 'string') inputReceipt.delete(key);
+        }
+      }
+      if (!this.persistedInputOrder.length) {
+        const held = state._currentTurnSessionHistoryTransactionInputItems;
+        // Approving a tool can write the held prefix before another model
+        // request. Publish its occurrence keys with that same append.
+        if (held?.length && held === options.resumedSessionInputItems) {
+          return {
+            items: held,
+            inputReceipt: heldInputReceipts.get(held) ?? inputReceipt,
+          };
+        }
+        return {
+          items: saved ? undefined : this.getItemsForPersistence(),
+          inputReceipt,
+        };
+      }
+
+      // Match the actual sources passed through sandbox processing and the
+      // filter. A capability can omit the marker but keep a later tool result.
+      const bySource = new Map<AgentInputItem, number>();
+      if (this.persistedInputOrder.some((entry) => entry.type === 'injected')) {
+        const prepared = new Map(
+          pending.map((item) => [item.inputId, item.rawItem]),
+        );
+        for (let index = start; index < generated.length; index++) {
+          const item = generated[index];
+          const source =
+            (item.type === 'input_item'
+              ? prepared.get(item.inputId)
+              : undefined) ??
+            extractOutputItemsFromRunItems(
+              [item],
+              state._reasoningItemIdPolicy,
+            )[0];
+          if (source)
+            bySource.set(this.processedBySource?.get(source) ?? source, index);
+        }
+      }
+      const positions = this.filterSources.map(
+        (source) => source && bySource.get(source),
+      );
+      // When only the suffix survives context processing, its leading
+      // additions belong immediately after the hidden marker. If this
+      // response just introduced the marker, no source survives yet.
+      let anchor =
+        compacted &&
+        !positions.includes(start) &&
+        positions.some((position) => position !== undefined)
+          ? start
+          : undefined;
+      let cursor = 0;
+      const following = new Map<AgentInputItem, RunItem>();
+      const counts = new Map<string, number>();
+      const items = this.filteredSnapshot?.filter((item, index) => {
+        const entry = this.persistedInputOrder[index];
+        let key: string | number;
+        if (entry.type === 'owned') {
+          key = entry.index;
+        } else {
+          while (cursor < entry.position) {
+            anchor = positions[cursor++] ?? anchor;
+          }
+          if (compacted && anchor === undefined) return false;
+          const identity = entry.digest!;
+          const count = counts.get(identity) ?? 0;
+          counts.set(identity, count + 1);
+          key = count + ':' + identity;
+        }
+        if (inputReceipt.has(key)) return false;
+        inputReceipt.add(key);
+        if (
+          entry.type === 'injected' &&
+          anchor !== undefined &&
+          anchor >= persisted
+        ) {
+          following.set(item, generated[anchor]);
+        }
+        return true;
+      });
+      return { items, inputReceipt, following };
+    };
+
+    // An async filter can finish after cancellation. Cleanup belongs to the
+    // last dispatched request, even if a later snapshot has been prepared.
+    recordSentInput = (state: RunState<any, any>) => {
+      if (!this.tracksLiveInput || !this.session) return false;
+      const { items, inputReceipt } = this.getPendingInput(state);
+      if (!items?.length) {
+        this.sent = undefined;
+        return false;
+      }
+      this.sent = { items, inputReceipt };
+      return true;
+    };
+
     buildPersistInputOnce = (serverManagesConversation: boolean) => {
       if (!this.session || serverManagesConversation) {
         return undefined;
@@ -1683,7 +1886,9 @@ export function createSessionPersistenceTracker(options: {
         if (this.persistedInput) {
           return;
         }
-        const itemsToPersist = this.getItemsForPersistence();
+        const itemsToPersist = this.tracksLiveInput
+          ? this.sent?.items
+          : this.getItemsForPersistence();
         if (!itemsToPersist || itemsToPersist.length === 0) {
           return;
         }
@@ -1695,6 +1900,7 @@ export function createSessionPersistenceTracker(options: {
             this.runContext,
             options.compactionState,
             state,
+            this.sent?.inputReceipt,
           );
         } else {
           await persistInput(this.session, itemsToPersist, this.runContext);
@@ -1765,7 +1971,10 @@ function mapPreparedSourcesAfterContextProcessing(
   preparedItems: AgentInputItem[],
   processedItems: AgentInputItem[],
   preparedSourcePositions: PreparedOwnedSourcePosition[],
-  options: { validateReplacements?: boolean } = {},
+  options: {
+    validateReplacements?: boolean;
+    processedBySource?: Map<AgentInputItem, AgentInputItem>;
+  } = {},
 ): PreparedOwnedSource[] {
   const ownerIndexByPreparedIndex = new Map(
     preparedSourcePositions.map(({ preparedIndex, ownerIndex }) => [
@@ -1971,6 +2180,9 @@ function mapPreparedSourcesAfterContextProcessing(
 
   return processedItems.flatMap((item, index) => {
     const preparedIndex = mappedPreparedIndexes[index];
+    if (preparedIndex !== undefined && options.processedBySource) {
+      options.processedBySource.set(preparedItems[preparedIndex]!, item);
+    }
     const ownerIndex =
       preparedIndex === undefined
         ? undefined
@@ -2044,6 +2256,7 @@ function reconcilePersistableFilteredItems(options: {
     // content-based identity matching, which could collapse ordinary messages.
     currentOrder.push({
       type: 'injected',
+      position: i,
       item: structuredClone(filteredItem),
     });
   }
@@ -2168,6 +2381,7 @@ export async function saveStreamInputToSession(
   runContext?: RunContext<any>,
   compactionState?: SessionCompactionState,
   state?: RunState<any, any>,
+  inputReceipt?: Set<string | number>,
 ): Promise<void> {
   if (!session) {
     return;
@@ -2178,110 +2392,166 @@ export async function saveStreamInputToSession(
   const sanitizedInput = normalizeItemsForSessionPersistence(sessionInputItems);
   const compactedInput = trimToLatestCompaction(sanitizedInput);
   assertPersistableCompactionBoundary(compactedInput);
-  if (compactedInput[0]?.type === 'compaction') {
-    // Recovery needs the identity and history from before a destructive clear.
-    let sessionId = '';
-    if (state) {
-      try {
-        sessionId = await session.getSessionId();
-      } catch {
-        // A successful replacement does not require recovery evidence.
-      }
-    }
-    let pending: PendingStreamInput | null = null;
-    try {
-      const previousItems = await getSessionItems(
+  if (compactedInput[0]?.type !== 'compaction') {
+    if (state?.checkpointReason) {
+      // A guarded pause owns its input, never the held output.
+      await persistSessionRunItemPlan({
         session,
+        state,
+        persistencePlan: buildRunItemPersistencePlan(
+          state,
+          state._generatedItems.slice(0, state._currentTurnPersistedItemCount),
+          false,
+          false,
+        ),
+        sessionInputItems: sanitizedInput,
+        lastResponseId: undefined,
+        persistenceOptions: { runCompaction: false, inputReceipt },
+      });
+      return;
+    }
+    checkCancellation(runContext);
+    if (!state) {
+      await addSessionItems(
+        session,
+        sanitizedInput,
         runContext,
-        FULL_HISTORY_LIMIT,
+        compactionState,
       );
-      // Immediate rollback can verify a partial add even without a Session ID.
-      let inputSnapshot: AgentInputItem[] = [];
-      try {
-        inputSnapshot = structuredClone(compactedInput);
-        if (sessionId) {
-          pending = {
-            sessionId,
-            operation: session.replaceHistoryWithCompaction
-              ? 'replaceWithCompaction'
-              : 'replace',
-            items: inputSnapshot,
-            beforeItems: comparableStoredItems(session, previousItems),
-            comparableItems: comparableStoredItems(session, compactedInput),
-          };
-        }
-      } catch {
-        // Without a comparable snapshot, a failed replacement cannot be retried.
+      return;
+    }
+  }
+  await writeSessionInput(
+    session,
+    compactedInput,
+    state,
+    runContext,
+    compactionState,
+    { inputReceipt },
+  );
+  if (state && inputReceipt) state._sessionInputReceipt = inputReceipt;
+}
+
+// Stream cleanup and live admission both need to know whether a rejected
+// write committed. Capture evidence before calling a possibly mutating Session.
+async function writeSessionInput(
+  session: Session,
+  input: AgentInputItem[],
+  state: RunState<any, any> | undefined,
+  runContext?: RunContext<any>,
+  compactionState?: SessionCompactionState,
+  receipt?: StreamInputReceipt,
+  admission?: SessionPersistenceOptions['liveAdmission'],
+) {
+  const { inputReceipt, admittedRange } = receipt ?? {};
+  const replace = input[0]?.type === 'compaction';
+  const limit = inputWriteHistoryLimit(replace, receipt);
+  let sessionId = '';
+  let pending: PendingStreamInput | null = null;
+  if (state) {
+    try {
+      sessionId = await session.getSessionId();
+    } catch {
+      // A successful write does not require recovery evidence.
+    }
+  }
+  if (admission && !replace && state?.checkpointReason) {
+    const bound = checkpointSessionIds.get(state);
+    if (!sessionId || (bound !== undefined && sessionId !== bound))
+      throw new UserError('A checkpoint admission requires the same Session.');
+  }
+  let previousItems: AgentInputItem[] | undefined;
+  let items: AgentInputItem[] = [];
+  if (replace) {
+    try {
+      previousItems = await getSessionItems(session, runContext, limit);
+    } catch (error) {
+      // Without the original history we cannot safely clear the Session.
+      if (state && !admission) pendingStreamInputs.set(state, null);
+      throw error;
+    }
+    try {
+      items = structuredClone(input);
+      if (sessionId) {
+        pending = {
+          sessionId,
+          admittedRange,
+          items,
+          operation: session.replaceHistoryWithCompaction
+            ? 'replaceWithCompaction'
+            : 'replace',
+          beforeItems: comparableStoredItems(session, previousItems),
+          comparableItems: comparableStoredItems(session, input),
+        };
       }
+    } catch {
+      // Rollback can still compare a snapshot without a Session ID.
+    }
+  } else {
+    let evidence: ReturnType<typeof sessionAppendEvidence> | undefined;
+    try {
+      checkCancellation(runContext);
+      if (sessionId) {
+        evidence = sessionAppendEvidence(
+          session,
+          await getSessionItems(session, runContext, limit),
+          input,
+        );
+      }
+    } catch {
+      // A successful append does not require a comparable baseline.
+    }
+    items = structuredClone(input);
+    if (evidence) {
+      pending = {
+        sessionId,
+        admittedRange,
+        items,
+        operation: 'append',
+        beforeItems: evidence.beforeItems,
+        comparableItems: evidence.comparableAppendItems,
+      };
+    }
+  }
+
+  // Cancellation before dispatch leaves recovery with the current owner.
+  admission?.beforeWrite();
+  try {
+    if (previousItems) {
       await replaceSessionItemsWithRecovery(
         session,
         previousItems,
-        compactedInput,
+        input,
         runContext,
-        inputSnapshot,
+        items,
       );
-    } catch (error) {
-      if (state) pendingStreamInputs.set(state, pending);
-      throw error;
+    } else {
+      if (!admission) checkCancellation(runContext);
+      await addSessionItems(session, input, runContext, compactionState);
     }
-    return;
-  }
-  if (state?.checkpointReason) {
-    // A guarded pause owns its input, never the held output.
-    await persistSessionRunItemPlan({
-      session,
-      state,
-      persistencePlan: buildRunItemPersistencePlan(
-        state,
-        state._generatedItems.slice(0, state._currentTurnPersistedItemCount),
-        false,
-        false,
-      ),
-      sessionInputItems: sanitizedInput,
-      lastResponseId: undefined,
-      persistenceOptions: { runCompaction: false },
-    });
-    return;
-  }
-  checkCancellation(runContext);
-  if (!state) {
-    await addSessionItems(session, sanitizedInput, runContext, compactionState);
-    return;
-  }
-  // A rejected addItems may already have committed. Capture the history before
-  // the attempt, without making a successful write depend on an extra read.
-  let sessionId = '';
-  let evidence: ReturnType<typeof sessionAppendEvidence> | undefined;
-  try {
-    sessionId = await session.getSessionId();
-    checkCancellation(runContext);
-    evidence = sessionAppendEvidence(
-      session,
-      await getSessionItems(session, runContext),
-      sanitizedInput,
-    );
-  } catch {
-    // Without a baseline a rejected write cannot be retried safely.
-  }
-  const items = structuredClone(sanitizedInput);
-  try {
-    checkCancellation(runContext);
-    await addSessionItems(session, sanitizedInput, runContext, compactionState);
   } catch (error) {
-    // Cancellation can still arrive during cleanup. Reconcile the append only
-    // if the caller resumes this state, regardless of when the stream stops.
-    pendingStreamInputs.set(
-      state,
-      sessionId && evidence
-        ? {
-            sessionId,
-            items,
-            operation: 'append',
-            beforeItems: evidence.beforeItems,
-            comparableItems: evidence.comparableAppendItems,
-          }
-        : null,
-    );
+    if (pending && inputReceipt) pending.inputReceipt = inputReceipt;
+    if (state) pendingStreamInputs.set(state, pending);
+    // A fresh non-streaming caller may only have the queue. Requeue only
+    // when a read of the same Session proves nothing changed.
+    if (admission?.onUncertain) {
+      let unchanged = false;
+      try {
+        unchanged =
+          !!pending &&
+          pending.sessionId === (await session.getSessionId()) &&
+          sessionItemArraysMatch(
+            comparableStoredItems(
+              session,
+              await getSessionItems(session, runContext, limit),
+            ),
+            pending.beforeItems,
+          );
+      } catch {
+        // Preserve the original storage failure.
+      }
+      if (!unchanged) admission.onUncertain();
+    }
     throw error;
   }
 }
@@ -2686,7 +2956,36 @@ function prepareCompactionApprovalsForStorage(
   });
 }
 
+// Preserve filter order within the live append without adding synthetic
+// RunItems to the public result or changing the generated item count.
+function interleaveLiveInput(
+  input: AgentInputItem[],
+  generated: RunItem[],
+  following: Map<AgentInputItem, RunItem>,
+  policy: ReasoningItemIdPolicy,
+): AgentInputItem[] {
+  const included = new Set(generated);
+  const additions = new Map<RunItem, AgentInputItem[]>();
+  const prefix = input.filter((item) => {
+    const anchor = following.get(item);
+    if (!anchor || !included.has(anchor)) return true;
+    const group = additions.get(anchor) ?? [];
+    group.push(item);
+    additions.set(anchor, group);
+    return false;
+  });
+  return prefix.concat(
+    generated.flatMap((item) =>
+      extractOutputItemsFromRunItems([item], policy).concat(
+        additions.get(item) ?? [],
+      ),
+    ),
+  );
+}
+
 async function persistRunItemsToSession(options: {
+  inputReceipt?: Set<string | number>;
+  liveAdmission?: SessionPersistenceOptions['liveAdmission'];
   session?: Session;
   state: RunState<any, any>;
   newRunItems: RunItem[];
@@ -2752,17 +3051,31 @@ async function persistRunItemsToSession(options: {
       'Accepted session history replacement is missing its blocked-output persistence authority.',
     );
   }
-  const itemsToSave = [
-    ...extraInputItems,
-    ...extractOutputItemsFromRunItems(newRunItems, frozenReasoningItemIdPolicy),
-  ];
+  const following = options.liveAdmission?.snapshot?.following;
+  const itemsToSave = following?.size
+    ? interleaveLiveInput(
+        extraInputItems,
+        newRunItems,
+        following,
+        frozenReasoningItemIdPolicy,
+      )
+    : [
+        ...extraInputItems,
+        ...extractOutputItemsFromRunItems(
+          newRunItems,
+          frozenReasoningItemIdPolicy,
+        ),
+      ];
   const sanitizedItems = normalizeItemsForSessionPersistence(itemsToSave);
   const compactedItems = trimToLatestCompaction(sanitizedItems);
   if (useHistoryTransaction || compactedItems[0]?.type === 'compaction') {
     // Replacement and blocked output have their own recovery protocols.
     resumedSessionWritePreparation = undefined;
   }
+  // The checkpoint journal represents only a prefix and a generated range.
+  // Interleaved admissions use the exact live write and its recovery evidence.
   const checkpointAppend =
+    !following?.size &&
     !resumedSessionWritePreparation &&
     state._isCheckpointWrite &&
     !useHistoryTransaction &&
@@ -2810,6 +3123,9 @@ async function persistRunItemsToSession(options: {
       persistedItemCount: alreadyPersistedCount + processedRunItemCount,
       reasoningItemIdPolicy: frozenReasoningItemIdPolicy,
     });
+    // Every prepared journal owns its input prefix. Resume reconciles the
+    // append before a new tracker can consume its filter receipts.
+    if (options.inputReceipt) state._sessionInputReceipt = options.inputReceipt;
     if (deferResumedSessionWrite) {
       return;
     }
@@ -2845,6 +3161,7 @@ async function persistRunItemsToSession(options: {
   }
   const persistedItemCount = alreadyPersistedCount + processedRunItemCount;
   const commitPersistenceState = () => {
+    if (options.inputReceipt) state._sessionInputReceipt = options.inputReceipt;
     commitSessionPersistenceState({
       state,
       persistedItemCount,
@@ -2929,6 +3246,7 @@ async function persistRunItemsToSession(options: {
       deferredItemIndexes: deferredRunItemIndexes,
     });
     await flushPendingSessionHistoryTransaction(session, state);
+    if (options.inputReceipt) state._sessionInputReceipt = options.inputReceipt;
     if (runCompaction) {
       await runCompactionOnSession(
         session,
@@ -2940,37 +3258,46 @@ async function persistRunItemsToSession(options: {
     return;
   }
   assertPersistableCompactionBoundary(compactedItems);
-  if (compactedItems[0]?.type === 'compaction') {
-    checkCancellation(state._context);
-    const previousItems = await getSessionItems(session, state._context);
-    await replaceSessionItemsWithRecovery(
+  const replace = compactedItems[0]?.type === 'compaction';
+  if (!replace && resumedSessionWritePreparation) {
+    await appendPreparedResumedSessionWrite({
       session,
-      previousItems,
-      prepareCompactionApprovalsForStorage(
-        session,
-        state,
-        compactedItems,
-        newRunItems,
-      ),
-      state._context,
-    );
+      state,
+      preparation: resumedSessionWritePreparation,
+    });
   } else {
-    if (resumedSessionWritePreparation) {
-      await appendPreparedResumedSessionWrite({
+    checkCancellation(state._context);
+    const input = prepareCompactionApprovalsForStorage(
+      session,
+      state,
+      replace ? compactedItems : sanitizedItems,
+      newRunItems,
+    );
+    if (options.liveAdmission) {
+      await writeSessionInput(
         session,
+        input,
         state,
-        preparation: resumedSessionWritePreparation,
-      });
+        state._context,
+        getSessionCompactionState(session, state),
+        {
+          inputReceipt: options.inputReceipt,
+          admittedRange: { persistedItemCount, deferredRunItemIndexes },
+        },
+        options.liveAdmission,
+      );
+    } else if (replace) {
+      const previousItems = await getSessionItems(session, state._context);
+      await replaceSessionItemsWithRecovery(
+        session,
+        previousItems,
+        input,
+        state._context,
+      );
     } else {
-      checkCancellation(state._context);
       await addSessionItems(
         session,
-        prepareCompactionApprovalsForStorage(
-          session,
-          state,
-          sanitizedItems,
-          newRunItems,
-        ),
+        input,
         state._context,
         getSessionCompactionState(session, state),
       );

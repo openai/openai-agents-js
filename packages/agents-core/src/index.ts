@@ -186,6 +186,15 @@ export {
   isGpt5Default,
 } from './defaultModel';
 export { setDefaultModelProvider } from './providers';
+export { RemoteRunInputQueue } from './runInputQueue/remote';
+export type {
+  RunInputMessage,
+  RunInputRecovery,
+} from './runInputQueue/messages';
+export {
+  RunInputQueue,
+  RunInputQueue as InMemoryRunInputQueue,
+} from './runInputQueue/inMemory';
 export { retryPolicies } from './runner/modelRetry';
 export { RunResult, StreamedRunResult } from './result';
 export {

@@ -246,7 +246,7 @@ import {
  * - 1.26: Preserves exact approval decisions independently of tool defaults.
  * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
  * - 1.28: Binds durable local MCP tool approvals to the reviewed arguments.
- * - 1.29: Preserves provider records, turn decisions, local approval continuations and unpublished Session approvals.
+ * - 1.29: Preserves provider records, turn decisions, local approval continuations, unpublished Session approvals and filter receipts.
  */
 export const CURRENT_SCHEMA_VERSION = '1.29' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
@@ -494,9 +494,15 @@ export function getPendingSessionWriteAppendItems(
   return normalizeItemsForSessionPersistence([...inputPrefix, ...ownedItems]);
 }
 
-// Only the original live state can authorize recovery of an input-only write.
+// Only the original live state can authorize recovery of an input write.
 // A null entry blocks unsafe retries without retaining unverifiable input.
 export type PendingStreamInput = {
+  // A live admission can save generated items along with the original input.
+  inputReceipt?: Set<string | number>;
+  admittedRange?: {
+    persistedItemCount: number;
+    deferredRunItemIndexes: readonly number[];
+  };
   sessionId: string;
   items: AgentInputItem[];
   operation: 'append' | 'replace' | 'replaceWithCompaction';
@@ -2309,6 +2315,9 @@ export const SerializedRunState = z.object({
     .default({}),
   lastProcessedResponse: serializedProcessedResponseSchema.optional(),
   sessionApprovalContinuation: z.literal(true).optional(),
+  sessionFilterReceipts: z
+    .array(z.string().regex(/^\d+:[a-f0-9]{64}$/))
+    .optional(),
   currentTurnPersistedItemCount: z.number().int().min(0).optional(),
   currentTurnSessionWriteCompactedItemCount: z.number().int().min(0).optional(),
   currentTurnDeferredSessionItemIndexes: z
@@ -3087,6 +3096,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * output still gets stored.
    */
   public _currentTurnPersistedItemCount: number;
+  /** @internal Original input indexes and filter occurrence digests for local Session writes. */
+  public _sessionInputReceipt?: Set<number | string>;
   /** @internal A local approval has resolved and the run has not yet paused or completed. */
   public _sessionApprovalContinuation = false;
   /**
@@ -4249,6 +4260,13 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       this._currentTurnSessionWriteCompactedItemCount === undefined
         ? { sessionApprovalContinuation: true }
         : {}),
+      // Original input indexes belong to the initial preparation only. A resumed
+      // filter can supply the same additions again, even without a queue.
+      sessionFilterReceipts: this._sessionInputReceipt
+        ? [...this._sessionInputReceipt].filter(
+            (key): key is string => typeof key === 'string',
+          )
+        : undefined,
       currentTurnPersistedItemCount: this._currentTurnPersistedItemCount,
       currentTurnSessionWriteCompactedItemCount:
         this._currentTurnSessionWriteCompactedItemCount,
@@ -4320,6 +4338,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     );
     if (
       requiresProviderReader(state) ||
+      state.sessionFilterReceipts !== undefined ||
       state.sessionApprovalContinuation ||
       state.pendingSessionWrite?.unpublishedApprovals ||
       nestedVersions.has(CURRENT_SCHEMA_VERSION)
@@ -7889,6 +7908,7 @@ function restoreRunContext<TContext>(
     );
   }
   const requiresNewReader =
+    stateJson.sessionFilterReceipts !== undefined ||
     stateJson.sessionApprovalContinuation ||
     stateJson.pendingSessionWrite?.unpublishedApprovals ||
     Object.values(stateJson.pendingAgentToolRuns).some(
@@ -7898,11 +7918,11 @@ function restoreRunContext<TContext>(
   if (schemaVersion === CURRENT_SCHEMA_VERSION) {
     if (!requiresNewReader && !requiresProviderReader(stateJson))
       throw new UserError(
-        'RunState schema 1.29 requires provider records, turn decisions or resumed Session approvals in this run or a child.',
+        'RunState schema 1.29 requires provider records, turn decisions, resumed Session approvals or filter receipts in this run or a child.',
       );
   } else if (requiresNewReader) {
     throw new UserError(
-      'Resumed Session approvals require RunState schema 1.29.',
+      'Resumed Session approvals or filter receipts require RunState schema 1.29.',
     );
   } else if (schemaVersion === '1.28') {
     if (
@@ -8249,6 +8269,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
       stateJson.pendingSessionWrite !== undefined ||
       stateJson.currentTurnSessionWriteCompactedItemCount !== undefined);
 
+  if (stateJson.sessionFilterReceipts)
+    state._sessionInputReceipt = new Set(stateJson.sessionFilterReceipts);
   state._originalInput = stateJson.originalInput;
   state._pendingInput = structuredClone(stateJson.pendingInput ?? []);
   state._modelResponses = stateJson.modelResponses.map(

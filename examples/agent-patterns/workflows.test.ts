@@ -12,6 +12,7 @@ import {
 } from '@openai/agents/testing';
 import { DemoServices, runBooking } from './background-booking';
 import { main as runWeather } from './forcing-tool-use';
+import { main as runLiveInput } from './live-input';
 import { generateOutline } from './llm-as-a-judge';
 import { analyze } from './persistent-reasoning';
 import { ask, main as runCitations } from './runnable-citations';
@@ -405,4 +406,13 @@ it('renews the analysis on the second worker without resetting the turn budget',
     type: 'configuration_update',
     reasoning,
   });
+});
+
+it('prints only the last of two answers without a live model', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  await runLiveInput();
+  expect(log.mock.calls).toEqual([
+    ['Answers: 2'],
+    ['Book club starts at 6 PM in Room 2.'],
+  ]);
 });
