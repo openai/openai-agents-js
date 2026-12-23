@@ -24,7 +24,7 @@ Alternatively, you can create your own runner instance:
 
 <Code lang="typescript" code={helloWorldWithRunnerExample} title="Simple run" />
 
-After running your agent, you will receive a [result](/openai-agents-js/guides/results) object that contains the final output and the full history of the run.
+A [run result](/openai-agents-js/guides/results) tells you whether the agent finished, paused for tool approval, or reached a model checkpoint.
 
 ## Runner lifecycle and configuration
 
@@ -36,15 +36,12 @@ The runner then runs a loop:
 
 1. Call the current agent’s model with the current input.
 2. Inspect the LLM response.
-   - **Final output** → return.
+   - **Final output** → check output guardrails and return the answer.
+   - **Progress** → when the model reports progress with `endTurn: false`, call the model again, even if it returned text without a tool call.
+   - **Model checkpoint** → return a result with `checkpointReason` so the application can save and resume the run.
    - **Handoff** → switch to the new agent, keep the accumulated conversation history, go to 1.
-   - **Tool calls** → execute tools, append their results to the conversation, go to 1.
+   - **Tool calls** → pause for [approval](/openai-agents-js/guides/human-in-the-loop) if needed. By default, execute the tools and send their results back to the model.
 3. If another turn would exceed `maxTurns`, the runner throws [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) by default. [Check tool results](#check-tool-results-before-retrying) before you retry.
-
-<Aside type="note">
-  The rule for whether the LLM output is considered as a "final output" is that
-  it produces text output with the desired type, and there are no tool calls.
-</Aside>
 
 #### Runner lifecycle
 
@@ -114,6 +111,32 @@ If you are creating your own `Runner` instance, you can pass in a `RunConfig` ob
 `toolExecution.preApprovalInputGuardrails` is disabled by default. When set to `true`, local function tools that require approval run their input guardrails before the SDK records a pending approval interruption. If the guardrail returns `rejectContent`, the SDK sends that rejection message back as the tool output instead of asking for approval. If the guardrail allows the call, the approval request is still raised, and the same input guardrails run again immediately before tool execution after the approval is resolved.
 
 `toolNameCollisionPolicy` only controls collisions between enabled function tools and handoffs. Existing strict validation for namespaced tools, deferred tools, and duplicate local MCP tool names is unchanged.
+
+## Persistent reasoning
+
+Use persistent reasoning when an agent needs several attempts to solve and verify a task. For example, a migration agent can edit a function, run tests, report which tests still fail, and try again. Give the agent a way to check its work and a clear condition for stopping.
+
+With the [OpenAI Responses adapter](/openai-agents-js/guides/models#reasoning-deadlines), set `modelSettings.reasoning.experimental.persistent.deadline` to `'24h'` on the agent. Each model turn counts toward `maxTurns`, including a turn that only reports progress. A model request can still time out before the reasoning deadline.
+
+The [persistent reasoning example](https://github.com/openai/openai-agents-js/blob/main/examples/agent-patterns/persistent-reasoning.ts) uses scripted models to simulate two workers without an API key or a 24-hour wait. From the repository root, run `pnpm -F agent-patterns start:persistent-reasoning`. The first worker reports an increase of 30 orders and pauses. The second worker restores the run and verifies that the increase was 25%.
+
+### Resume after a reasoning deadline
+
+Follow these steps when `result.checkpointReason === 'reasoning_deadline_exceeded'`. For a [streamed run](/openai-agents-js/guides/streaming#streaming-and-reasoning-deadlines), wait for the stream to finish successfully first.
+
+1. Save `result.state.toString()` in [trusted server storage](/openai-agents-js/guides/human-in-the-loop#keep-approval-state-on-the-server). A session or `previousResponseId` alone cannot restore the run's turn count.
+2. Let one worker claim the checkpoint. Use a compatible SDK version and rebuild the same starting agent, including its instructions, tools, handoffs, and deadline setting. Restore the snapshot with `await RunState.fromString(agent, snapshot)`.
+3. Check `state.hasRemainingTurns` and your application's renewal limit. If either budget is exhausted, keep the checkpoint for review. Renewing the deadline preserves the original turn count and `maxTurns`.
+4. Record the attempt and stage a fresh update with `state.addInput([OpenAIResponsesModel.persistentReasoningUpdate()])`. The agent setting alone does not renew an expired deadline. Preserve the update in any [model input filter](#call-model-input-filter).
+5. Call `await runner.run(agent, state)` with the original guardrails and hooks. If you used a [session](/openai-agents-js/guides/sessions#resumable-runs), pass it again in the run options. Check the [new result](/openai-agents-js/guides/results#final-output) before displaying an answer.
+
+### Check whether a renewal succeeded
+
+The example allows one renewal. If your app allows more, save the previous deadline and the value of `result.rawResponses.length` as `responseCount` before each attempt. Store both with the checkpoint so the next worker can use them.
+
+After resuming, inspect the `output` items in `resumedResult.rawResponses.slice(responseCount)`. Look for a `reasoning_deadline` item with `reason: 'updated'` and a deadline different from the previous one. Earlier responses remain in the snapshot, so searching the entire history can mistake an older renewal for the current one.
+
+If a request times out or you cannot confirm the extension, keep the attempt on record and resolve its outcome before sending another update.
 
 ## State and conversation management
 
@@ -306,7 +329,7 @@ A tool can finish its work before a run fails. For example, if one tool books a 
 
 If the service supports idempotency keys, assign a key to each reservation before the first attempt. Reuse that key for retries, even if the model requests the same booking with a new tool call ID.
 
-Here is an example code that handles `GuardrailExecutionError`. Because input guardrails only run on the first user input, the example restarts the run with the original input and context. It also shows reusing the saved state to retry output guardrails without calling the model again:
+This example handles `GuardrailExecutionError` by restarting the run with the original input and context after an initial input check fails. It also shows how to retry output guardrails with the saved state.
 
 <Code
   lang="typescript"
@@ -316,7 +339,7 @@ Here is an example code that handles `GuardrailExecutionError`. Because input gu
 
 Input vs. output retries:
 
-- Input guardrails run only on the very first user input of a run, so you must start a fresh run with the same input/context to retry them—passing a saved `state` will not re-trigger input guardrails.
+- If an input guardrail blocks a [deadline renewal](#resume-after-a-reasoning-deadline), inspect `state.pendingInput` before retrying. The active agent's input guardrails check the staged input again on resume.
 - Output guardrails run after the model response, so you can reuse the saved `state` from a `GuardrailExecutionError` to rerun output guardrails without another model call.
 
 When you run the above example, you will see the following output:

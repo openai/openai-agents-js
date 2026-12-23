@@ -108,6 +108,12 @@ To share a provider across your application, call `setDefaultModelProvider()` at
   title="Set a default model provider"
 />
 
+#### Report progress or pause a run
+
+A custom model can return `endTurn: false` on `ModelResponse` to continue after a progress message. To pause before the next model call, return a `checkpointReason` your application knows how to handle. Only pause when the output can be replayed and no action awaits execution.
+
+For streaming, set these fields on the `response` of the validated `response_done` event. The runner ignores decisions embedded only in raw `providerData`.
+
 ## OpenAI provider configuration
 
 ### The OpenAI provider
@@ -159,11 +165,19 @@ When a Responses assistant message includes a `phase` of `commentary` or `final_
 
 #### Responses terminal states
 
-The [Responses streaming protocol](https://developers.openai.com/api/reference/resources/responses/streaming-events) uses typed terminal events. The SDK accepts a `response.completed` event with a response payload as a successful model result. A `failed` or `incomplete` response, a `response.failed`, `response.incomplete`, or `response.error` event, an `error` event, or a `response.completed` event without its required response payload raises `ModelBehaviorError` in both streaming and non-streaming runs.
+The [Responses streaming protocol](https://developers.openai.com/api/reference/resources/responses/streaming-events) uses typed terminal events. The SDK accepts a valid `response.completed` event with a response payload. Failed responses, `response.failed`, `response.error`, `error`, and `response.completed` without the required payload raise `ModelBehaviorError`. The same error applies to incomplete responses and `response.incomplete` events in both streaming and non-streaming runs, with one exception.
+
+With [persistent reasoning](#reasoning-deadlines), the SDK can accept an incomplete response as a checkpoint when the reason is `reasoning_deadline_exceeded` and the SDK can safely replay the output. A partial tool call or a different cutoff such as `max_output_tokens` still causes an error.
 
 The SDK treats an unsuccessful terminal state as a response that may already have started and is unsafe to replay. For a non-streaming run, the default retry advice does not automatically repeat the request; a custom retry policy must explicitly approve an unsafe replay before the runner can retry it. For a streaming run, the runner does not retry after it emits the raw terminal event, even when a custom retry policy approves unsafe replay. If the unsuccessful response reports usage, the runner still includes that usage in tracing and run accounting. A streamed result retains the usage in `result.state.usage` even though `result.completed` rejects.
 
 An unsuccessful response does not become a successful `ModelResponse`, is not appended to `rawResponses` or session history, and does not execute output items from that response. Streaming consumers can still inspect the original terminal event through the raw model event stream before `result.completed` rejects. Do not treat partial terminal output as replayable history or final output.
+
+#### Reasoning deadlines
+
+To let an agent [report progress and resume work](/openai-agents-js/guides/running-agents#persistent-reasoning), use the standard OpenAI Responses adapter on a top-level agent. Set `modelSettings.reasoning.experimental.persistent.deadline` to `'24h'` on every worker, including workers that resume approved tools. Leave `truncation` and explicit `reasoning.effort` unset. Check the runner defaults as well as the agent settings.
+
+The SDK adds the hosted clock and reserves the `clock` namespace. You can use local history or chain stored responses with `previousResponseId`. Persistent reasoning does not support `conversationId`, `OpenAIConversationsSession`, Chat Completions, or the experimental hosted multi-agent model. If a specialist needs a deadline, run the specialist directly. A parent cannot resume a model checkpoint from `agent.asTool()`.
 
 #### Responses background mode
 
@@ -304,6 +318,7 @@ Use `modelSettings` on a runner for shared defaults. An agent's explicit setting
 | `promptCacheOptions` | `{ mode?: 'implicit' \| 'explicit'; ttl?: '30m' }` | Controls implicit or explicit prompt-cache breakpoints for GPT-5.6 and later models. |
 | `contextManagement` | `ModelSettingsContextManagement` | Controls provider context management, such as server-side compaction. |
 | `reasoning.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | Supported [effort levels](#reasoning-and-verbosity) depend on the model and API. |
+| `reasoning.experimental.persistent.deadline` | `'24h'` | Enable [persistent reasoning](#reasoning-deadlines) across model turns. |
 | `reasoning.mode` | `'standard' \| 'pro' \| string` | Selects the reasoning execution mode. This setting requires the Responses API. |
 | `reasoning.context` | `'auto' \| 'current_turn' \| 'all_turns' \| null` | Controls which reasoning items are rendered back to the model on later turns. This setting requires the Responses API. |
 | `reasoning.summary` | `'auto' \| 'concise' \| 'detailed'` | Controls how much reasoning summary the model returns. |

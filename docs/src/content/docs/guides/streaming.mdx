@@ -23,7 +23,7 @@ Pass `{ stream: true }` to `run()` or `Runner.run()`. The returned `stream` impl
 
 A single run can produce several assistant messages. For example, an agent might write a message before handing off to a specialist. The stream can include text from both agents. A `message_output_created` event marks one message, and the run can continue.
 
-If your chat needs only the final answer, await `stream.completed`. Check `stream.cancelled` and `stream.interruptions` before displaying `stream.finalOutput`.
+If your chat needs only the final answer, await `stream.completed`. Check `stream.cancelled`, `stream.checkpointReason`, and `stream.interruptions` before displaying `stream.finalOutput`.
 
 <Code
   lang="typescript"
@@ -141,6 +141,7 @@ See [`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/t
 | `tool_called` | A tool call item was emitted. |
 | `tool_output` | A tool result item was emitted. |
 | `reasoning_item_created` | A reasoning item was emitted. |
+| `provider_item_created` | The provider emitted a record such as a reasoning deadline or a hosted clock result. |
 | `tool_approval_requested` | A tool call paused for human approval. |
 
 The `tool_search_*` events only appear on Responses runs that use `toolSearchTool()` to load deferred tools during the run.
@@ -178,6 +179,12 @@ Example:
   }
 }
 ```
+
+## Streaming and reasoning deadlines
+
+With [persistent reasoning](/openai-agents-js/guides/running-agents#persistent-reasoning), progress messages can arrive across several model turns. To track the deadline, look for a `run_item_stream_event` named `provider_item_created`. When `event.item.type === 'provider_item'` and `event.item.rawItem.type === 'reasoning_deadline'`, read `event.item.rawItem.deadline`. The provider runs the clock, so your app does not need to answer clock calls.
+
+A raw `response.incomplete` event alone cannot tell you whether you can resume. Finish consuming events and await `stream.completed`. Handle failures from both the event loop and the promise, then check for cancellation. A successful stream can still end at a model checkpoint. If `stream.checkpointReason === 'reasoning_deadline_exceeded'`, [save the state and decide whether to renew](/openai-agents-js/guides/running-agents#resume-after-a-reasoning-deadline). You can resume with or without streaming.
 
 ## Human in the loop while streaming
 

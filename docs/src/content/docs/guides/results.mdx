@@ -29,6 +29,7 @@ Most applications only need a few properties:
 | The agent that should usually handle the next user turn | `lastAgent` or `activeAgent` |
 | OpenAI Responses API chaining with `previousResponseId` | `lastResponseId` |
 | Pending approvals and a resumable snapshot | `interruptions` and `state` |
+| A model checkpoint and a resumable snapshot | `checkpointReason` and `state` |
 | App context, approvals, usage, and nested agent-tool input | `runContext` |
 | Metadata about the current nested `Agent.asTool()` invocation, for example inside `customOutputExtractor` | `agentToolInvocation` |
 | Raw model calls or guardrail diagnostics | `rawResponses` and the guardrail result arrays |
@@ -49,7 +50,14 @@ The SDK still applies `outputType` when you read `finalOutput`. For structured o
 
 If you configure [output guardrails](/openai-agents-js/guides/guardrails#output-guardrails), the SDK also applies `outputType` before calling them. A parsing or validation error can cause the run to fail before the guardrails execute.
 
-For a [streamed run](#streamed-results), await `stream.completed` and check for cancellation or pending approvals before you read `finalOutput`. A run that pauses for approval can end without a final output.
+For a [streamed run](#streamed-results), await `stream.completed` and handle errors or cancellation first. Then check why the run stopped before displaying an answer.
+
+| Result | Next step |
+| --- | --- |
+| `checkpointReason === 'reasoning_deadline_exceeded'` | Save `state` and decide whether to [renew the deadline](/openai-agents-js/guides/running-agents#resume-after-a-reasoning-deadline). `finalOutput` is `undefined` and `interruptions` is empty. |
+| Another `checkpointReason` | Follow the custom model's instructions for resuming that checkpoint. |
+| `interruptions.length > 0` | [Review the pending tool calls](#interruptions-and-resumable-state) and approve or reject them on `state`. |
+| The agent finished with an answer | Read `finalOutput`. Earlier messages may describe work in progress. |
 
 If you are using handoffs with different output types, you should use the `Agent.create()` method instead of the `new Agent()` constructor to create your agents.
 
@@ -106,6 +114,7 @@ In practice:
 - [`RunMessageOutputItem`](/openai-agents-js/openai/agents/classes/runmessageoutputitem) for assistant messages.
 - [`RunInputItem`](/openai-agents-js/openai/agents/classes/runinputitem) for input admitted from `RunState.pendingInput` while resuming a run.
 - [`RunReasoningItem`](/openai-agents-js/openai/agents/classes/runreasoningitem) for reasoning items.
+- `RunProviderItem` for provider records such as a reasoning deadline or a hosted clock call. Inspect `rawItem.type` to identify the record.
 - [`RunToolSearchCallItem`](/openai-agents-js/openai/agents/classes/runtoolsearchcallitem) and [`RunToolSearchOutputItem`](/openai-agents-js/openai/agents/classes/runtoolsearchoutputitem) for Responses tool-search requests and the loaded tool definitions they return.
 - [`RunToolCallItem`](/openai-agents-js/openai/agents/classes/runtoolcallitem) and [`RunToolCallOutputItem`](/openai-agents-js/openai/agents/classes/runtoolcalloutputitem) for tool calls and their results.
 - [`RunToolApprovalItem`](/openai-agents-js/openai/agents/classes/runtoolapprovalitem) for tool calls that paused for approval.

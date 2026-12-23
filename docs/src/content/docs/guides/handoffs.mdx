@@ -91,10 +91,13 @@ In the example above, `removeAllTools` hides tool calls and results from the FAQ
 To keep a function tool result in local history, leave the call and result in the handoff. To hide them from the FAQ agent's model, use [`callModelInputFilter`](/openai-agents-js/guides/running-agents/#call-model-input-filter) to omit both items with that `callId` from each request to the FAQ agent. Apply the filter on later runs that reuse the session, too.
 
 <Aside type="note">
-  Handoffs stay within a single run. Input guardrails still apply only to the
-  first agent in the chain, and output guardrails only to the agent that
-  produces the final output. Use tool guardrails when you need checks around
-  each custom function-tool call inside the workflow.
+  Handoffs stay within a single run. The starting agent checks the initial
+  input. If you [add input before
+  resuming](/openai-agents-js/guides/human-in-the-loop#add-input-before-resuming),
+  the agent preparing the next model call checks that input. A handoff can
+  change which agent performs the check. The agent that produces the final
+  output runs its output guardrails. Use tool guardrails for checks around each
+  custom function-tool call.
 </Aside>
 
 ## Recommended prompts

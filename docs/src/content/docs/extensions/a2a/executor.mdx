@@ -66,6 +66,8 @@ The quickstart client receives the task snapshot. To observe individual events, 
 
 ## Handle approvals
 
+The executor can resume tool approvals. If the model pauses at a [reasoning deadline](/openai-agents-js/guides/running-agents#persistent-reasoning) or another model checkpoint, the executor marks the task as failed without passing the checkpoint to the approval handler.
+
 For a tool that requires [human approval](/openai-agents-js/guides/human-in-the-loop/), provide an [`A2AApprovalHandler`](/openai-agents-js/openai/agents-extensions/a2a/interfaces/a2aapprovalhandler/) as `approvals`. Without a handler, an interruption fails the task. A service supporting approvals must also accept authorized follow-ups on existing tasks.
 
 1. **Save the pause.** In `save(request, state)`, store the private `RunState` with the authenticated owner, task, context, and approval generation. Throw if persistence fails. The executor reports `INPUT_REQUIRED` after a successful save.

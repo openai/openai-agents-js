@@ -10,6 +10,8 @@ import toolApprovalDefinition from '../../../../../examples/docs/human-in-the-lo
 
 This guide covers the SDK's approval-based human-in-the-loop flow. When a tool call requires approval, the SDK pauses the run, returns `interruptions`, and lets you resume later from the same `RunState`.
 
+A [model checkpoint](/openai-agents-js/guides/results#final-output) can also pause a run. If `result.checkpointReason` is set, there is no tool call to approve.
+
 That approval surface is run-wide, not limited to the current top-level agent. The same pattern applies when the tool belongs to the current agent, to an agent reached through a handoff, or to a nested `agent.asTool()` execution. In the nested `agent.asTool()` case, the interruption still surfaces on the outer run, so you approve or reject it on the outer `result.state` and resume the original root run.
 
 With `agent.asTool()`, approvals can happen at two different layers: the agent tool itself can require approval via `asTool({ needsApproval })`, and tools inside the nested agent can later raise their own approvals after the nested run starts. Both are handled through the same outer-run interruption flow.
@@ -88,6 +90,20 @@ Below is a more complete example of a human-in-the-loop flow that prompts for ap
 />
 
 See [the full example script](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/human-in-the-loop.ts) for a working end-to-end version.
+
+## Resume a run on a timer
+
+For a reminder, use a function tool that requires approval and let your application schedule the wake time. This pattern works without persistent reasoning. The worker can exit while the application waits.
+
+For example, give a reminder agent a single `wait` tool with `needsApproval: true`. Have the tool return a short confirmation when approved. After the run pauses, verify that there is exactly one pending call and that it requests an allowed duration. Check that `result.state.hasRemainingTurns` is true so the agent can respond after the wait. Save the serialized state, call ID, and absolute wake time [on the server](#keep-approval-state-on-the-server). Schedule a timer for that wake time.
+
+| What arrives | What the application does |
+| --- | --- |
+| An early timer notification | Schedule the original wake time again and skip the model call. |
+| A user message before the wake time | Stage the message with `state.addInput()` and reject the wait. |
+| A timer notification or message at or after the wake time | Stage any new message and approve the wait. |
+
+Before acting on a message or a due timer, verify ownership and claim the record atomically so only one worker can resume it. Restore the state and match the saved call ID against `state.getInterruptions()`. [Add any input](#add-input-before-resuming) before calling `state.approve()` or `state.reject()` on that call. Resume with the original runner configuration and session. Keep the record until you save the outcome. If the run fails, check whether the tool already produced a result before retrying.
 
 ## Dealing with longer approval times
 

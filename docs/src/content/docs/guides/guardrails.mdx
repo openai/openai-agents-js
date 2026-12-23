@@ -12,7 +12,7 @@ Guardrails can run alongside your agents or block execution until they complete,
 
 There are three guardrail families:
 
-1. **Input guardrails** run on the initial user input.
+1. **Input guardrails** check the initial input and new input staged before resuming.
 2. **Output guardrails** run on the final agent output.
 3. **Tool guardrails** run around each custom function-tool invocation.
 
@@ -20,7 +20,7 @@ There are three guardrail families:
 
 Guardrails are attached to agents, but they do not necessarily run on every agent in a workflow:
 
-- **Input guardrails** run only for the first agent in the chain.
+- **Input guardrails** on the starting agent check the initial request. The agent preparing the next model call checks [input added before resuming](/openai-agents-js/guides/human-in-the-loop#add-input-before-resuming).
 - **Output guardrails** run only for the agent that produces the final output.
 - **Tool guardrails** run on every function-tool invocation, with input guardrails before execution and output guardrails after execution.
 
@@ -30,15 +30,15 @@ If you need checks around each custom function-tool call in a workflow that incl
 
 Input guardrails run in three steps:
 
-1. The guardrail receives the same input passed to the agent.
+1. The guardrail receives the initial input, a batch of staged input, or the filtered input for a destination agent if you enable `runHandoffInputGuardrails`.
 2. The guardrail function executes and returns a [`GuardrailFunctionOutput`](/openai-agents-js/openai/agents/interfaces/guardrailfunctionoutput) wrapped inside an [`InputGuardrailResult`](/openai-agents-js/openai/agents/interfaces/inputguardrailresult).
 3. If `tripwireTriggered` is `true`, an [`InputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents/classes/inputguardrailtripwiretriggered) error is thrown.
 
-> **Note** Input guardrails are intended for user input, so they only run if the agent is the _first_ agent in the workflow. Guardrails are configured on the agent itself because different agents often require different guardrails.
+When you [renew a reasoning deadline](/openai-agents-js/guides/running-agents#resume-after-a-reasoning-deadline) with `RunState.addInput()`, the batch can contain just one `configuration_update`. A guardrail that requires a user message will block that renewal. At a deadline checkpoint, the runner waits for input guardrails on both the active agent and the runner before saving the update to the session or sending it to the model. This includes parallel checks.
 
 ### Execution modes
 
-- `runInParallel: true` (default) lets the agent start while the input guardrail runs. This can reduce latency, but the model request may already have incurred costs or triggered tool calls when the check finishes. In a streaming run, your app can receive text before the guardrail rejects the input or fails to complete.
+- For the initial input, `runInParallel: true` (default) lets the agent start while the input guardrail runs. This can reduce latency, but the model request may already have incurred costs or triggered tool calls when the check finishes. In a streaming run, your app can receive text before the guardrail rejects the input or fails to complete.
 - Set `runInParallel: false` if the input guardrail must pass before the runner calls the agent's model. The guardrail itself can still fail.
 
 ## Output guardrails
