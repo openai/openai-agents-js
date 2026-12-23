@@ -14,6 +14,7 @@ import { CHAT_COMPLETIONS_EMPTY_TRUNCATION_ERROR } from '../src/openaiChatComple
 import { HEADERS } from '../src/defaults';
 
 type ChunkDelta = {
+  role?: 'assistant';
   content?: string;
   refusal?: string;
   reasoning?: string;
@@ -110,21 +111,24 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
         completion_tokens: 5,
         total_tokens: 12,
       };
+      // Only the initial role chunk identifies the model behind the requested alias.
       const terminal = makeChunk({});
+      terminal.model = '';
       terminal.choices[0].finish_reason = 'stop';
       const model = streamedModel([
-        makeChunk({ content: 'Hello' }),
+        { ...makeChunk({ role: 'assistant' }), model: 'served-model' },
+        { ...makeChunk({ content: 'Hello' }), model: '' },
         terminal,
-        { ...makeChunk({}, usage), choices: [] },
+        { ...makeChunk({}, usage), choices: [], model: '' },
       ]);
-      const outputs: unknown[] = [];
+      const generations: AgentsCore.GenerationSpanData[] = [];
       const processor: AgentsCore.TracingProcessor = {
         async onTraceStart() {},
         async onTraceEnd() {},
         async onSpanStart() {},
         async onSpanEnd(span) {
           if (span.spanData.type === 'generation') {
-            outputs.push(span.spanData.output);
+            generations.push(span.spanData);
           }
         },
         async forceFlush() {},
@@ -138,6 +142,9 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
             ...streamedRequest,
             tracing,
           })) {
+            if (event.type === 'model') {
+              event.event.model = 'edited-by-consumer';
+            }
             if (event.type === stopAt) return;
           }
           throw new Error(`Missing ${stopAt}`);
@@ -146,16 +153,18 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
         setTracingDisabled(true);
         AgentsCore.removeTraceProcessor(processor);
       }
-      expect(outputs).toHaveLength(1);
+      expect(generations).toHaveLength(1);
+      expect(generations[0].model).toBe('gpt-stream');
       if (expectOutput) {
-        expect(outputs[0]).toMatchObject([
+        expect(generations[0].output).toMatchObject([
           {
+            model: 'served-model',
             choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
             usage,
           },
         ]);
       } else {
-        expect(outputs[0]).toBeUndefined();
+        expect(generations[0].output).toBeUndefined();
       }
     },
   );
@@ -782,7 +791,7 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
         };
         const model = new OpenAIChatCompletionsModel(
           client as any,
-          'gpt-stream',
+          'requested-alias',
         );
         const request: any = {
           input: 'hello',
@@ -809,6 +818,7 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
           .map((result) => result.value as AgentsCore.Span<any>)
           .find((span) => span?.spanData?.type === 'generation');
         expect(generationSpan?.spanData.output?.[0]).toMatchObject({
+          model: 'gpt-stream',
           choices: [],
           usage: {
             prompt_tokens: 11,
