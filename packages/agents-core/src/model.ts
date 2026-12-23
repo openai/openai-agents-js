@@ -701,6 +701,9 @@ export type ModelResponse = {
  * The base interface for calling an LLM.
  */
 export interface Model {
+  /** Return defer while the protocol needs other input first, such as tool results. */
+  getLiveInputMode?(): 'queue' | 'defer';
+
   /**
    * Whether this adapter lets a supplied prompt select the model unless
    * `overridePromptModel` is true. Defaults to false when omitted.

@@ -880,8 +880,10 @@ describe('OpenAIHostedMultiAgentModel', () => {
     ]);
     const model = new TestHostedMultiAgentModel(fakeWebSocket);
 
+    expect(model.getLiveInputMode()).toBe('queue');
     const first = await withTestTrace(() => model.getResponse(request()));
 
+    expect(model.getLiveInputMode()).toBe('defer');
     expect(first.output.map((item) => item.type)).toEqual(['function_call']);
     expect(first.output[0]?.providerData?.agent).toEqual({
       agent_name: '/root/researcher',
@@ -913,6 +915,7 @@ describe('OpenAIHostedMultiAgentModel', () => {
       ),
     );
 
+    expect(model.getLiveInputMode()).toBe('queue');
     expect(fakeWebSocket.sent[1]).toEqual({
       type: 'response.inject',
       response_id: 'resp_active',

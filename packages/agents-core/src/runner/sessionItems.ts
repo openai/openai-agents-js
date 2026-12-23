@@ -279,11 +279,12 @@ function canonicalStoredBlock(
   return block;
 }
 
+export function sessionReconciliationKey(value: unknown): string {
+  return JSON.stringify(sortSessionReconciliationValue(value));
+}
+
 function sessionValuesMatch(left: unknown, right: unknown): boolean {
-  return (
-    JSON.stringify(sortSessionReconciliationValue(left)) ===
-    JSON.stringify(sortSessionReconciliationValue(right))
-  );
+  return sessionReconciliationKey(left) === sessionReconciliationKey(right);
 }
 
 export function sessionItemArraysMatch(

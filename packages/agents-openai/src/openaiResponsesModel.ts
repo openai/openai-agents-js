@@ -1811,6 +1811,15 @@ export class OpenAIResponsesModel implements Model {
       };
     }
 
+    if (
+      (request as ModelRequest & { _internal?: { protectedInput?: boolean } })
+        ._internal?.protectedInput &&
+      requestData.input !== input
+    ) {
+      throw new UserError(
+        'Cannot override input when sending pending input or tool decisions.',
+      );
+    }
     // Guarded handoffs require the checked input. Server references and
     // encrypted compaction items carry history the guardrails cannot inspect.
     if (

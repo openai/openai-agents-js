@@ -26,13 +26,14 @@ export function selectPendingInputForAdmission(
   state: RunState<any, any>,
   pendingItems: RunInputItem[],
   preparation: PendingInputPreparation,
+  outstanding?: ReadonlyMap<string, string>,
 ): RunInputItem[] {
   const step = state._currentStep;
   if (
     step?.type !== 'next_step_run_again' ||
     step.checkpointReason !== 'reasoning_deadline_exceeded'
   )
-    return selectFilteredItems(pendingItems, preparation);
+    return selectFilteredItems(pendingItems, preparation, outstanding);
 
   // Retry the previously admitted occurrence without appending it a second time.
   // Older identical updates in history cannot renew the current checkpoint.
@@ -43,7 +44,7 @@ export function selectPendingInputForAdmission(
       )
     : undefined;
   const candidates = retry ? [retry, ...pendingItems] : pendingItems;
-  const selected = selectFilteredItems(candidates, preparation);
+  const selected = selectFilteredItems(candidates, preparation, outstanding);
   if (
     !selected.some(
       (item) =>
@@ -66,6 +67,7 @@ export function selectPendingInputForAdmission(
 function selectFilteredItems(
   pendingItems: RunInputItem[],
   preparation: PendingInputPreparation,
+  outstanding?: ReadonlyMap<string, string>,
 ): RunInputItem[] {
   if (pendingItems.length === 0) {
     return [];
@@ -103,6 +105,33 @@ function selectFilteredItems(
           ? [sourceItem]
           : [],
     );
+    // A partial copy cannot distinguish equal staged and live messages.
+    if (
+      outstanding?.size &&
+      reconstructedMatches.length &&
+      reconstructedMatches.length < candidates.length
+    ) {
+      const unmatched = candidates.filter(
+        (item) =>
+          !preparation.sourceItems.some(
+            (source, index) =>
+              source === item &&
+              preparation.sourceMatchKinds[index] === 'identity',
+          ),
+      );
+      const fromQueue = unmatched.filter((item) =>
+        outstanding.has(pendingByRawItem.get(item)?.inputId ?? ''),
+      ).length;
+      if (
+        fromQueue &&
+        fromQueue < unmatched.length &&
+        reconstructedMatches.length < unmatched.length
+      ) {
+        throw new UserError(
+          'Ambiguous live input copy. Preserve the original item in callModelInputFilter.',
+        );
+      }
+    }
     const hasPendingCandidate = candidates.some((candidate) =>
       pendingByRawItem.has(candidate),
     );

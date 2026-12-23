@@ -186,6 +186,7 @@ export {
   isGpt5Default,
 } from './defaultModel';
 export { setDefaultModelProvider } from './providers';
+export { RunInputQueue } from './runner/liveInput';
 export { retryPolicies } from './runner/modelRetry';
 export { RunResult, StreamedRunResult } from './result';
 export {
