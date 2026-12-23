@@ -150,6 +150,7 @@ import type {
   ToolRunShell,
 } from './types';
 import { SingleStepResult } from './steps';
+import { deferredInputTools } from './pendingInput';
 import {
   getRunStateUsageRecorder,
   setToolUsageRecorder,
@@ -1509,12 +1510,20 @@ async function runApprovedFunctionTool<TContext>(
         );
         invocationPending = true;
         signal?.throwIfAborted();
-        const invokedToolOutput = await invokeFunctionTool({
-          tool: toolRun.tool,
-          runContext: state._context,
-          input: toolRun.toolCall.arguments,
-          details: toolDetails,
-        });
+        const staging =
+          state._currentStep && deferredInputTools.get(state._currentStep);
+        if (staging) staging.active++;
+        let invokedToolOutput: unknown;
+        try {
+          invokedToolOutput = await invokeFunctionTool({
+            tool: toolRun.tool,
+            runContext: state._context,
+            input: toolRun.toolCall.arguments,
+            details: toolDetails,
+          });
+        } finally {
+          if (staging) staging.active--;
+        }
         executionStatus = 'executed';
         invocationPending = false;
         throwIfRedactionPromoted(redactedBeforeInvocation);

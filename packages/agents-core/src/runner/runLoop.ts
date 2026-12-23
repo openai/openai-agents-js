@@ -15,7 +15,11 @@ import { hasLocalToolDecision } from '../toolInvocation';
 import type { SingleStepResult } from './steps';
 import type { ProcessedResponse } from './types';
 import type { ResumedSessionWritePreparation } from './sessionPersistence';
-import { getServerConversationOwner } from './conversation';
+import {
+  getServerConversationOwner,
+  type ServerConversationTracker,
+} from './conversation';
+import { deferredInputTools } from './pendingInput';
 import {
   preflightToolInvocations,
   interruptedAgentToolRunResults,
@@ -77,8 +81,31 @@ export function assertAcceptedResponseContinuationAuthority(
   }
 }
 
+export function primeServerConversation(
+  state: RunState<any, any>,
+  tracker: ServerConversationTracker,
+): void {
+  // Accepted response items can be appended after priming. Match their restored
+  // copies against server output before the next request is prepared.
+  const acceptedItems = isAcceptedResponseCheckpoint(state)
+    ? state._lastProcessedResponse?.newItems
+    : undefined;
+  tracker.primeFromState({
+    originalInput: state._originalInput,
+    generatedItems: acceptedItems
+      ? state._generatedItems.concat(acceptedItems)
+      : state._generatedItems,
+    modelResponses: state._modelResponses,
+  });
+  state.setConversationContext(
+    tracker.conversationId,
+    tracker.previousResponseId,
+  );
+}
+
 export function markAcceptedResponseProcessingStarted(
   state: RunState<any, any>,
+  deferredAllPendingInput = false,
 ): void {
   const currentStep = state._currentStep;
   if (
@@ -87,6 +114,13 @@ export function markAcceptedResponseProcessingStarted(
   ) {
     assertAcceptedResponseServerOwnership(state);
     currentStep.data.localProcessingStarted = true;
+    if (
+      deferredAllPendingInput &&
+      state._currentAgent.toolUseBehavior === 'run_llm_again' &&
+      (state._maxTurns === null || state._currentTurn < state._maxTurns)
+    ) {
+      deferredInputTools.set(currentStep, { active: 0 });
+    }
   }
 }
 
@@ -163,6 +197,21 @@ export async function resumeAcceptedModelResponse<
       'An accepted model response has unfinished local tool work and cannot be resumed safely; start a new run instead',
       state,
     );
+  }
+  // JSON restores the routed call and its history item as separate objects.
+  // Suppress the history copy too when the end hook already committed the pair.
+  const completed = state._completedToolInvocations.get(state._currentAgent);
+  if (completed && suppressedToolCalls.size) {
+    for (const item of state._lastProcessedResponse.newItems) {
+      if (
+        item.type === 'tool_call_item' &&
+        item.agent === state._currentAgent &&
+        item.rawItem.type === 'function_call' &&
+        completed.has(item.rawItem.callId)
+      ) {
+        suppressedToolCalls.add(item.rawItem);
+      }
+    }
   }
   checkCancellation(state._context);
   markAcceptedResponseProcessingStarted(state);
