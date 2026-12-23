@@ -1,9 +1,14 @@
 import { UserError } from '../errors';
 import { RunInputItem } from '../items';
-import { RunState } from '../runState';
+import type { RunState } from '../runState';
 import type { AgentInputItem } from '../types';
 import { getAgentInputItemKey } from './items';
 import { mapOwnedInputItemsAfterContextProcessing } from './sessionPersistence';
+import type { NextStep } from './steps';
+
+// Only live calls share this window. A restored checkpoint must never reopen it.
+// Parallel function calls can finish in either order.
+export const deferredInputTools = new WeakMap<NextStep, { active: number }>();
 
 type PendingInputPreparation = {
   turnInput: AgentInputItem[];

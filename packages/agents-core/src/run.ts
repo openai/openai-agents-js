@@ -160,6 +160,7 @@ import {
   handleInterruptedOutcome,
   isAcceptedResponseCheckpoint,
   markAcceptedResponseProcessingStarted,
+  primeServerConversation,
   markAcceptedResponseFinalizationStarted,
   resumeAcceptedModelResponse,
   resumeInterruptedTurn,
@@ -1434,15 +1435,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         : undefined;
 
       if (serverConversationTracker && isResumedState) {
-        serverConversationTracker.primeFromState({
-          originalInput: state._originalInput,
-          generatedItems: state._generatedItems,
-          modelResponses: state._modelResponses,
-        });
-        state.setConversationContext(
-          serverConversationTracker.conversationId,
-          serverConversationTracker.previousResponseId,
-        );
+        primeServerConversation(state, serverConversationTracker);
       }
       const toolErrorFormatter =
         options.toolErrorFormatter ?? this.config.toolErrorFormatter;
@@ -2249,7 +2242,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             await guardrailTracker.awaitCompletion();
 
             checkCancellation(state._context);
-            markAcceptedResponseProcessingStarted(state);
+            markAcceptedResponseProcessingStarted(
+              state,
+              pendingInputItems.length > 0 && admittedPendingInput.length === 0,
+            );
 
             this.#captureResponseGuardrailBoundary(state, true);
             const turnResult = await resolveTurnAfterModelResponse(
@@ -2525,15 +2521,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     };
 
     if (serverConversationTracker && isResumedState) {
-      serverConversationTracker.primeFromState({
-        originalInput: result.state._originalInput,
-        generatedItems: result.state._generatedItems,
-        modelResponses: result.state._modelResponses,
-      });
-      result.state.setConversationContext(
-        serverConversationTracker.conversationId,
-        serverConversationTracker.previousResponseId,
-      );
+      primeServerConversation(result.state, serverConversationTracker);
     }
     const toolErrorFormatter =
       options.toolErrorFormatter ?? this.config.toolErrorFormatter;
@@ -3503,7 +3491,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             streamStepItemsToRunResult(result, streamableItems);
           }
 
-          markAcceptedResponseProcessingStarted(result.state);
+          markAcceptedResponseProcessingStarted(
+            result.state,
+            pendingInputItems.length > 0 && admittedPendingInput.length === 0,
+          );
 
           this.#captureResponseGuardrailBoundary(result.state, true);
           const turnResult = await resolveTurnAfterModelResponse(

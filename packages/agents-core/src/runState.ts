@@ -53,6 +53,7 @@ import {
 } from './runner/currentTurnFunctionOutputs';
 import { AgentToolUseTracker } from './runner/toolUseTracker';
 import { nextStepSchema, NextStep } from './runner/steps';
+import { deferredInputTools } from './runner/pendingInput';
 import {
   createToolRunFunction,
   type ProcessedResponse,
@@ -3552,6 +3553,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Stages input for admission immediately before the next resumed model call.
+   * When a server-managed turn defers all staged input through the input filter,
+   * more input can be appended while a function tool runs with `run_llm_again`.
    * If the same response requests a function tool and a handoff, stage input before
    * deciding approvals. The receiving agent can see it after transfer, or the source
    * agent if it handles a handoff error. This leaves tool arguments and approvals unchanged.
@@ -3575,7 +3578,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       );
     }
     if (currentStep.type === 'next_step_interruption') {
-      if (currentStep.data?.responseAccepted === true) {
+      if (
+        currentStep.data?.responseAccepted === true &&
+        !deferredInputTools.get(currentStep)?.active
+      ) {
         throw new UserError(
           'Cannot add input while an accepted model response is awaiting local processing',
           this,
