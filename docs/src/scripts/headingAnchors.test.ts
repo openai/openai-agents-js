@@ -7,7 +7,7 @@ import {
   createMarkdownProcessor,
   parseFrontmatter,
 } from '@astrojs/markdown-remark';
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { rehypeCanonicalHeadingIds } from '../plugins/rehypeCanonicalHeadingIds';
 import {
   canonicalHeadingIds,
@@ -866,6 +866,128 @@ canonicalHeadingIds:
       }
     }
   }, 60_000);
+});
+
+describe('inline links in translated documentation', () => {
+  const frontmatter = '---\ntitle: Guide\ndescription: English\n---\n\n';
+
+  const previous = frontmatter + '## 以前の履歴\n';
+
+  async function setup(body: string, translateBody: (input: string) => string) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'translate-links-'));
+    const source = path.join(root, 'guide.mdx');
+    const target = path.join(root, 'ja.mdx');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    onTestFinished(async () => {
+      log.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    await fs.writeFile(source, frontmatter + body);
+    await fs.writeFile(target, previous);
+    translationAgent.mockClear();
+    runTranslation
+      .mockReset()
+      .mockResolvedValueOnce({ finalOutput: 'Guide' })
+      .mockImplementationOnce((_, input) => ({
+        finalOutput: translateBody(input),
+      }));
+    return { source, target };
+  }
+
+  test('keeps destinations with reordered translated labels and preserves heading aliases', async () => {
+    const body = [
+      "import sample from '../sample.ts?raw';",
+      '',
+      '## History',
+      '',
+      '[History](#history) and [Resume `RunState`](/openai-agents-js/guides/results#resume)',
+      '',
+      '[SDK](/openai-agents-js/extensions/ai-sdk) [API](/openai-agents-js/openai/agents/)',
+      '[External](https://example.org/openai-agents-js/guides/a_(b)?q=x#history)',
+      '[Other](../other#history) [Localized](/openai-agents-js/ja/guides/tools)',
+      '',
+      '![Graph](./graph.png) `[example](#sample)` LINK_DEST_0',
+      '',
+      '```md',
+      '[example](#sample)',
+      '```',
+    ].join('\n');
+    const { source, target } = await setup(body, (input) => {
+      expect(input).not.toContain('#history');
+      expect(input).toContain(
+        '![Graph](./graph.png) `[example](#sample)` LINK_DEST_0',
+      );
+      return input
+        .replace(/^(\[History\].*) and (.*)$/m, '$2 と $1')
+        .replaceAll('History', '履歴')
+        .replace('Resume', '再開')
+        .replaceAll('#history', '#履歴')
+        .replaceAll('#resume', '#再開');
+    });
+    await translateFile(source, target, 'ja');
+    expect(runTranslation).toHaveBeenCalledTimes(2);
+    const output = await fs.readFile(target, 'utf8');
+    expect(output).toContain(
+      '[再開 `RunState`](/openai-agents-js/ja/guides/results#resume) と [履歴](#history)',
+    );
+    expect(output).toContain(
+      '[SDK](/openai-agents-js/ja/extensions/ai-sdk) [API](/openai-agents-js/openai/agents/)',
+    );
+    expect(output).toContain(
+      '[External](https://example.org/openai-agents-js/guides/a_(b)?q=x#history)',
+    );
+    expect(output).toContain(
+      '[Other](../other#history) [Localized](/openai-agents-js/ja/guides/tools)',
+    );
+    expect(output).toContain("import sample from '../../sample.ts?raw';");
+    expect(output).toContain(
+      '![Graph](./graph.png) `[example](#sample)` LINK_DEST_0',
+    );
+    expect(output).toContain('```md\n[example](#sample)\n```');
+    expect(parseFrontmatter(output).frontmatter.canonicalHeadingIds).toEqual([
+      { depth: 2, id: 'history', aliases: ['以前の履歴', '履歴'] },
+    ]);
+  });
+
+  test('distinguishes sidebar translations for links with the same English label', async () => {
+    const { source, target } = await setup(
+      '## History\n\n[Quickstart](/openai-agents-js/guides/quickstart) [Quickstart](/openai-agents-js/guides/sandbox-agents#setup)',
+      (input) => input,
+    );
+    await translateFile(source, target, 'zh');
+    const input = runTranslation.mock.calls[1][1] as string;
+    const markers = Array.from(
+      input.matchAll(/\[Quickstart\]\(([^)]+)\)/g),
+      (match) => match[1],
+    );
+    expect(markers).toHaveLength(2);
+    const instructions = translationAgent.mock.calls[1][0].instructions;
+    expect(instructions).toContain(`${markers[0]} -> 快速开始`);
+    expect(instructions).toContain(`${markers[1]} -> 快速入门`);
+  });
+
+  test.each([
+    ['missing', 'History'],
+    ['duplicated', '$& $&'],
+    ['copied into prose', '$& $1'],
+    ['moved to code', '`$&`'],
+    ['moved to an image', '!$&'],
+    ['replaced', '[History](#changed)'],
+    ['modified', '[History]($1-new)'],
+  ])(
+    'preserves the previous file when a destination is %s',
+    async (_, replacement) => {
+      const { source, target } = await setup(
+        '## History\n\n[History](#history)',
+        (input) => input.replace(/\[History\]\(([^)]+)\)/, replacement),
+      );
+      await expect(translateFile(source, target, 'ja')).rejects.toThrow(
+        'Protected Markdown link destination changed.',
+      );
+      expect(runTranslation).toHaveBeenCalledTimes(2);
+      expect(await fs.readFile(target, 'utf8')).toBe(previous);
+    },
+  );
 });
 
 test('uses the Korean glossary and prose rules for title and body translation', async () => {
