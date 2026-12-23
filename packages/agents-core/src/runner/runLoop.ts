@@ -298,6 +298,12 @@ export function applyTurnResult<
     responseAccepted && turnResult.nextStep.type === 'next_step_final_output'
       ? { ...turnResult.nextStep, responseAccepted: true }
       : turnResult.nextStep;
+  if (
+    turnResult.nextStep.type === 'next_step_interruption' ||
+    turnResult.nextStep.type === 'next_step_final_output'
+  ) {
+    state._sessionApprovalContinuation = false;
+  }
   state._finalOutputSource =
     turnResult.nextStep.type === 'next_step_final_output'
       ? (turnResult.finalOutputSource ?? 'turn_resolution')
@@ -363,10 +369,9 @@ export async function resumeInterruptedTurn<
     state.getInterruptions(),
   );
   const pendingHandoffs = state._lastProcessedResponse?.handoffs ?? [];
-  const preparation =
-    localToolDecided || pendingHandoffs.length > 0
-      ? await beforeResumedSideEffects?.()
-      : undefined;
+  // The local Session owns the continuation even when this decision belongs
+  // to a child. Only resumedSideEffects below controls an immediate append.
+  const preparation = await beforeResumedSideEffects?.();
   let unfilteredHandoffInput: ResumedSessionWritePreparation['handoffInput'];
   const turnResult = await resolveInterruptedTurn<TContext>(
     state._currentAgent,
@@ -434,6 +439,12 @@ export async function resumeInterruptedTurn<
     resetTurnPersistence: false,
     onStepItems: unfilteredHandoffInput ? undefined : onStepItems,
   });
+  // Input admission can commit separately before the next model request.
+  // Its persistence offset says nothing about the resolved approval.
+  state._sessionApprovalContinuation =
+    preparation !== undefined &&
+    (turnResult.nextStep.type === 'next_step_run_again' ||
+      turnResult.nextStep.type === 'next_step_handoff');
   finishCommittedNativeActions(state);
 
   if (turnResult.nextStep.type === 'next_step_run_again') {
@@ -511,7 +522,9 @@ export function handleInterruptedOutcome<
     case 'rerun_turn':
       // Preserve interruption context for preparation of the next model turn.
       setContinuingInterruptedTurn(true);
-      state._currentStep = undefined;
+      state._currentStep = state._sessionApprovalContinuation
+        ? outcome.nextStep
+        : undefined;
       return { shouldReturn: false, shouldContinue: true };
     case 'advance_step':
       setContinuingInterruptedTurn(false);
