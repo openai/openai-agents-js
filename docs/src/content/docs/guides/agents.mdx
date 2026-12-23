@@ -12,6 +12,7 @@ import agentsAsTools from '../../../../../examples/docs/agents/agentsAsTools.ts?
 import agentWithHandoffs from '../../../../../examples/docs/agents/agentWithHandoffs.ts?raw';
 import agentWithDynamicInstructions from '../../../../../examples/docs/agents/agentWithDynamicInstructions.ts?raw';
 import agentWithLifecycleHooks from '../../../../../examples/docs/agents/agentWithLifecycleHooks.ts?raw';
+import countFunctionExecutions from '../../../../../examples/docs/agents/countFunctionExecutions.ts?raw';
 import agentCloning from '../../../../../examples/docs/agents/agentCloning.ts?raw';
 import agentForcingToolUse from '../../../../../examples/docs/agents/agentForcingToolUse.ts?raw';
 import toolUseBehaviorExample from '../../../../../examples/docs/agents/toolUseBehavior.ts?raw';
@@ -188,6 +189,24 @@ The [`onHandoff` callback](/openai-agents-js/guides/handoffs#handoff-inputs) con
   code={agentWithLifecycleHooks}
   title="Agent with lifecycle hooks"
 />
+
+#### Count function executions
+
+To count how often a function tool runs, record `details.toolCall.callId` at the start of `execute`. Use the same ID to match the execution to its lifecycle events. Count successes separately after the operation succeeds.
+
+The SDK can emit both `agent_tool_start` and `agent_tool_end` without calling `execute`. This can happen when the SDK detects a Zod validation error while preparing arguments or when a tool input guardrail returns `rejectContent`.
+
+This example uses a [scripted model](/openai-agents-js/guides/testing) to request three calls without making API requests.
+
+<Code
+  lang="typescript"
+  code={countFunctionExecutions}
+  title="Count function executions"
+/>
+
+Each event fires three times, but `execute` starts twice and succeeds once. Zod rejects `"abc"` before `execute` starts. The `zero` call enters `execute`, where the callback explicitly throws because `10 / 0` returns `Infinity` in JavaScript.
+
+The default error handler returns a tool result for both failures in this example. Even with `errorFunction: null`, the runner emits `agent_tool_end` when `execute` throws, then propagates the error.
 
 ---
 
