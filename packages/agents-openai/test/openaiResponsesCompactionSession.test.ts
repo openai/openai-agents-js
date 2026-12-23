@@ -1016,7 +1016,61 @@ describe('OpenAIResponsesCompactionSession', () => {
     expect(compact).not.toHaveBeenCalled();
   });
 
-  it('replaces history after compaction and reuses the stored response id', async () => {
+  it('keeps the stored response id across an empty append', async () => {
+    const compact = vi.fn().mockResolvedValue({ output: [] });
+    const session = new OpenAIResponsesCompactionSession({
+      client: { responses: { compact } } as any,
+      shouldTriggerCompaction: () => false,
+    });
+
+    await session.runCompaction({ responseId: 'resp_old' });
+    await session.addItems([]);
+    await session.runCompaction({ force: true });
+
+    expect(compact).toHaveBeenCalledWith({
+      model: expect.any(String),
+      previous_response_id: 'resp_old',
+    });
+  });
+
+  it.each([false, true])(
+    'requires a fresh response id after an append (lost acknowledgement=%s)',
+    async (failNextAppend) => {
+      const compact = vi.fn().mockResolvedValue({ output: [] });
+      const underlyingSession = new CommitThenRejectAppendSession();
+      const session = new OpenAIResponsesCompactionSession({
+        client: { responses: { compact } } as any,
+        underlyingSession,
+        compactionMode: 'previous_response_id',
+        shouldTriggerCompaction: () => false,
+      });
+
+      await session.runCompaction({ responseId: 'resp_old' });
+      underlyingSession.failNextAppend = failNextAppend;
+      const append = session.addItems([
+        { type: 'message', role: 'user', content: 'new note' },
+      ]);
+      if (failNextAppend) {
+        await expect(append).rejects.toThrow('append acknowledgement lost');
+      } else {
+        await append;
+      }
+
+      await expect(
+        session.runCompaction({ force: true }),
+      ).rejects.toBeInstanceOf(UserError);
+      expect(compact).not.toHaveBeenCalled();
+      expect(await session.getItems()).toMatchObject([{ content: 'new note' }]);
+
+      await session.runCompaction({ force: true, responseId: 'resp_new' });
+      expect(compact).toHaveBeenCalledWith({
+        model: expect.any(String),
+        previous_response_id: 'resp_new',
+      });
+    },
+  );
+
+  it('compacts the replaced history and its follow-up together', async () => {
     const compact = vi
       .fn()
       .mockResolvedValueOnce({
@@ -1094,10 +1148,12 @@ describe('OpenAIResponsesCompactionSession', () => {
     await session.runCompaction({ force: true });
 
     expect(compact).toHaveBeenCalledTimes(2);
-    expect(compact).toHaveBeenLastCalledWith({
-      previous_response_id: 'resp_store',
-      model: 'gpt-5.6-luna',
-    });
+    const request = compact.mock.calls[1][0];
+    expect(request).not.toHaveProperty('previous_response_id');
+    expect(request.input).toMatchObject([
+      { role: 'assistant', content: [{ text: 'compacted output' }] },
+      { role: 'assistant', content: [{ text: 'follow up' }] },
+    ]);
     expect(await session.getItems()).toEqual([
       {
         type: 'message',

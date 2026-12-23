@@ -336,6 +336,46 @@ describe('Runner compaction ownership', () => {
     },
   );
 
+  it('includes a terminal local tool result in manual compaction after a stored turn', async () => {
+    const { session, runner, compact, compacted, decision } = setup();
+    decision.mockReturnValue(false);
+    const agent = new Agent({
+      name: 'test',
+      model: new ScriptedModel([
+        [assistantMessage('first answer')],
+        [functionCall('lookup', '{}', { callId: 'lookup-1' })],
+      ]),
+      modelSettings: { store: true },
+      tools: [
+        tool({
+          name: 'lookup',
+          description: 'Look up a record.',
+          parameters: z.object({}),
+          execute: () => 'found',
+        }),
+      ],
+      toolUseBehavior: 'stop_on_first_tool',
+    });
+
+    await runner.run(agent, 'first', { session });
+    const result = await runner.run(agent, 'look it up', { session });
+    expect(result.finalOutput).toBe('found');
+    expect(compact).not.toHaveBeenCalled();
+
+    await session.runCompaction({ force: true });
+    expect(compact).toHaveBeenCalledTimes(1);
+    const request = compact.mock.calls[0][0];
+    expect(request).not.toHaveProperty('previous_response_id');
+    expect(request.input).toMatchObject([
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: [{ text: 'first answer' }] },
+      { role: 'user', content: 'look it up' },
+      { type: 'function_call', name: 'lookup', call_id: 'lookup-1' },
+      { type: 'function_call_output', call_id: 'lookup-1', output: 'found' },
+    ]);
+    expect(await session.getItems()).toEqual([compacted]);
+  });
+
   it.each([false, true])(
     'preserves terminal tool output absent from the model exchange (serialized=%s)',
     async (serialized) => {
@@ -1147,6 +1187,31 @@ describe('Runner compaction model visibility', () => {
       return super.addItems(kept);
     }
   }
+
+  it('uses only the history retained by the store after an append', async () => {
+    const { session, compact, compacted, decision } = setup(
+      new RollingSession(2),
+    );
+    await session.addItems([user('expired'), user('retained')]);
+    decision.mockReturnValueOnce(false);
+    await session.runCompaction({ responseId: 'resp_old' });
+
+    await session.addItems([user('new')]);
+    await session.runCompaction();
+
+    expect(decision).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sessionItems: [user('retained'), user('new')],
+        compactionMode: 'input',
+        responseId: undefined,
+      }),
+    );
+    expect(compact.mock.calls[0][0].input).toMatchObject([
+      { role: 'user', content: 'retained' },
+      { role: 'user', content: 'new' },
+    ]);
+    expect(await session.getItems()).toEqual([compacted]);
+  });
 
   it.each([false, true])(
     'keeps the approval pair when a guardrail defers the first session write (stream=%s)',
