@@ -6,6 +6,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { Agent } from '../src/agent';
 import type { ModelRequest, ModelResponse } from '../src/model';
+import { getAllMcpTools } from '../src/mcp';
 import { Runner } from '../src/run';
 import { RunContext } from '../src/runContext';
 import {
@@ -130,6 +131,7 @@ describe('historical RunState compatibility corpus', () => {
       '1.25',
       '1.26',
       '1.27',
+      '1.28',
     ]);
     expect(
       manifest.schemas
@@ -140,7 +142,7 @@ describe('historical RunState compatibility corpus', () => {
       manifest.schemas
         .filter((entry) => entry.status === 'current_unreleased')
         .map((entry) => entry.schemaVersion),
-    ).toEqual(['1.28']);
+    ).toEqual(['1.29']);
   });
 
   it('pins every fixture to immutable bytes and complete writer provenance', () => {
@@ -186,6 +188,34 @@ describe('historical RunState compatibility corpus', () => {
       const historical = JSON.parse(bytes) as Record<string, unknown>;
       const agent = new Agent({
         name: 'HistoricalAgent',
+        ...(source.schemaVersion === '1.28'
+          ? {
+              tools: await getAllMcpTools({
+                convertSchemasToStrict: false,
+                mcpServers: [
+                  {
+                    name: 'historical',
+                    cacheToolsList: true,
+                    connect: async () => {},
+                    close: async () => {},
+                    invalidateToolsCache: async () => {},
+                    listTools: async () => [
+                      {
+                        name: 'lookup',
+                        inputSchema: {
+                          type: 'object',
+                          required: [],
+                          additionalProperties: false,
+                          properties: { note: { type: ['string', 'null'] } },
+                        },
+                      },
+                    ],
+                    callTool: async () => [],
+                  },
+                ],
+              }),
+            }
+          : {}),
         ...(source.schemaVersion === '1.27'
           ? { mcpConfig: { toolNeedsApproval: true } }
           : {}),
@@ -229,7 +259,10 @@ describe('historical RunState compatibility corpus', () => {
           readJson('expected/v1.0-normalized-current.json'),
         );
       }
-      if (source.schemaVersion === '1.27') {
+      if (source.schemaVersion === '1.28') {
+        expect(firstRewrite.$schemaVersion).toBe('1.28');
+        expect(firstRewrite.context).toEqual(historical.context);
+      } else if (source.schemaVersion === '1.27') {
         expect(firstRewrite.$schemaVersion).toBe('1.27');
         expect(firstRewrite.mcpApprovalAgents).toEqual(
           historical.mcpApprovalAgents,
@@ -385,7 +418,7 @@ describe('historical RunState compatibility corpus', () => {
     parent._pendingAgentToolRuns.set('child', child.toString());
     const legacyVersion: Exclude<
       (typeof SUPPORTED_SCHEMA_VERSIONS)[number],
-      '1.27' | '1.28'
+      '1.27' | '1.28' | '1.29'
     > = parent.toJSON().$schemaVersion;
     expect(legacyVersion).toBe('1.23');
     child.usage.inputTokensDetails = [{ provider: 'rich' }];
