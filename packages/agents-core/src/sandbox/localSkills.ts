@@ -64,7 +64,10 @@ function discoverLocalDirSkillIndex(
 
       let markdown: string;
       try {
-        markdown = readFileSync(skillMarkdownPath, 'utf8');
+        markdown = new TextDecoder('utf-8', {
+          fatal: true,
+          ignoreBOM: true,
+        }).decode(readFileSync(skillMarkdownPath));
       } catch {
         return [];
       }
