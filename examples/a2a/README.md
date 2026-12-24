@@ -51,6 +51,35 @@ Each reservation run prepares one simulated order. The app chooses the authorize
 
 Persist the order, user, peer, context and task identifiers before confirming. If the reply disappears or the caller aborts, reconcile before taking further action. A waiting task alone cannot prove that a previous write failed. When the initial reply was lost before a task ID arrived, use a service-specific lookup with a saved business identifier or stop for manual review. Reusing a messageId alone does not guarantee deduplication.
 
+## Recover a lost first reply
+
+If the first reply never arrives, the client may have no task ID for `getTask()`. [recovery.ts](recovery.ts) shows how a service can look up an order using identifiers the client saved before sending it. After building the workspace, run the example on Node 24. It uses a scripted agent and a temporary SQLite database and needs no server or credentials.
+
+```sh
+pnpm -F a2a exec tsx recovery.ts
+```
+
+```text
+Recovered without resending: Reserved 2 blue mugs.
+Reservations after replay: 1
+Recovered from receipt: Reserved 2 blue mugs.
+Needs review: order-9
+```
+
+The service gets the owner from its authentication layer, simulated here by a fixed user. Before the agent runs, one SQLite statement binds the owner, context ID and message ID to a task ID, quantity, revision and worker. The service passes that task ID to `A2AExecutor` through `RequestContext`. The A2A task store is in memory. The application keeps its own request records and warehouse receipts on disk.
+
+The example discards the first reply, reopens the database and looks up the result using the same owner, context ID and message ID. A separate replay demonstrates that the reservation count stays at one. Changing the quantity or revision under the same key fails before the agent runs.
+
+The service saves only completed replies. A failed tool may already have reserved stock, so unresolved orders stay `WORKING`. That status alone tells you neither whether a worker stopped nor whether the warehouse accepted the order. Call `recover()` only after a supervisor confirms that the specific worker has stopped.
+
+| Evidence for that worker's unfinished order | Action |
+| --- | --- |
+| Dispatch never started. | Allow a new worker to claim the same task on replay. |
+| The warehouse saved a receipt. | Restore the completed result without running the agent again. |
+| Dispatch started but no receipt is available. | Keep the order pending for manual review. |
+
+The [restart tests](recovery.test.ts) exercise all three cases. For an external warehouse, check its own records before retrying. A local transaction cannot establish whether a remote write succeeded.
+
 ## Expose a local agent
 
 Run `pnpm -F a2a exec tsx executor.ts` after building the workspace. This in-process example needs no warehouse server or credentials. The official JS handler streams task events, including "Checking stock" and a final artifact containing "7 blue mugs". Replace the scripted model with your own configured agent for real work.

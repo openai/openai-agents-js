@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from 'vitest';
 import {
   Agent,
   MemorySession,
+  OpenAIResponsesModel,
   Runner,
   hostedMcpTool,
   tool,
@@ -19,6 +20,7 @@ import {
 import type { RunStreamEvent } from '@openai/agents';
 import type { LanguageModelV2StreamPart } from '@ai-sdk/provider';
 import { readUIMessageStream, type UIMessageChunk } from 'ai';
+import OpenAI from 'openai';
 import { z } from 'zod';
 import { aisdk } from '../../src/ai-sdk';
 import { stubModel } from '../ai-sdk/fixtures';
@@ -690,6 +692,118 @@ describe('createAiSdkUiMessageStreamResponse', () => {
 
     const textDelta = chunks.find((chunk) => chunk.type === 'text-delta');
     expect(textDelta).toMatchObject({ delta: 'Fallback message' });
+  });
+
+  test('shows hosted MCP calls as provider-executed tools in AI SDK UI', async () => {
+    // Exercise the Responses converter, which stores MCP details in providerData.
+    const call = {
+      type: 'mcp_call',
+      server_label: 'inventory',
+      name: 'lookup_sku',
+      arguments: '{"sku":"A-1"}',
+    };
+    const output = [
+      {
+        ...call,
+        id: 'ok',
+        status: 'completed',
+        output: 'in stock',
+        error: null,
+      },
+      {
+        ...call,
+        id: 'failed',
+        status: 'failed',
+        output: null,
+        error: {
+          type: 'http_error',
+          code: 503,
+          message: 'Upstream unavailable',
+        },
+      },
+      {
+        ...call,
+        id: 'execution',
+        error: {
+          type: 'mcp_tool_execution_error',
+          content: [{ type: 'text', text: 'private details' }],
+        },
+      },
+      {
+        type: 'message',
+        id: 'msg',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'Done', annotations: [] }],
+      },
+    ];
+    const response = { id: 'resp', status: 'completed', output };
+    const client = new OpenAI({
+      apiKey: 'stub',
+      fetch: async () =>
+        new Response(
+          `data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`,
+          { headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+    });
+    const agent = new Agent({
+      name: 'Inventory',
+      model: new OpenAIResponsesModel(client, 'gpt-5'),
+      tools: [
+        hostedMcpTool({
+          serverLabel: 'inventory',
+          serverUrl: 'https://mcp.example.test',
+          requireApproval: 'never',
+        }),
+      ],
+    });
+    const result = await new Runner({ tracingDisabled: true }).run(
+      agent,
+      'Check stock',
+      { stream: true },
+    );
+    const [wire, ui] = createAiSdkUiMessageStream(result).tee();
+    const chunks = await readUiMessageStream(wire);
+    await result.completed;
+    const inputs = chunks.filter(
+      (chunk) =>
+        chunk.type === 'tool-input-start' ||
+        chunk.type === 'tool-input-available',
+    );
+    expect(inputs).toHaveLength(6);
+    for (const input of inputs) {
+      expect(input).toMatchObject({
+        toolName: 'lookup_sku',
+        providerExecuted: true,
+      });
+    }
+    expect(JSON.stringify(chunks)).not.toContain('private details');
+
+    let tools;
+    for await (const message of readUIMessageStream({
+      stream: ui,
+      terminateOnError: true,
+    })) {
+      tools = message.parts.filter((part) => part.type === 'dynamic-tool');
+    }
+    expect(tools).toMatchObject([
+      {
+        toolCallId: 'ok',
+        state: 'output-available',
+        output: 'in stock',
+        input: { serverLabel: 'inventory', arguments: { sku: 'A-1' } },
+      },
+      {
+        toolCallId: 'failed',
+        state: 'output-error',
+        errorText: 'Upstream unavailable',
+      },
+      {
+        toolCallId: 'execution',
+        state: 'output-error',
+        errorText: 'Hosted MCP tool call failed.',
+      },
+    ]);
   });
 
   test('emits hosted tool output from tool_called when output is inline', async () => {

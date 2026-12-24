@@ -6,7 +6,6 @@ import type { InputGuardrail, OutputGuardrail } from './guardrail';
 import { AgentHooks } from './lifecycle';
 import {
   getAllMcpTools,
-  applyMcpToolApprovalPolicy,
   type MCPServer,
   type MCPToolApprovalPolicy,
   type MCPToolErrorFunction,
@@ -19,6 +18,7 @@ import {
 } from './defaultModel';
 import { RunContext } from './runContext';
 import {
+  trackAgentToolComputers,
   type FunctionTool,
   type FunctionToolResult,
   tool,
@@ -26,7 +26,6 @@ import {
   type ToolApprovalFunction,
   type ToolCallDetails,
   type ToolExecuteArgument,
-  type ToolEnabledFunction,
   type ToolInputParametersStrict,
 } from './tool';
 import type {
@@ -42,6 +41,7 @@ import { getHandoff, type Handoff } from './handoff';
 import { StreamRunOptions, RunConfig, Runner } from './run';
 import { RunState } from './runState';
 import { getPublicAgent } from './agentToolConfiguration';
+import { getEnabledAgentTools } from './agentToolEnablement';
 import { selectModel } from './runner/modelSettings';
 import { toFunctionToolName } from './utils/tools';
 import { getOutputText } from './utils/messages';
@@ -340,11 +340,14 @@ export interface AgentConfiguration<
       ) => Promise<string> | string);
 
   /**
-   * The prompt template to use for the agent (OpenAI Responses API only).
+   * A saved prompt reference for providers that support it. A function receives
+   * the run context and the agent and must return a prompt reference.
    *
-   * Can either be a prompt template object, or a function that returns a prompt
-   * template object. If a function is provided, it will be called with the run
-   * context and the agent instance. It must return a prompt template object.
+   * OpenAI's Responses API rejects `prompt` with `saved_prompts_deprecated`.
+   * To [migrate](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object),
+   * remove `prompt` and fill in the template variables in code. Set trusted
+   * `instructions`, `model`, `tools` and `modelSettings` on the agent.
+   * Pass the input to `run()`, preserving message roles and order.
    */
   prompt?:
     | Prompt
@@ -415,6 +418,10 @@ export interface AgentConfiguration<
      * policy, server connections and accounts. Then approve one call at a time
      * and pass that state directly to the runner. Restoring a saved run keeps
      * rejections but requires fresh approval for pending local MCP calls.
+     * If strict conversion changes the approved arguments before execution,
+     * the SDK blocks the call. Restore the pending run again and review the
+     * updated arguments before approving.
+     *
      * A parent rejection stops the matching call under every nested resume
      * strategy. Use the default merge strategy to pass approvals to a child
      * with its own context.
@@ -906,20 +913,28 @@ export class Agent<
             : runContextBase;
       return runContext;
     };
+    const resumeContext = (
+      context: RunContext<TContext> | undefined,
+      runContext: RunContext<TContext>,
+    ) => {
+      const contextStrategy = resumeState?.contextStrategy ?? 'merge';
+      if (contextStrategy === 'preferSerialized') return {};
+      if (contextStrategy === 'merge' && context && runContext !== context) {
+        runContext._mergeApprovalState(context);
+      }
+      return { contextOverride: runContext, contextStrategy };
+    };
     const restore = async (
       serialized: string,
       context: RunContext<TContext> | undefined,
       runContext: RunContext<TContext>,
       prepared?: RunState<TContext, TAgent>,
     ) => {
-      const contextStrategy = resumeState?.contextStrategy ?? 'merge';
-      if (contextStrategy === 'preferSerialized') {
+      const { contextStrategy } = resumeContext(context, runContext);
+      if (!contextStrategy) {
         return (
           prepared ?? RunState.fromString<TContext, TAgent>(this, serialized)
         );
-      }
-      if (contextStrategy === 'merge' && context && runContext !== context) {
-        runContext._mergeApprovalState(context);
       }
       if (prepared) {
         // Publish approval changes only when this invocation actually starts.
@@ -1037,6 +1052,8 @@ export class Agent<
           context: runContext,
           ...(combinedSignal ? { signal: combinedSignal } : {}),
         };
+        const finishComputers = trackAgentToolComputers(runner, details);
+        let interrupted = false;
         try {
           const result = shouldStream
             ? await runner.run(this, runInput, {
@@ -1151,15 +1168,15 @@ export class Agent<
               : (normalizedRawOutputText ?? finalOutputText ?? '');
           }
 
-          if (details?.toolCall) {
-            saveAgentToolRunResult(
-              details.toolCall,
-              completedResultWithAgentToolInvocation,
-            );
-          }
+          saveAgentToolRunResult(
+            details,
+            completedResultWithAgentToolInvocation,
+          );
+          interrupted = (completedResult.interruptions?.length ?? 0) > 0;
           return outputText;
         } finally {
           cleanupSignalListeners();
+          await finishComputers(interrupted);
         }
       },
     });
@@ -1178,6 +1195,11 @@ export class Agent<
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,
+      resumeContext: (context, input) =>
+        resumeContext(
+          context,
+          resolveContext(context, input)._cloneForRunStateDeserialization(),
+        ),
       restore: (serialized, context, input) =>
         restore(
           serialized,
@@ -1277,33 +1299,11 @@ export class Agent<
     tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
     const mcpTools = await this.getMcpTools(runContext, tracingParent);
-    const enabledTools: Tool<TContext>[] = [];
-
-    for (const candidate of [...this.tools]) {
-      checkCancellation(runContext);
-      if (candidate.type === 'function') {
-        const maybeIsEnabled = (
-          candidate as { isEnabled?: ToolEnabledFunction<TContext> | boolean }
-        ).isEnabled;
-
-        const enabled =
-          typeof maybeIsEnabled === 'function'
-            ? await maybeIsEnabled(runContext, getPublicAgent(this))
-            : typeof maybeIsEnabled === 'boolean'
-              ? maybeIsEnabled
-              : true;
-        if (!enabled) {
-          continue;
-        }
-      }
-      checkCancellation(runContext);
-      enabledTools.push(
-        candidate.type === 'function'
-          ? await applyMcpToolApprovalPolicy(candidate, this)
-          : candidate,
-      );
-    }
-
+    const enabledTools = await getEnabledAgentTools(
+      this,
+      runContext,
+      this.tools,
+    );
     return [...mcpTools, ...enabledTools];
   }
 

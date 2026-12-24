@@ -1,4 +1,5 @@
-import type { FunctionTool } from './tool';
+import type { FunctionTool, FunctionToolInputParserRegistration } from './tool';
+import type { MCPServer, MCPTool } from './mcp';
 import type { FunctionCallItem } from './types/protocol';
 import { UserError } from './errors';
 import { toolDisplayName, toolQualifiedName } from './tooling';
@@ -14,8 +15,28 @@ export type McpToolBinding = Readonly<{
   approvalDefinitionHash?: string;
 }>;
 
-// A CJS agent and ESM runner have separate WeakMaps. Carry only explicitly
-// opted-in bindings across that boundary, on the SDK-created invoke function.
+/**
+ * @internal Keep SDK provenance on the invocation function so namespace copies
+ * and supported ESM/CJS composition retain the original server and definition.
+ */
+export const MCP_TOOL_SOURCE = Symbol.for('openai.agents.core.mcpToolSource');
+/** @internal */
+export type McpToolSource = {
+  server: MCPServer;
+  definition: MCPTool;
+  readonly binding: McpToolBinding;
+  strictInputParser?: FunctionToolInputParserRegistration;
+};
+
+/** @internal */
+export function getMcpToolSource(
+  invoke: FunctionTool<any, any, any>['invoke'],
+): McpToolSource | undefined {
+  return Object.getOwnPropertyDescriptor(invoke, MCP_TOOL_SOURCE)?.value;
+}
+
+// A policy wrapper can add a definition hash to the original tool binding.
+// Prefer the wrapper's own binding even when another module created it.
 const MCP_APPROVAL_BINDING = Symbol.for(
   'openai.agents.core.mcpApprovalBinding',
 );
@@ -47,6 +68,8 @@ export function getMcpToolBinding(
   return (
     mcpToolBindings.get(invoke) ??
     Object.getOwnPropertyDescriptor(invoke, MCP_APPROVAL_BINDING)?.value ??
+    // CommonJS and ESM have separate WeakMaps. The source reads the creator's binding.
+    getMcpToolSource(invoke)?.binding ??
     null
   );
 }

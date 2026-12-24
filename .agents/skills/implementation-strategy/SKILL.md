@@ -16,9 +16,9 @@ description: Choose supported scope and compatibility boundaries for SDK behavio
    Report a local-tag fallback as potentially stale.
 3. Record the implementation scope contract below before coding.
 4. Identify the nearest existing implementation pipeline and the functions, types, or modules that are the source of truth for each affected concern. Prefer adapting the required input into that pipeline over creating parallel schema, metadata, validation, identity, conversion, or execution machinery.
-5. Choose the smallest coherent change using the core decision rules. Add compatibility machinery only for a required supported boundary.
-6. Revisit the review gate when feedback changes supported behavior, compatibility, ownership, protocol paths, implementation shape, or test permutations, or triggers a complexity reset. Otherwise retain the scope contract and proceed with the focused fix.
-7. Before handoff, run the effectiveness check. If any answer is no, revise the design.
+5. Before choosing the smallest coherent change, [check the decision at its point of use](#check-the-decision-at-its-point-of-use). Add compatibility machinery only for a required supported boundary.
+6. Revisit affected decisions when evidence changes scope, ownership or implementation shape, or triggers a complexity reset. A new test for an unchanged rule can reuse the contract.
+7. Use focused results for the applicable effectiveness checks before independent review. Resolve gaps before freezing the diff.
 
 ## Implementation scope contract
 
@@ -26,12 +26,20 @@ Record these four items in the existing plan or working notes, and update them b
 
 1. **Required behavior:** The smallest user-visible scenario that must work.
 2. **Compatibility requirements:** Supported released behavior or a durable boundary that must remain usable.
-3. **Intentionally unsupported cases:** Nearby inputs or shapes to reject, including when and how rejection occurs.
+3. **Intentionally unsupported cases:** Nearby exclusions and any required rejection behavior. An exclusion alone does not require a new guard.
 4. **Supported alternative:** An existing wrapper, override, adapter, configuration, or lower-level API; state `none` when absent.
 
 If the intentionally unsupported cases cannot be stated clearly, do not start by adding a general resolver. First define a narrower behavior contract. If no adequate supported alternative exists, add one only when the task requires it; do not invent one speculatively.
 
-A released-version reproducer proves reachability, not support. Treat the exact shape as a compatibility requirement only when intentionally covered by public documentation, examples, tests, or typing; required by a durable boundary; or backed by concrete user reliance or maintainer intent. Otherwise record the risk and prefer early rejection with an existing supported alternative.
+A released-version reproducer proves reachability, not support. Treat the exact shape as a compatibility requirement only when intentionally covered by public documentation, examples, tests, or typing; required by a durable boundary; or backed by concrete user reliance or maintainer intent. Otherwise record the risk. Require a contract or a concrete consequence under AGENTS.md before adding validation.
+
+## Check the decision at its point of use
+
+When a change relies on representation, identity, ordering or ownership across a boundary, name the effect and the evidence its consumer uses in the existing contract. Trace one supported operation from its producer through the decision to that effect. Include the next public operation when it consumes retained state. If an adapter transforms input, compare what validation or approval saw with what the recipient acts on.
+
+Choose the closest supported case where the proposed shortcut and the required rule predict different outcomes. Establish the expected result and a healthy control from the contract or baseline. For example, if two parallel agent tools share a context and one finishes first, which computer instance should the surviving run use? Compare with separate contexts. Check whether the proposed key distinguishes the owners when cleanup happens. If it cannot, revisit the decision or the evidence reaching it before adding exceptions.
+
+Start with source and existing tests. Reuse the case in focused verification and review. This check requires no separate matrix, additional review or runtime execution. For local changes without such dependencies, the ordinary caller example suffices.
 
 ## Review-feedback gate
 
@@ -54,7 +62,7 @@ Run the complexity reset before extending the same decision with another conditi
 
 After a reset spec is frozen, classify each later finding as a violation of that spec, an evidence-backed reason to revise it, an intentionally unsupported case, or an unrelated issue. Do not resume incremental patching merely because the new finding is locally fixable.
 
-Example: if successive findings require traversing a direct wrapper, nested wrapper, generic adapter, module interop boundary, and bound method, do not add another hop. Unless arbitrary wrapper graphs are supported, retain the required plain callable behavior and reject ambiguous wrappers before invocation.
+Example: if successive findings require traversing a direct wrapper, nested wrapper, generic adapter, module interop boundary, and bound method, do not add another hop. Retain the required callable behavior. Reject ambiguous wrappers before invocation only when the contract or a concrete risk requires it.
 
 ## Core decision rules
 
@@ -72,9 +80,9 @@ For example, if a generated link loses its fragment, check the source and what r
 - Add a replaceable boundary only for demonstrated variation, ownership, or testability. One hypothetical adapter or a test-only indirection is not enough when the existing pipeline already provides a stable boundary.
 - Add abstractions, state, classifications, branches, configuration, dependencies, or parallel paths only for a stated requirement, supported contract, or verified risk.
 - Prefer deletion or direct replacement for unreleased code. Treat branch-local implementation and tests as disposable.
-- Prefer an actionable construction- or validation-time error plus an existing alternative over partial interface emulation.
+- When rejection is required, prefer an actionable error at the owning boundary and point to an existing alternative when available.
 - Keep unrelated refactors and pre-existing failures out of the patch.
-- Test the required behavior, the nearest supported path, and one representative case per unsupported category rather than every constructible permutation.
+- Test the required behavior, the nearest supported path and representative required rejections. Skip permutations without a supported producer, contract or verified risk.
 - Call out changes to supported released behavior or durable formats in the plan, changeset, and handoff.
 
 ## Complexity reset
@@ -82,8 +90,8 @@ For example, if a generated link loses its fragment, check the source and what r
 Stop extending the current design when:
 
 - Related findings keep combining the same dimensions, such as wrappers, overloads, union members, generics, binding, context injection, sync/async or streaming classification, runtime targets, or provider variants.
-- The patch interprets TypeScript, JavaScript reflection, module resolution, or a third-party interface, or separately infers representations that can drift.
-- A narrow requirement needs recursive resolution, cached modes, new state, or unrelated package or runtime-adapter changes.
+- The patch starts emulating TypeScript, JavaScript reflection, module resolution or a third-party interface, or separately infers representations that can drift.
+- A narrow requirement starts accumulating recursive resolution, cached modes, parallel state or unrelated package or runtime-adapter changes.
 - Tests enumerate mechanics or the full diff keeps growing while the required scenario remains small.
 
 When a trigger fires:
@@ -92,9 +100,9 @@ When a trigger fires:
 2. Group findings by root cause and re-read the original requirement, scope contract, and supported release or durable boundaries.
 3. Write a candidate finding-derived reset spec using those inputs. Do not treat accumulated review explanations, branch-local machinery, or same-branch tests as requirements.
 4. Audit the candidate spec against every affected entry point and the nearest supported alternatives. Compare fixing the owner with extending the current patch. Predict one neighboring case the design should already handle and check it alongside a healthy control. If the prediction fails, revisit the design before adding another exception. Freeze the revised spec before resuming edits.
-5. Compare the complete diff with the intended merge base or latest release tag, and map each abstraction, branch, and test to the frozen spec as `retain`, `replace`, or `delete`.
-6. Delete machinery with no mapping, narrow the contract, and reject unsupported cases before side effects.
-7. Rebuild tests around required behavior, supported compatibility, cross-entry-point consistency, and representative unsupported categories.
+5. Compare the complete diff with the intended merge base, check released compatibility separately, and map each abstraction, branch, and test to the frozen spec as `retain`, `replace`, or `delete`.
+6. Delete unmapped machinery. Keep required rejections before the side effects they protect.
+7. Rebuild tests around required behavior, supported compatibility, cross-entry-point consistency, and representative required rejections.
 8. Evaluate later findings against the frozen spec. Stop and record new contract evidence before changing the spec or widening the behavior space.
 
 For a reset triggered by recurrence after a focused fix, use an independent pass within the existing review budget to challenge the design before editing. Reuse existing review evidence when it covers the question. Trace the rule forward from its owner and backward from each distinct kind of observable effect. If work changes hands or waits, follow one supported path through those transitions together. Verify which decision actually governs the effect when it starts. A local check can succeed against a different owner's state. If ownership can change again, test whether the same rule survives that crossing. Keep one representative failure and a healthy control per distinct mechanism.
@@ -136,13 +144,13 @@ Do not wait for the user or reviewer to request this reset when the signals are 
 
 ## Effectiveness check
 
-Before declaring the design complete, answer all of these with concrete evidence:
+Use existing evidence for each applicable question. Resolve gaps before independent review without producing another report.
 
 - Can the required behavior be described without naming internal helper types or reflection mechanics?
 - Does the implementation reuse the nearest existing pipeline rather than maintain a parallel interpretation?
 - Does every new abstraction and branch map to the scope contract or a verified risk?
 - Would deleting each new abstraction merely push required complexity into multiple callers, and does each new boundary correspond to demonstrated variation, ownership, or testability?
-- Are unsupported neighboring cases rejected before side effects with an existing alternative identified?
+- Do required rejections precede the relevant side effects, with a supported alternative identified when available?
 - Do tests exercise the highest stable caller boundary that reproduces the required behavior, with expected values independent of the implementation logic?
 - Do the complete diff and tests cover the contract without making every constructible permutation supported?
 - Does the latest review revision shrink or preserve the behavior space rather than widen it without evidence?
@@ -150,11 +158,13 @@ Before declaring the design complete, answer all of these with concrete evidence
 
 ## When to stop and confirm
 
+Reuse explicit scope decisions. Confirm only unresolved choices in these cases.
+
 - The change would alter supported behavior shipped in the latest release tag, or concrete evidence shows material reliance on behavior that the release incidentally accepted.
 - The change would modify durable external data, protocol formats, or serialized state.
 - The correct solution would materially expand beyond the requested outcome or require unrelated architectural work.
 - A complexity reset trigger fires and the narrower replacement would change an already released supported contract rather than branch-local code.
-- The user explicitly asked for backward compatibility, deprecation, or migration support.
+- A requested compatibility, deprecation or migration policy leaves a consequential choice unresolved.
 
 ## Output expectations
 

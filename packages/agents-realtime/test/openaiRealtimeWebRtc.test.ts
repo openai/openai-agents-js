@@ -159,6 +159,27 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
     lastChannel = null;
   });
 
+  it('disconnects when the established data channel closes and can reconnect', async () => {
+    const rtc = new OpenAIRealtimeWebRTC();
+    const disconnected = vi.fn();
+    rtc.on('disconnected', disconnected);
+    await rtc.connect({ apiKey: 'ek_test' });
+    const previous = lastChannel as FakeRTCDataChannel;
+    previous.close();
+    expect(rtc.status).toBe('disconnected');
+    expect(disconnected).toHaveBeenCalledOnce();
+
+    await rtc.connect({ apiKey: 'ek_test' });
+    expect(lastChannel).not.toBe(previous);
+    previous.dispatchEvent(new Event('close'));
+    rtc.sendEvent({ type: 'input_audio_buffer.clear' });
+    expect(JSON.parse(lastChannel!.sent.at(-1)!)).toEqual({
+      type: 'input_audio_buffer.clear',
+    });
+    expect(disconnected).toHaveBeenCalledOnce();
+    rtc.close();
+  });
+
   it('sends response.cancel when interrupting during a response', async () => {
     const rtc = new OpenAIRealtimeWebRTC();
     await rtc.connect({ apiKey: 'ek_test' });
@@ -182,6 +203,39 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
     expect(JSON.parse(channel.sent[2])).toEqual({
       type: 'output_audio_buffer.clear',
     });
+  });
+
+  it('cancels the response once when agent_start interrupts synchronously', async () => {
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'Agent' }), {
+      transport: new OpenAIRealtimeWebRTC(),
+    });
+    session.on('agent_start', () => session.interrupt());
+    await session.connect({ apiKey: 'ek_test' });
+
+    // Observe the WebRTC messages sent during synchronous session event delivery.
+    const channel = lastChannel as FakeRTCDataChannel;
+    channel.sent.length = 0;
+    channel.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'response.created',
+          event_id: 'created',
+          response: { id: 'resp_1', status: 'in_progress', output: [] },
+        }),
+      }),
+    );
+
+    expect(channel.sent.map((data) => JSON.parse(data))).toEqual([
+      { type: 'response.cancel' },
+      { type: 'output_audio_buffer.clear' },
+    ]);
+
+    channel.sent.length = 0;
+    session.interrupt();
+    expect(channel.sent.map((data) => JSON.parse(data))).toEqual([
+      { type: 'output_audio_buffer.clear' },
+    ]);
+    session.close();
   });
 
   it('preserves known server payloads on wildcard events', async () => {

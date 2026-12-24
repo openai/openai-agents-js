@@ -194,6 +194,12 @@ Function tools run in the same environment as your `RealtimeSession`. This means
 
 This lets a browser-side tool act as a thin backchannel to server-side logic. For example, [`examples/realtime-next`](https://github.com/openai/openai-agents-js/tree/main/examples/realtime-next) defines a `refundBackchannel` tool in the browser that forwards the request and current conversation history to `handleRefundRequest(...)` on the server, where a separate `Runner` can use a different agent or model to evaluate the refund before returning the result to the voice session.
 
+`RealtimeSession` passes `details` as the last argument to listeners for `agent_tool_start` and `agent_tool_end`. In TypeScript, check that `details.toolCall.type === 'function_call'` before reading `details.toolCall.callId`. If the transport omits the call ID or sends an empty string, the SDK uses the item ID when available.
+
+Match events by call ID within the same connection and for the same agent. Concurrent calls can share a tool name and arguments and finish in a different order. Leave events without a matching ID unpaired.
+
+If you reject a tool approval request, the session can emit both events without running the function. Neither event proves that the function ran or succeeded.
+
 #### Hosted MCP tools
 
 Hosted MCP tools can be configured with `hostedMcpTool` and are executed remotely. When MCP tool availability changes the session emits `mcp_tools_changed`. To prevent the session from auto-triggering a model response after MCP tool calls complete, set `automaticallyTriggerResponseForMcpToolCalls: false`.

@@ -2,7 +2,7 @@
   "name": "@openai/agents-realtime",
   "repository": "https://github.com/openai/openai-agents-js",
   "homepage": "https://openai.github.io/openai-agents-js/",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "The OpenAI Agents SDK is a lightweight yet powerful framework for building multi-agent workflows. This package contains the logic for building realtime voice agents on the server or in the browser.",
   "author": "OpenAI <support@openai.com>",
   "main": "dist/index.js",
@@ -85,7 +85,7 @@
   "dependencies": {
     "@openai/agents-core": "workspace:*",
     "@types/ws": "^8.18.2",
-    "ws": "^8.23.2",
+    "ws": "^8.23.3",
     "openai": "^7.79.0"
   },
   "keywords": [

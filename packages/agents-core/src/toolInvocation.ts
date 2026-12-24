@@ -3,6 +3,7 @@ import type { Agent } from './agent';
 import type { RunContext } from './runContext';
 import {
   getFunctionToolStateKey,
+  getFunctionToolStateKeyForCall,
   isMcpToolApprovalRequiredPerCall,
   getHostedMcpApprovalRequestIdentity,
   getHostedMcpApprovalStateKey,
@@ -190,6 +191,30 @@ export function clearMcpApprovalCalls(
   context._clearMcpApprovalCalls(bindings, connection?.functions);
 }
 
+/** Checks decisions on the current interruption, including those made for nested calls. */
+export function hasLocalToolDecision(
+  context: RunContext<any>,
+  interruptions: readonly RunToolApprovalItem[],
+): boolean {
+  return interruptions.some((item) => {
+    const rawItem = item.rawItem;
+    if (rawItem.type === 'hosted_tool_call') {
+      return false;
+    }
+    const toolName =
+      rawItem.type === 'function_call'
+        ? (item.functionToolStateKey ??
+          getFunctionToolStateKeyForCall(rawItem, item.name))
+        : item.name;
+    return (
+      toolName !== undefined &&
+      getToolInvocationCallId(rawItem) !== undefined &&
+      context._resolveToolInvocationApproval(item.agent, toolName, rawItem) !==
+        undefined
+    );
+  });
+}
+
 export function getToolInvocationApproval(
   context: RunContext<any>,
   agent: Agent<any, any>,
@@ -287,6 +312,15 @@ function getInvocationPayload(toolCall: ApprovalCapableToolCall): unknown {
     case 'apply_patch_call':
       return toolCall.operation;
   }
+}
+
+/** @internal Compare detached arguments using the same JSON identity as approval fingerprints. */
+export function sameToolArguments(left: string, right: string): boolean {
+  return (
+    left === right ||
+    stableStringify(normalizeJsonString(left)) ===
+      stableStringify(normalizeJsonString(right))
+  );
 }
 
 function normalizeJsonString(value: string): unknown {

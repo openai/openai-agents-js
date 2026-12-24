@@ -26,6 +26,8 @@ import { Usage } from '../src/usage';
 import { fakeModelMessage, fakeModelRefusal } from './stubs';
 import {
   ScriptedModel,
+  assistantMessage,
+  functionCall,
   modelError,
   modelResponder,
   modelResponse,
@@ -812,6 +814,200 @@ describe('RunState pending input', () => {
     ]);
     expect(done).toHaveBeenCalledTimes(2);
     expect(model.calls).toHaveLength(2);
+  });
+
+  function approvalWithHandoff(failure?: 'tool' | 'handoff' | 'filter') {
+    function failAt(stage: string) {
+      if (stage === failure) throw new Error('dispatch failed');
+    }
+    const execute = vi.fn(async ({ report }: { report: string }) => {
+      failAt('tool');
+      return report;
+    });
+    const generate = tool({
+      name: 'generate',
+      description: 'Generate a report.',
+      parameters: z.object({ report: z.string() }),
+      needsApproval: true,
+      errorFunction: null,
+      execute,
+    });
+    const targetModel = new ScriptedModel([[assistantMessage('received')]]);
+    const target = new Agent({ name: 'Delegate', model: targetModel });
+    const transfer = handoff(target, {
+      onHandoff: () => failAt('handoff'),
+      inputFilter: (data) => {
+        failAt('filter');
+        return data;
+      },
+    });
+    const source = new Agent({
+      name: 'Source',
+      model: new ScriptedModel([
+        [
+          functionCall(
+            generate.name,
+            { report: 'original' },
+            { callId: 'report' },
+          ),
+          functionCall(transfer.toolName, {}, { callId: 'transfer' }),
+        ],
+      ]),
+      tools: [generate],
+      handoffs: [transfer],
+      toolUseBehavior: 'stop_on_first_tool',
+    });
+    return { source, target, targetModel, execute };
+  }
+
+  it.each([
+    { behavior: 'stop_on_first_tool', stream: false },
+    { behavior: 'stop_on_first_tool', stream: true },
+    { behavior: 'named', stream: false },
+    { behavior: 'callback', stream: false },
+  ])(
+    'stages input before approval when a handoff precedes $behavior (stream=$stream)',
+    async ({ behavior, stream }) => {
+      const { source, target, targetModel, execute } = approvalWithHandoff();
+      const finalize = vi.fn(() => ({
+        isFinalOutput: true as const,
+        isInterrupted: undefined,
+        finalOutput: 'stopped',
+      }));
+      if (behavior === 'named')
+        source.toolUseBehavior = { stopAtToolNames: ['generate'] };
+      if (behavior === 'callback') source.toolUseBehavior = finalize;
+
+      const paused = await run(source, 'start');
+      paused.state.addInput('Summarize briefly.');
+      const state = await RunState.fromString(source, paused.state.toString());
+      expect(execute).not.toHaveBeenCalled();
+      const [approval] = state.getInterruptions();
+      expect(approval.rawItem).toMatchObject({
+        arguments: '{"report":"original"}',
+      });
+      state.approve(approval);
+      const result = stream
+        ? await run(source, state, { stream: true })
+        : await run(source, state);
+      if ('completed' in result) await result.completed;
+      expect(finalize).not.toHaveBeenCalled();
+      expect(execute).toHaveBeenCalledOnce();
+      expect(execute.mock.calls[0][0]).toEqual({ report: 'original' });
+      expect(result.lastAgent).toBe(target);
+      expect(result.finalOutput).toBe('received');
+      expect(result.state.pendingInput).toEqual([]);
+      expect(targetModel.calls).toHaveLength(1);
+      const input = targetModel.calls[0].request.input;
+      expect(
+        Array.isArray(input) &&
+          input.filter(
+            (item) =>
+              item.type === 'message' &&
+              item.role === 'user' &&
+              item.content === 'Summarize briefly.',
+          ),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each(['tool', 'handoff', 'filter'] as const)(
+    'preserves staged input after a %s failure leaves an approval step in place',
+    async (failure) => {
+      const { source } = approvalWithHandoff(failure);
+      const { state, interruptions } = await run(source, 'start');
+      state.addInput('before approval');
+      state.approve(interruptions[0]);
+      await expect(run(source, state)).rejects.toThrow(/dispatch failed/);
+      const before = state.toString();
+      expect(() => state.addInput('late')).toThrow(
+        /tool result may end the run/,
+      );
+      expect(state.pendingInput).toEqual([message('before approval')]);
+      expect(state.toString()).toBe(before);
+    },
+  );
+
+  it('keeps input for the parent handoff while a child approval is pending', async () => {
+    const {
+      source: child,
+      targetModel: childModel,
+      execute,
+    } = approvalWithHandoff();
+    const targetModel = new ScriptedModel([[assistantMessage('done')]]);
+    const target = new Agent({ name: 'ParentDelegate', model: targetModel });
+    const transfer = handoff(target);
+    const parent = new Agent({
+      name: 'Parent',
+      model: new ScriptedModel([
+        [
+          functionCall('child', { input: 'start' }, { callId: 'nested' }),
+          functionCall(transfer.toolName, {}, { callId: 'parent-transfer' }),
+        ],
+      ]),
+      tools: [
+        child.asTool({
+          toolName: 'child',
+          toolDescription: 'Generate a report.',
+        }),
+      ],
+      handoffs: [transfer],
+      toolUseBehavior: 'stop_on_first_tool',
+    });
+    const paused = await run(parent, 'start');
+    const state = await RunState.fromString(parent, paused.state.toString());
+    state.addInput('parent only');
+    state.approve(state.getInterruptions()[0]);
+    const result = await run(parent, state);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(result.lastAgent).toBe(target);
+    expect(childModel.calls[0].request.input).not.toContainEqual(
+      message('parent only'),
+    );
+    expect(targetModel.calls[0].request.input).toContainEqual(
+      message('parent only'),
+    );
+  });
+
+  it('ignores a completed handoff replay when checking a pending stop', async () => {
+    const transfer = handoff(new Agent({ name: 'Delegate' }), {
+      onHandoff: () => {
+        throw new Error('unavailable');
+      },
+      errorFunction: () => 'stay here',
+    });
+    const call = () =>
+      functionCall(transfer.toolName, {}, { callId: 'transfer' });
+    const model = new ScriptedModel([
+      [call(), functionCall('submit', {}, { callId: 'first' })],
+      [call(), functionCall('submit', {}, { callId: 'second' })],
+    ]);
+    const source = new Agent({
+      name: 'Source',
+      model,
+      tools: [
+        tool({
+          name: 'submit',
+          description: 'Submit.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'done',
+        }),
+      ],
+      handoffs: [transfer],
+      toolUseBehavior: 'stop_on_first_tool',
+    });
+    const { state, interruptions } = await run(source, 'start');
+    state.addInput('follow-up');
+    state.approve(interruptions[0]);
+    const next = await run(source, state);
+    expect(model.calls[1].request.input).toContainEqual(message('follow-up'));
+    expect(next.interruptions).toHaveLength(1);
+    expect(() => next.state.addInput('late')).toThrow(
+      /tool result may end the run/,
+    );
+    next.state.approve(next.interruptions[0]);
+    expect((await run(source, next.state)).finalOutput).toBe('done');
   });
 
   it.each([false, true])(
@@ -2205,6 +2401,123 @@ describe('RunState pending input', () => {
     expect(pendingInputs[0]).toBe(pendingInputs[1]);
   });
 
+  it.each([false, true])(
+    'allows a tool to append input when the filter defers all pending input (stream=%s)',
+    async (stream) => {
+      const book = vi.fn<() => string>();
+      const model = new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'confirm' })],
+        [functionCall('book', {}, { callId: 'book' })],
+        [assistantMessage('Done')],
+      ]);
+      const agent = new Agent({
+        name: 'booking',
+        model,
+        tools: [
+          tool({
+            name: 'confirm',
+            description: 'Confirm booking.',
+            parameters: z.object({}),
+            needsApproval: true,
+            execute: () => 'confirmed',
+          }),
+          tool({
+            name: 'book',
+            description: 'Book a ticket.',
+            parameters: z.object({}),
+            errorFunction: null,
+            execute: book,
+          }),
+        ],
+      });
+      const server = stream
+        ? { previousResponseId: 'previous' }
+        : { conversationId: 'booking' };
+      const { state, interruptions } = await run(agent, 'start', server);
+      state.addInput('Use my work address');
+      state.approve(interruptions[0]);
+      book.mockImplementation(() => {
+        state.addInput('Email the ticket');
+        return 'ticket';
+      });
+      const callModelInputFilter = ({ modelData }: CallModelInputFilterArgs) =>
+        model.calls.length === 1
+          ? {
+              ...modelData,
+              input: modelData.input.filter((item) => item.type !== 'message'),
+            }
+          : modelData;
+      const result = stream
+        ? await run(agent, state, { stream: true, callModelInputFilter })
+        : await run(agent, state, { callModelInputFilter });
+      if ('completed' in result) await result.completed;
+
+      expect(result.finalOutput).toBe('Done');
+      expect(book).toHaveBeenCalledOnce();
+      expect(model.calls).toHaveLength(3);
+      expect(model.calls[1].request.input).toEqual([
+        expect.objectContaining({
+          type: 'function_call_result',
+          callId: 'confirm',
+        }),
+      ]);
+      expect(model.calls[2].request.input).toEqual([
+        expect.objectContaining({
+          type: 'function_call_result',
+          callId: 'book',
+          output: { type: 'text', text: 'ticket' },
+        }),
+        message('Use my work address'),
+        message('Email the ticket'),
+      ]);
+      expect(state.pendingInput).toEqual([]);
+    },
+  );
+
+  it('keeps deferred input open until the last parallel tool settles', async () => {
+    let firstEnded!: () => void;
+    const ended = new Promise<void>((resolve) => {
+      firstEnded = resolve;
+    });
+    const model = new ScriptedModel([
+      [
+        functionCall('work', { wait: true }, { callId: 'slow' }),
+        functionCall('work', { wait: false }, { callId: 'fast' }),
+      ],
+      [assistantMessage('Done')],
+    ]);
+    const work = tool({
+      name: 'work',
+      description: 'Process a task.',
+      parameters: z.object({ wait: z.boolean() }),
+      errorFunction: null,
+      async execute({ wait }): Promise<string> {
+        if (wait) {
+          await ended;
+          state.addInput('from slow tool');
+        }
+        return 'ok';
+      },
+    });
+    const agent = new Agent({ name: 'parallel', model, tools: [work] });
+    const state = createResumableState(agent);
+    state.setConversationContext('parallel');
+    state.addInput('deferred');
+    const runner = new Runner();
+    runner.once('agent_tool_end', () => firstEnded());
+    await runner.run(agent, state, {
+      callModelInputFilter: ({ modelData }) =>
+        model.calls.length ? modelData : { ...modelData, input: [] },
+    });
+    expect(model.calls[1].request.input).toEqual([
+      expect.objectContaining({ callId: 'slow' }),
+      expect.objectContaining({ callId: 'fast' }),
+      message('deferred'),
+      message('from slow tool'),
+    ]);
+    expect(state.pendingInput).toEqual([]);
+  });
+
   it('replays omitted pending input in server-managed continuations', async () => {
     const executeTool = tool({
       name: 'continue_server_pending_identity',
@@ -3094,64 +3407,133 @@ describe('RunState pending input', () => {
     ).toHaveLength(1);
   });
 
-  it('commits tool output before a failing end hook and does not rerun it', async () => {
-    const execute = vi.fn(async () => 'side effect completed');
-    const sideEffectTool = tool({
-      name: 'side_effect_tool',
-      description: 'Runs once.',
-      parameters: z.object({}).strict(),
-      execute,
-    });
-    const functionCall: protocol.FunctionCallItem = {
-      type: 'function_call',
-      name: 'side_effect_tool',
-      callId: 'side-effect-call',
-      status: 'completed',
-      arguments: '{}',
-    };
-    const model = new RecordingModel([
-      { output: [functionCall], usage: new Usage(), responseId: 'accepted-2' },
-      { output: [fakeModelMessage('done')], usage: new Usage() },
-    ]);
-    const agent = new Agent({
-      name: 'tool-end-failure',
-      model,
-      tools: [sideEffectTool],
-    });
-    const state = createResumableState(agent);
-    state.setConversationContext('tool-end-conversation');
-    state.addInput('accepted once');
-    const runner = new Runner();
-    let failEndHook = true;
-    runner.on('agent_tool_end', () => {
-      if (failEndHook) {
-        failEndHook = false;
-        throw new Error('tool end hook failed');
-      }
-    });
-
-    await expect(
-      runner.run(agent, state, {
+  it.each([
+    { stream: false, phase: 'end', defer: false },
+    { stream: true, phase: 'end', defer: true },
+    { stream: true, phase: 'start', defer: false },
+  ])(
+    'prevents replay after a failing tool $phase hook (stream=$stream, defer=$defer)',
+    async ({ stream, phase, defer }) => {
+      const execute = vi.fn<() => string>();
+      const sideEffectTool = tool({
+        name: 'side_effect_tool',
+        description: 'Runs once.',
+        parameters: z.object({}).strict(),
+        errorFunction: null,
+        execute,
+      });
+      const model = new RecordingModel([
+        {
+          output: [
+            assistantMessage('Working on it'),
+            functionCall(
+              sideEffectTool.name,
+              {},
+              { callId: 'side-effect-call' },
+            ),
+          ],
+          usage: new Usage(),
+          responseId: 'accepted-2',
+        },
+        { output: [fakeModelMessage('done')], usage: new Usage() },
+      ]);
+      const agent = new Agent({
+        name: 'tool-end-failure',
+        model,
+        tools: [sideEffectTool],
+      });
+      const state = createResumableState(agent);
+      state.setConversationContext('tool-end-conversation');
+      state.addInput('follow-up');
+      execute.mockImplementation(() => {
+        if (defer) state.addInput('from tool');
+        else
+          expect(() => state.addInput('from tool')).toThrow(
+            /accepted model response/,
+          );
+        return 'side effect completed';
+      });
+      const runner = new Runner();
+      runner.once(
+        phase === 'start' ? 'agent_tool_start' : 'agent_tool_end',
+        () => {
+          throw new Error('tool hook failed');
+        },
+      );
+      const options = {
         conversationId: 'tool-end-conversation',
-      }),
-    ).rejects.toThrow('tool end hook failed');
-    expect(execute).toHaveBeenCalledTimes(1);
-    expect(
-      state._generatedItems.filter(
-        (item) =>
-          item.type === 'tool_call_output_item' &&
-          item.rawItem.callId === 'side-effect-call',
-      ),
-    ).toHaveLength(1);
+        callModelInputFilter: defer
+          ? ({ modelData }: CallModelInputFilterArgs) => ({
+              ...modelData,
+              input: modelData.input.slice(0, -1),
+            })
+          : undefined,
+      };
+      if (stream) {
+        const failed = await runner.run(agent, state, {
+          ...options,
+          stream: true,
+        });
+        await expect(failed.completed).rejects.toThrow('tool hook failed');
+      } else {
+        await expect(runner.run(agent, state, options)).rejects.toThrow(
+          'tool hook failed',
+        );
+      }
+      const pending = defer ? [message('follow-up'), message('from tool')] : [];
+      expect(state.pendingInput).toEqual(pending);
+      expect(() => state.addInput('late')).toThrow(/accepted model response/);
+      const restored = await RunState.fromString(agent, state.toString());
+      expect(() => restored.addInput('late')).toThrow(
+        /accepted model response/,
+      );
+      if (phase === 'start') {
+        await expect(runner.run(agent, restored)).rejects.toThrow(
+          /unfinished local tool work/,
+        );
+        expect(execute).not.toHaveBeenCalled();
+        expect(model.requests).toHaveLength(1);
+        return;
+      }
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(
+        state._generatedItems.filter(
+          (item) =>
+            item.type === 'tool_call_output_item' &&
+            item.rawItem.callId === 'side-effect-call',
+        ),
+      ).toHaveLength(1);
 
-    const restored = await RunState.fromString(agent, state.toString());
-    const completed = await runner.run(agent, restored, {
-      conversationId: 'tool-end-conversation',
-    });
-    expect(completed.finalOutput).toBe('done');
-    expect(execute).toHaveBeenCalledTimes(1);
-    expect(model.requests).toHaveLength(2);
-  });
+      const completed = stream
+        ? await runner.run(agent, restored, { stream: true })
+        : await runner.run(agent, restored);
+      if ('completed' in completed) await completed.completed;
+      expect(completed.finalOutput).toBe('done');
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(model.requests).toHaveLength(2);
+      expect(
+        completed.history.filter(
+          (item) => item.type === 'message' && item.role === 'assistant',
+        ),
+      ).toEqual([assistantMessage('Working on it'), fakeModelMessage('done')]);
+      expect(model.requests[1].input).toEqual([
+        expect.objectContaining({
+          type: 'function_call_result',
+          callId: 'side-effect-call',
+          output: { type: 'text', text: 'side effect completed' },
+        }),
+        ...pending,
+      ]);
+      expect(
+        completed.history
+          .filter(
+            (item) => 'callId' in item && item.callId === 'side-effect-call',
+          )
+          .map((item) => item.type),
+      ).toEqual(['function_call', 'function_call_result']);
+      expect(restored.pendingInput).toEqual([]);
+    },
+  );
 
   it('keeps one local occurrence across an explicitly approved unsafe replay', async () => {
     const model = new ScriptedModel([

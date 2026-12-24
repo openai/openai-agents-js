@@ -174,6 +174,21 @@ describe('apply-patch workspace editor', () => {
     },
   );
 
+  it('preserves mixed line endings when writing a replacement to disk', async () => {
+    const target = path.join(root, 'mixed.txt');
+    await writeFile(target, 'header\r\ncontext\nold\r\n');
+
+    await editor.updateFile({
+      type: 'update_file',
+      path: 'mixed.txt',
+      diff: '@@ header\n context\n-old\n+new',
+    });
+
+    expect(await readFile(target)).toEqual(
+      Buffer.from('header\r\ncontext\nnew\r\n'),
+    );
+  });
+
   it('returns a failed tool result for an approved escaping model operation', async () => {
     const loggedError = vi.spyOn(console, 'error').mockImplementation(() => {});
     const model = new ScriptedModel([

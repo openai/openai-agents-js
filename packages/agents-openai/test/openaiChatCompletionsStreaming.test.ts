@@ -1056,6 +1056,30 @@ describe('convertChatCompletionsStreamToResponses', () => {
     expect(response.choices[0].message.annotations).toBeUndefined();
   });
 
+  it.each([
+    { answer: 'served', trailer: 'other', expected: 'served' },
+    { answer: 'alias', trailer: 'other', expected: 'alias' },
+    { answer: undefined, trailer: 'served', expected: 'served' },
+    { answer: undefined, trailer: '', expected: 'alias' },
+  ])(
+    'uses the first nonblank model for tracing (answer=$answer, trailer=$trailer)',
+    async ({ answer, trailer, expected }) => {
+      const response = { id: 'r', model: 'alias' } as ChatCompletion;
+      const chunks = [
+        { ...makeChunk({ role: 'assistant' }), model: '  ' },
+        { ...makeChunk({ content: 'Hello' }), model: answer },
+        { ...makeChunk({}, { total_tokens: 3 }), choices: [], model: trailer },
+      ];
+      for await (const _event of convertChatCompletionsStreamToResponses(
+        response,
+        chunks as any,
+      )) {
+        // Drain the stream to finalize the trace response.
+      }
+      expect(response.model).toBe(expected);
+    },
+  );
+
   it('uses a response ID received after the first text chunk for the final message', async () => {
     const firstChunk = {
       ...makeChunk({ content: 'hello' }),

@@ -1,6 +1,6 @@
 {
   "formatVersion": 1,
-  "currentSchemaAtCreation": "1.27",
+  "currentSchemaAtCreation": "1.29",
   "schemas": [
     {
       "schemaVersion": "1.0",
@@ -451,8 +451,40 @@
     },
     {
       "schemaVersion": "1.27",
+      "status": "published_writer",
+      "packageVersion": "0.24.0",
+      "tag": "v0.24.0",
+      "commit": "3f3d0a6880e666a9232229eb7d3efd54d513e417",
+      "npmIntegrity": "sha512-43bAmIGy87Cz4Pi65X6ticb7RsgC8aFxSlSwiK17XRLDZGaCT6GohNLWcsCDgrORLPTwJwsCQjr4t93oYCEifw==",
+      "fixtures": [
+        {
+          "scenario": "minimal",
+          "kind": "minimal",
+          "path": "historical/v1.27-minimal.json",
+          "sha256": "f38df27eb2eca6e4bd85178cb2a690228a556475d4eab6c672b0d89abf5e449a"
+        }
+      ]
+    },
+    {
+      "schemaVersion": "1.28",
+      "status": "published_writer",
+      "packageVersion": "0.25.0",
+      "tag": "v0.25.0",
+      "commit": "95101bece1ba5cfc92686ed93d2fda3f964cd0ba",
+      "npmIntegrity": "sha512-GnaG8qjG1XWdAym420BTn+t30h0lzpVTS/IT8LQkkadIB/53uQIqbK0g++atRdDjiynoRtrmVFw2K1TCJWBSYQ==",
+      "fixtures": [
+        {
+          "scenario": "minimal",
+          "kind": "minimal",
+          "path": "historical/v1.28-minimal.json",
+          "sha256": "1065dadfc0cfc71c228d13e0a7eddc90e700756e2bca888a81ec082137105c86"
+        }
+      ]
+    },
+    {
+      "schemaVersion": "1.29",
       "status": "current_unreleased",
-      "reason": "Requires agent-local approval policies when resuming opted-in MCP runs."
+      "reason": "Withholds new approvals until a resumed Session write settles."
     }
   ],
   "expectedNormalizedFixtures": [

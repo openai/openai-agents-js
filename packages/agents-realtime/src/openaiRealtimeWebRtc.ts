@@ -319,7 +319,6 @@ export class OpenAIRealtimeWebRTC
             const removeConfigAckListeners = () => {
               if (timeoutId !== undefined) clearTimeout(timeoutId);
               dataChannel.removeEventListener('message', onConfigAck);
-              dataChannel.removeEventListener('close', onClose);
             };
             const fail = (
               error: unknown,
@@ -417,7 +416,17 @@ export class OpenAIRealtimeWebRTC
               }
             };
             const onClose = () => {
-              finish();
+              if (
+                !isActiveAttempt() ||
+                this.#state.dataChannel !== dataChannel
+              ) {
+                return;
+              }
+              if (settled) {
+                this.close();
+              } else {
+                finish();
+              }
             };
             timeoutId = setTimeout(() => {
               if (!settled) {
@@ -448,6 +457,11 @@ export class OpenAIRealtimeWebRTC
                 this._onMessage(event);
                 return;
               }
+              // Listeners can interrupt synchronously as soon as they see the response.
+              if (parsed?.type === 'response.created') {
+                this.#cancelOngoingResponse = true;
+                this.#responseCreateSequencer.markResponseCreated();
+              }
               this._onMessage(event);
               if (
                 this.#connectAttemptId !== attemptId ||
@@ -463,10 +477,7 @@ export class OpenAIRealtimeWebRTC
                 this.#responseCreateSequencer.handleResponseCreateError(parsed);
               }
 
-              if (parsed.type === 'response.created') {
-                this.#cancelOngoingResponse = true;
-                this.#responseCreateSequencer.markResponseCreated();
-              } else if (parsed.type === 'response.done') {
+              if (parsed.type === 'response.done') {
                 this.#cancelOngoingResponse = false;
                 this.#responseCreateSequencer.markResponseDone();
               }
@@ -488,6 +499,7 @@ export class OpenAIRealtimeWebRTC
             detachOpenHandlers = () => {
               removeConfigAckListeners();
               dataChannel.removeEventListener('message', onMessage);
+              dataChannel.removeEventListener('close', onClose);
             };
 
             try {

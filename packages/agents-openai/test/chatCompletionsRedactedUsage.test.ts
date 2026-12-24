@@ -15,19 +15,19 @@ import { OpenAITracingExporter } from '../src/openaiTracingExporter';
 
 const privateDetail = 'synthetic-private-token-detail';
 const privateTotal = 'synthetic-private-token-total';
-const numericUsage = {
+const usageWithoutTotal = {
   prompt_tokens: 11,
   completion_tokens: 7,
-  total_tokens: 18,
   prompt_tokens_details: { cached_tokens: 3, cache_write_tokens: 4 },
   completion_tokens_details: { reasoning_tokens: 2 },
 };
 const usages = [
-  { name: 'numeric', value: numericUsage },
+  { name: 'missing total', value: usageWithoutTotal },
   {
     name: 'nonnumeric details',
     value: {
-      ...numericUsage,
+      ...usageWithoutTotal,
+      total_tokens: 18,
       prompt_tokens_details: {
         cached_tokens: { note: privateDetail },
         cache_write_tokens: 4,
@@ -37,7 +37,7 @@ const usages = [
   },
   {
     name: 'nonnumeric total',
-    value: { ...numericUsage, total_tokens: privateTotal },
+    value: { ...usageWithoutTotal, total_tokens: privateTotal },
   },
 ];
 const scenarios = [
@@ -246,7 +246,12 @@ describe('Chat Completions usage privacy through the stock exporter', () => {
             });
             const details = sent.span_data.usage.details;
             if (usage.name !== 'nonnumeric total' || capture === true) {
-              expect(details.total_tokens).toEqual(usage.value.total_tokens);
+              const expectedTotal =
+                usage.name === 'nonnumeric total' ? privateTotal : 18;
+              expect(generation?.spanData.usage.total_tokens).toEqual(
+                expectedTotal,
+              );
+              expect(details.total_tokens).toEqual(expectedTotal);
             } else {
               expect(details).not.toHaveProperty('total_tokens');
             }

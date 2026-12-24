@@ -17,6 +17,7 @@ import {
   DaytonaSandboxClient,
   type DaytonaSandboxClientOptions,
 } from '../../src/sandbox/daytona';
+import * as localSources from '../../src/sandbox/shared/localSources';
 import {
   resolvedRemoteEffectivePathFromCommand,
   resolvedRemotePathFromValidationCommand,
@@ -1618,6 +1619,41 @@ describe('DaytonaSandboxClient', () => {
 
     await expect(client.resume(restored)).rejects.toThrow(/trusted apiKey/);
     expect(daytonaConstructorMock).not.toHaveBeenCalled();
+  });
+
+  test('resumes an existing sandbox on the current account without reapplying a saved local file', async ({
+    onTestFinished,
+  }) => {
+    const materialize = vi
+      .spyOn(localSources, 'materializeLocalSourceManifest')
+      .mockRejectedValue(new Error('Unexpected local file materialization'));
+    onTestFinished(() => {
+      materialize.mockRestore();
+    });
+    const client = new DaytonaSandboxClient({ apiKey: 'current-key' });
+    const restored = await client.deserializeSessionState({
+      sandboxId: 'daytona-test',
+      manifest: {
+        root: '/home/daytona/workspace',
+        entries: { sample: { type: 'local_file', src: 'original.txt' } },
+      },
+    });
+
+    const resumed = await client.resume(restored);
+
+    expect(daytonaConstructorMock).toHaveBeenCalledWith(
+      expect.objectContaining({ apiKey: 'current-key' }),
+    );
+    expect(getMock).toHaveBeenCalledWith('daytona-test');
+    expect(startMock).toHaveBeenCalledOnce();
+    expect(resumed.state.sandboxId).toBe('daytona-test');
+    expect(resumed.state.manifest.entries.sample).toMatchObject({
+      type: 'local_file',
+      src: 'original.txt',
+    });
+    expect(createMock).not.toHaveBeenCalled();
+    expect(materialize).not.toHaveBeenCalled();
+    expect(uploadFileMock).not.toHaveBeenCalled();
   });
 
   test('requires a trusted manifest to recreate local files even on the current account', async () => {

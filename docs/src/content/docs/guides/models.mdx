@@ -6,80 +6,113 @@ description: Choose and configure language models for your agents
 import { Aside, Code } from '@astrojs/starlight/components';
 import modelCustomProviderExample from '../../../../../examples/docs/models/customProviders.ts?raw';
 import setDefaultOpenAIKeyExample from '../../../../../examples/docs/config/setDefaultOpenAIKey.ts?raw';
-import modelSettingsExample from '../../../../../examples/docs/models/modelSettings.ts?raw';
 import agentWithModelExample from '../../../../../examples/docs/models/agentWithModel.ts?raw';
-import runnerWithModelExample from '../../../../../examples/docs/models/runnerWithModel.ts?raw';
-import gpt5DefaultModelSettingsExample from '../../../../../examples/docs/models/gpt5DefaultModelSettings.ts?raw';
+import mixingModelsExample from '../../../../../examples/docs/models/mixingModels.ts?raw';
 import setDefaultModelProviderExample from '../../../../../examples/docs/models/setDefaultModelProvider.ts?raw';
 import setTracingExportApiKeyExample from '../../../../../examples/docs/config/setTracingExportApiKey.ts?raw';
 import retryExample from '../../../../../examples/docs/models/retry.ts?raw';
 import hostedMultiAgentExample from '../../../../../examples/docs/models/hostedMultiAgent.ts?raw';
 import gpt56RequestControlsExample from '../../../../../examples/docs/models/gpt56RequestControls.ts?raw';
 
-Every Agent ultimately calls an LLM. The SDK abstracts models behind two lightweight interfaces:
-
-- [`Model`](/openai-agents-js/openai/agents/interfaces/model) – knows how to make _one_ request against a specific API.
-- [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider) – resolves human‑readable model **names** (e.g. `'gpt-6.2-sol'`) to `Model` instances.
-
-In day‑to‑day work you normally only interact with model **names** and occasionally `ModelSettings`.
+Omit `model` to use the [default model](#default-model), or pass a model name to `Agent` to choose one for that agent. By default, `@openai/agents` sends requests to the OpenAI Responses API.
 
 <Code
   lang="typescript"
   code={agentWithModelExample}
-  title="Specifying a model per‑agent"
+  title="Choose a model for one agent"
 />
+
+| Goal | Start here |
+| --- | --- |
+| Set a default for a runner or application | [Default model](#default-model) |
+| Use a different model after a handoff | [Mixing models in one workflow](#mixing-models-in-one-workflow) |
+| Adjust reasoning effort or response detail | [Reasoning and verbosity](#reasoning-and-verbosity) |
+| Connect another provider | [AI SDK integration](#ai-sdk-integration) or [custom model providers](#custom-model-providers) |
+| Switch APIs or configure an OpenAI client | [OpenAI provider configuration](#openai-provider-configuration) |
+| Reuse a connection across requests | [Responses WebSocket transport](#responses-websocket-transport) |
+| Run subagents on OpenAI infrastructure | [Hosted Multi-agent](#hosted-multi-agent-experimental) |
+| Limit request time or retry failed calls | [Model call timeouts](#model-call-timeouts) and [model retries](#model-retries) |
 
 ## Choosing models
 
 ### Default model
 
-When neither the `Agent` nor the `Runner` specifies a model, the OpenAI provider uses its default. The default is currently [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) with `reasoning.effort: "none"` and `text.verbosity: "low"` for efficient, high-volume agent workloads.
+With the default OpenAI provider, the SDK checks these settings in order on each turn and uses the first one you set.
 
-If you want to switch to another model like `gpt-6.2-sol`, there are two ways to configure your agents.
+1. **For one agent**, set `model` on the `Agent`.
+2. **For one runner**, set `model` on the `Runner` to supply a default for agents that omit it. The runner keeps each agent's explicit model choice.
+3. **For your application**, set `OPENAI_DEFAULT_MODEL` to change the OpenAI provider's default.
 
-First, set the OpenAI provider's default model with the `OPENAI_DEFAULT_MODEL` environment variable before running your agents.
+If you leave all three unset, the SDK uses [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna). To use `gpt-6.2-sol` as your application default, set the environment variable before starting the app.
 
 ```bash
 export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
-node my-awesome-agent.js
+node app.js
 ```
 
-Second, you can set a default model for a `Runner` instance. If you don't set a model for an agent, this `Runner`'s default model will be used.
+### Mixing models in one workflow
+
+A [handoff](/openai-agents-js/guides/handoffs/) lets a specialist take over a conversation. In this example, the triage agent inherits `gpt-5.6-luna` from the runner. If triage hands off the billing question, the specialist uses `gpt-6.2-sol` on the same runner.
 
 <Code
   lang="typescript"
-  code={runnerWithModelExample}
-  title="Set a default model for a Runner"
+  code={mixingModelsExample}
+  title="Use a runner default and a specialist model"
 />
 
-#### GPT-5.x models
+If the agents use different providers, check that the receiving model can process the conversation history and tools. For example, you may need to [filter reasoning items before handing off to an AI SDK model](/openai-agents-js/extensions/ai-sdk#hand-off-from-a-responses-agent).
 
-When you use any GPT-5.x model such as [`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol) in this way, the SDK applies default `modelSettings`. It sets the ones that work the best for most use cases. To adjust the reasoning effort for the default model, pass your own `modelSettings`:
+<a id="gpt-5x-models" />
+<a id="non-gpt-5-models" />
+
+### Reasoning and verbosity
+
+Use `modelSettings.reasoning.effort` to control how much work the model puts into an answer. Use `modelSettings.text.verbosity` to control how much detail the answer includes. The billing specialist above sets both to `'low'`.
+
+With the default OpenAI provider and the Responses API, the SDK applies these defaults when you select a model by name and omit `modelSettings` on both the agent and the runner. Passing a `Model` instance directly skips these name-based defaults.
+
+| Model          | Reasoning effort | Text verbosity |
+| -------------- | ---------------- | -------------- |
+| `gpt-5.6-luna` | `'none'`         | `'low'`        |
+| `gpt-6.2-sol`  | Left to the API  | `'low'`        |
+
+Check the [supported effort levels](https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort) before sharing settings across models. For example, GPT-6.2 Sol requires at least `'low'` on the Responses API. If your runner sets `reasoning.effort` to `'none'`, override it on the specialist as shown above.
+
+See [ModelSettings](#modelsettings) for other options and [reasoning mode and prompt caching](#reasoning-and-prompt-cache-controls) for more control over multi-turn requests.
+
+<a id="advanced-providers-and-observability" />
+
+## Other model providers
+
+The runner passes a model name to a [`ModelProvider`](/openai-agents-js/openai/agents/interfaces/modelprovider), which resolves the name to a [`Model`](/openai-agents-js/openai/agents/interfaces/model). If you already have a `Model` instance, pass it as `model` on an agent or runner. The SDK uses the instance directly.
+
+### AI SDK integration
+
+If your application already uses Vercel's AI SDK, use the [AI SDK adapter](/openai-agents-js/extensions/ai-sdk) to wrap a model and pass it to an agent. The adapter guide covers provider metadata, tool support, and streaming to AI SDK UI.
+
+### Custom model providers
+
+To control how a runner maps names to models, implement `ModelProvider.getModel()` and pass the provider to the `Runner` constructor. You can return an existing model or implement the `Model` interface yourself.
 
 <Code
   lang="typescript"
-  code={gpt5DefaultModelSettingsExample}
-  title="Customize GPT-5 default settings"
+  code={modelCustomProviderExample}
+  title="Minimal custom provider"
 />
 
-If latency and cost matter, start with the default `gpt-5.6-luna` configuration or use `reasoning.effort: "none"` on another GPT-5.x model, then increase reasoning effort only if your task needs more deliberate reasoning.
+To share a provider across your application, call `setDefaultModelProvider()` at startup, before the first run. A runner with its own `modelProvider` keeps using that provider.
 
-#### Non-GPT-5 models
-
-For GPT-6.2 Sol, the SDK defaults to low text verbosity and lets the API choose the reasoning effort. Use `modelSettings: { reasoning: { effort: 'low' } }` to set the effort explicitly. The SDK uses generic `modelSettings` for models outside the GPT-5-and-newer reasoning family.
-
----
+<Code
+  lang="typescript"
+  code={setDefaultModelProviderExample}
+  title="Set a default model provider"
+/>
 
 ## OpenAI provider configuration
 
 ### The OpenAI provider
 
-The default `ModelProvider` resolves names using the OpenAI APIs. It supports two distinct endpoints:
-
-| API | Usage | Call `setOpenAIAPI()` |
-| --- | --- | --- |
-| Chat Completions | Standard chat & function calls | `setOpenAIAPI('chat_completions')` |
-| Responses | New streaming‑first generative API (tool calls, flexible outputs) | `setOpenAIAPI('responses')` _(default)_ |
+The OpenAI provider uses the Responses API by default. If your application requires Chat Completions, call `setOpenAIAPI('chat_completions')` at startup. Call `setOpenAIAPI('responses')` to switch back. To select the API for just one provider, set [`useResponses`](#provider-options-reference) on that provider.
 
 #### Authentication
 
@@ -90,6 +123,18 @@ The default `ModelProvider` resolves names using the OpenAI APIs. It supports tw
 />
 
 You can also plug your own `OpenAI` client via `setDefaultOpenAIClient(client)` if you need custom networking settings. Directly supplied clients must use `openai` 7.2 or later.
+
+#### Tracing credentials
+
+Tracing is already enabled by default in supported server runtimes. Use `setTracingExportApiKey()` only when trace export should use a different credential than the default OpenAI API key.
+
+<Code
+  lang="typescript"
+  code={setTracingExportApiKeyExample}
+  title="Set tracing export API key"
+/>
+
+This sends traces to the [OpenAI dashboard](https://platform.openai.com/traces) using that credential. For exporter customization such as custom ingest endpoints or retry tuning, see the [Tracing guide](/openai-agents-js/guides/tracing#openai-tracing-exporter).
 
 #### Provider options reference
 
@@ -119,6 +164,12 @@ The [Responses streaming protocol](https://developers.openai.com/api/reference/r
 The SDK treats an unsuccessful terminal state as a response that may already have started and is unsafe to replay. For a non-streaming run, the default retry advice does not automatically repeat the request; a custom retry policy must explicitly approve an unsafe replay before the runner can retry it. For a streaming run, the runner does not retry after it emits the raw terminal event, even when a custom retry policy approves unsafe replay. If the unsuccessful response reports usage, the runner still includes that usage in tracing and run accounting. A streamed result retains the usage in `result.state.usage` even though `result.completed` rejects.
 
 An unsuccessful response does not become a successful `ModelResponse`, is not appended to `rawResponses` or session history, and does not execute output items from that response. Streaming consumers can still inspect the original terminal event through the raw model event stream before `result.completed` rejects. Do not treat partial terminal output as replayable history or final output.
+
+#### Responses background mode
+
+For [background mode](https://developers.openai.com/api/docs/guides/background), use the Responses API directly and save the response ID. `OpenAIResponsesModel` forwards `background: true` from `modelSettings.providerData.extraBody`, but the runner does not poll for completion. If a non-streaming request returns `queued` or `in_progress` without a final message, the runner can start another model turn and submit a new request, duplicating work.
+
+If you already started a background response, check its status before resubmitting. `result.lastResponseId` can be `undefined` or refer to a later turn. Once you know the ID of the response you want to check, call `await client.responses.retrieve(responseId)` with your OpenAI client. While the status is `queued` or `in_progress`, wait and check the same ID again. Retrieving a response does not resume the agent run.
 
 #### Chat Completions truncation
 
@@ -185,7 +236,7 @@ Install the provider package and OpenAI client as direct dependencies because th
 npm install @openai/agents-openai openai
 ```
 
-Hosted Multi-agent lets GPT-5.6 models create and coordinate a tree of subagents through the Responses API. This differs from [SDK handoffs](/openai-agents-js/guides/handoffs/) and agents-as-tools: the application does not create local `Agent` objects for hosted subagents or schedule their work. The hosted root agent delegates work, the service coordinates the subagents, and `/root` synthesizes the final answer. See the official [Multi-agent guide](https://developers.openai.com/api/docs/guides/tools-multi-agent) for the beta API behavior and supported models.
+Hosted Multi-agent lets supported models create and coordinate a tree of subagents through the Responses API. The service schedules hosted subagents without requiring your application to create local `Agent` objects for them. The root agent (`/root`) delegates work and synthesizes the final answer. See the official [Multi-agent guide](https://developers.openai.com/api/docs/guides/tools-multi-agent) for the beta API behavior and supported models.
 
 #### Configure the experimental model
 
@@ -235,7 +286,7 @@ Do not combine this model with SDK handoffs, `reasoning.summary`, or `max_tool_c
 
 ### ModelSettings
 
-`ModelSettings` mirrors the OpenAI parameters but is provider‑agnostic.
+Use `modelSettings` on a runner for shared defaults. An agent's explicit settings take precedence over the runner's settings. Supported fields vary by model and provider.
 
 | Field | Type | Notes |
 | --- | --- | --- |
@@ -252,28 +303,24 @@ Do not combine this model with SDK handoffs, `reasoning.summary`, or `max_tool_c
 | `promptCacheRetention` | `'in-memory' \| '24h' \| null` | Controls the legacy maximum prompt-cache retention policy when supported. This is independent of `promptCacheOptions.ttl`. |
 | `promptCacheOptions` | `{ mode?: 'implicit' \| 'explicit'; ttl?: '30m' }` | Controls implicit or explicit prompt-cache breakpoints for GPT-5.6 and later models. |
 | `contextManagement` | `ModelSettingsContextManagement` | Controls provider context management, such as server-side compaction. |
-| `reasoning.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | Reasoning effort for supported gpt-5.x models. `max` is supported by GPT-5.6. |
+| `reasoning.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | Supported [effort levels](#reasoning-and-verbosity) depend on the model and API. |
 | `reasoning.mode` | `'standard' \| 'pro' \| string` | Selects the reasoning execution mode. This setting requires the Responses API. |
 | `reasoning.context` | `'auto' \| 'current_turn' \| 'all_turns' \| null` | Controls which reasoning items are rendered back to the model on later turns. This setting requires the Responses API. |
 | `reasoning.summary` | `'auto' \| 'concise' \| 'detailed'` | Controls how much reasoning summary the model returns. |
-| `text.verbosity` | `'low' \| 'medium' \| 'high'` | Text verbosity for gpt-5.x etc. |
+| `text.verbosity` | `'low' \| 'medium' \| 'high'` | Level of detail in the response text. |
 | `providerData` | `Record<string, any>` | Provider-specific passthrough options forwarded to the underlying model. |
 | `preserveRawUsage` | `boolean` | Preserve a detached, JSON-compatible snapshot of provider usage before SDK normalization on each completed model response. Disabled by default. |
 | `retry` | `ModelRetrySettings` | Runtime-only opt-in retry config. See [Model retries](#model-retries). |
 
-Set `modelSettings` on a runner to share defaults across agents. The agent below uses a `temperature` of `0.7` even if the runner sets it to `0.3`.
-
-<Code lang="typescript" code={modelSettingsExample} title="Model settings" />
-
 The SDK merges `reasoning`, `text`, `promptCacheOptions`, and `retry` field by field. Omit a field to inherit the runner's value, or set it to `undefined` to clear that value. If the agent sets `providerData`, it replaces the runner's entire `providerData` object.
-
-When `timeoutMs` expires, the SDK aborts the current model request attempt. If retry processing neither starts another attempt nor surfaces a different failure, the SDK raises [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror). A run-level abort signal still cancels the whole run. If model retries are enabled, the retry policy evaluates the timeout like another failed attempt; the SDK retries only when that policy opts in and the request is safe to replay or the application explicitly approves an unsafe replay.
 
 Set `preserveRawUsage: true` when you need provider-specific usage fields or need to distinguish an omitted field from a normalized zero. OpenAI Responses, OpenAI Chat Completions, and AI SDK-backed models support it for streaming and non-streaming runs. Preservation is best-effort: if a provider does not return usage or returns a value that cannot be safely copied as plain JSON-compatible data, `rawUsage` remains `undefined`. See [Raw responses](/openai-agents-js/guides/results#raw-responses) for how to access the preserved payload.
 
-#### GPT-5.6 reasoning and prompt-cache controls
+<a id="gpt-56-reasoning-and-prompt-cache-controls" />
 
-GPT-5.6 adds request-level reasoning modes and explicit prompt-cache breakpoints. `reasoning.mode` and `reasoning.context` are Responses-only settings. `OpenAIChatCompletionsModel` warns once and ignores them, or raises a `UserError` before the request when strict feature validation is enabled. `reasoning.effort` remains available on supported Chat Completions models.
+#### Reasoning and prompt-cache controls
+
+On supported Responses models, set `reasoning.mode` to select a reasoning mode and `reasoning.context` to control which earlier reasoning items the model can use. Both settings require the Responses API. `OpenAIChatCompletionsModel` warns once and ignores them, or raises a `UserError` before the request when strict feature validation is enabled. `reasoning.effort` remains available on supported Chat Completions models.
 
 `promptCacheOptions` is forwarded by both the Responses and Chat Completions model paths. The default `implicit` mode lets OpenAI choose an automatic breakpoint in addition to any explicit breakpoints. Set `mode: 'explicit'` to use only content parts marked with `promptCacheBreakpoint: { mode: 'explicit' }`. The currently supported minimum cache lifetime is `30m`.
 
@@ -285,9 +332,17 @@ GPT-5.6 adds request-level reasoning modes and explicit prompt-cache breakpoints
 
 Explicit breakpoints are supported on GPT-5.6 and later models. The supported content-part types and breakpoint limits vary by API; see the official [prompt cache breakpoint guide](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-breakpoints) for current details.
 
+### Model call timeouts
+
+Set `modelSettings.timeoutMs` to limit each model request attempt in milliseconds. When the timeout expires, the SDK aborts that attempt. If retry processing neither starts another attempt nor surfaces a different failure, the SDK raises [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror). A run-level abort signal still cancels the whole run. If model retries are enabled, the retry policy evaluates the timeout like another failed attempt; the SDK retries only when that policy opts in and the request is safe to replay or the application explicitly approves an unsafe replay.
+
 ### Model retries
 
-Retries are runtime-only and opt-in. The SDK does not retry model requests unless you configure `modelSettings.retry` and your policy returns a retry decision.
+To enable runner retries, set a `policy` and a positive `maxRetries` in `modelSettings.retry`. The policy applies only at runtime. The runner retries a failed model call only when the policy and the [safety checks](#safety-boundaries) allow it.
+
+By default, the [OpenAI TypeScript client](https://github.com/openai/openai-node#retries) retries some HTTP requests after errors such as a rate limit (HTTP 429). On the first attempt of each model call, the client can retry before the runner sees the error. Client retries do not count toward `modelSettings.retry.maxRetries`. When the runner retries the call, the built-in Responses and Chat Completions models disable client retries for that attempt.
+
+Setting `modelSettings.retry.maxRetries` to `0` disables only runner retries. To disable HTTP retries from the first attempt, set `maxRetries: 0` on the OpenAI client. Pass that client to `OpenAIProvider` through the `openAIClient` option.
 
 <Code lang="typescript" code={retryExample} title="Opt in to model retries" />
 
@@ -295,7 +350,7 @@ Retries are runtime-only and opt-in. The SDK does not retry model requests unles
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `maxRetries` | `number` | Number of retry attempts allowed after the initial request. |
+| `maxRetries` | `number` | Maximum number of times the runner can retry a model call after the first attempt. |
 | `backoff` | `{ initialDelayMs?, maxDelayMs?, multiplier?, jitter? }` | Default delay strategy when the policy retries without returning `delayMs`. `backoff.maxDelayMs` caps this computed backoff delay only; it does not cap explicit `delayMs` values returned by a policy or retry-after hints. |
 | `policy` | `RetryPolicy` | Callback that decides whether to retry. This function is runtime-only and is not serialized into persisted run state. |
 
@@ -361,50 +416,8 @@ Set any `model`, `modelSettings`, and `tools` previously supplied by the saved p
 
 ---
 
-## Advanced providers and observability
-
-### Custom model providers
-
-Implementing your own provider is straightforward – implement `ModelProvider` and `Model` and pass the provider to the `Runner` constructor:
-
-<Code
-  lang="typescript"
-  code={modelCustomProviderExample}
-  title="Minimal custom provider"
-/>
-
-If you want every `run()` call and every newly constructed `Runner` to use the same provider by default, set it once during app startup:
-
-<Code
-  lang="typescript"
-  code={setDefaultModelProviderExample}
-  title="Set a default model provider"
-/>
-
-This is useful when your app standardizes on a non-OpenAI provider and you do not want to pass a custom `Runner` everywhere.
-
-#### AI SDK integration
-
-If you want to use non-OpenAI models without implementing `ModelProvider` yourself, see [Using any model with Vercel's AI SDK](/openai-agents-js/extensions/ai-sdk). That adapter lets you plug an AI SDK model into the Agents runtime directly, which is useful when your app already standardizes on AI SDK providers or you want access to the wider provider ecosystem. It also documents how Agents SDK `providerData` maps to AI SDK `providerMetadata`, plus the stream helpers available for AI SDK UI routes.
-
----
-
-### Tracing credentials
-
-Tracing is already enabled by default in supported server runtimes. Use `setTracingExportApiKey()` only when trace export should use a different credential than the default OpenAI API key:
-
-<Code
-  lang="typescript"
-  code={setTracingExportApiKeyExample}
-  title="Set tracing export API key"
-/>
-
-This sends traces to the [OpenAI dashboard](https://platform.openai.com/traces) using that credential. For exporter customization such as custom ingest endpoints or retry tuning, see the [Tracing guide](/openai-agents-js/guides/tracing#openai-tracing-exporter).
-
----
-
 ## Next steps
 
 - Explore [running agents](/openai-agents-js/guides/running-agents).
-- Give your models super‑powers with [tools](/openai-agents-js/guides/tools).
+- Connect agents to [tools](/openai-agents-js/guides/tools).
 - Add [guardrails](/openai-agents-js/guides/guardrails) or [tracing](/openai-agents-js/guides/tracing) as needed.

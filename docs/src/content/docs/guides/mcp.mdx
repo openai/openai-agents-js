@@ -9,6 +9,7 @@ import hostedExample from '../../../../../examples/docs/mcp/hosted.ts?raw';
 import hostedStreamExample from '../../../../../examples/docs/mcp/hostedStream.ts?raw';
 import hostedHITLExample from '../../../../../examples/docs/mcp/hostedHITL.ts?raw';
 import hostedConnectorExample from '../../../../../examples/docs/mcp/hostedConnector.ts?raw';
+import listRemoteToolsExample from '../../../../../examples/docs/mcp/listRemoteTools.ts?raw';
 import streamableHttpExample from '../../../../../examples/docs/mcp/streamableHttp.ts?raw';
 import stdioExample from '../../../../../examples/docs/mcp/stdio.ts?raw';
 import toolFilterExample from '../../../../../examples/docs/mcp/tool-filter.ts?raw';
@@ -140,7 +141,17 @@ Notes:
 
 ## 2. Streamable HTTP MCP servers
 
-When your Agent talks directly to a Streamable HTTP MCP server—local or remote—instantiate `MCPServerStreamableHttp` with the server `url`, `name`, and any optional settings:
+In Node.js, call `listTools()` on a connected MCP server to get the tool definitions without calling a tool or a model. The `listRemoteTools` helper below extracts the names and calls `close()` in `finally`, even if listing fails.
+
+<Code
+  lang="typescript"
+  code={listRemoteToolsExample}
+  title="List remote tools without running an agent"
+/>
+
+Pass `listRemoteTools` the URL of a trusted Streamable HTTP server that accepts anonymous requests. The function contacts the server without sending an MCP token and requires no OpenAI API key.
+
+To let an agent use the tools, pass the server to the agent's `mcpServers` option and keep the connection open until the run finishes.
 
 <Code
   lang="typescript"
@@ -155,7 +166,8 @@ Constructor options:
 | `url` | `string` | Streamable HTTP server URL. |
 | `name` | `string` | Optional label for the server. |
 | `cacheToolsList` | `boolean` | Cache tools list to reduce latency. |
-| `clientSessionTimeoutSeconds` | `number` | Timeout for MCP client sessions. |
+| `maxListPages` | `number` | Maximum number of successful pages per `listTools()` call. Use a positive integer (default `64`). If another page is needed at the limit, the call fails without returning or caching a partial list. |
+| `clientSessionTimeoutSeconds` | `number` | Timeout in seconds for connection setup and each tool listing request (default `5`). |
 | `toolFilter` | `MCPToolFilterCallable \| MCPToolFilterStatic` | Filter available tools. |
 | `toolMetaResolver` | `MCPToolMetaResolver` | Inject per-call MCP `_meta` request fields. |
 | `toolInputGuardrails` | `ToolInputGuardrailDefinition[]` | Run these guardrails before every tool call converted from this server. |
@@ -163,15 +175,15 @@ Constructor options:
 | `useStructuredContent` | `boolean` | Use JSON-serialized MCP `structuredContent` as the model-visible output when available and the result is not an error. Defaults to `false`. |
 | `customDataExtractor` | `MCPToolCustomDataExtractor` | Attach SDK-only JSON metadata to emitted local MCP tool output items. The callback can read MCP result `_meta`, `structuredContent`, `isError`, and the model-visible tool output. |
 | `errorFunction` | `MCPToolErrorFunction \| null` | Map MCP call failures to model-visible text. |
-| `timeout` | `number` | Per-request timeout (milliseconds). |
+| `timeout` | `number` | Timeout in milliseconds for each tool call (default `60000`). |
 | `logger` | `Logger` | Custom logger. |
 | `authProvider` | `OAuthClientProvider` | OAuth provider from the MCP TypeScript SDK. |
-| `requestInit` | `RequestInit` | Fetch init options for requests. |
+| `requestInit` | `RequestInit` | Pass fetch options. For example, set `requestInit.headers` to send a custom `User-Agent` or `Authorization` header. |
 | `fetch` | `FetchLike` | Custom fetch implementation. |
 | `reconnectionOptions` | `StreamableHTTPReconnectionOptions` | Reconnection tuning options. |
 | `sessionId` | `string` | Explicit session id for MCP connections. |
 
-The constructor also accepts additional MCP TypeScript‑SDK options such as `authProvider`, `requestInit`, `fetch`, `reconnectionOptions`, and `sessionId`. See the [MCP TypeScript SDK repository](https://github.com/modelcontextprotocol/typescript-sdk) and its documents for details.
+See the [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) for details about authentication and transport options.
 
 **Credentials across handoffs.** A handoff does not change how a shared `MCPServerStreamableHttp` instance authenticates requests. If two agents share an instance that uses only a fixed `Authorization` header in `requestInit.headers`, the MCP server receives the same credential before and after the handoff. If you configure an `authProvider`, the provider can supply a different token for each request.
 
@@ -198,7 +210,8 @@ Constructor options:
 | `env` | `Record<string, string>` | Environment variables for the server process. |
 | `cwd` | `string` | Working directory for the server process. |
 | `cacheToolsList` | `boolean` | Cache tools list to reduce latency. |
-| `clientSessionTimeoutSeconds` | `number` | Timeout for MCP client sessions. |
+| `maxListPages` | `number` | Maximum number of successful pages per `listTools()` call. Use a positive integer (default `64`). If another page is needed at the limit, the call fails without returning or caching a partial list. |
+| `clientSessionTimeoutSeconds` | `number` | Timeout in seconds for connection setup and each tool listing request (default `5`). |
 | `name` | `string` | Optional label for the server. |
 | `encoding` | `string` | Encoding for stdio streams. |
 | `encodingErrorHandler` | `'strict' \| 'ignore' \| 'replace'` | Encoding error strategy. |
@@ -209,8 +222,10 @@ Constructor options:
 | `useStructuredContent` | `boolean` | Use JSON-serialized MCP `structuredContent` as the model-visible output when available and the result is not an error. Defaults to `false`. |
 | `customDataExtractor` | `MCPToolCustomDataExtractor` | Attach SDK-only JSON metadata to emitted local MCP tool output items. The callback can read MCP result `_meta`, `structuredContent`, `isError`, and the model-visible tool output. |
 | `errorFunction` | `MCPToolErrorFunction \| null` | Map MCP call failures to model-visible text. |
-| `timeout` | `number` | Per-request timeout (milliseconds). |
+| `timeout` | `number` | Timeout in milliseconds for each tool call (default `60000`). |
 | `logger` | `Logger` | Custom logger. |
+
+In a local MCP server's `customDataExtractor` callback, read `context.toolOutput` (typed as `unknown`) to inspect the output after any output guardrails run. When `useStructuredContent` is enabled and a non-error result includes `structuredContent`, the SDK serializes that object to a JSON string. Otherwise, the SDK uses the first block if `content` has exactly one block, or the full array in all other cases. You can also read the original `structuredContent` object from `context.structuredContent` and the result's `_meta` from `context.resultMeta` when available.
 
 ## Managing MCP server lifecycle
 
@@ -271,7 +286,7 @@ Then you can write:
 
 ## Other things to know
 
-For **Streamable HTTP** and **Stdio** servers, each time an `Agent` runs it may call `list_tools()` to discover available tools. Because that round‑trip can add latency—especially to remote servers—you can cache the results in memory by passing `cacheToolsList: true` to `MCPServerStdio` or `MCPServerStreamableHttp`.
+For **Streamable HTTP** and **Stdio** servers, each time an `Agent` runs it may call `listTools()` to discover available tools. Because that round‑trip can add latency—especially to remote servers—you can cache the results in memory by passing `cacheToolsList: true` to `MCPServerStdio` or `MCPServerStreamableHttp`.
 
 Only enable this if you're confident the tool list won't change. To invalidate the cache later, call `invalidateToolsCache()` on the server instance. If you are using shared MCP tool caching via `getAllMcpTools(...)`, you can also invalidate by server name with `invalidateServerToolsCache(serverName)`.
 

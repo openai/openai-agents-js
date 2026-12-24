@@ -1,3 +1,5 @@
+import { tool } from '@openai/agents-core';
+import { z } from 'zod';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAIRealtimeBase } from '../src/openaiRealtimeBase';
 import { OpenAIRealtimeWebSocket } from '../src/openaiRealtimeWebsocket';
@@ -112,6 +114,127 @@ describe('OpenAIRealtimeWebSocket', () => {
   it('muted getter returns null', () => {
     const ws = new OpenAIRealtimeWebSocket();
     expect(ws.muted).toBeNull();
+  });
+
+  it.each(['alloy', undefined])(
+    'discards the preview voice when connecting with agent voice %s',
+    async (voice) => {
+      const session = new RealtimeSession(
+        new RealtimeAgent({ name: 'A', voice }),
+        { transport: 'websocket' },
+      );
+      const preview = await session.getInitialSessionConfig({
+        audio: { output: { voice: 'marin', speed: 1.2 } },
+      });
+
+      // Check the serialized update because nested voice takes precedence on the wire.
+      const connecting = session.connect({ apiKey: 'ek_test' });
+      await vi.runAllTimersAsync();
+      await connecting;
+      const output = sentPayloads()[0].session.audio.output;
+      expect(output.voice).toBe(voice);
+      expect(output.speed).toBe(1.2);
+      expect(preview).toMatchObject({ audio: { output: { voice: 'marin' } } });
+      session.close();
+    },
+  );
+
+  it.each([undefined, 'auto'] as const)(
+    'preserves tool choice %s when previewing during API key resolution',
+    async (toolChoice) => {
+      const session = new RealtimeSession(
+        new RealtimeAgent({ name: 'First' }),
+        {
+          transport: 'websocket',
+        },
+      );
+      if (toolChoice) {
+        await session.getInitialSessionConfig({ toolChoice });
+      }
+
+      const connecting = session.connect({
+        apiKey: async () => {
+          const preview = await session.getInitialSessionConfig({
+            toolChoice: 'none',
+          });
+          expect(preview.toolChoice).toBe('none');
+          return 'ek_test';
+        },
+      });
+      await vi.runAllTimersAsync();
+      await connecting;
+      await session.updateAgent(
+        new RealtimeAgent({
+          name: 'Next',
+          tools: [
+            tool({
+              name: 'get_weather',
+              description: 'Get the weather.',
+              parameters: z.object({}),
+              execute: async () => 'Sunny',
+            }),
+          ],
+        }),
+      );
+
+      const [initial, updated] = sentPayloads();
+      expect(initial.session.tool_choice).toBe(toolChoice);
+      expect(updated.session.tools).toMatchObject([{ name: 'get_weather' }]);
+      expect(updated.session.tool_choice).toBe(toolChoice);
+      session.close();
+    },
+  );
+
+  it('allows a new configuration seed after API key resolution fails', async () => {
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'First' }), {
+      transport: 'websocket',
+    });
+    await expect(
+      session.connect({
+        apiKey: async () => {
+          throw new Error('Key unavailable');
+        },
+      }),
+    ).rejects.toThrow('Key unavailable');
+
+    await session.getInitialSessionConfig({ toolChoice: 'none' });
+    const retry = session.connect({ apiKey: 'ek_retry' });
+    await vi.runAllTimersAsync();
+    await retry;
+    expect(sentPayloads()[0].session.tool_choice).toBe('none');
+    session.close();
+  });
+
+  it('keeps a retry isolated when a closed connection settles during setup', async () => {
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'First' }), {
+      transport: 'websocket',
+    });
+    const started = createDeferred<void>();
+    const key = createDeferred<string>();
+    const first = session.connect({
+      apiKey: () => {
+        started.resolve();
+        return key.promise;
+      },
+    });
+    await started.promise;
+    session.close();
+    const closed = expect(first).rejects.toThrow(
+      'closed before setup completed',
+    );
+    const retry = session.connect({
+      apiKey: async () => {
+        await closed;
+        await session.getInitialSessionConfig({ toolChoice: 'none' });
+        return 'ek_retry';
+      },
+    });
+    key.resolve('ek_stale');
+    await vi.runAllTimersAsync();
+    await retry;
+    await session.updateAgent(new RealtimeAgent({ name: 'Next' }));
+    expect(sentPayloads()[1].session.tool_choice).toBeUndefined();
+    session.close();
   });
 
   it('restores the transport model after a connection override', async () => {

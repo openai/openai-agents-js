@@ -190,7 +190,15 @@ class RunResultBase<
    * For the model data that can be used as inputs for the next agent run, use the `output` property.
    */
   get newItems(): RunItem[] {
-    return this.state._generatedItems;
+    const items = this.state._generatedItems;
+    const pending = this.state._pendingSessionWrite;
+    return pending?.unpublishedApprovals
+      ? items.filter(
+          (item, index) =>
+            index < pending.alreadyPersistedCount ||
+            item.type !== 'tool_approval_item',
+        )
+      : items;
   }
 
   /**
@@ -297,6 +305,8 @@ export class RunResult<
   }
 }
 
+type StreamFailureStage = 'model' | 'input_guardrail' | 'output_guardrail';
+
 /**
  * The result of an agent run in streaming mode.
  */
@@ -362,6 +372,7 @@ export class StreamedRunResult<
 
   #error: unknown = null;
   #hasError = false;
+  #failure?: { error: unknown; stage: StreamFailureStage };
   #combinedSignal?: AbortSignal;
   #abortSignalSnapshot?: AbortSignal;
   #abortController: AbortController;
@@ -499,6 +510,7 @@ export class StreamedRunResult<
    * Indicates that the stream has been completed
    */
   _done() {
+    this.#failure = undefined;
     if (!this.cancelled) {
       if (!this.#streamTerminal) {
         this.#streamTerminal = { type: 'done' };
@@ -507,6 +519,11 @@ export class StreamedRunResult<
     }
     this.#completedPromiseResolve?.();
     this.#detachAbortHandler();
+  }
+
+  /** @internal Records a candidate until the runner selects the terminal error. */
+  _recordFailure(error: unknown, stage: StreamFailureStage) {
+    this.#failure = { error, stage };
   }
 
   /**
@@ -547,6 +564,9 @@ export class StreamedRunResult<
     if (!this.#hasError) {
       this.#hasError = true;
       this.#error = err;
+      if (this.cancelled || this.#failure?.error !== err) {
+        this.#failure = undefined;
+      }
       this.#completedPromiseReject?.(err);
       this.#completedPromise.catch((e) => {
         logModelAndToolActionDebug(logger, 'Resulted in an error:', e);
@@ -583,6 +603,15 @@ export class StreamedRunResult<
    */
   get error() {
     return this.#error;
+  }
+
+  /**
+   * The source of the terminal error reported by `completed` and `error`.
+   * Undefined while running, after success or cancellation, or when the source
+   * is unknown. A failed attempt that succeeds on retry leaves no diagnostic.
+   */
+  get failureStage(): StreamFailureStage | undefined {
+    return this.#hasError ? this.#failure?.stage : undefined;
   }
 
   /**

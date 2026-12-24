@@ -563,7 +563,10 @@ function functionCall(name, callId, args = '{}') {
 }
 
 const outputs = {};
-const minimalAgent = new sdk.Agent({ name: 'HistoricalAgent' });
+const minimalAgent = new sdk.Agent({
+  name: 'HistoricalAgent',
+  ...(schemaVersion === '1.27' ? { mcpConfig: { toolNeedsApproval: true } } : {}),
+});
 let minimalState = new sdk.RunState(
   new sdk.RunContext({ fixture: 'minimal' }),
   'hello',
@@ -598,6 +601,25 @@ if (schemaVersion === '1.26') {
     minimalAgent,
   );
   minimalState.approve(request, { alwaysApprove: true });
+}
+if (schemaVersion === '1.28') {
+  // Preserve the reviewed null argument of a local MCP tool.
+  const [lookup] = await sdk.getAllMcpTools([{
+    name: 'historical',
+    listTools: async () => [{
+      name: 'lookup',
+      inputSchema: { type: 'object', properties: { note: { type: ['string', 'null'] } } },
+    }],
+  }]);
+  lookup.needsApproval = async () => true;
+  const agent = new sdk.Agent({
+    name: 'HistoricalAgent',
+    model: new QueueModel([[functionCall('lookup', 'lookup-call', '{"note":null}')]]),
+    tools: [lookup],
+  });
+  const paused = await new sdk.Runner({ tracingDisabled: true }).run(agent, 'hello', { context: { fixture: 'minimal' }, maxTurns: 3 });
+  minimalState = paused.state;
+  minimalState.approve(paused.interruptions[0]);
 }
 outputs.minimal = JSON.parse(minimalState.toString());
 

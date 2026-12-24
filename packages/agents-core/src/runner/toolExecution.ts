@@ -1,3 +1,7 @@
+import {
+  nativeActionName,
+  startResumedNativeAction,
+} from './nativeToolBinding';
 import { cooperativeSignal } from './cooperativeCancellation';
 import {
   FunctionToolApprovalInputError,
@@ -6,6 +10,7 @@ import {
 import {
   getToolInvocationFingerprint,
   registerFunctionToolInvocation,
+  stableStringify,
 } from '../toolInvocation';
 import { FunctionCallResultItem } from '../types/protocol';
 import { Agent, AgentOutputType, ToolsToFinalOutputResult } from '../agent';
@@ -13,7 +18,11 @@ import {
   setAgentToolParentRunConfigOnDetails,
   setToolCallParentSpanOnDetails,
 } from '../agentToolRunConfig';
-import { consumeAgentToolRunResult } from '../agentToolRunResults';
+import {
+  bindAgentToolRun,
+  closeAgentToolRun,
+  type AgentToolRun,
+} from '../agentToolRunResults';
 import {
   preparedAgentToolResumes,
   preparedAgentToolState,
@@ -47,6 +56,8 @@ import {
   RunHandoffOutputItem,
   RunItem,
   RunMessageOutputItem,
+  bindMcpApprovalArguments,
+  getInputGuardrailToolCall,
   RunToolApprovalItem,
   RunToolCallItem,
   RunToolCallOutputItem,
@@ -73,6 +84,10 @@ import {
   hasInspectableFunctionToolArguments,
   setFunctionToolPreparedInput,
   validateFunctionToolOutput,
+  finishAgentToolRun,
+  takeChildComputers,
+  computerToolForRun,
+  initComputerOnce,
   resolveComputer,
   Tool,
 } from '../tool';
@@ -115,7 +130,8 @@ import {
 } from './toolOutputNormalization';
 import {
   runToolInputGuardrails,
-  runToolOutputGuardrails,
+  runFunctionToolInputGuardrails,
+  runFunctionToolOutputGuardrails,
 } from '../utils/toolGuardrails';
 import type {
   ToolInputGuardrailResult,
@@ -134,6 +150,7 @@ import type {
   ToolRunShell,
 } from './types';
 import { SingleStepResult } from './steps';
+import { deferredInputTools } from './pendingInput';
 import {
   getRunStateUsageRecorder,
   setToolUsageRecorder,
@@ -760,6 +777,7 @@ function buildApprovalRequestResult<TContext>(
     getFunctionToolIdentity(toolRun),
     getFunctionToolStateKey(toolRun.tool),
   );
+  bindMcpApprovalArguments(item, toolRun.tool);
   if (isMcpToolApprovalRequiredPerCall(toolRun.tool)) {
     deps.state._context._bindMcpApprovalRequest(item);
   }
@@ -1169,13 +1187,16 @@ async function handleFunctionApproval<TContext>(
     let guardrailFailed = false;
     let guardrailError: unknown;
     try {
-      inputGuardrailResult = await runFunctionToolInputGuardrails({
+      inputGuardrailResult = await runToolInputGuardrails({
         guardrails: toolRun.tool.inputGuardrails,
         context: state._context,
         agent,
-        toolCall: getFunctionToolCallbackToolCall(
-          toolRun.toolCall,
-          redactedBeforeGuardrails,
+        toolCall: getInputGuardrailToolCall(
+          toolRun.tool,
+          getFunctionToolCallbackToolCall(
+            toolRun.toolCall,
+            redactedBeforeGuardrails,
+          ),
         ),
         onResult: (result) => {
           guardrailResults.push(result);
@@ -1241,28 +1262,6 @@ async function buildInputGuardrailRejectionResult<TContext>(
   return buildFunctionFailureResult(deps, toolRun, output);
 }
 
-async function runFunctionToolInputGuardrails<TContext>({
-  guardrails,
-  context,
-  agent,
-  toolCall,
-  onResult,
-}: {
-  guardrails?: ToolRunFunction<TContext>['tool']['inputGuardrails'];
-  context: RunContext<TContext>;
-  agent: Agent<TContext, any>;
-  toolCall: protocol.FunctionCallItem;
-  onResult?: (result: ToolInputGuardrailResult) => void;
-}): Promise<ToolInputGuardrailCheckResult> {
-  return runToolInputGuardrails({
-    guardrails,
-    context,
-    agent,
-    toolCall,
-    onResult,
-  });
-}
-
 async function runApprovedFunctionTool<TContext>(
   deps: FunctionToolCallDeps<TContext>,
   toolRun: ToolRunFunction<TContext>,
@@ -1272,6 +1271,22 @@ async function runApprovedFunctionTool<TContext>(
   onInvalidOutputFailure?: (failure: InvalidToolOutputFailure) => void,
 ): Promise<FunctionToolResult<TContext>> {
   const { agent, runner, state, agentToolParentRunConfig, signal } = deps;
+  const approvedArguments = toolRun.mcpToolBinding
+    ? state._context._approvedMcpArguments(agent, toolRun.toolCall.callId)
+    : undefined;
+  if (approvedArguments !== undefined && !invalidInputFailure) {
+    // Compare the effective input, since the raw call and recipient can both
+    // remain unchanged when a child rebuilds its tools on resume.
+    const effective = preparedInput?.result.success
+      ? preparedInput.result.value
+      : JSON.parse(toolRun.toolCall.arguments);
+    if (approvedArguments !== stableStringify(effective)) {
+      throw new UserError(
+        'The approved MCP tool arguments have changed. Restore the saved run and review the new arguments before approving.',
+        state,
+      );
+    }
+  }
   const toolName = getFunctionToolIdentity(toolRun);
   const stateKeys = getFunctionToolPendingStateKeys(toolRun);
   return withTracedFunctionTool(deps, toolRun, async (span, traceToolName) => {
@@ -1302,6 +1317,8 @@ async function runApprovedFunctionTool<TContext>(
     let invocationPending = false;
     let cancellationFinalizationAttempted = false;
     let committedOutputOnFailure = false;
+    let agentToolRun: AgentToolRun | undefined;
+    let checkpointSaved = false;
     const buildSiblingCancellationResult = () => {
       if (toolStarted) {
         toolStarted = false;
@@ -1332,18 +1349,24 @@ async function runApprovedFunctionTool<TContext>(
       let inputGuardrailFailed = false;
       let inputGuardrailError: unknown;
       try {
-        inputGuardrailResult = await runFunctionToolInputGuardrails({
-          guardrails: toolRun.tool.inputGuardrails,
-          context: state._context,
-          agent,
-          toolCall: getFunctionToolCallbackToolCall(
-            toolRun.toolCall,
-            redactedBeforeInputGuardrails,
-          ),
-          onResult: (result) => {
-            inputGuardrailResults.push(result);
+        inputGuardrailResult = await runFunctionToolInputGuardrails(
+          {
+            guardrails: toolRun.tool.inputGuardrails,
+            context: state._context,
+            agent,
+            toolCall: getInputGuardrailToolCall(
+              toolRun.tool,
+              getFunctionToolCallbackToolCall(
+                toolRun.toolCall,
+                redactedBeforeInputGuardrails,
+              ),
+            ),
+            onResult: (result) => {
+              inputGuardrailResults.push(result);
+            },
           },
-        });
+          span,
+        );
       } catch (error) {
         inputGuardrailFailed = true;
         inputGuardrailError = error;
@@ -1470,6 +1493,11 @@ async function runApprovedFunctionTool<TContext>(
             value: prepared.state,
           });
         }
+        agentToolRun = bindAgentToolRun(toolDetails);
+        if (resumeState) {
+          agentToolRun.resume = () =>
+            takeChildComputers(state, toolRun.toolCall.callId);
+        }
         setToolUsageRecorder(toolDetails, getRunStateUsageRecorder(state));
         setAgentToolParentRunConfigOnDetails(
           toolDetails,
@@ -1482,12 +1510,20 @@ async function runApprovedFunctionTool<TContext>(
         );
         invocationPending = true;
         signal?.throwIfAborted();
-        const invokedToolOutput = await invokeFunctionTool({
-          tool: toolRun.tool,
-          runContext: state._context,
-          input: toolRun.toolCall.arguments,
-          details: toolDetails,
-        });
+        const staging =
+          state._currentStep && deferredInputTools.get(state._currentStep);
+        if (staging) staging.active++;
+        let invokedToolOutput: unknown;
+        try {
+          invokedToolOutput = await invokeFunctionTool({
+            tool: toolRun.tool,
+            runContext: state._context,
+            input: toolRun.toolCall.arguments,
+            details: toolDetails,
+          });
+        } finally {
+          if (staging) staging.active--;
+        }
         executionStatus = 'executed';
         invocationPending = false;
         throwIfRedactionPromoted(redactedBeforeInvocation);
@@ -1497,19 +1533,22 @@ async function runApprovedFunctionTool<TContext>(
         const redactedBeforeOutputGuardrails = refreshRedaction();
         const outputGuardrailResults: ToolOutputGuardrailResult[] = [];
         try {
-          toolOutput = await runToolOutputGuardrails({
-            guardrails: toolRun.tool.outputGuardrails,
-            context: state._context,
-            agent,
-            toolCall: getFunctionToolCallbackToolCall(
-              toolRun.toolCall,
-              redactedBeforeOutputGuardrails,
-            ),
-            toolOutput: invokedToolOutput,
-            onResult: (result) => {
-              outputGuardrailResults.push(result);
+          toolOutput = await runFunctionToolOutputGuardrails(
+            {
+              guardrails: toolRun.tool.outputGuardrails,
+              context: state._context,
+              agent,
+              toolCall: getFunctionToolCallbackToolCall(
+                toolRun.toolCall,
+                redactedBeforeOutputGuardrails,
+              ),
+              toolOutput: invokedToolOutput,
+              onResult: (result) => {
+                outputGuardrailResults.push(result);
+              },
             },
-          });
+            span,
+          );
         } catch (guardrailError) {
           if (
             outputGuardrailResults.some(
@@ -1596,7 +1635,7 @@ async function runApprovedFunctionTool<TContext>(
         executionStatus,
       );
 
-      const nestedRunResult = consumeAgentToolRunResult(toolRun.toolCall) as
+      const nestedRunResult = agentToolRun?.result as
         RunResult<TContext, Agent<TContext, any>> | undefined;
       const nestedInterruptions = nestedRunResult?.interruptions;
       let saveNestedCheckpoint: (() => void) | undefined;
@@ -1604,13 +1643,15 @@ async function runApprovedFunctionTool<TContext>(
         const checkpoint = nestedRunResult.state._serializeForCheckpoint();
         const [stateKey, ...aliases] =
           stateKeys.length > 0 ? stateKeys : [toolName];
-        saveNestedCheckpoint = () =>
+        saveNestedCheckpoint = () => {
           state.setPendingAgentToolRun(
             stateKey,
             toolRun.toolCall.callId,
             JSON.stringify(checkpoint),
             aliases,
           );
+          checkpointSaved = true;
+        };
         if (
           checkpoint.generatedItems.some(
             (item) =>
@@ -1752,6 +1793,19 @@ async function runApprovedFunctionTool<TContext>(
         throw invalidInputFailure.error;
       }
       throw error;
+    } finally {
+      if (agentToolRun) {
+        closeAgentToolRun(agentToolRun);
+        if (agentToolRun.interrupted) {
+          await finishAgentToolRun(
+            state,
+            toolRun.toolCall.callId,
+            agentToolRun.interrupted,
+            checkpointSaved,
+          );
+          agentToolRun.interrupted = undefined;
+        }
+      }
     }
   });
 }
@@ -2202,6 +2256,7 @@ export async function executeShellActions(
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
+  validateResume?: (starting?: ToolRunShell | ToolRunApplyPatch) => void,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2220,20 +2275,17 @@ export async function executeShellActions(
       continue;
     }
     const toolCallKey = getToolCallKey(toolCall) ?? toolCall.callId;
-    if (!shellTool.shell) {
+    if (!shellTool.shell && !validateResume) {
       _logger.warn(
         `Skipping shell action for tool "${shellTool.name}" because no local shell implementation is configured.`,
       );
       continue;
     }
-    const approvalItem = new RunToolApprovalItem(
-      toolCall,
-      agent,
-      shellTool.name,
-    );
+    const approvalName = nativeActionName(action);
+    const approvalItem = new RunToolApprovalItem(toolCall, agent, approvalName);
     const approvalDecision = await handleToolApprovalDecision({
       runContext,
-      toolName: shellTool.name,
+      toolName: approvalName,
       approvalItem,
       needsApproval: () =>
         shellTool.needsApproval(runContext, toolCall.action, toolCallKey),
@@ -2245,7 +2297,7 @@ export async function executeShellActions(
           runContext,
           toolType: 'shell',
           approvalItem,
-          toolName: shellTool.name,
+          toolName: approvalName,
           callId: toolCallKey,
           toolErrorFormatter,
         });
@@ -2280,8 +2332,8 @@ export async function executeShellActions(
           span.spanData.input = JSON.stringify(toolCall.action);
         }
 
-        if (
-          !startLocalAction(
+        const start = () =>
+          startLocalAction(
             runner,
             runContext,
             agent,
@@ -2289,7 +2341,11 @@ export async function executeShellActions(
             toolCall,
             signal,
             span,
-          )
+          );
+        if (
+          !(validateResume
+            ? startResumedNativeAction(action, validateResume, start)
+            : start())
         ) {
           return buildCancellationItem();
         }
@@ -2299,7 +2355,7 @@ export async function executeShellActions(
         let maxOutputLength: number | undefined;
 
         try {
-          const shellResult = await shellTool.shell.run(toolCall.action);
+          const shellResult = await shellTool.shell!.run(toolCall.action);
           shellOutputs = shellResult.output ?? [];
 
           if (shellResult.providerData) {
@@ -2379,6 +2435,7 @@ export async function executeApplyPatchOperations(
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
+  validateResume?: (starting?: ToolRunShell | ToolRunApplyPatch) => void,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2398,14 +2455,11 @@ export async function executeApplyPatchOperations(
     }
     const toolCallKey = getToolCallKey(toolCall) ?? toolCall.callId;
     const editorContext = { runContext, toolCallId: toolCallKey };
-    const approvalItem = new RunToolApprovalItem(
-      toolCall,
-      agent,
-      applyPatchTool.name,
-    );
+    const approvalName = nativeActionName(action);
+    const approvalItem = new RunToolApprovalItem(toolCall, agent, approvalName);
     const approvalDecision = await handleToolApprovalDecision({
       runContext,
-      toolName: applyPatchTool.name,
+      toolName: approvalName,
       approvalItem,
       needsApproval: () =>
         applyPatchTool.needsApproval(
@@ -2421,7 +2475,7 @@ export async function executeApplyPatchOperations(
           runContext,
           toolType: 'apply_patch',
           approvalItem,
-          toolName: applyPatchTool.name,
+          toolName: approvalName,
           callId: toolCallKey,
           toolErrorFormatter,
         });
@@ -2452,8 +2506,11 @@ export async function executeApplyPatchOperations(
           span.spanData.input = JSON.stringify(toolCall.operation);
         }
 
-        if (
-          !startLocalAction(
+        const extractor = validateResume
+          ? applyPatchTool.customDataExtractor
+          : undefined;
+        const start = () =>
+          startLocalAction(
             runner,
             runContext,
             agent,
@@ -2461,7 +2518,11 @@ export async function executeApplyPatchOperations(
             toolCall,
             signal,
             span,
-          )
+          );
+        if (
+          !(validateResume
+            ? startResumedNativeAction(action, validateResume, start)
+            : start())
         ) {
           return buildCancellationItem();
         }
@@ -2534,7 +2595,7 @@ export async function executeApplyPatchOperations(
         }
 
         const customData = await maybeExtractToolOutputCustomData(
-          applyPatchTool.customDataExtractor,
+          validateResume ? extractor : applyPatchTool.customDataExtractor,
           {
             runContext,
             tool: applyPatchTool,
@@ -2583,17 +2644,18 @@ export async function executeComputerActions(
   agent: Agent<any, any>,
   actions: ToolRunComputer[],
   runner: Runner,
-  runContext: RunContext,
+  state: Pick<RunState<any, any>, '_context'>,
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
   onFatalFailure?: (error?: unknown) => void,
 ): Promise<RunItem[]> {
+  const runContext = state._context;
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
   for (const action of actions) {
     const toolCall = action.toolCall;
-    const computerTool = action.computer;
+    const definition = action.computer;
     if (signal?.aborted) {
       results.push(buildComputerCancellationItem(agent, toolCall));
       continue;
@@ -2608,7 +2670,7 @@ export async function executeComputerActions(
         runContext,
         toolType: 'computer',
         approvalItem,
-        toolName: computerTool.name,
+        toolName: definition.name,
         callId: toolCall.callId,
         toolErrorFormatter,
       });
@@ -2638,13 +2700,13 @@ export async function executeComputerActions(
     const approvalItem = new RunToolApprovalItem(
       toolCall,
       agent,
-      computerTool.name,
+      definition.name,
     );
-    const needsApprovalCandidate = (computerTool as { needsApproval?: unknown })
+    const needsApprovalCandidate = (definition as { needsApproval?: unknown })
       .needsApproval;
     const approvalDecision = await handleToolApprovalDecision({
       runContext,
-      toolName: computerTool.name,
+      toolName: definition.name,
       approvalItem,
       needsApproval: async () => {
         if (typeof needsApprovalCandidate !== 'function') {
@@ -2725,6 +2787,7 @@ export async function executeComputerActions(
             typeof traceInput === 'undefined' ? '' : JSON.stringify(traceInput);
         }
 
+        const computerTool = await computerToolForRun(definition, state);
         if (signal?.aborted) {
           markToolSpanCancelled(span);
           return buildComputerCancellationItem(agent, toolCall);
@@ -2760,7 +2823,7 @@ export async function executeComputerActions(
                   runContext,
                   toolCall,
                   pendingSafetyChecks,
-                  onSafetyCheck: computerTool.onSafetyCheck,
+                  onSafetyCheck: definition.onSafetyCheck,
                 })
               : undefined;
         } catch (error) {
@@ -2805,16 +2868,33 @@ export async function executeComputerActions(
           ];
         }
 
-        // Run the action and get screenshot.
+        // Restored approvals can run before model preparation. A setup failure
+        // must leave the action pending instead of producing an empty screenshot.
+        let computer: Computer;
+        try {
+          computer = await resolveComputer({ tool: definition, state });
+          if (computerTool !== definition) computerTool.computer = computer;
+          if (!signal?.aborted) await initComputerOnce(computer, state);
+        } catch (error) {
+          if (signal?.aborted) return buildStartedCancellationItem();
+          try {
+            emitToolEnd(
+              runner,
+              runContext,
+              agent,
+              computerTool,
+              REDACTED_TOOL_ERROR_MESSAGE,
+              toolCall,
+            );
+          } catch {
+            // A failing end hook must not mask the setup failure.
+          }
+          throw error;
+        }
+        if (signal?.aborted) return buildStartedCancellationItem();
+
         let output: string;
         try {
-          const computer = await resolveComputer({
-            tool: computerTool,
-            runContext,
-          });
-          if (signal?.aborted) {
-            return buildStartedCancellationItem();
-          }
           const actionResult = await _runComputerActionAndScreenshot(
             computer,
             toolCall,
@@ -2871,7 +2951,7 @@ export async function executeComputerActions(
         let customDataError: unknown;
         try {
           customData = await maybeExtractToolOutputCustomData(
-            computerTool.customDataExtractor,
+            definition.customDataExtractor,
             {
               runContext,
               tool: computerTool,

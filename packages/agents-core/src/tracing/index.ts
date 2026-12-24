@@ -1,5 +1,6 @@
+import { UserError } from '../errors';
 import { TracingProcessor } from './processor';
-import { getGlobalTraceProvider } from './provider';
+import { getGlobalTraceProvider, type TraceProvider } from './provider';
 import type { TracingConfig } from './config';
 import type { Span, SpanData } from './spans';
 import type { Trace } from './traces';
@@ -60,11 +61,63 @@ export type { TracingConfig };
 
 /**
  * Add a processor to the list of processors. Each processor will receive all traces/spans.
+ * If you need to remove it later, check {@link supportsTraceProcessorManagement} first.
  *
  * @param processor - The processor to add.
  */
 export function addTraceProcessor(processor: TracingProcessor): void {
   getGlobalTraceProvider().registerProcessor(processor);
+}
+
+function supportsProcessorManagement(provider: TraceProvider): boolean {
+  return (
+    typeof provider.getProcessors === 'function' &&
+    typeof provider.removeProcessor === 'function'
+  );
+}
+
+/**
+ * Check whether the global provider supports both listing and removing processors.
+ * An older copy of `@openai/agents-core` may have installed the provider first.
+ */
+export function supportsTraceProcessorManagement(): boolean {
+  return supportsProcessorManagement(getGlobalTraceProvider());
+}
+
+function requireProcessorManagement(): TraceProvider {
+  const provider = getGlobalTraceProvider();
+  if (!supportsProcessorManagement(provider)) {
+    throw new UserError(
+      'The global trace provider does not support listing and removing processors. ' +
+        'Upgrade all copies of @openai/agents-core to the same version that supports these operations and restart the application. ' +
+        'Check supportsTraceProcessorManagement() before calling addTraceProcessor().',
+    );
+  }
+  return provider;
+}
+
+/**
+ * Return a frozen snapshot of trace processors in registration order, including
+ * duplicates. The processors themselves are shared with the provider.
+ *
+ * @throws {UserError} If {@link supportsTraceProcessorManagement} returns false.
+ */
+export function getTraceProcessors(): readonly TracingProcessor[] {
+  return requireProcessorManagement().getProcessors();
+}
+
+/**
+ * Remove all registrations of this exact instance. Missing processors are ignored.
+ * Remove between traces. An event already in progress can still reach the processor,
+ * and later events, including matching end events, use the updated registrations.
+ * A change also stops pending tool call ID notifications for the current span.
+ * The owner is responsible for flushing and shutting down the processor after
+ * its work finishes.
+ *
+ * @throws {UserError} If {@link supportsTraceProcessorManagement} returns false.
+ */
+export function removeTraceProcessor(processor: TracingProcessor): void {
+  requireProcessorManagement().removeProcessor(processor);
 }
 
 /**

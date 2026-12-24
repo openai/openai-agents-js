@@ -399,6 +399,20 @@ export class MultiTracingProcessor implements TracingProcessor {
     this.#processors.push(processor);
   }
 
+  /** Return a frozen snapshot of the registrations in order. */
+  getProcessors(): readonly TracingProcessor[] {
+    return Object.freeze(this.#processors.slice());
+  }
+
+  /** Remove all registrations of this instance without flushing or shutting it down. */
+  removeProcessor(processor: TracingProcessor): void {
+    const remaining = this.#processors.filter((item) => item !== processor);
+    // Preserve pending tool call ID notifications when nothing changed.
+    if (remaining.length !== this.#processors.length) {
+      this.#processors = remaining;
+    }
+  }
+
   setProcessors(processors: TracingProcessor[]): void {
     logger.debug('Shutting down old processors');
     for (const processor of this.#processors) {

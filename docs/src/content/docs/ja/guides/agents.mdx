@@ -6,10 +6,14 @@ canonicalHeadingIds:
     id: 'choose-the-next-guide'
     aliases:
       - '次のガイドの選択'
+      - '次に読むガイド'
+      - '次に読むガイドの選択'
+      - '目的別ガイド'
   - depth: 2
     id: 'agent-fundamentals'
     aliases:
       - 'エージェントの基本'
+      - 'エージェントの基礎'
   - depth: 3
     id: 'basic-configuration'
     aliases:
@@ -26,6 +30,7 @@ canonicalHeadingIds:
     id: 'openai-platform-mapping'
     aliases:
       - 'openai-プラットフォームとの対応関係'
+      - 'openai-プラットフォームとの対応'
   - depth: 2
     id: 'composition-patterns'
     aliases:
@@ -34,6 +39,7 @@ canonicalHeadingIds:
     id: 'manager-agents-as-tools'
     aliases:
       - 'マネージャーagents-as-tools'
+      - 'マネージャー-agents-as-tools'
   - depth: 4
     id: 'handoffs'
     aliases:
@@ -57,6 +63,10 @@ canonicalHeadingIds:
     id: 'lifecycle-hooks'
     aliases:
       - 'ライフサイクルフック'
+  - depth: 4
+    id: 'count-function-executions'
+    aliases:
+      - '関数の実行回数の集計'
   - depth: 3
     id: 'guardrails'
     aliases:
@@ -65,6 +75,8 @@ canonicalHeadingIds:
     id: 'cloning--copying-agents'
     aliases:
       - 'エージェントのクローン--コピー'
+      - 'エージェントの複製'
+      - 'エージェントのクローンコピー'
   - depth: 3
     id: 'forcing-tool-use'
     aliases:
@@ -88,37 +100,38 @@ import agentsAsTools from '../../../../../../examples/docs/agents/agentsAsTools.
 import agentWithHandoffs from '../../../../../../examples/docs/agents/agentWithHandoffs.ts?raw';
 import agentWithDynamicInstructions from '../../../../../../examples/docs/agents/agentWithDynamicInstructions.ts?raw';
 import agentWithLifecycleHooks from '../../../../../../examples/docs/agents/agentWithLifecycleHooks.ts?raw';
+import countFunctionExecutions from '../../../../../../examples/docs/agents/countFunctionExecutions.ts?raw';
 import agentCloning from '../../../../../../examples/docs/agents/agentCloning.ts?raw';
 import agentForcingToolUse from '../../../../../../examples/docs/agents/agentForcingToolUse.ts?raw';
 import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolUseBehavior.ts?raw';
 
-エージェントは、OpenAI Agents SDK の主要な構成要素です。 **エージェント** は、次の設定を持つ大規模言語モデル（LLM）です。
+エージェントは、OpenAI Agents SDK の主要な構成要素です。 **エージェント** とは、次の項目を設定した大規模言語モデル（LLM）です。
 
-- **指示** – モデルに _自身の役割_ と _応答方法_ を伝えるシステムプロンプトです。
-- **モデル** – 呼び出す OpenAI モデルと、任意のモデル調整パラメーターです。
-- **ツール** – LLM がタスクを遂行するために呼び出せる関数や API のリストです。
+- **指示** – モデルに _どのような役割を担うか_ と _どのように応答するか_ を伝えるシステムプロンプト。
+- **モデル** – 呼び出す OpenAI モデルと、必要に応じて指定するモデル調整用のパラメーター。
+- **ツール** – タスクを遂行するために LLM が呼び出せる関数や API の一覧。
 
-<Code lang="typescript" code={simpleAgent} title="エージェントの基本定義" />
+<Code lang="typescript" code={simpleAgent} title="エージェントの基本的な定義" />
 
-> 単一の `Agent` を定義またはカスタマイズする場合は、このページを参照してください。複数のエージェントをどのように連携させるかを検討している場合は、[エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent)を参照してください。
+> 単一の `Agent` を定義またはカスタマイズする場合は、このページを参照してください。複数のエージェントをどのように連携させるかを決める場合は、[エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent)を参照してください。
 
-### 次のガイドの選択
+### 目的別ガイド
 
-このページをエージェント定義のハブとして活用してください。次に決める必要があることに応じて、関連するガイドに進んでください。
+このページは、エージェントの定義に関する案内の起点です。次に決めたいことに応じて、以下のガイドを参照してください。
 
 | 目的 | 次に読むガイド |
 | --- | --- |
-| モデルの選択 | [モデル](/openai-agents-js/ja/guides/models) |
-| エージェントへの機能の追加 | [ツール](/openai-agents-js/ja/guides/tools) |
-| 構造化データ用の検証ライブラリの選択 | [スキーマ検証](/openai-agents-js/ja/guides/schemas) |
-| エージェントへの隔離されたファイルシステムワークスペースの提供 | [コンセプト](/openai-agents-js/ja/guides/sandbox-agents/concepts) |
-| マネージャーとハンドオフの選択 | [エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent) |
-| ハンドオフの動作の設定 | [ハンドオフ](/openai-agents-js/ja/guides/handoffs) |
-| ターンの実行、イベントのストリーミング、状態の管理 | [エージェントの実行](/openai-agents-js/ja/guides/running-agents) |
-| 実際のサービスを使わないエージェントワークフローのテスト | [テスト](/openai-agents-js/ja/guides/testing) |
-| 最終出力や実行アイテムの確認、実行の再開 | [エージェントの実行結果](/openai-agents-js/ja/guides/results) |
+| モデルを選ぶ | [モデル](/openai-agents-js/ja/guides/models) |
+| エージェントに機能を追加する | [ツール](/openai-agents-js/ja/guides/tools) |
+| 構造化データの検証ライブラリを選ぶ | [スキーマ検証](/openai-agents-js/ja/guides/schemas) |
+| エージェントに分離されたファイルシステムの作業領域を用意する | [コンセプト](/openai-agents-js/ja/guides/sandbox-agents/concepts) |
+| マネージャーとハンドオフのどちらを使うか決める | [エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent) |
+| ハンドオフの動作を設定する | [ハンドオフ](/openai-agents-js/ja/guides/handoffs) |
+| ターンを実行する、イベントをストリーミングする、状態を管理する | [エージェントの実行](/openai-agents-js/ja/guides/running-agents) |
+| 実際のサービスを使わずにエージェントのワークフローをテストする | [テスト](/openai-agents-js/ja/guides/testing) |
+| 最終出力や実行項目を確認する、または実行を再開する | [エージェントの実行結果](/openai-agents-js/ja/guides/results) |
 
-このページの以降のセクションでは、エージェントの各機能を詳しく説明します。
+以降では、エージェントの各機能を詳しく説明します。
 
 ---
 
@@ -126,53 +139,53 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 
 ### 基本設定
 
-`Agent` コンストラクターは、単一の設定オブジェクトを受け取ります。よく使用されるプロパティを以下に示します。
+`Agent` コンストラクターは、設定オブジェクトを 1 つ受け取ります。よく使うプロパティを以下に示します。
 
 | プロパティ | 必須 | 説明 |
 | --- | --- | --- |
-| `name` | はい | 人間が読みやすい短い識別子です。 |
-| `instructions` | はい | システムプロンプトです（文字列 **または** 関数。[動的な指示](#dynamic-instructions)を参照）。 |
-| `handoffDescription` | いいえ | このエージェントをハンドオフツールとして提供する際に使用される短い説明です。 |
-| `handoffs` | いいえ | 専門エージェントに会話を委譲します。[構成パターン](#composition-patterns)と[ハンドオフ](/openai-agents-js/ja/guides/handoffs)を参照してください。 |
-| `model` | いいえ | モデル名 **または** カスタムの [`Model`](/openai-agents-js/openai/agents/interfaces/model/) 実装です。 |
-| `modelSettings` | いいえ | 調整パラメーター（temperature、top_p など）です。[モデル](/openai-agents-js/ja/guides/models#modelsettings)を参照してください。必要なプロパティがトップレベルにない場合は、`providerData` 内に含めることができます。 |
-| `tools` | いいえ | モデルが呼び出せる [`Tool`](/openai-agents-js/openai/agents/type-aliases/tool/) インスタンスの配列です。[ツール](/openai-agents-js/ja/guides/tools)を参照してください。 |
-| `mcpServers` | いいえ | エージェントにツールを提供する MCP サーバーです。[MCP 連携](/openai-agents-js/ja/guides/mcp)を参照してください。 |
-| `mcpConfig` | いいえ | 厳密なスキーマ、エラー処理、サーバー名をプレフィックスに付けたツール名など、ローカル MCP ツールのオプションです。[エージェントレベルの MCP 設定](/openai-agents-js/ja/guides/mcp#agent-level-mcp-configuration)を参照してください。 |
-| `inputGuardrails` | いいえ | このエージェントチェーンの最初のユーザー入力に適用されるガードレールです。[ガードレール](/openai-agents-js/ja/guides/guardrails)を参照してください。 |
-| `outputGuardrails` | いいえ | このエージェントの最終出力に適用されるガードレールです。[ガードレール](/openai-agents-js/ja/guides/guardrails)を参照してください。 |
+| `name` | はい | 人が読んで識別できる短い名前。 |
+| `instructions` | はい | システムプロンプト（文字列 **または** 関数。[動的な指示](#dynamic-instructions)を参照）。 |
+| `handoffDescription` | いいえ | このエージェントがハンドオフツールとして提示されるときに使う短い説明。 |
+| `handoffs` | いいえ | 会話を専門エージェントに委譲します。[構成パターン](#composition-patterns)と[ハンドオフ](/openai-agents-js/ja/guides/handoffs)を参照してください。 |
+| `model` | いいえ | モデル名 **または** カスタム [`Model`](/openai-agents-js/openai/agents/interfaces/model/) 実装。 |
+| `modelSettings` | いいえ | 調整用のパラメーター（temperature、top_p など）。[モデル](/openai-agents-js/ja/guides/models#modelsettings)を参照してください。必要なプロパティがトップレベルにない場合は、`providerData` の下に指定できます。 |
+| `tools` | いいえ | モデルが呼び出せる [`Tool`](/openai-agents-js/openai/agents/type-aliases/tool/) インスタンスの配列。[ツール](/openai-agents-js/ja/guides/tools)を参照してください。 |
+| `mcpServers` | いいえ | エージェントにツールを提供する MCP サーバー。[MCP 連携](/openai-agents-js/ja/guides/mcp)を参照してください。 |
+| `mcpConfig` | いいえ | 厳密なスキーマ、エラー処理、ツール名へのサーバー名のプレフィックス付与など、ローカル MCP ツールのオプション。[エージェント単位の MCP 設定](/openai-agents-js/ja/guides/mcp#agent-level-mcp-configuration)を参照してください。 |
+| `inputGuardrails` | いいえ | このエージェントチェーンの最初のユーザー入力に適用するガードレール。[ガードレール](/openai-agents-js/ja/guides/guardrails)を参照してください。 |
+| `outputGuardrails` | いいえ | このエージェントの最終出力に適用するガードレール。[ガードレール](/openai-agents-js/ja/guides/guardrails)を参照してください。 |
 | `outputType` | いいえ | プレーンテキストの代わりに構造化された出力を返します。[出力型](#output-types)と[エージェントの実行結果](/openai-agents-js/ja/guides/results#final-output)を参照してください。 |
-| `toolUseBehavior` | いいえ | SDK が関数ツールの結果をモデルに返すか、関数ツールの結果を実行の最終出力として使用するかを制御します。[ツール使用の強制](#forcing-tool-use)を参照してください。 |
-| `resetToolChoice` | いいえ | ツール呼び出し後に `toolChoice` をデフォルト値にリセットし（デフォルト: `true`）、ツール使用のループを防ぎます。[ツール使用の強制](#forcing-tool-use)を参照してください。 |
-| `handoffOutputTypeWarningEnabled` | いいえ | ハンドオフ先の出力型が異なる場合に警告を出します（デフォルト: `true`）。[エージェントの実行結果](/openai-agents-js/ja/guides/results#final-output)を参照してください。 |
+| `toolUseBehavior` | いいえ | 関数ツールの結果をモデルに返すか、関数ツールの結果を実行の最終出力にするかを制御します。[ツール使用の強制](#forcing-tool-use)を参照してください。 |
+| `resetToolChoice` | いいえ | ツール呼び出し後に `toolChoice` を既定値に戻して、ツール使用のループを防ぎます（既定値: `true`）。[ツール使用の強制](#forcing-tool-use)を参照してください。 |
+| `handoffOutputTypeWarningEnabled` | いいえ | ハンドオフ先の出力型が異なる場合に警告を出します（既定値: `true`）。[エージェントの実行結果](/openai-agents-js/ja/guides/results#final-output)を参照してください。 |
 
 <Code
   lang="typescript"
   code={agentWithTools}
-  title="ツールを持つエージェント"
+  title="ツールを備えたエージェント"
 />
 
 ---
 
 ### コンテキスト
 
-エージェントは **コンテキストの型をジェネリック型パラメーターとして受け取ります** 。つまり、`Agent<TContext, TOutput>` という形になります。 _コンテキスト_ は、作成して `Runner.run()` に渡す依存性注入用のオブジェクトです。すべてのツール、ガードレール、ハンドオフなどに渡され、状態の保存や共有サービス（データベース接続、ユーザーメタデータ、機能フラグなど）の提供に役立ちます。
+エージェントは、`Agent<TContext, TOutput>` のように、**コンテキスト型を型パラメーターに取ります**。 _コンテキスト_ は、ユーザーが作成して `Runner.run()` に渡す依存性注入用のオブジェクトです。各ツール、ガードレール、ハンドオフなどに渡され、状態を保持したり、共有サービスやデータ（データベース接続、ユーザーのメタデータ、機能フラグなど）を提供したりするのに役立ちます。
 
 <Code
   lang="typescript"
   code={agentWithContext}
-  title="コンテキストを持つエージェント"
+  title="コンテキストを使うエージェント"
 />
 
 ---
 
 ### 出力型
 
-デフォルトでは、エージェントは **プレーンテキスト** （`string`）を返します。モデルから構造化されたオブジェクトを返したい場合は、`outputType` プロパティを指定できます。SDK は次の形式を受け付けます。
+既定では、エージェントは **プレーンテキスト**（`string`）を返します。モデルから構造化オブジェクトを返したい場合は、`outputType` プロパティを指定できます。SDK は次の形式を受け付けます。
 
 1. [Zod](https://github.com/colinhacks/zod) スキーマ（`z.object({...})`）。
 2. Standard JSON Schema への変換に対応した、サポート対象の Standard Schema 値。
-3. 任意の JSON Schema 互換オブジェクト。
+3. JSON Schema と互換性のある任意のオブジェクト。
 
 <Code
   lang="typescript"
@@ -182,50 +195,50 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 
 `outputType` を指定すると、SDK はプレーンテキストの代わりに [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs) を自動的に使用します。
 
-Zod とサポート対象の Standard Schema 値は、パースされた出力をローカルで検証し、推論された出力型を保持します。元の JSON Schema はモデルが従う仕様を記述しますが、パース結果は `unknown` のままです。Standard Schema の例とサポートされる検証範囲については、[スキーマ検証](/openai-agents-js/ja/guides/schemas)を参照してください。
+Zod とサポート対象の Standard Schema 値は、パース済みの出力をローカルで検証し、推論された出力型を保持します。一方、元の JSON Schema はモデルが従うべき出力形式を記述しますが、パース結果の型は `unknown` のままです。Standard Schema の例やサポートされる検証の範囲については、[スキーマ検証](/openai-agents-js/ja/guides/schemas)を参照してください。
 
 ---
 
-### OpenAI プラットフォームとの対応関係
+### OpenAI プラットフォームとの対応
 
-エージェントの概念の中には、OpenAI プラットフォームの概念に直接対応するものもあれば、エージェントの定義時ではなく実行時に設定するものもあります。
+エージェントの概念の中には OpenAI プラットフォームの概念に直接対応するものもあれば、エージェントの定義時ではなく実行時に設定するものもあります。
 
-| SDK の概念 | OpenAI のガイド | 関連する場面 |
+| SDK の概念 | OpenAI のガイド | 使用する場面 |
 | --- | --- | --- |
-| `outputType` | [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) | エージェントからテキストではなく、型付きの JSON やスキーマ検証済みのオブジェクトを返したい場合。 |
-| `tools` / 組み込みツール（Hosted） | [ツールガイド](https://developers.openai.com/api/docs/guides/tools) | モデルに検索、情報取得、コード実行、独自の関数やツールの呼び出しを行わせたい場合。 |
-| `conversationId` / `previousResponseId` | [会話の状態](https://developers.openai.com/api/docs/guides/conversation-state) | OpenAI に会話の状態を永続化させたり、ターン間でつなげたりしたい場合。 |
+| `outputType` | [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) | エージェントがテキストではなく、型付き JSON やスキーマで検証済みのオブジェクトを返す必要がある場合。 |
+| `tools` / 組み込みツール（Hosted） | [ツールガイド](https://developers.openai.com/api/docs/guides/tools) | モデルが検索、情報の取得、コードの実行、またはユーザーが用意した関数やツールの呼び出しを行う必要がある場合。 |
+| `conversationId` / `previousResponseId` | [会話状態](https://developers.openai.com/api/docs/guides/conversation-state) | OpenAI に会話状態をターン間で保持させたり、前のターンの状態を次につなげたりする場合。 |
 
-`conversationId` と `previousResponseId` は実行時の制御項目であり、`Agent` コンストラクターのフィールドではありません。これらの SDK エントリーポイントが必要な場合は、[エージェントの実行](/openai-agents-js/ja/guides/running-agents)を参照してください。
+`conversationId` と `previousResponseId` は実行時の設定であり、`Agent` コンストラクターのフィールドではありません。これらを SDK で指定する方法については、[エージェントの実行](/openai-agents-js/ja/guides/running-agents)を参照してください。
 
 ---
 
 ## 構成パターン
 
-エージェントがより大きなワークフローに参加する際によく使われる SDK のエントリーポイントは、次の 2 つです。
+エージェントが大きなワークフローに参加する場合、SDK では主に次の 2 つの方法を使います。
 
-1. **マネージャー（agents as tools）** – 中央のエージェントが会話を管理し、ツールとして公開された専門エージェントを呼び出します。
-2. **ハンドオフ** – 最初のエージェントがユーザーのリクエストを特定すると、会話全体を専門エージェントに委譲します。
+1. **マネージャー（agents as tools）** – 中心となるエージェントが会話を担当し、ツールとして公開された専門エージェントを呼び出します。
+2. **ハンドオフ** – エージェントが制御を専門エージェントに引き渡し、そのエージェントがアクティブになります。
 
-これらのアプローチは相互補完的です。マネージャーでは、ガードレールやレート制限を一か所で適用できます。一方、ハンドオフでは、会話の制御を保持し続けることなく、各エージェントが単一のタスクに集中できます。設計上のトレードオフと各パターンを選ぶタイミングについては、[エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent)を参照してください。
+1 回の実行で両方のパターンを組み合わせることもできます。マネージャーを使うと、ガードレールやレート制限を一か所で適用できます。ハンドオフを使うと、専門エージェントがユーザーに直接応答できます。パターンの選び方については、[エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent)を参照してください。
 
 #### マネージャー（agents as tools）
 
-このパターンでは、マネージャーが制御を渡すことはありません。LLM がツールを使用し、マネージャーが最終的な回答をまとめます。詳しくは、[ツール](/openai-agents-js/ja/guides/tools#4-agents-as-tools)を参照してください。
+マネージャーは専門エージェントをツールとして呼び出し、その結果を使って最終回答を作成します。詳しくは[ツール](/openai-agents-js/ja/guides/tools#4-agents-as-tools)を参照してください。
 
 <Code lang="typescript" code={agentsAsTools} title="Agents as tools" />
 
 #### ハンドオフ
 
-ハンドオフでは、トリアージエージェントがリクエストを振り分けますが、ハンドオフが発生すると、専門エージェントが最終出力を生成するまで会話を管理します。これによりプロンプトを短く保ち、各エージェントについて個別に検討できます。詳しくは、[ハンドオフ](/openai-agents-js/ja/guides/handoffs)を参照してください。
+専門エージェントは、次のハンドオフが発生するか、実行が終了するまでアクティブなままです。制御が以前のエージェントに自動で戻ることはありません。[元のエージェントへのハンドオフを可能にする](/openai-agents-js/ja/guides/multi-agent/#core-sdk-patterns)には、専門エージェントの `handoffs` に以前のエージェントを追加します。最終出力を生成する前にその経路を使うかどうかは、モデルが判断します。設定オプションについては、[ハンドオフ](/openai-agents-js/ja/guides/handoffs)を参照してください。
 
 <Code
   lang="typescript"
   code={agentWithHandoffs}
-  title="ハンドオフを持つエージェント"
+  title="ハンドオフを設定したエージェント"
 />
 
-ハンドオフ先が異なる出力型を返す可能性がある場合は、`new Agent(...)` よりも `Agent.create(...)` を優先してください。これにより、TypeScript がハンドオフグラフ全体で取り得る `finalOutput` の形式のユニオン型を推論でき、`handoffOutputTypeWarningEnabled` で制御される実行時警告も回避できます。一連の処理を示す例については、[エージェントの実行結果](/openai-agents-js/ja/guides/results#final-output)を参照してください。
+ハンドオフ先が異なる出力型を返す可能性がある場合は、`new Agent(...)` よりも `Agent.create(...)` を使うことをおすすめします。これにより、TypeScript はハンドオフグラフ全体で `finalOutput` が取り得る型のユニオンを推論でき、`handoffOutputTypeWarningEnabled` で制御される実行時の警告も回避できます。一連の流れを示す例は、[エージェントの実行結果](/openai-agents-js/ja/guides/results#final-output)を参照してください。
 
 ---
 
@@ -233,29 +246,29 @@ Zod とサポート対象の Standard Schema 値は、パースされた出力�
 
 ### 動的な指示
 
-`instructions` には、文字列の代わりに **関数** を指定できます。この関数は、現在の `RunContext` とエージェントのインスタンスを受け取り、文字列 _または_ `Promise<string>` を返すことができます。
+`instructions` には、文字列の代わりに **関数** を指定できます。この関数は現在の `RunContext` と Agent インスタンスを受け取り、文字列 _または_ `Promise<string>` を返します。
 
 <Code
   lang="typescript"
   code={agentWithDynamicInstructions}
-  title="動的な指示を持つエージェント"
+  title="動的な指示を使うエージェント"
 />
 
-同期関数と `async` 関数の両方がサポートされています。
+同期関数と `async` 関数の両方に対応しています。
 
 ---
 
-### 動的なプロンプト
+### 動的プロンプト
 
-保存済みの OpenAI プロンプトを置き換えるには、[動的な指示](#dynamic-instructions)を使用して、信頼できるコンテキストからエージェントの指示を組み立てます。ユーザーのメッセージは、`run()` の第 2 引数として別途渡してください。移行の詳細については、[モデル](/openai-agents-js/ja/guides/models#prompt)を参照してください。
+保存済みの OpenAI プロンプトを置き換えるには、[動的な指示](#dynamic-instructions)を使って、信頼できるコンテキストからエージェントの指示を組み立てます。ユーザーのメッセージは別に、`run()` の第 2 引数として渡してください。移行の詳細については、[モデル](/openai-agents-js/ja/guides/models#prompt)を参照してください。
 
 ---
 
 ### ライフサイクルフック
 
-高度なユースケースでは、イベントをリッスンすることでエージェントのライフサイクルを監視できます。
+より高度なユースケースでは、イベントをリッスンしてエージェントのライフサイクルを監視できます。
 
-`Agent` インスタンスは、そのエージェントインスタンス固有のライフサイクルイベントを発行します。一方、`Runner` は同じイベント名のイベントを、実行全体にわたる単一のストリームとして発行します。これは、ハンドオフやツール呼び出しを一か所で監視したいマルチエージェントワークフローで便利です。
+`Agent` インスタンスは、そのインスタンス固有のライフサイクルイベントを発行します。一方、`Runner` は、実行全体にわたって同じ名前のイベントを単一のストリームとして発行します。これは、複数のエージェントが関わるワークフローで、ハンドオフとツール呼び出しを一か所で監視する場合に役立ちます。
 
 共通のイベント名は次のとおりです。
 
@@ -267,61 +280,85 @@ Zod とサポート対象の Standard Schema 値は、パースされた出力�
 | `agent_tool_start` | `(context, tool, { toolCall })` | `(context, agent, tool, { toolCall })` |
 | `agent_tool_end` | `(context, tool, result, { toolCall })` | `(context, agent, tool, result, { toolCall })` |
 
+`agent_handoff` は、制御を引き渡す側のエージェントでリッスンします。Triage から Billing にハンドオフする場合、Triage が Billing を `nextAgent` としてイベントを発行します。`Runner` のリスナーは、Triage を `fromAgent`、Billing を `toAgent` として受け取ります。
+
+`handoff()` で設定した [`onHandoff` コールバック](/openai-agents-js/ja/guides/handoffs#handoff-inputs)は、これらのイベントより前に実行されます。
+
 <Code
   lang="typescript"
   code={agentWithLifecycleHooks}
-  title="ライフサイクルフックを持つエージェント"
+  title="ライフサイクルフックを使うエージェント"
 />
+
+#### 関数の実行回数の集計
+
+関数ツールが実行された回数を数えるには、`execute` の開始時に `details.toolCall.callId` を記録します。同じ ID を使って、実行を対応するライフサイクルイベントにひも付けます。成功回数は、処理が成功した後に別途集計します。
+
+SDK は、`execute` を呼び出さなくても `agent_tool_start` と `agent_tool_end` の両方を発行することがあります。これは、引数の準備中に SDK が Zod の検証エラーを検出した場合や、ツールの入力ガードレールが `rejectContent` を返した場合に起こります。
+
+この例では、[スクリプトで動作を定義したモデル](/openai-agents-js/ja/guides/testing)を使い、API リクエストを送らずに 3 回の呼び出しを要求します。
+
+<Code
+  lang="typescript"
+  code={countFunctionExecutions}
+  title="関数の実行回数の集計"
+/>
+
+各イベントは 3 回発生しますが、`execute` が開始されるのは 2 回で、成功するのは 1 回です。`"abc"` は `execute` が始まる前に Zod によって拒否されます。`zero` の呼び出しでは `execute` に入りますが、JavaScript では `10 / 0` が `Infinity` を返すため、コールバックが明示的に例外をスローします。
+
+この例では、既定のエラーハンドラーが、どちらの失敗についてもツールの結果を返します。`errorFunction: null` の場合でも、`execute` が例外をスローすると、ランナーは `agent_tool_end` を発行してからエラーを伝播させます。
 
 ---
 
 ### ガードレール
 
-ガードレールを使用すると、ユーザー入力とエージェント出力を検証または変換できます。`inputGuardrails` 配列と `outputGuardrails` 配列で設定します。詳しくは、[ガードレール](/openai-agents-js/ja/guides/guardrails)を参照してください。
+ガードレールを使うと、ユーザー入力とエージェントの出力を検証または変換できます。ガードレールは `inputGuardrails` と `outputGuardrails` の配列で設定します。詳しくは[ガードレール](/openai-agents-js/ja/guides/guardrails)を参照してください。
 
 ---
 
-### エージェントのクローン / コピー
+### エージェントの複製
 
-既存のエージェントを少し変更したバージョンが必要な場合は、まったく新しい `Agent` インスタンスを返す `clone()` メソッドを使用してください。
+既存のエージェントを少し変更したものが必要な場合は、`clone()` メソッドを使います。このメソッドは、新しい `Agent` インスタンスを返します。
 
-<Code lang="typescript" code={agentCloning} title="エージェントのクローン" />
+<Code lang="typescript" code={agentCloning} title="エージェントの複製" />
 
-`clone()` は、`tools`、`handoffs`、`mcpServers`、`inputGuardrails`、`outputGuardrails` などのリスト型プロパティをコピーしません。クローンの設定でこれらのプロパティを省略すると、元のエージェントとクローンは同じ配列を共有するため、どちらかのエージェントを通じて配列を変更すると、両方のエージェントに影響します。クローンに独自の配列を持たせるには、`tools: [...agent.tools, extraTool]` のように新しい配列を渡してください。ただし、新しい配列内の要素は、引き続き同じツールやハンドオフのオブジェクトです。リスト型プロパティに `undefined` を渡した場合は、そのプロパティを指定したものと見なされ、元の配列を継承せず、空のリストとして初期化されます。
+`clone()` は、`tools`、`handoffs`、`mcpServers`、`inputGuardrails`、`outputGuardrails` など、配列を値に取るプロパティをコピーしません。複製時の設定でこれらのプロパティを省略すると、元のエージェントと複製先は同じ配列を共有するため、どちらのエージェントから配列を変更しても両方に影響します。複製先に独自の配列を持たせるには、`tools: [...agent.tools, extraTool]` のように新しい配列を渡します。ただし、新しい配列内の既存の要素は、元と同じツールやハンドオフのオブジェクトです。配列を値に取るプロパティに `undefined` を渡すと、プロパティを指定したものとみなされ、元の配列を継承せず、空の配列になります。
 
 ---
 
 ### ツール使用の強制
 
-ツールを提供しても、LLM が必ず呼び出すとは限りません。`modelSettings.toolChoice` を使用すると、ツールの使用を **強制** できます。
+ツールを指定しても、LLM が必ずツールを呼び出すわけではありません。`modelSettings.toolChoice` を使うと、ツールの使用を **強制** できます。
 
-1. `'auto'`（デフォルト）– LLM がツールを使用するかどうかを判断します。
-2. `'required'` – LLM は _必ず_ ツールを呼び出します（どのツールを呼び出すかは選択できます）。
-3. `'none'` – LLM はツールを **呼び出してはいけません** 。
-4. `'calculator'` などの特定のツール名 – LLM は指定されたツールを必ず呼び出します。
+1. `'auto'`（既定値）– ツールを使うかどうかを LLM が判断します。
+2. `'required'` – LLM はツールを呼び出す **必要があります**（どのツールを使うかは選べます）。
+3. `'none'` – LLM はツールを **呼び出してはいけません**。
+4. `'calculator'` などの特定のツール名 – LLM は指定されたツールを呼び出す必要があります。
 
-OpenAI Responses で利用可能なツールが `computerTool()` の場合、`toolChoice: 'computer'` は特別な意味を持ちます。`'computer'` を単なる関数名として扱うのではなく、一般提供（GA）の組み込みコンピュータツールの使用を強制します。SDK は、古い連携向けにプレビュー版と互換性のあるコンピュータツールのセレクターも受け付けますが、新しいコードでは `'computer'` を優先してください。コンピュータツールが利用できない場合、この文字列はほかの関数ツール名と同様に動作します。
+読み取り専用のリクエストには、読み取り専用ツールだけを公開してください。ユーザーがチケットのステータスを尋ねていても、利用できるツールがコメントの追加とチケットのクローズしかできない場合、`toolChoice: 'required'` を指定すると、モデルはその中からツールを選ばなければなりません。そのため、最初の呼び出しでチケットが変更される可能性があります。`resetToolChoice` が既定の設定の場合、SDK は、エージェントがツールを使った後に限り、以降のモデルリクエストに対する強制指定を解除します。ツールを呼び出さずに回答することも認めたい場合は、`'auto'` を使ってください。
+
+OpenAI Responses で `computerTool()` が利用できる場合、`toolChoice: 'computer'` は特別な意味を持ちます。`'computer'` を通常の関数名として扱うのではなく、一般提供（GA）版の組み込みコンピュータ操作ツールの使用を強制します。SDK は、古い連携との互換性のためにプレビュー版対応のセレクターも受け付けますが、新しいコードでは `'computer'` を推奨します。コンピュータ操作ツールが利用できない場合、この文字列はほかの関数ツール名と同じように扱われます。
 
 <Code lang="typescript" code={agentForcingToolUse} title="ツール使用の強制" />
 
-`toolNamespace()`、`deferLoading: true` を指定した関数ツール、`deferLoading: true` を指定したリモート MCP ツールなど、遅延読み込みされる Responses ツールを使用する場合は、`modelSettings.toolChoice` を `'auto'` のままにしてください。モデルがそれらの定義を読み込むタイミングを判断する必要があるため、SDK は、遅延読み込みされるツールや組み込みの `tool_search` ヘルパーを名前で指定して強制することを拒否します。ツール検索の設定全体については、[ツール](/openai-agents-js/ja/guides/tools#deferred-tool-loading-with-tool-search)を参照してください。
+`toolNamespace()` や、`deferLoading: true` を指定した関数ツールまたはリモート MCP ツールなど、Responses で読み込みを遅延させるツールを使うときは、`modelSettings.toolChoice` を `'auto'` のままにしてください。これらの定義をいつ読み込むかはモデルが判断する必要があるため、SDK は、遅延読み込みの対象となるツールや組み込みの `tool_search` ヘルパーを名前で指定して強制することを認めません。ツール検索の設定手順の詳細は、[ツール](/openai-agents-js/ja/guides/tools#deferred-tool-loading-with-tool-search)を参照してください。
 
 #### 無限ループの防止
 
-ツール呼び出し後、SDK は `toolChoice` を自動的に `'auto'` にリセットします。これにより、モデルがツールを繰り返し呼び出そうとする無限ループに陥るのを防ぎます。この動作は、`resetToolChoice` フラグ、または `toolUseBehavior` の設定で変更できます。
+ツールの呼び出し後、SDK は自動的に `toolChoice` を `'auto'` に戻します。これにより、モデルがツールの呼び出しを繰り返す無限ループに入るのを防ぎます。この動作は、`resetToolChoice` フラグや `toolUseBehavior` の設定で変更できます。
 
-- `'run_llm_again'`（デフォルト）– ツールの結果を使って LLM を再実行します。
-- `'stop_on_first_tool'` – 最初のツールの結果を最終的な回答として扱います。
-- `{ stopAtToolNames: ['my_tool'] }` – リスト内のいずれかのツールが呼び出されたら停止します。
-- `(context, toolResults) => ...` – 実行を終了すべきかどうかを返すカスタム関数です。
+- `'run_llm_again'`（既定値）– ツールの結果を渡して LLM を再度実行する
+- `'stop_on_first_tool'` – 最初のツールの結果を最終回答として扱う
+- `{ stopAtToolNames: ['my_tool'] }` – 一覧にあるツールのいずれかが呼び出された時点で停止する
+- `(context, toolResults) => ...` – 実行を終了するかどうかを返すカスタム関数
 
 <Code
   lang="typescript"
   code={toolUseBehaviorExample}
-  title="最初の関数ツールの結果で停止"
+  title="最初の関数ツールの結果を受け取った時点での停止"
 />
 
-注: `toolUseBehavior` は **関数ツール** にのみ適用されます。組み込みツール（Hosted）の結果は、常にモデルに返されて処理されます。
+注: `toolUseBehavior` は **関数ツール** にのみ適用されます。組み込みツール（Hosted）の結果は、処理のために必ずモデルに返されます。
 
 ---
 
@@ -331,6 +368,6 @@ OpenAI Responses で利用可能なツールが `computerTool()` の場合、`to
 - [ツール](/openai-agents-js/ja/guides/tools): 関数ツール、組み込みツール（Hosted）、MCP、`agent.asTool()`
 - [エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent): マネージャー、ハンドオフ、コードによるオーケストレーションの選択
 - [ハンドオフ](/openai-agents-js/ja/guides/handoffs): 専門エージェントへの委譲の設定
-- [エージェントの実行](/openai-agents-js/ja/guides/running-agents): ターンの実行、ストリーミング、会話の状態
-- [エージェントの実行結果](/openai-agents-js/ja/guides/results): `finalOutput`、実行アイテム、再開時の状態
-- 完全な TypeDoc リファレンスは、サイドバーの **@openai/agents** から参照してください。
+- [エージェントの実行](/openai-agents-js/ja/guides/running-agents): ターンの実行、ストリーミング、会話状態
+- [エージェントの実行結果](/openai-agents-js/ja/guides/results): `finalOutput`、実行項目、再開用の状態
+- TypeDoc リファレンスの全項目は、サイドバーの **@openai/agents** から参照できます。

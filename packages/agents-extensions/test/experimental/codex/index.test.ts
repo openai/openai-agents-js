@@ -1223,45 +1223,50 @@ describe('codexTool', () => {
     expect(instance?.resumeThread).not.toHaveBeenCalled();
   });
 
-  test('prefers CODEX_API_KEY from codexOptions.env', async () => {
-    codexMockState.events = [
-      { type: 'thread.started', thread_id: 'thread-1' },
-      {
-        type: 'item.completed',
-        item: { id: 'agent-1', type: 'agent_message', text: 'Codex done.' },
-      },
-      {
-        type: 'turn.completed',
-        usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 },
-      },
-    ];
+  test.each<{
+    name: string;
+    env: Record<string, string>;
+    apiKey?: string;
+    expectedKey?: string;
+  }>([
+    { name: 'an empty environment', env: {} },
+    { name: 'unrelated variables', env: { LANG: 'C' } },
+    {
+      name: 'only OPENAI_API_KEY',
+      env: { OPENAI_API_KEY: 'openai-key' },
+      expectedKey: 'openai-key',
+    },
+    {
+      name: 'both keys',
+      env: { CODEX_API_KEY: 'codex-key', OPENAI_API_KEY: 'openai-key' },
+      expectedKey: 'codex-key',
+    },
+    {
+      name: 'an explicit apiKey',
+      env: { CODEX_API_KEY: 'codex-key' },
+      apiKey: 'explicit-key',
+      expectedKey: 'explicit-key',
+    },
+  ])(
+    'resolves Codex credentials with $name in codexOptions',
+    async ({ env, apiKey, expectedKey }) => {
+      process.env.CODEX_API_KEY = 'host-codex-key';
+      process.env.OPENAI_API_KEY = 'host-openai-key';
+      const tool = codexTool({ codexOptions: { env: { ...env }, apiKey } });
 
-    const tool = codexTool({
-      codexOptions: {
-        env: {
-          CODEX_API_KEY: 'codex-key',
-          OPENAI_API_KEY: 'openai-key',
-        },
-      },
-    });
-    const runContext = new RunContext();
+      await tool.invoke(
+        new RunContext(),
+        JSON.stringify({
+          inputs: [{ type: 'text', text: 'Check env api key.' }],
+        }),
+      );
 
-    await tool.invoke(
-      runContext,
-      JSON.stringify({
-        inputs: [
-          {
-            type: 'text',
-            text: 'Check env api key.',
-          },
-        ],
-      }),
-    );
-
-    const options = codexConstructorState.options as
-      { apiKey?: string } | undefined;
-    expect(options?.apiKey).toBe('codex-key');
-  });
+      expect(codexConstructorState.options).toEqual({
+        env,
+        apiKey: expectedKey,
+      });
+    },
+  );
 
   test('passes resolved thread options to startThread', async () => {
     codexMockState.events = [

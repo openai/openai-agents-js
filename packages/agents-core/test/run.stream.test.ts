@@ -4,6 +4,7 @@ import {
   Agent,
   AgentInputItem,
   GuardrailExecutionError,
+  MemorySession,
   MaxTurnsExceededError,
   ModelRefusalError,
   run,
@@ -31,13 +32,16 @@ import {
   RunState,
   hostedMcpTool,
   shellTool,
+  computerTool,
 } from '../src';
 import {
+  FakeComputer,
   ScriptedModelProvider,
   TEST_MODEL_FUNCTION_CALL,
   fakeModelMessage,
   fakeModelRefusal,
 } from './stubs';
+import { UncertainAppendSession } from './fixtures/sessionWriteRecovery';
 import * as protocol from '../src/types/protocol';
 import * as sessionPersistence from '../src/runner/sessionPersistence';
 import type { GuardrailFunctionOutput } from '../src/guardrail';
@@ -48,6 +52,7 @@ import { InvalidToolInputError, ToolCallError } from '../src/errors';
 import { getToolInvocationFingerprint } from '../src/toolInvocation';
 import {
   ScriptedModel,
+  assistantMessage,
   modelError,
   modelResponse,
   modelStream,
@@ -425,21 +430,97 @@ describe('Runner.run (streaming)', () => {
         message: `Model did not produce a final response! Stream ended before response_done (event_count=${events.length}, last_event_type=${lastType}).`,
         state: result.state,
       });
+      expect(result.failureStage).toBe('model');
     },
   );
 
-  it('exposes model error to the consumer', async () => {
+  it('identifies a model failure without replacing the error', async () => {
+    const error = Object.freeze(new Error('Scripted stream failure'));
     const agent = new Agent({
       name: 'StreamError',
-      model: new ScriptedModel([
-        modelError(new Error('Scripted stream failure')),
-      ]),
+      model: new ScriptedModel([modelError(error)]),
     });
 
     const result = await run(agent, 'hi', { stream: true });
-    await expect(result.completed).rejects.toThrow('Scripted stream failure');
+    await expect(result.completed).rejects.toBe(error);
+    expect(result.error).toBe(error);
+    expect(result.failureStage).toBe('model');
+    await expect(result[Symbol.asyncIterator]().next()).rejects.toBe(error);
+    expect(result.state.toString()).not.toContain('failureStage');
+  });
 
-    expect((result.error as Error).message).toBe('Scripted stream failure');
+  it('attributes a shared exception to the operation in each run', async () => {
+    const guardrail = {
+      name: 'Unavailable check',
+      execute: async () => {
+        throw new Error('check failed');
+      },
+    };
+    const guarded = await run(
+      new Agent({
+        name: 'Guarded',
+        model: new ScriptedModel([[fakeModelMessage('candidate')]]),
+        outputGuardrails: [guardrail],
+      }),
+      'hi',
+      { stream: true },
+    );
+    await expect(guarded.completed).rejects.toBeInstanceOf(
+      GuardrailExecutionError,
+    );
+
+    const model = new ScriptedModel([modelError(guarded.error)]);
+    const other = await run(new Agent({ name: 'Other', model }), 'hi', {
+      stream: true,
+    });
+    await expect(other.completed).rejects.toBe(guarded.error);
+    expect(other.failureStage).toBe('model');
+    expect(guarded.failureStage).toBe('output_guardrail');
+  });
+
+  it('reports the parallel input error selected over a model failure', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const failure = new Error('input check failed');
+    const agent = new Agent({
+      name: 'Competing failures',
+      model: new ScriptedModel([
+        modelError(new Error('model failed'), () => {
+          release();
+          return {};
+        }),
+      ]),
+      inputGuardrails: [
+        {
+          name: 'Parallel check',
+          execute: async () => {
+            await gate;
+            throw failure;
+          },
+        },
+      ],
+    });
+    const result = await run(agent, 'hi', { stream: true });
+    await expect(result.completed).rejects.toMatchObject({
+      name: 'GuardrailExecutionError',
+      error: failure,
+    });
+    expect(result.failureStage).toBe('input_guardrail');
+  });
+
+  it('keeps the model failure and its diagnostic when saving streamed input fails', async () => {
+    const session = createSessionMock();
+    const failure = new Error('model failed');
+    vi.mocked(session.addItems).mockRejectedValue(new Error('write failed'));
+    const model = new ScriptedModel([modelError(failure)]);
+    const agent = new Agent({ name: 'Session failure', model });
+    const result = await run(agent, 'hi', { stream: true, session });
+    await expect(result.completed).rejects.toBe(failure);
+    expect(model.calls).toHaveLength(1);
+    expect(session.addItems).toHaveBeenCalledOnce();
+    expect(result.failureStage).toBe('model');
   });
 
   it('emits a high-level run item event for streamed compaction', async () => {
@@ -1449,6 +1530,7 @@ describe('Runner.run (streaming)', () => {
     expect(elapsed).toBeLessThan(250);
     expect(result.cancelled).toBe(true);
     expect(result.error).toBe(null);
+    expect(result.failureStage).toBeUndefined();
   });
 
   it('waits for the background run loop after cancellation', async () => {
@@ -1509,6 +1591,75 @@ describe('Runner.run (streaming)', () => {
     await expect(result.completed).resolves.toBeUndefined();
     expect(result.cancelled).toBe(true);
     expect(result.error).toBe(null);
+  });
+
+  it('finishes disposing all computers when the reader cancels during cleanup', async () => {
+    let markDisposing!: () => void;
+    const disposing = new Promise<void>((resolve) => {
+      markDisposing = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const disposed: FakeComputer[] = [];
+    const createTool = (device: FakeComputer) =>
+      computerTool({
+        computer: {
+          create: () => device,
+          async dispose({ computer }) {
+            markDisposing();
+            await released;
+            disposed.push(computer);
+          },
+        },
+      });
+
+    const first = new FakeComputer();
+    const second = new FakeComputer();
+    const transfer = handoff(
+      new Agent({
+        name: 'Second',
+        tools: [createTool(second)],
+        model: new ScriptedModel([[fakeModelMessage('done')]]),
+      }),
+    );
+    const agent = new Agent({
+      name: 'First',
+      tools: [createTool(first)],
+      handoffs: [transfer],
+      model: new ScriptedModel([
+        [
+          {
+            ...TEST_MODEL_FUNCTION_CALL,
+            name: transfer.toolName,
+            arguments: '{}',
+          },
+        ],
+      ]),
+    });
+
+    const result = await run(agent, 'go', { stream: true });
+    const reader = (result.toStream() as any).getReader();
+    try {
+      await disposing;
+      await reader.cancel('stop');
+      expect(result.cancelled).toBe(true);
+      const nextTurn = new Promise<string>((resolve) => {
+        setImmediate(() => resolve('pending'));
+      });
+      await expect(Promise.race([result.completed, nextTurn])).resolves.toBe(
+        'pending',
+      );
+    } finally {
+      release();
+      reader.releaseLock();
+    }
+
+    await expect(result.completed).resolves.toBeUndefined();
+    expect(disposed).toHaveLength(2);
+    expect(disposed).toContain(first);
+    expect(disposed).toContain(second);
   });
 
   it('marks inputs as sent when aborted before first stream event in server-managed conversations', async () => {
@@ -2088,7 +2239,13 @@ describe('Runner.run (streaming)', () => {
         })(),
       ),
     ]);
+    const dispose = vi.fn();
     const nestedAgent = new Agent({
+      tools: [
+        computerTool({
+          computer: { create: () => new FakeComputer(), dispose },
+        }),
+      ],
       name: 'NestedStreamingAgent',
       model: nestedModel,
     });
@@ -2138,6 +2295,7 @@ describe('Runner.run (streaming)', () => {
 
     expect(resumed.finalOutput).toBe('done');
     expect(model.callCount).toBe(2);
+    expect(dispose).toHaveBeenCalledTimes(1);
   });
 
   it('preserves a nested agent output committed during cancellation', async () => {
@@ -3799,6 +3957,245 @@ describe('Runner.run (streaming)', () => {
     expect(sessionItems).toEqual([compaction, retainedInput]);
   });
 
+  describe('failed streamed input replacement', () => {
+    class WindowedSession extends MemorySession {
+      override getItems(limit = 1) {
+        return super.getItems(limit);
+      }
+    }
+    const previous = user('previous');
+    const marker: protocol.CompactionItem = {
+      type: 'compaction',
+      id: 'cmp_stream_retry',
+      encrypted_content: 'ciphertext',
+    };
+    const replacement = [marker, user('retained')];
+
+    async function failStream(session: Session) {
+      const failure = new Error('model failed');
+      const model = new ScriptedModel([
+        modelError(failure),
+        [assistantMessage('done')],
+      ]);
+      const agent = new Agent({ name: 'Worker', model });
+      const result = await run(agent, [user('discarded'), ...replacement], {
+        stream: true,
+        session,
+      });
+      await expect(result.completed).rejects.toBe(failure);
+      return { agent, model, state: result.state };
+    }
+
+    it.each(['initial write', 'retry'])(
+      'restores a Session that clears its backing array in place after a failed %s',
+      async (attempt) => {
+        // This store returns its backing array when the whole history fits.
+        const items: AgentInputItem[] = [previous];
+        const session: Session = {
+          getSessionId: async () => 'in-place',
+          getItems: async (limit) =>
+            limit === undefined || limit >= items.length
+              ? items
+              : items.slice(items.length - limit),
+          addItems: async (batch) => {
+            items.push(...batch);
+          },
+          popItem: async () => items.pop(),
+          clearSession: async () => {
+            items.length = 0;
+          },
+        };
+        if (attempt === 'retry') {
+          vi.spyOn(session, 'clearSession').mockRejectedValueOnce(
+            new Error('initial clear failed'),
+          );
+        }
+        const failure = new Error('write failed');
+        vi.spyOn(session, 'addItems').mockRejectedValueOnce(failure);
+        const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const { agent, model, state } = await failStream(session);
+        if (attempt === 'retry') {
+          await expect(run(agent, state, { session })).rejects.toBe(failure);
+        }
+        expect(items).toEqual([previous]);
+        expect(warn).toHaveBeenCalledOnce();
+        expect(model.calls).toHaveLength(1);
+        expect(() => state.toString()).toThrow('streamed input');
+        const resumed = await run(agent, state, { session });
+        expect(resumed.finalOutput).toBe('done');
+        expect(items).toEqual([
+          ...replacement,
+          expect.objectContaining({ role: 'assistant' }),
+        ]);
+        expect(() => state.toString()).not.toThrow();
+      },
+    );
+
+    it.each([0, 1])(
+      'restores the full history when a retry fails after saving %i replacement items, then resumes the stream',
+      async (count) => {
+        const history = [user('older'), previous];
+        class RevisionSession extends WindowedSession {
+          prepareHistoryItemsForPersistenceComparison(items: AgentInputItem[]) {
+            return items.map((item) =>
+              item.type === 'compaction'
+                ? { ...item, providerData: undefined }
+                : item,
+            );
+          }
+        }
+        const session = new RevisionSession({ initialItems: history });
+        const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        vi.spyOn(session, 'clearSession').mockRejectedValueOnce(
+          new Error('clear failed'),
+        );
+        const { agent, state } = await failStream(session);
+        const add = session.addItems.bind(session);
+        vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+          // The backend consumes its batch and assigns a revision to each stored item.
+          await add(
+            items.splice(0, count).map((item) => ({
+              ...item,
+              providerData: { backend_revision: 'stored' },
+            })),
+          );
+          throw new Error('write failed');
+        });
+        await expect(run(agent, state, { session })).rejects.toThrow(
+          'write failed',
+        );
+        expect(await session.getItems(10)).toEqual(history);
+        expect(warn).toHaveBeenCalledWith(
+          'Restored session history after compaction replacement failed.',
+          expect.anything(),
+        );
+        expect(() => state.toString()).toThrow('streamed input');
+        const resumed = await run(agent, state, { session, stream: true });
+        await resumed.completed;
+        expect(await session.getItems(10)).toEqual([
+          ...replacement,
+          expect.objectContaining({ role: 'assistant' }),
+        ]);
+        expect(() => state.toString()).not.toThrow();
+      },
+    );
+
+    it('keeps a rejected retry pending and skips a committed replacement after a lost acknowledgement', async () => {
+      class ReplacingSession extends MemorySession {
+        async replaceHistoryWithCompaction(items: AgentInputItem[]) {
+          await this.clearSession();
+          await this.addItems(items);
+          throw new Error('lost acknowledgement');
+        }
+      }
+      const session = new ReplacingSession({ initialItems: [previous] });
+      const replace = vi
+        .spyOn(session, 'replaceHistoryWithCompaction')
+        .mockRejectedValueOnce(new Error('before commit'));
+      const { agent, model, state } = await failStream(session);
+      await expect(run(agent, state, { session })).rejects.toThrow(
+        'lost acknowledgement',
+      );
+      expect(model.calls).toHaveLength(1);
+      expect(() => JSON.stringify(state)).toThrow('streamed input');
+      const result = await run(agent, state, { session });
+      expect(result.finalOutput).toBe('done');
+      expect(replace).toHaveBeenCalledTimes(2);
+      expect(await session.getItems()).toEqual([
+        ...replacement,
+        expect.objectContaining({ role: 'assistant' }),
+      ]);
+    });
+
+    it('restores a partial initial write even when the session ID is unavailable for resume', async () => {
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const session = new UncertainAppendSession();
+      await session.addItems([previous]);
+      session.failNextSessionIdRead();
+      session.failNextAppend('partial');
+      const { agent, model, state } = await failStream(session);
+      expect(await session.getItems()).toEqual([previous]);
+      expect(warn).toHaveBeenCalledWith(
+        'Restored session history after compaction replacement failed.',
+        expect.anything(),
+      );
+      await expect(run(agent, state, { session })).rejects.toThrow(
+        'Cannot verify Session history',
+      );
+      expect(model.calls).toHaveLength(1);
+      expect(() => state.toString()).toThrow('streamed input');
+    });
+
+    it('rejects recovery without a snapshot of the history being replaced', async () => {
+      const session = new MemorySession({ initialItems: [previous] });
+      const read = session.getItems.bind(session);
+      vi.spyOn(session, 'getItems')
+        .mockImplementationOnce(read)
+        .mockRejectedValueOnce(new Error('read failed'));
+      const { agent, model, state } = await failStream(session);
+      await expect(run(agent, state, { session })).rejects.toThrow(
+        'Cannot verify Session history',
+      );
+      expect(() => state.toString()).toThrow('streamed input');
+      expect(model.calls).toHaveLength(1);
+      expect(await session.getItems()).toEqual([previous]);
+    });
+
+    it.each([false, true])(
+      'preserves another writer during a failed retry (inspection fails: %s)',
+      async (failInspection) => {
+        const session = new MemorySession({ initialItems: [previous] });
+        const clear = vi
+          .spyOn(session, 'clearSession')
+          .mockRejectedValueOnce(new Error('initial clear failed'));
+        const { agent, model, state } = await failStream(session);
+        const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const failure = new Error('retry clear failed');
+        const other = user('other writer');
+        clear.mockImplementationOnce(async () => {
+          // Another handle commits before the runner can inspect the failed clear.
+          await session.addItems([other]);
+          if (failInspection) {
+            vi.spyOn(session, 'getItems').mockRejectedValueOnce(
+              new Error('inspection failed'),
+            );
+          }
+          throw failure;
+        });
+        await expect(run(agent, state, { session })).rejects.toBe(failure);
+        expect(await session.getItems()).toEqual([previous, other]);
+        expect(clear).toHaveBeenCalledTimes(2);
+        expect(warn).toHaveBeenCalledTimes(failInspection ? 1 : 0);
+        await expect(run(agent, state, { session })).rejects.toThrow(
+          'history changed',
+        );
+        expect(model.calls).toHaveLength(1);
+        expect(() => state.toString()).toThrow('streamed input');
+      },
+    );
+
+    it('protects intervening history and rejects a different session before model work', async () => {
+      const session = new WindowedSession({ initialItems: [previous] });
+      const clear = vi
+        .spyOn(session, 'clearSession')
+        .mockRejectedValueOnce(new Error('clear failed'));
+      const { agent, model, state } = await failStream(session);
+      const other = new MemorySession({ initialItems: [previous] });
+      await expect(run(agent, state, { session: other })).rejects.toThrow(
+        'same local Session',
+      );
+      const changed = [user('other writer'), previous];
+      await session.addItems(changed);
+      await expect(run(agent, state, { session })).rejects.toThrow(
+        'history changed',
+      );
+      expect(model.calls).toHaveLength(1);
+      expect(clear).toHaveBeenCalledTimes(1);
+      expect(await session.getItems(10)).toEqual([previous, ...changed]);
+      expect(() => state.toJSON()).toThrow('streamed input');
+    });
+  });
+
   it('does not retry streamed input after combined persistence reaches compaction', async () => {
     const compactionError = new Error('compaction failed');
     const session = {
@@ -3819,6 +4216,7 @@ describe('Runner.run (streaming)', () => {
     });
 
     await expect(result.completed).rejects.toThrow('compaction failed');
+    expect(result.failureStage).toBeUndefined();
     expect(session.addItems).toHaveBeenCalledTimes(1);
     const persistedItems = vi.mocked(session.addItems).mock.calls[0][0];
     expect(
@@ -3966,6 +4364,7 @@ describe('Runner.run (streaming)', () => {
     await expect(result.completed).rejects.toBeInstanceOf(
       InputGuardrailTripwireTriggered,
     );
+    expect(result.failureStage).toBe('input_guardrail');
 
     expect(saveInputSpy).not.toHaveBeenCalled();
     expect(saveResultSpy).not.toHaveBeenCalled();
@@ -4195,6 +4594,7 @@ describe('Runner.run (streaming)', () => {
     await expect(result.completed).rejects.toBeInstanceOf(
       OutputGuardrailTripwireTriggered,
     );
+    expect(result.failureStage).toBe('output_guardrail');
 
     expect(saveInputSpy).not.toHaveBeenCalled();
     expect(saveResultSpy).toHaveBeenCalledTimes(1);
@@ -4246,6 +4646,7 @@ describe('Runner.run (streaming)', () => {
 
     await guardrailStarted;
     expect(result.finalOutput).toBeUndefined();
+    expect(result.failureStage).toBeUndefined();
     expect(warnSpy).toHaveBeenCalledWith(
       'Accessed finalOutput before agent run is completed.',
     );
@@ -4253,6 +4654,7 @@ describe('Runner.run (streaming)', () => {
     releaseGuardrail();
     await result.completed;
     expect(result.finalOutput).toBe('guarded candidate');
+    expect(result.failureStage).toBeUndefined();
 
     warnSpy.mockRestore();
   });
@@ -4384,6 +4786,27 @@ describe('Runner.run (streaming)', () => {
     expect(saveInputSpy).toHaveBeenCalledTimes(1);
     expect(saveResultSpy).not.toHaveBeenCalled();
     expect(guardrail.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores a failed stream when the Session saved its input', async () => {
+    const session = new MemorySession();
+    const failure = new Error('stream failed');
+    const agent = new Agent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        modelError(failure),
+        [fakeModelMessage('done')],
+      ]),
+    });
+    const result = await run(agent, 'hello', { session, stream: true });
+    await expect(result.completed).rejects.toBe(failure);
+    const restored = await RunState.fromString(agent, result.state.toString());
+    const resumed = await run(agent, restored, { session });
+    expect(resumed.finalOutput).toBe('done');
+    expect(await session.getItems()).toMatchObject([
+      { role: 'user', content: 'hello' },
+      fakeModelMessage('done'),
+    ]);
   });
 
   it('resumes a cancelled in-progress turn without double-counting turns', async () => {

@@ -7,8 +7,10 @@ import { Code } from '@astrojs/starlight/components';
 import toolsFunctionExample from '../../../../../examples/docs/tools/functionTools.ts?raw';
 import toolsHostedToolsExample from '../../../../../examples/docs/tools/hostedTools.ts?raw';
 import localBuiltInToolsExample from '../../../../../examples/docs/tools/localBuiltInTools.ts?raw';
+import previewApplyDiffExample from '../../../../../examples/docs/tools/previewApplyDiff.ts?raw';
 import computerSafetyChecksExample from '../../../../../examples/docs/tools/computerSafetyChecks.ts?raw';
 import nonStrictSchemaTools from '../../../../../examples/docs/tools/nonStrictSchemaTools.ts?raw';
+import optionalToolParameters from '../../../../../examples/docs/tools/optionalToolParameters.ts?raw';
 import toolSearchExample from '../../../../../examples/docs/tools/toolSearch.ts?raw';
 import agentsAsToolsExample from '../../../../../examples/docs/tools/agentsAsTools.ts?raw';
 import agentsAsToolsStreamingExample from '../../../../../examples/docs/tools/agentsAsToolsStreaming.ts?raw';
@@ -95,7 +97,7 @@ Sandbox capability tools are different from process-wide built-in tools: they ar
 - An initializer function that creates a `Computer` per run.
 - A provider object with `{ create, dispose }` when you need run-scoped setup and teardown.
 
-To use OpenAI's current computer-use path, set a computer-capable model such as [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol). When the request model is explicit, the SDK sends the GA built-in `computer` tool shape. If the effective model still comes from a stored prompt or another older integration, the SDK keeps the legacy `computer_use_preview` wire shape for compatibility unless you explicitly opt into the GA path with `modelSettings.toolChoice: 'computer'`.
+To use OpenAI's current computer-use path, set a computer-capable model such as [`gpt-6.1-terra`](https://developers.openai.com/api/docs/models/gpt-6.1-terra). When the request model is explicit, the SDK sends the GA built-in `computer` tool shape. If the effective model still comes from a stored prompt or another older integration, the SDK keeps the legacy `computer_use_preview` wire shape for compatibility unless you explicitly opt into the GA path with `modelSettings.toolChoice: 'computer'`.
 
 GA computer calls can contain batched `actions[]` in a single `computer_call`. The SDK executes them in order, evaluates `needsApproval` against each action, and returns the final screenshot as the tool output. If you build an approval UI from `interruption.rawItem`, read `actions` when present and fall back to `action` for legacy preview items.
 
@@ -155,6 +157,18 @@ See `examples/tools/local-shell.ts`, `examples/tools/container-shell-skill-ref.t
 
 `applyPatchTool()` mirrors the local approval flow from `shellTool()`: use `needsApproval` to pause before file edits and `onApproval` when you want an app-level callback to auto-approve or reject.
 
+In your editor's `updateFile` method, use `applyDiff(original, operation.diff)` to preview an edit. The function returns the proposed file contents without writing to disk. Compare the result with the original and save it only if the changes are what you intended.
+
+Both functions below return `5`. To change only `readTimeout`, include its declaration and any intervening lines as consecutive context below `@@`. Prefix each unchanged line with one space, keeping the original indentation.
+
+<Code
+  lang="typescript"
+  code={previewApplyDiffExample}
+  title="Preview a change to readTimeout"
+/>
+
+Repeated lines alone do not guarantee an error. In a patch with multiple sections, a named anchor such as `@@ setup` can match both before and after the previous edit. If continuing from the previous edit and searching from the later anchor yield equally strong matches at different positions, `applyDiff` throws an `Ambiguous anchor` error. Leave the file unchanged and request a patch with enough context to identify a single match.
+
 ---
 
 ### 3. Function tools
@@ -174,7 +188,7 @@ You can turn **any** function into a tool with the `tool()` helper.
 | `name` | No | Defaults to the function name (e.g., `get_weather`). |
 | `description` | Yes | Clear, human-readable description shown to the LLM. |
 | `parameters` | Yes | A Zod schema, supported Standard Schema value, or raw JSON Schema object. Validation schemas automatically enable **strict** mode. |
-| `strict` | No | When `true` (default), the SDK returns a model error if the arguments don't validate. Set to `false` for fuzzy matching. |
+| `strict` | No | Ask the model to follow the schema exactly (default `true`). Set to `false` only with raw JSON Schema. |
 | `execute` | Yes | `(args, context, details) => string \| unknown \| Promise<...>` – your business logic. Non-string outputs are serialized for the model. `context` is optional `RunContext`; `details` includes metadata like `toolCall`, `resumeState`, and `signal`. |
 | `allowedCallers` | No | Responses-only non-empty list controlling whether the tool can be called directly, programmatically, or both. Use `'direct'`, `'programmatic'`, or both values. |
 | `outputSchema` | No | Responses-only schema for the tool result. A Zod schema constrains the `execute` return type and validates/transforms the runtime result; a raw JSON schema describes the wire contract only. |
@@ -196,9 +210,21 @@ Use `isEnabled` for request-scoped capability visibility, environment-specific a
 
 Supported Standard Schema parameters are converted to JSON Schema for the model and validated locally before `execute` runs. The validation output type, including library transforms and defaults, becomes the inferred `execute` argument type. See [Schema validation](/openai-agents-js/guides/schemas) for a Valibot example and current limitations.
 
+#### Return a local image on demand
+
+To share a local image with the model without hosting it publicly, have your application select a trusted image and encode it as a Base64 data URL (for example, `data:image/png;base64,...` for a PNG). When the model calls the tool, return a `ToolOutputImage` from `execute` with `type` set to `'image'` and `image` set to the data URL. The OpenAI Responses adapter includes the image in the tool result sent to the model.
+
 #### SDK-only custom data
 
 Use `customDataExtractor` when your application needs renderer hints, internal IDs, or other JSON-compatible metadata next to a tool result. The callback receives the run context, tool definition, model tool call, parsed input, output, and a cloned raw output item. Returned data is stored on `RunToolCallOutputItem.customData` and in `RunState`, but it is excluded from `history` and model replay.
+
+#### Save a confirmed booking in the background
+
+The runner waits for an async function tool to finish. To tell the user a meeting is booked before the database write completes, have the tool wait for calendar confirmation and submit a save job to a queue. A worker can write the booking later.
+
+In the [background booking example](https://github.com/openai/openai-agents-js/blob/main/examples/agent-patterns/background-booking.ts), the queue accepts the job but the tool times out waiting for acknowledgement. The app replies with the booking tool's result and retries only the save job. The worker uses the calendar ID and event ID as a unique key so both deliveries update the same row.
+
+In production, persist the approved details and a stable request ID before calling the calendar. Reuse that ID across tool calls if the calendar enforces idempotency. After a crash, [check the calendar before retrying](/openai-agents-js/guides/running-agents#exceptions) and queue any confirmed events that still need saving.
 
 #### Function tool timeouts
 
@@ -214,13 +240,29 @@ If you invoke a function tool directly, use [`invokeFunctionTool`](/openai-agent
 
 #### Non‑strict JSON‑schema tools
 
-If you need the model to _guess_ invalid or partial input you can disable strict mode when using raw JSON schema:
+To disable strict mode, pass raw JSON Schema and set `strict: false`. The SDK parses the JSON and passes the result to `execute` as `unknown`. Validate the arguments before you use them.
 
 <Code
   lang="typescript"
   code={nonStrictSchemaTools}
   title="Non-strict JSON schema tools"
 />
+
+##### Optional fields with Zod 4
+
+If your API treats an omitted field differently from `null`, use one Zod object to generate the input schema and validate the arguments locally. Passing a Zod object directly to `tool()` requires strict mode. The helper below converts the object to JSON Schema so the model can omit `limit`.
+
+<Code
+  lang="typescript"
+  code={optionalToolParameters}
+  title="Validate optional arguments before calling a typed handler"
+/>
+
+TypeScript infers `limit` as `number | undefined`. The handler uses `10` for `{}` and `3` for `{"limit": 3}`. If the model supplies `null`, `"3"`, or `0` for `limit`, `execute` returns an error message without calling the handler.
+
+Use this helper only with flat `z.object()` schemas that use synchronous checks and handle unknown keys in the default way. The model can send extra keys because `additionalProperties` is `true`. Zod strips those keys before the handler runs. With `z.strictObject()` or `.catchall()`, Zod could reject arguments the tool schema allows.
+
+Check that your provider supports the generated schema and non-strict tools. The helper validates inside `execute`, after any approval checks and tool start hooks. Treat arguments in those earlier steps as untrusted.
 
 #### Deferred tool loading with tool search
 
@@ -272,7 +314,11 @@ When an agent runs as a tool, the Agents SDK creates a `Runner` and uses that ru
 
 You can also set `needsApproval` and `isEnabled` on the agent tool via `asTool()` options to integrate with human‑in‑the‑loop flows and conditional tool availability.
 
-Inside `customOutputExtractor`, use `result.agentToolInvocation` to inspect the current `Agent.asTool()` invocation. In that callback the result always comes from `Agent.asTool()`, so `agentToolInvocation` is always defined and exposes `toolName`, `toolCallId`, and `toolArguments`. Use `result.runContext.context` for the application context. With the default single-`input` schema, `result.runContext.toolInput` is undefined; use `result.agentToolInvocation.toolArguments` to read the invocation arguments instead. When you configure custom `parameters` or an `inputBuilder`, `result.runContext.toolInput` contains the captured structured arguments. The `agentToolInvocation` metadata is scoped to the current nested invocation and is not serialized into `RunState`.
+Inside `customOutputExtractor`, find a function tool result from the nested run by searching [`result.newItems`](/openai-agents-js/guides/results#new-items) for an item with `item.type === 'tool_call_output_item'` and `item.rawItem.type === 'function_call_result'`. Check that `item.rawItem.name` matches the tool you want. If the agent called the same tool several times, match `item.callId` to the corresponding `RunToolCallItem.callId` to select a specific call.
+
+Read the tool's return value from `item.output`, which can be a structured object. The SDK formats `item.rawItem.output` for the model. Validate the fields you need before returning a string to the manager. For example, return a forecast tool's `forecast` field if it is a string, or `"Forecast unavailable"` if no valid result matches.
+
+In `customOutputExtractor`, `result.agentToolInvocation` is always defined. Its `toolName`, `toolCallId`, and `toolArguments` describe the manager's outer `Agent.asTool()` call. Use `result.runContext.context` for the application context. With the default single-`input` schema, `result.runContext.toolInput` is undefined; use `result.agentToolInvocation.toolArguments` to read the invocation arguments instead. When you configure custom `parameters` or an `inputBuilder`, `result.runContext.toolInput` contains the captured structured arguments. The `agentToolInvocation` metadata is scoped to the current nested invocation and is not serialized into `RunState`.
 
 <Code
   lang="typescript"

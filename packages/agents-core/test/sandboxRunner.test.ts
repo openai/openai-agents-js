@@ -26,6 +26,7 @@ import {
 import { RunContext } from '../src/runContext';
 import {
   run,
+  computerTool,
   MemorySession,
   RunInputItem,
   RunItemStreamEvent,
@@ -118,11 +119,17 @@ import type {
 } from '../src/sandbox';
 import { Usage } from '../src/usage';
 import * as protocol from '../src/types/protocol';
-import { ScriptedModelProvider, FakeShell, fakeModelMessage } from './stubs';
+import {
+  ScriptedModelProvider,
+  FakeComputer,
+  FakeShell,
+  fakeModelMessage,
+} from './stubs';
 import { AsyncLocalStorage as BrowserAsyncLocalStorage } from '../src/shims/shims-browser';
 import {
   ScriptedModel,
   functionCall,
+  modelError,
   modelResponder,
   modelResponse,
   modelStreamResponder,
@@ -7803,6 +7810,430 @@ describe('sandbox runner integration', () => {
     ).toBe(true);
   });
 
+  it('finishes streamed cleanup when both the model and input persistence fail', async () => {
+    const processor = new RecordingTracingProcessor();
+    setTraceProcessors([processor]);
+    setTracingDisabled(false);
+    const client = new FakeSandboxClient();
+    const session = new MemorySession();
+    const write = vi
+      .spyOn(session, 'addItems')
+      .mockRejectedValue(new Error('write failed'));
+    const failure = new Error('stream failed');
+    const dispose = vi.fn();
+    const agent = new SandboxAgent({
+      name: 'SandboxWorker',
+      model: new ScriptedModel([
+        modelError(failure),
+        modelResponse({
+          output: [fakeModelMessage('done')],
+          usage: new Usage(),
+        }),
+      ]),
+      tools: [
+        computerTool({
+          computer: { create: async () => new FakeComputer(), dispose },
+        }),
+      ],
+    });
+
+    const result = await run(agent, 'hello', {
+      stream: true,
+      session,
+      sandbox: { client },
+    });
+    await expect(result.completed).rejects.toBe(failure);
+    expect(result.error).toBe(failure);
+    expect(write).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(client.closeCalls).toEqual(['session-1']);
+    for (const type of ['agent', 'task']) {
+      const spans = processor.spansEnded.filter(
+        (span) => span.spanData.type === type,
+      );
+      expect(spans).toHaveLength(1);
+      expect(spans[0].error?.data?.error).toBe(String(failure));
+    }
+
+    const next = await run(agent, 'again', { sandbox: { client } });
+    expect(next.finalOutput).toBe('done');
+  });
+
+  it('keeps a maxTurns handler failure when streamed input persistence also fails', async () => {
+    const client = new FakeSandboxClient();
+    const session = new MemorySession();
+    const write = vi
+      .spyOn(session, 'addItems')
+      .mockRejectedValue(new Error('write failed'));
+    const failure = new Error('handler failed');
+    const lookup = tool({
+      name: 'lookup',
+      description: 'Look up a value.',
+      parameters: z.object({}),
+      execute: async () => 'value',
+    });
+    const agent = new SandboxAgent({
+      name: 'SandboxWorker',
+      model: new ScriptedModel([
+        [functionCall(lookup.name, {}, { callId: 'lookup-1' })],
+      ]),
+      tools: [lookup],
+    });
+
+    const result = await run(agent, 'hello', {
+      stream: true,
+      session,
+      maxTurns: 1,
+      errorHandlers: {
+        maxTurns: async () => {
+          throw failure;
+        },
+      },
+      sandbox: { client },
+    });
+    await expect(result.completed).rejects.toBe(failure);
+    expect(result.error).toBe(failure);
+    expect(result.failureStage).toBeUndefined();
+    expect(write).toHaveBeenCalledOnce();
+    expect(client.closeCalls).toEqual(['session-1']);
+  });
+
+  it('keeps a reasonless stream rejection primary if cancellation arrives during the write', async () => {
+    const client = new FakeSandboxClient();
+    const controller = new AbortController();
+    const session = new MemorySession();
+    vi.spyOn(session, 'addItems').mockImplementation(async () => {
+      controller.abort();
+      throw new Error('write failed');
+    });
+    const agent = new SandboxAgent({
+      name: 'SandboxWorker',
+      model: new ScriptedModel([
+        modelStreamResponder(
+          () =>
+            new ReadableStream<never>({
+              start(stream) {
+                stream.error();
+              },
+            }),
+        ),
+      ]),
+    });
+
+    const result = await run(agent, 'hello', {
+      stream: true,
+      session,
+      signal: controller.signal,
+      sandbox: { client },
+    });
+    await expect(result.completed).rejects.toBeUndefined();
+    expect(result.cancelled).toBe(true);
+    expect(client.closeCalls).toEqual(['session-1']);
+  });
+
+  it.each(['cancellation', 'approval'])(
+    'releases resources on %s when an input write cannot be reconciled',
+    async (pause) => {
+      const client = new FakeSandboxClient();
+      const controller = new AbortController();
+      const session = new MemorySession();
+      const failure = new Error('write failed');
+      const dispose = vi.fn();
+      const execute = vi.fn(async () => 'approved');
+      const confirm = tool({
+        name: 'confirm',
+        description: 'Confirm the request.',
+        parameters: z.object({}),
+        needsApproval: true,
+        execute,
+      });
+      const agent = new SandboxAgent({
+        name: 'SandboxWorker',
+        model: new ScriptedModel([
+          modelResponder(() => {
+            // Storage becomes unavailable after the initial history read.
+            vi.spyOn(session, 'getItems').mockRejectedValueOnce(
+              new Error('read failed'),
+            );
+            vi.spyOn(session, 'addItems').mockRejectedValueOnce(failure);
+            if (pause === 'cancellation') {
+              controller.abort();
+              throw new DOMException('stopped', 'AbortError');
+            }
+            // The guardrail defers the hosted output until approval is resolved.
+            return {
+              usage: new Usage(),
+              output: [
+                functionCall(confirm.name, {}, { callId: 'confirm-1' }),
+                {
+                  type: 'hosted_tool_call',
+                  name: 'file_search_call',
+                  status: 'completed',
+                  providerData: {
+                    type: 'file_search_call',
+                    queries: ['hello'],
+                  },
+                },
+              ],
+            };
+          }),
+        ]),
+        toolUseBehavior: 'stop_on_first_tool',
+        outputGuardrails: [
+          {
+            name: 'check output',
+            execute: async () => ({
+              outputInfo: undefined,
+              tripwireTriggered: false,
+            }),
+          },
+        ],
+        tools: [
+          confirm,
+          computerTool({
+            computer: { create: async () => new FakeComputer(), dispose },
+          }),
+        ],
+      });
+
+      const result = await run(agent, 'hello', {
+        stream: true,
+        session,
+        signal: controller.signal,
+        sandbox: { client },
+      });
+      await expect(result.completed).rejects.toBe(failure);
+      expect(() => result.state.toString()).toThrow('streamed input');
+      expect(result.cancelled).toBe(pause === 'cancellation');
+      if (pause === 'approval') {
+        expect(result.interruptions).toHaveLength(1);
+        result.state.approve(result.interruptions[0]!);
+      }
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(client.closeCalls).toEqual(['session-1']);
+      await expect(
+        run(agent, result.state, { session, sandbox: { client } }),
+      ).rejects.toThrow('Cannot verify Session history');
+      expect(execute).not.toHaveBeenCalled();
+      expect(await session.getItems()).toEqual([]);
+    },
+  );
+
+  it('keeps the sandbox for a cancelled stream that needs to retry compaction input', async () => {
+    const client = new FakeSandboxClient();
+    const controller = new AbortController();
+    const session = new MemorySession({ initialItems: [user('previous')] });
+    const failure = new Error('clear failed');
+    vi.spyOn(session, 'clearSession').mockRejectedValueOnce(failure);
+    const input: AgentInputItem[] = [
+      { type: 'compaction', id: 'cmp_cancel', encrypted_content: 'ciphertext' },
+      user('retained'),
+    ];
+    const agent = new SandboxAgent({
+      name: 'SandboxWorker',
+      model: new ScriptedModel([
+        modelStreamResponder(() => {
+          controller.abort();
+          throw new DOMException('stopped', 'AbortError');
+        }),
+        [fakeModelMessage('done')],
+      ]),
+    });
+    const result = await run(agent, input, {
+      stream: true,
+      session,
+      signal: controller.signal,
+      sandbox: { client },
+    });
+    await expect(result.completed).rejects.toBe(failure);
+    expect(result.cancelled).toBe(true);
+    expect(client.closeCalls).toEqual([]);
+    const resumed = await run(agent, result.state, {
+      session,
+      sandbox: { client },
+    });
+    expect(resumed.finalOutput).toBe('done');
+    expect(await session.getItems()).toMatchObject([
+      ...input,
+      fakeModelMessage('done'),
+    ]);
+    expect(client.createCalls).toHaveLength(1);
+    expect(client.closeCalls).toEqual(['session-1']);
+  });
+
+  it.each([
+    { committed: false, cancelAfterRejection: false },
+    { committed: true, cancelAfterRejection: false },
+    { committed: false, cancelAfterRejection: true },
+    { committed: true, cancelAfterRejection: true },
+  ])(
+    'resumes a cancelled sandbox when input persistence fails (committed: $committed, late cancellation: $cancelAfterRejection)',
+    async ({ committed, cancelAfterRejection }) => {
+      const client = new FakeSandboxClient();
+      const controller = new AbortController();
+      const session = new MemorySession();
+      const failure = new Error('write failed');
+      const append = session.addItems.bind(session);
+      vi.spyOn(session, 'addItems').mockImplementationOnce((items) => {
+        const write = (committed ? append(items) : Promise.resolve()).then(
+          () => {
+            throw failure;
+          },
+        );
+        if (cancelAfterRejection) {
+          // Abort as the rejected append propagates from persistence to the runner.
+          void write.catch(() => {
+            queueMicrotask(() => queueMicrotask(() => controller.abort()));
+          });
+        }
+        return write;
+      });
+      const agent = new SandboxAgent({
+        name: 'SandboxWorker',
+        model: new ScriptedModel([
+          modelStreamResponder(() => {
+            if (!cancelAfterRejection) controller.abort();
+            throw new DOMException('stopped', 'AbortError');
+          }),
+          modelResponse({
+            output: [fakeModelMessage('done')],
+            usage: new Usage(),
+          }),
+        ]),
+      });
+
+      const result = await run(agent, 'hello', {
+        stream: true,
+        session,
+        signal: controller.signal,
+        sandbox: { client },
+      });
+      await expect(result.completed).rejects.toBe(failure);
+      expect(result.cancelled).toBe(true);
+      expect(client.closeCalls).toEqual([]);
+
+      const resumed = await run(agent, result.state, {
+        session,
+        sandbox: { client },
+      });
+      expect(resumed.finalOutput).toBe('done');
+      expect(await session.getItems()).toMatchObject([
+        { role: 'user', content: 'hello' },
+        fakeModelMessage('done'),
+      ]);
+      expect(client.createCalls).toHaveLength(1);
+      expect(client.closeCalls).toEqual(['session-1']);
+    },
+  );
+
+  it.each([
+    { cancel: 'provider', committed: false },
+    { cancel: 'dispose', committed: false },
+    { cancel: 'dispose', committed: true },
+    { cancel: 'never', committed: false },
+  ])(
+    'retains input after a stream error (cancel: $cancel, committed: $committed)',
+    async ({ cancel, committed }) => {
+      const controller = new AbortController();
+      const session = new MemorySession();
+      const append = session.addItems.bind(session);
+      vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+        if (committed) await append(items);
+        throw new Error('write failed');
+      });
+      const failure = new Error('stream failed');
+      const agent = new Agent({
+        name: 'Worker',
+        model: new ScriptedModel([
+          modelStreamResponder(() => {
+            if (cancel === 'provider') controller.abort();
+            throw failure;
+          }),
+          [fakeModelMessage('done')],
+        ]),
+        tools: [
+          computerTool({
+            computer: {
+              create: async () => new FakeComputer(),
+              async dispose() {
+                if (cancel === 'dispose') controller.abort();
+              },
+            },
+          }),
+        ],
+      });
+      const result = await run(agent, 'hello', {
+        stream: true,
+        session,
+        signal: controller.signal,
+      });
+      await expect(result.completed).rejects.toBe(failure);
+      expect(result.cancelled).toBe(cancel !== 'never');
+      expect(() => result.state.toString()).toThrow(
+        /streamed input.*same Session/,
+      );
+      expect(() => result.state.toJSON()).toThrow(UserError);
+      expect(() => JSON.stringify(result.state)).toThrow(UserError);
+      expect(result.error).toBe(failure);
+      expect(session.addItems).toHaveBeenCalledOnce();
+
+      const resumed = await run(agent, result.state, { session });
+      expect(resumed.finalOutput).toBe('done');
+      await expect(
+        RunState.fromString(agent, resumed.state.toString()),
+      ).resolves.toBeInstanceOf(RunState);
+      expect(await session.getItems()).toMatchObject([
+        { role: 'user', content: 'hello' },
+        fakeModelMessage('done'),
+      ]);
+    },
+  );
+
+  it('checks the entire history before resuming a failed input append', async () => {
+    const controller = new AbortController();
+    const message = {
+      type: 'message',
+      role: 'user',
+      content: 'hello',
+    } as const;
+    const session = new MemorySession({ initialItems: [message] });
+    const failure = new Error('write failed');
+    vi.spyOn(session, 'addItems').mockRejectedValueOnce(failure);
+    const model = new ScriptedModel([
+      modelStreamResponder(() => {
+        controller.abort();
+        throw new DOMException('stopped', 'AbortError');
+      }),
+      [fakeModelMessage('done')],
+    ]);
+    const agent = new Agent({ name: 'Worker', model });
+    const result = await run(agent, 'hello', {
+      stream: true,
+      session,
+      signal: controller.signal,
+    });
+    await expect(result.completed).rejects.toBe(failure);
+
+    await session.addItems([user('unrelated')]);
+    await expect(
+      run(agent, result.state, { session, stream: true }),
+    ).rejects.toThrow('Session history changed');
+    expect(() => result.state.toString()).toThrow('streamed input');
+    expect(await session.getItems()).toMatchObject([
+      message,
+      user('unrelated'),
+    ]);
+    await session.popItem();
+
+    const resumed = await run(agent, result.state, { session, stream: true });
+    await resumed.completed;
+    expect(await session.getItems()).toMatchObject([
+      message,
+      message,
+      fakeModelMessage('done'),
+    ]);
+  });
+
   it('preserves owned sandbox sessions for a resumable streamed cancellation', async () => {
     const client = new FakeSandboxClient();
     let markToolStarted: (() => void) | undefined;
@@ -9556,6 +9987,225 @@ describe('sandbox runner integration', () => {
     expect(client.execCommandCalls).toHaveLength(1);
     expect(client.closeCalls).toEqual(['session-1', 'session-1']);
   });
+
+  it.each([
+    'live',
+    'restored',
+    'replaced',
+    'shadowed',
+    'reapproved',
+    'provided',
+  ])(
+    'native approval resume checks the prepared workspace (%s)',
+    async (mode) => {
+      const workspaces: (string | undefined)[] = [];
+      // Capture the bound scope without executing any commands on the session.
+      class WorkspaceShell extends Capability {
+        readonly type = 'workspace_shell';
+        tools() {
+          return [
+            shellTool({
+              needsApproval: true,
+              shell: {
+                run: async () => {
+                  workspaces.push(this._workspaceScope?.cwd);
+                  return { output: [] };
+                },
+              },
+            }),
+          ];
+        }
+      }
+      const client =
+        new CwdAwareClosedHandleSerializedResumeFakeSandboxClient();
+      const reapprove = mode === 'reapproved' || mode === 'provided';
+      const sandbox =
+        mode === 'provided'
+          ? {
+              session: client.makeSession({
+                manifest: new Manifest({ root: '/workspace' }),
+                sessionId: 'provided-session',
+              }),
+            }
+          : { client };
+      const agent = new SandboxAgent({
+        name: 'workspace',
+        model: new RecordingModel([
+          modelResponse({
+            output: (reapprove ? ['workspace', 'second'] : ['workspace']).map(
+              (callId) => ({
+                type: 'shell_call' as const,
+                callId,
+                status: 'completed' as const,
+                action: { commands: ['synthetic'] },
+              }),
+            ),
+            usage: new Usage(),
+          }),
+          modelResponse({
+            output: [fakeModelMessage('done')],
+            usage: new Usage(),
+          }),
+        ]),
+        capabilities: [new WorkspaceShell()],
+        defaultManifest: new Manifest({ root: '/workspace' }),
+      });
+      const first = await run(agent, 'start', {
+        sandbox: { ...sandbox, cwd: 'before' },
+      });
+      first.state.approve(first.interruptions[0]);
+      if (reapprove) {
+        const second = first.interruptions[1];
+        first.state.reject(second);
+        agent.on('agent_tool_end', (context) => context.approveTool(second));
+        await expect(
+          run(agent, first.state, { sandbox: { ...sandbox, cwd: 'after' } }),
+        ).rejects.toThrow(/approved after workspace preparation/);
+        expect(workspaces).toEqual(['after']);
+        const retry = await run(agent, first.state, {
+          sandbox: { ...sandbox, cwd: 'after' },
+        });
+        expect(retry.finalOutput).toBe('done');
+        expect(workspaces).toEqual(['after', 'after']);
+        return;
+      }
+      if (mode === 'replaced' || mode === 'shadowed') {
+        if (mode === 'shadowed') {
+          class OtherShell extends Capability {
+            readonly type = 'other_shell';
+            tools() {
+              return [
+                shellTool({
+                  name: 'other',
+                  allowedCallers: ['programmatic'],
+                  shell: new FakeShell(),
+                }),
+              ];
+            }
+          }
+          agent.capabilities.unshift(new OtherShell());
+        } else {
+          agent.capabilities = [new WorkspaceShell()];
+        }
+        await expect(
+          run(agent, first.state, { sandbox: { client, cwd: 'after' } }),
+        ).rejects.toThrow(
+          mode === 'shadowed'
+            ? /caller direct/
+            : /different sandbox capability/,
+        );
+        expect(workspaces).toEqual([]);
+        return;
+      }
+      const state =
+        mode === 'restored'
+          ? await RunState.fromString<undefined, typeof agent>(
+              agent,
+              first.state.toString(),
+            )
+          : first.state;
+      const resumed = await run(agent, state, {
+        sandbox: { client, cwd: 'after' },
+      });
+      expect(resumed.finalOutput).toBe('done');
+      expect(workspaces).toEqual(['after']);
+    },
+  );
+
+  it.each(['live', 'restored', 'provided', 'allowed', 'late'])(
+    'native approval resume checks the prepared application recipient (%s)',
+    async (mode) => {
+      const client =
+        new CwdAwareClosedHandleSerializedResumeFakeSandboxClient();
+      const session =
+        mode === 'provided'
+          ? client.makeSession({
+              manifest: new Manifest({ root: '/workspace' }),
+              sessionId: 'provided-session',
+            })
+          : undefined;
+      const shell = new FakeShell();
+      const agent = new SandboxAgent({
+        name: 'workspace',
+        model: new RecordingModel([
+          modelResponse({
+            output: [
+              {
+                type: 'shell_call',
+                callId: 'app',
+                status: 'completed',
+                action: { commands: ['synthetic'] },
+              },
+            ],
+            usage: new Usage(),
+          }),
+          modelResponse({
+            output: [fakeModelMessage('done')],
+            usage: new Usage(),
+          }),
+        ]),
+        capabilities: [filesystem()],
+        tools: [shellTool({ shell, needsApproval: true })],
+        defaultManifest: new Manifest({ root: '/workspace' }),
+      });
+      const first = await run(agent, 'start', {
+        sandbox: session ? { session } : { client, cwd: 'before' },
+      });
+      first.state.approve(first.interruptions[0]);
+      if (mode !== 'live') {
+        const prepared = new FakeShell();
+        class WorkspaceShell extends Capability {
+          readonly type = 'workspace_shell';
+          tools() {
+            return [
+              shellTool({
+                shell: prepared,
+                allowedCallers:
+                  mode === 'allowed' ? ['direct'] : ['programmatic'],
+              }),
+            ];
+          }
+        }
+        if (mode === 'late') {
+          agent.on('agent_tool_start', () => {
+            agent.capabilities.push(new WorkspaceShell());
+          });
+        } else {
+          agent.capabilities.push(new WorkspaceShell());
+        }
+        const restored = await RunState.fromString(
+          agent,
+          first.state.toString(),
+        );
+        const resumed = run(agent, restored, {
+          sandbox: session
+            ? { session }
+            : {
+                client,
+                sessionState: {
+                  manifest: new Manifest({ root: '/workspace' }),
+                  sessionId: 'explicit-session',
+                },
+              },
+        });
+        if (mode === 'allowed') {
+          expect((await resumed).finalOutput).toBe('done');
+          expect(prepared.calls).toHaveLength(1);
+        } else {
+          await expect(resumed).rejects.toThrow(
+            mode === 'late' ? /configuration changed/ : /caller direct/,
+          );
+          expect(prepared.calls).toHaveLength(0);
+        }
+      } else {
+        agent.tools = [shellTool({ shell })];
+        await expect(
+          run(agent, first.state, { sandbox: { client, cwd: 'after' } }),
+        ).rejects.toThrow(/configuration changed/);
+      }
+      expect(shell.calls).toHaveLength(0);
+    },
+  );
 
   it('rebinds an approved shell call to explicit session state', async () => {
     class SessionRecordingClient extends ClientEnvironmentPreparingFakeSandboxClient {

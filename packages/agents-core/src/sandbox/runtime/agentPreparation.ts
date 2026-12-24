@@ -5,6 +5,7 @@ import { UserError } from '../../errors';
 import type { RunContext } from '../../runContext';
 import type { Model } from '../../model';
 import { selectModel } from '../../runner/modelSettings';
+import { registerNativeCapability } from '../../runner/nativeToolBinding';
 import type { Capability } from '../capabilities';
 import type { SandboxAgent } from '../agent';
 import { cloneManifest, Manifest } from '../manifest';
@@ -60,6 +61,7 @@ export function prepareSandboxAgent<TContext, TOutput extends AgentOutputType>({
     resolveSandboxModel(agent, runConfigModel);
   // Capabilities are cloned before binding because tools, instructions, and model
   // sampling parameters can depend on the live session for this run.
+  const sources = [...agent.capabilities];
   const boundCapabilities = cloneSandboxCapabilities(
     capabilities ?? agent.capabilities,
   ).map((capability) =>
@@ -109,9 +111,15 @@ export function prepareSandboxAgent<TContext, TOutput extends AgentOutputType>({
       ),
     {},
   );
-  const capabilityTools = boundCapabilities.flatMap((capability) =>
-    capability.tools(),
-  );
+  const capabilityTools = boundCapabilities.flatMap((capability, index) => {
+    const tools = capability.tools();
+    for (const tool of tools) {
+      if (tool.type === 'shell' || tool.type === 'apply_patch') {
+        registerNativeCapability(tool, sources, index);
+      }
+    }
+    return tools;
+  });
   const tools = [...agent.tools, ...capabilityTools];
 
   const prepared = agent.clone({

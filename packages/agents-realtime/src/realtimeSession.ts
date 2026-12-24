@@ -17,6 +17,8 @@ import {
 import { RuntimeEventEmitter } from '@openai/agents-core/_shims';
 import { isZodObject, toSmartString } from '@openai/agents-core/utils';
 import {
+  bindMcpApprovalArguments,
+  getInputGuardrailToolCall,
   getFunctionToolApprovalInput,
   prepareFunctionToolInput,
   setFunctionToolPreparedInput,
@@ -441,6 +443,7 @@ export class RealtimeSession<
   // Explicit updates and tool handoffs compete for the same session configuration.
   #agentUpdateId = 0;
   #committedAgentUpdateId = 0;
+  #connectingGeneration: number | undefined;
   #connectedGeneration: number | undefined;
   // Other transports retain their turn-based audio start behavior.
   #playingAudio: { part?: PlaybackPart } | undefined;
@@ -711,6 +714,12 @@ export class RealtimeSession<
           },
         },
       };
+    } else if ('audio' in base && base.audio?.output?.voice !== undefined) {
+      // A cached nested voice would override the current voice during normalization.
+      base.audio = {
+        ...base.audio,
+        output: { ...base.audio.output, voice: resolvedVoice },
+      };
     }
 
     // Note: Certain fields cannot be updated after the session begins, such as voice and model
@@ -741,8 +750,7 @@ export class RealtimeSession<
       (phase !== 'preview' ||
         (this.#connectedGeneration === undefined &&
           this.#transport.status === 'disconnected')) &&
-      (connectionGeneration === undefined ||
-        connectionGeneration === this.#connectionGeneration)
+      connectionGeneration === this.#connectionGeneration
     ) {
       this.#lastSessionConfig = fullConfig;
     }
@@ -793,7 +801,12 @@ export class RealtimeSession<
   async getInitialSessionConfig(
     overrides: Partial<RealtimeSessionConfig> = {},
   ): Promise<Partial<RealtimeSessionConfig>> {
-    const generation = this.#connectionGeneration;
+    // A transport can still report disconnected while resolving credentials.
+    // Capture eligibility before awaiting a preview that may outlast the attempt.
+    const generation =
+      this.#connectingGeneration === this.#connectionGeneration
+        ? undefined
+        : this.#connectionGeneration;
     const prepared = await this.#prepareAgent(this.initialAgent);
     return this.#getSessionConfig('preview', overrides, prepared, generation);
   }
@@ -887,25 +900,37 @@ export class RealtimeSession<
       return undefined;
     }
 
-    sourceAgent.emit('agent_handoff', this.#context, newAgent);
-    if (!this.#isCurrentRealtimeInvocation(invocation)) {
-      return undefined;
-    }
-    this.emit('agent_handoff', this.#context, sourceAgent, newAgent);
-    if (!this.#isCurrentRealtimeInvocation(invocation)) {
-      return undefined;
-    }
-
-    // update session with new agent
-    this.#applyPreparedAgent(prepared);
-    const output = getTransferMessage(newAgent);
-    this.#sendCommittedFunctionCallOutput(
-      sourceAgent,
-      invocation,
-      toolCall,
-      output,
-      true,
+    // The transport already has the target's tools. Finish each step while the
+    // invocation is live, even if a listener throws. Report the first error.
+    const errors: unknown[] = [];
+    const finishStep = (step: () => void) => {
+      if (!this.#isCurrentRealtimeInvocation(invocation)) return;
+      try {
+        step();
+      } catch (error) {
+        errors.push(error);
+      }
+    };
+    finishStep(() =>
+      sourceAgent.emit('agent_handoff', this.#context, newAgent),
     );
+    finishStep(() =>
+      this.emit('agent_handoff', this.#context, sourceAgent, newAgent),
+    );
+    finishStep(() => this.#applyPreparedAgent(prepared));
+    finishStep(() =>
+      this.#sendCommittedFunctionCallOutput(
+        sourceAgent,
+        invocation,
+        toolCall,
+        getTransferMessage(newAgent),
+        true,
+      ),
+    );
+    for (const error of errors.slice(1)) {
+      logToolActionError(logger, 'Error completing handoff', error);
+    }
+    if (errors.length) throw errors[0];
 
     return newAgent;
   }
@@ -1329,7 +1354,7 @@ export class RealtimeSession<
             guardrails: tool.inputGuardrails,
             context: this.#context,
             agent,
-            toolCall: toolCall as any,
+            toolCall: getInputGuardrailToolCall(tool, toolCall) as any,
           });
           if (!this.#isCurrentRealtimeInvocation(invocation)) {
             return;
@@ -1355,6 +1380,7 @@ export class RealtimeSession<
           { ...trustedToolCall },
           agent,
         );
+        bindMcpApprovalArguments(approvalItem, tool);
         const perCallApproval = bindMcpApprovalRequests(
           this.#context,
           trustedApprovalItem,
@@ -1412,7 +1438,7 @@ export class RealtimeSession<
       guardrails: tool.inputGuardrails,
       context: this.#context,
       agent,
-      toolCall: toolCall as any,
+      toolCall: getInputGuardrailToolCall(tool, toolCall) as any,
     });
     if (!this.#isCurrentRealtimeInvocation(invocation)) {
       return;
@@ -2020,6 +2046,7 @@ export class RealtimeSession<
     });
 
     this.#transport.on('mcp_tool_call_completed', (toolCall) => {
+      const generation = this.#connectionGeneration;
       this.emit(
         'mcp_tool_call_completed',
         this.#context,
@@ -2027,7 +2054,11 @@ export class RealtimeSession<
         toolCall,
       );
 
-      if (this.#automaticallyTriggerResponseForMcpToolCalls) {
+      if (
+        this.#automaticallyTriggerResponseForMcpToolCalls &&
+        generation === this.#connectionGeneration &&
+        this.#transport.status === 'connected'
+      ) {
         if (this.#transport.requestResponse) {
           this.#transport.requestResponse();
         } else {
@@ -2161,6 +2192,20 @@ export class RealtimeSession<
   async connect(options: RealtimeSessionConnectOptions) {
     this.#resetConnection();
     const connectionGeneration = this.#connectionGeneration;
+    this.#connectingGeneration = connectionGeneration;
+    try {
+      await this.#connect(options, connectionGeneration);
+    } finally {
+      if (this.#connectingGeneration === connectionGeneration) {
+        this.#connectingGeneration = undefined;
+      }
+    }
+  }
+
+  async #connect(
+    options: RealtimeSessionConnectOptions,
+    connectionGeneration: number,
+  ) {
     const prepared = await this.#prepareAgent(this.initialAgent);
     if (connectionGeneration !== this.#connectionGeneration) {
       return;
@@ -2206,9 +2251,6 @@ export class RealtimeSession<
     this.#connectedGeneration = connectionGeneration;
     this.#history = [];
     this.#context.context.history = this.#history;
-    // Ensure the cached lastSessionConfig includes everything passed as the initial session config
-    // (the call above already set it via #getSessionConfig but in case additional overrides were
-    // passed directly here in the future we could merge them). For now it's a no-op.
 
     this.emit('history_updated', this.#history);
   }

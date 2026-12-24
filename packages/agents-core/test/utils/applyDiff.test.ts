@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { describe, it, expect, vi } from 'vitest';
 import { applyDiff } from '../../src/utils/applyDiff';
 
 describe('applyDiff', () => {
@@ -78,6 +79,50 @@ describe('applyDiff', () => {
     const diff = '@@\n alpha\r\n beta\n+inserted\n gamma';
 
     expect(applyDiff(input, diff)).toBe('alpha\r\nbeta\ninserted\ngamma');
+  });
+
+  it('pairs mixed line endings with replacements and uses LF for extra lines', () => {
+    const input = 'one\r\ntwo\nlast';
+    const diff = '@@\n-one\n-two\n+first\n+second\n+extra\n last';
+
+    expect(applyDiff(input, diff)).toBe('first\r\nsecond\nextra\nlast');
+  });
+
+  it('leaves a shorter replacement at EOF unterminated', () => {
+    const input = 'keep\none\r\ntwo';
+    const diff = '@@\n-one\n-two\n+last';
+
+    expect(applyDiff(input, diff)).toBe('keep\nlast');
+  });
+
+  it('preserves text around edits matched with different whitespace', () => {
+    const input = 'first\r\n  old  \r\n\nunchanged 🐈\nlast\r\n';
+    const diff = '@@\n-old\n+new\n@@\n-last\n+end';
+
+    expect(applyDiff(input, diff)).toBe(
+      'first\r\nnew\r\n\nunchanged 🐈\nend\r\n',
+    );
+  });
+
+  it('patches a large Unicode file with many blank lines within a small heap', () => {
+    // Limit only the child process, independently of the test runner's heap.
+    execFileSync(
+      process.execPath,
+      [
+        '--max-old-space-size=96',
+        '--require',
+        'tsx/cjs',
+        '--eval',
+        String.raw`
+          const { applyDiff } = require('./applyDiff.ts');
+          // A single wide character can double the storage of the whole string.
+          const gap = '\n'.repeat(10 * 1024 * 1024 - 8) + '猫\n';
+          const result = applyDiff('old\n' + gap, '@@\n-old\n+new\n@@\n+end\n*** End of File');
+          if (result !== 'new\n' + gap + 'end\n') throw new Error('Unexpected output');
+        `,
+      ],
+      { cwd: new URL('../../src/utils/', import.meta.url), stdio: 'pipe' },
+    );
   });
 
   it('applies V4A replacements with context', () => {
@@ -262,6 +307,112 @@ describe('applyDiff', () => {
       ].join('\n') + '\n',
     );
   });
+
+  it('requires more context when a repeated anchor gives two equally good targets', () => {
+    const input = 'group\na\nsetup\nb\nother\na\ngroup\na\n';
+    const first = '@@ setup\n-b\n+B\n';
+
+    expect(() => applyDiff(input, first + '@@ group\n-a\n+A')).toThrow(
+      'Ambiguous anchor',
+    );
+    expect(applyDiff(input, first + '@@\n group\n-a\n+A')).toBe(
+      'group\na\nsetup\nB\nother\na\ngroup\nA\n',
+    );
+  });
+
+  it('lets a second named anchor narrow a repeated parent anchor', () => {
+    const input = 'group\na\nchild\nb\ngroup\nb\n';
+    const diff = '@@ group\n-a\n+A\n@@ group\n@@ child\n-b\n+B';
+
+    expect(applyDiff(input, diff)).toBe('group\nA\nchild\nB\ngroup\nb\n');
+  });
+
+  it('prefers an exact anchor and checks for ambiguity on trimmed fallback', () => {
+    const input = '  group\na\nb\ngroup\nb\n';
+    const first = '@@\n-a\n+A\n';
+    expect(applyDiff(input, first + '@@ group\n-b\n+B')).toBe(
+      '  group\nA\nb\ngroup\nB\n',
+    );
+    expect(() => applyDiff(input, first + '@@  group\n-b\n+B')).toThrow(
+      'Ambiguous anchor',
+    );
+  });
+
+  it('bounds source reads across distinct contexts under a reused anchor', () => {
+    const rows = ['a', 'a', 'b', 'c', 'd', 'e', 'f', 'g'];
+    const block = (row: string) => `begin\n${row}\nend\n`;
+    const tail = '  child\n' + block('other');
+    const input = 'root\n  child\n' + rows.map(block).join('') + tail;
+    const diff =
+      '@@ root\n+x\n'.repeat(rows.length) +
+      rows.map((row) => `@@ child\n begin\n-${row}\n+updated\n end\n`).join('');
+    // Count reads of the later block through the public API without timing the test.
+    let reads = 0;
+    const lastBegin = input.lastIndexOf('begin');
+    const slice = String.prototype.slice;
+    const spy = vi
+      .spyOn(String.prototype, 'slice')
+      .mockImplementation(function (this: string, start, end) {
+        if (this === input && start === lastBegin) reads++;
+        return slice.call(this, start, end);
+      });
+    let result: string;
+    try {
+      result = applyDiff(input, diff);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(result).toBe(
+      'root\n' +
+        'x\n'.repeat(rows.length) +
+        '  child\n' +
+        block('updated').repeat(rows.length) +
+        tail,
+    );
+    // Allow only a constant number of reads of that line across all hunks.
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThanOrEqual(5);
+  });
+
+  it('checks the full context when later blocks share lines', () => {
+    const input =
+      'group\na\nbegin\nb\nend\ngroup\nbegin\nc\nend\nbegin\nb\nend\n';
+    const diff = '@@ group\n-a\n+A\n@@ group\n begin\n-b\n+B\n end';
+    expect(() => applyDiff(input, diff)).toThrow('Ambiguous anchor');
+    expect(applyDiff(input, diff + '\n*** End of File')).toBe(
+      'group\nA\nbegin\nb\nend\ngroup\nbegin\nc\nend\nbegin\nB\nend\n',
+    );
+  });
+
+  it('detects a tie on a shorter context before parsing later invalid edits', () => {
+    const input = 'group\nbegin\na\na\ngroup\nbegin\na\nend\n';
+    const diff =
+      '@@ group\n begin\n-a\n+A\n@@ group\n-a \n+B\n*** End of File\n@@\ninvalid';
+    expect(() => applyDiff(input, diff)).toThrow('Ambiguous anchor');
+  });
+
+  it('respects each later anchor when the search ranges overlap', () => {
+    const input = 'first\nsecond\nsetup\na\nb\nc\nfirst\nc\nsecond\nend';
+    const start = '@@ setup\n-a\n+A\n';
+
+    expect(
+      applyDiff(input, start + '@@ first\n-b\n+B\n@@ second\n-c\n+C'),
+    ).toBe('first\nsecond\nsetup\nA\nB\nC\nfirst\nc\nsecond\nend');
+    expect(() =>
+      applyDiff(input, start + '@@ second\n-b\n+B\n@@ first\n-c\n+C'),
+    ).toThrow('Ambiguous anchor');
+  });
+
+  it.each(['c', '  b'])(
+    'reuses a prior anchor when the next block has no equally strong match (%s)',
+    (later) => {
+      const input = 'group\na\nb\ngroup\n' + later;
+      const diff = '@@ group\n-a\n+A\n@@ group\n-b\n+B';
+
+      expect(applyDiff(input, diff)).toBe('group\nA\nB\ngroup\n' + later);
+    },
+  );
 
   it('rejects partially matched stacked anchors', () => {
     const input =

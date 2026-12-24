@@ -1,0 +1,90 @@
+---
+title: Calling remote agents with A2A
+description: Discover an A2A service, send a message, read artifacts, continue a task, and recover from a lost reply.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import lookup from '../../../../../../examples/docs/a2a/lookup.ts?raw';
+import followUp from '../../../../../../examples/docs/a2a/followUp.ts?raw';
+import poll from '../../../../../../examples/docs/a2a/poll.ts?raw';
+
+Use [`A2AClient`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aclient/) to call one remote agent. Your application can send a request directly or expose a specific operation through a [function tool](#call-a-remote-agent-from-a-tool).
+
+## Quickstart
+
+[Install the extension](/openai-agents-js/extensions/a2a/#install-the-extension) and [start the warehouse](/openai-agents-js/extensions/a2a/executor/#quickstart). Save the following code as `lookup.ts` in the same project. This warehouse returns a task with one stock report. Check the task state and validate the data before using the count.
+
+<Code lang="typescript" code={lookup} title="lookup.ts" />
+
+In a second terminal, run the lookup.
+
+```bash
+npx tsx lookup.ts
+```
+
+You should see `blue mugs: 7 available`. The demo accepts lookups for blue mugs and task reads. The follow-up and cancellation examples below describe services that support those operations.
+
+## Discover an agent
+
+An [Agent Card](https://a2a-protocol.org/v1.0.0/topics/agent-discovery/) describes a service's skills and interfaces. Call `await client.discover()` to inspect the card. The warehouse advertises the `inventory` skill.
+
+Choose the endpoint and credentials in application code. Treat card text, messages, and artifacts as untrusted data. In [`A2AClientOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2aclientoptions/), supply a fixed `rpcUrl` and one source for the card.
+
+- With a same-origin `cardUrl`, the client fetches the card before each RPC and checks for a matching A2A 1.0 JSON-RPC interface. Set `cardHeaders` and `rpcHeaders` separately. Card requests are anonymous by default.
+- With a trusted `card`, the client checks and copies the snapshot at construction. Create a new client when you refresh the snapshot.
+
+Use HTTPS except for loopback HTTP on `127.0.0.1` or `[::1]`. URLs must omit credentials, query strings, and fragments. The client sends single-use streaming request bodies and rejects redirects and non-identity response encodings. Keep each JSON-RPC request within 64 KiB and each response within 1 MiB. A custom `fetch` must respect the abort signal, preserve the body and credential boundaries, and avoid retries and redirects.
+
+## Read a message or task
+
+[`sendMessage()`](https://a2a-protocol.org/v1.0.0/specification/#311-send-message) accepts text or an array of `Part` objects. Use a data part to send a JSON value. Passing a string directly to `sendMessage()` creates a text part, even when the string contains serialized JSON. Set `acceptedOutputModes` in [`A2ASendOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2asendoptions/) to describe the formats you can read.
+
+A successful RPC can return a failed task. Check for `'parts' in reply` first, then inspect `reply.status?.state` on a task. The table uses the suffixes of the SDK's `TaskState.TASK_STATE_*` constants.
+
+| Reply | What to do next |
+| --- | --- |
+| `Message` | Read the message parts. There might be no task to poll. |
+| `SUBMITTED` or `WORKING` | Save the task ID and [check for updates](#monitor-and-cancel-tasks). |
+| `INPUT_REQUIRED` | Check what the service needs and [continue the task](#respond-to-an-input-request). |
+| `AUTH_REQUIRED` | Follow the service's authentication flow. Keep credentials out of messages. |
+| `COMPLETED` | Read the artifacts. A service can return several artifacts with multiple parts. |
+| `FAILED`, `REJECTED`, or `CANCELED` | Handle the terminal outcome. Check for effects that may already have occurred. |
+
+## Continue a conversation
+
+For a new request in the same conversation, pass the previous reply's `contextId` to `sendMessage()` if available. For example, after counting blue mugs, a warehouse might accept a [second lookup for green mugs](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/conversation.ts). Each lookup can create its own task.
+
+Save identifiers with the service and authenticated user that own them. The service controls [which history the agent sees](/openai-agents-js/extensions/a2a/executor/#maintain-conversation-history). A shared context ID alone does not supply previous messages to the model.
+
+## Respond to an input request
+
+Suppose a warehouse asks which site to check. After verifying that the task belongs to the caller and the caller can select the east site, answer on the existing task.
+
+<Code lang="typescript" code={followUp} title="followUp.ts" />
+
+`continueTask()` first calls `GetTask` to check for `INPUT_REQUIRED` and verify or recover the context. The service can change state between that read and the send. Serialize competing answers and inspect the new reply. For [approval pauses](/openai-agents-js/extensions/a2a/executor/#handle-approvals), the executor checks for an independently authorized decision.
+
+## Monitor and cancel tasks
+
+Set `returnImmediately: true` to request an early reply. Check the state even then, since the task might already be complete. Use `getTask(id, { contextId })` for a saved ID or `refreshTask(task)` for a task from this service.
+
+<Code lang="typescript" code={poll} title="poll.ts" />
+
+This helper returns the latest snapshot after at most five reads. If the task is still running, your application decides when to check again. Each client operation has a separate `timeoutMs` budget (30 seconds by default) covering discovery, preliminary reads, and the RPC.
+
+Aborting a local call propagates the signal's reason and can leave remote work running. To request remote cancellation, call `cancelTask(id, { contextId })`. The client checks a supplied context with a preliminary read. Inspect the returned state to confirm cancellation. See [Cancel Task](https://a2a-protocol.org/v1.0.0/specification/#315-cancel-task).
+
+## Recover from a lost reply
+
+If a reservation succeeds but the reply disappears, sending another request could reserve stock twice. The client never retries a write automatically. [`A2AError`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aerror/) exposes a `reason` and a separate `outcomeUnknown` flag. If the flag is true or the caller aborted a write after dispatch, check the outcome before sending anything else.
+
+1. If you have a task ID, read the original task with `getTask()`. A task still waiting for input does not prove that the write failed.
+2. If the first reply was lost before you received an ID, look up the order using a business identifier you saved before dispatch. If the service cannot confirm the outcome, stop for manual review.
+
+Reusing a `messageId` alone does not guarantee deduplication. See the [lost cancellation reply example](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/reconcile.ts).
+
+## Call a remote agent from a tool
+
+Expose a narrow [function tool](/openai-agents-js/guides/tools/) such as [checking stock by color](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/stock-tool.ts). Keep URLs, credentials, and authorized task IDs in application code. Validate the reply and return only the fields the model needs.
+
+For writes, default tool error handling can let the model try again. The [reservation example](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/reservation.ts) sets `errorFunction: null` so the application can inspect `ToolCallError.error` and reconcile the order. The [repository client examples](https://github.com/openai/openai-agents-js/tree/main/examples/a2a) use a separate Python warehouse on port 8754.

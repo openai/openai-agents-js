@@ -22,7 +22,6 @@ import {
   setCurrentSpan,
   Usage,
   UserError,
-  withGenerationSpan,
   getLogger,
   ModelSettingsToolChoice,
   HostedTool,
@@ -31,7 +30,7 @@ import { randomUUID } from '@openai/agents-core/_shims';
 import { snapshotRawUsage } from '@openai/agents-core/utils/internal';
 import { setCompletedReasoningId } from './reasoningIdentity';
 import { isZodObject } from '@openai/agents/utils';
-import { recordOfferedTools } from './tracing';
+import { recordOfferedTools, withOptionalGenerationSpan } from './tracing';
 import { extractUsage, toTracingUsage } from './usage';
 import type {
   LanguageModelV2ProviderToolCompat,
@@ -833,6 +832,38 @@ export type AiSdkModelOptions = {
   transformOutputText?: AiSdkOutputTextTransform;
 };
 
+function hasOpenAIRetryStop(
+  provider: string,
+  { error, stream }: ModelRetryAdviceRequest,
+): boolean {
+  if (
+    (provider !== 'openai.responses' && provider !== 'openai.chat') ||
+    !isRecord(error) ||
+    error.name !== 'AI_APICallError' ||
+    error.statusCode !== 429 ||
+    !isRecord(error.responseHeaders)
+  ) {
+    return false;
+  }
+  const headers = Object.entries(error.responseHeaders);
+  const singleHeader = (name: string) => {
+    const matches = headers.filter(([key]) => key.toLowerCase() === name);
+    return matches.length === 1 ? matches[0][1] : undefined;
+  };
+  if (singleHeader('x-should-retry') !== 'false') {
+    return false;
+  }
+  // Early SSE errors can report statusCode 429 with the headers of a 200.
+  if (stream) {
+    const type = singleHeader('content-type');
+    return (
+      typeof type === 'string' &&
+      /^application\/json(?:\s*;[^,]*)?$/i.test(type)
+    );
+  }
+  return true;
+}
+
 /**
  * Wraps a model from the AI SDK that adheres to the LanguageModel v2, v3, or v4
  * specification to be used as a model in the OpenAI Agents SDK.
@@ -884,7 +915,8 @@ export class AiSdkModel implements Model {
 
     if (isRetryable === true) {
       return {
-        suggested: true,
+        // The AI SDK marks HTTP 429 retryable even when OpenAI says to stop.
+        suggested: !hasOpenAIRetryStop(this.#model.provider, args),
         reason: error instanceof Error ? error.message : undefined,
       };
     }
@@ -930,18 +962,23 @@ export class AiSdkModel implements Model {
 
       const currentParts = parts;
       parts = [];
-      const originalLengths = currentParts.map((part) => part.text.length);
       const transformedText = await this.#transformOutputText(
         currentParts.map((part) => part.text).join(''),
         request,
         stream,
       );
       let offset = 0;
+      let originalEnd = 0;
       for (const [index, part] of currentParts.entries()) {
-        const end =
+        originalEnd += part.text.length;
+        let end =
           index === currentParts.length - 1
             ? transformedText.length
-            : Math.min(transformedText.length, offset + originalLengths[index]);
+            : Math.min(transformedText.length, originalEnd);
+        // Keep a surrogate pair together without shifting later boundaries.
+        if ((transformedText.codePointAt(end - 1) ?? 0) > 0xffff) {
+          end++;
+        }
         part.text = transformedText.slice(offset, end);
         offset = end;
       }
@@ -963,13 +1000,16 @@ export class AiSdkModel implements Model {
   }
 
   async getResponse(request: ModelRequest) {
-    return withGenerationSpan(async (span) => {
+    return withOptionalGenerationSpan(request.tracing, async (span) => {
       try {
-        span.spanData.model = this.#model.provider + ':' + this.#model.modelId;
-        span.spanData.model_config = {
-          provider: this.#model.provider,
-          model_impl: 'ai-sdk',
-        };
+        if (span) {
+          span.spanData.model =
+            this.#model.provider + ':' + this.#model.modelId;
+          span.spanData.model_config = {
+            provider: this.#model.provider,
+            model_impl: 'ai-sdk',
+          };
+        }
 
         let input: LanguageModelV2Prompt =
           typeof request.input === 'string'
@@ -1224,6 +1264,9 @@ export class AiSdkModel implements Model {
 
         return response;
       } catch (error) {
+        if (!span) {
+          throw error;
+        }
         if (error instanceof Error) {
           span.setError({
             message: request.tracing === true ? error.message : 'Unknown error',

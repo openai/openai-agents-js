@@ -115,13 +115,21 @@ function reportChatCompletionFailureUsage(
   const failureUsage = toResponseUsage(
     usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   );
+  const normalizedUsage = new Usage(failureUsage);
   if (span) {
+    if (
+      failureUsage.total_tokens === undefined &&
+      typeof failureUsage.input_tokens === 'number' &&
+      typeof failureUsage.output_tokens === 'number'
+    ) {
+      failureUsage.total_tokens = normalizedUsage.totalTokens;
+    }
     span.spanData.usage = chatCompletionUsageForTracing(
       failureUsage,
       request.tracing,
     );
   }
-  reportModelFailureUsage(request, error, new Usage(failureUsage));
+  reportModelFailureUsage(request, error, normalizedUsage);
 }
 
 function normalizeRequestId(requestId: unknown): string | undefined {
@@ -492,6 +500,7 @@ export class OpenAIChatCompletionsModel implements Model {
           total_tokens: 0,
         },
       };
+      let finalEvent: protocol.StreamEventResponseCompleted | undefined;
       for await (const event of convertChatCompletionsStreamToResponses(
         response,
         stream,
@@ -508,10 +517,11 @@ export class OpenAIChatCompletionsModel implements Model {
             : {}),
         },
       )) {
-        if (
-          event.type === 'response_done' &&
-          response.usage?.total_tokens === 0
-        ) {
+        if (event.type !== 'response_done') {
+          yield event;
+          continue;
+        }
+        if (response.usage?.total_tokens === 0) {
           response.usage = {
             prompt_tokens: event.response.usage.inputTokens,
             completion_tokens: event.response.usage.outputTokens,
@@ -528,14 +538,18 @@ export class OpenAIChatCompletionsModel implements Model {
               : event.response.usage.outputTokensDetails,
           };
         }
-        if (event.type === 'response_done' && requestId) {
+        if (requestId) {
           event.response.requestId = requestId;
         }
-        yield event;
+        finalEvent = event;
       }
 
-      if (span && response && request.tracing === true) {
+      if (span && request.tracing === true) {
         span.spanData.output = [response];
+      }
+      // Consumers may close the iterator as soon as they receive response_done.
+      if (finalEvent) {
+        yield finalEvent;
       }
     } catch (error) {
       const truncatedResponse =
@@ -632,8 +646,10 @@ export class OpenAIChatCompletionsModel implements Model {
     }
 
     const message =
-      'Reusable prompts are only supported by the Responses API. ' +
-      'OpenAIChatCompletionsModel does not support prompt; use a Responses model instead.';
+      'Reusable prompts are not supported by OpenAIChatCompletionsModel. ' +
+      "OpenAI's Responses API also rejects `prompt` (`saved_prompts_deprecated`). " +
+      'Remove `prompt` and render the instructions and input in code. ' +
+      'Preserve the message roles, model, tools and settings.';
 
     if (this.#strictFeatureValidation) {
       throw new UserError(message);

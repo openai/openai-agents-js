@@ -13,9 +13,11 @@ import {
   Agent,
   handoff,
   protocol,
+  retryPolicies,
   run,
   RunContext,
   Runner,
+  StreamedRunResult,
   tool,
   toolNamespace,
   withTrace,
@@ -168,6 +170,87 @@ describe('AiSdkModel end-to-end scenarios', () => {
       content: 'structured without transform',
     });
   });
+
+  test.each([false, true])(
+    'preserves Unicode in separately encoded transformed messages (stream: %s)',
+    async (stream) => {
+      // Reproduce the GPT-5.4 progress update and fenced answer around reasoning.
+      const progress = 'Checking the answer.';
+      const json = '{"message":"Thanks!😀","digits":"1234"}';
+      const answer = '```json\n' + json + '\n```';
+      const content = [
+        { type: 'reasoning', text: 'Starting' },
+        { type: 'text', text: progress },
+        { type: 'reasoning', text: 'Verifying' },
+        { type: 'text', text: answer },
+      ] as const;
+      const usage = { inputTokens: 1, outputTokens: 3, totalTokens: 4 };
+      const model = aisdk(
+        stubModel({
+          async doGenerate() {
+            return {
+              content: [...content],
+              usage,
+              finishReason: 'stop',
+              warnings: [],
+            };
+          },
+          async doStream() {
+            return {
+              stream: partsStream([
+                ...content.map(({ type, text }, index) => ({
+                  type: `${type}-delta`,
+                  id: String(index),
+                  delta: text,
+                })),
+                { type: 'finish', finishReason: 'stop', usage },
+              ]),
+            };
+          },
+        }),
+        {
+          transformOutputText(text) {
+            return (
+              text.match(/```(?:json)?\s*([\s\S]*?)\s*```/)?.[1]?.trim() ?? text
+            );
+          },
+        },
+      );
+      const agent = new Agent({ name: 'Verifier', model });
+      const result = stream
+        ? await run(agent, 'Verify the digits.', { stream: true })
+        : await run(agent, 'Verify the digits.');
+      const textParts = (items: protocol.ModelItem[]) =>
+        items.flatMap((item) =>
+          item.type === 'message' && item.role === 'assistant'
+            ? item.content.flatMap((part) =>
+                part.type === 'output_text' ? [part.text] : [],
+              )
+            : [],
+        );
+      if (result instanceof StreamedRunResult) {
+        let deltas = '';
+        let finalized: string[] | undefined;
+        for await (const event of result) {
+          if (event.type !== 'raw_model_stream_event') continue;
+          if (event.data.type === 'output_text_delta')
+            deltas += event.data.delta;
+          if (event.data.type === 'response_done') {
+            finalized = textParts(event.data.response.output);
+          }
+        }
+        await result.completed;
+        expect(deltas).toBe(progress + answer);
+        expect(finalized).toEqual(textParts(result.history));
+      }
+      expect(result.finalOutput).toBe(json);
+      const parts = textParts(result.history);
+      expect(parts).toHaveLength(2);
+      expect(parts.map((text) => Buffer.from(text).toString()).join('')).toBe(
+        json,
+      );
+    },
+  );
 
   test('supports structured final output via transformOutputText', async () => {
     const model = aisdk(
@@ -5282,6 +5365,110 @@ describe('AiSdkModel', () => {
         reason: 'Provider requested retry',
       });
     });
+
+    test.each([
+      ['openai.responses', 429, 'false', false],
+      ['openai.chat', 429, 'false', false],
+      ['openai.responses', 429, undefined, true],
+      ['openai.chat', 429, 'false, true', true],
+      ['openai.responses', 503, 'false', true],
+      ['stub', 429, 'false', true],
+    ] as const)(
+      'applies provider retry advice for %s with status %s and x-should-retry %s',
+      async (provider, statusCode, hint, retries) => {
+        const error = new APICallError({
+          message: 'Request failed',
+          url: 'https://example.invalid',
+          requestBodyValues: {},
+          statusCode,
+          responseHeaders: {
+            'retry-after-ms': '1',
+            ...(hint ? { 'x-should-retry': hint } : {}),
+          },
+        });
+        const doGenerate = vi
+          .fn()
+          .mockRejectedValueOnce(error)
+          .mockResolvedValue({
+            content: [{ type: 'text', text: 'Recovered' }],
+            finishReason: 'stop',
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            warnings: [],
+          });
+        const agent = new Agent({
+          name: 'Retry test',
+          model: aisdk(stubModel({ doGenerate }, { provider })),
+          modelSettings: {
+            retry: {
+              maxRetries: 1,
+              backoff: { initialDelayMs: 0 },
+              policy: retryPolicies.any(
+                retryPolicies.providerSuggested(),
+                retryPolicies.retryAfter(),
+                retryPolicies.httpStatus([429]),
+              ),
+            },
+          },
+        });
+        if (!retries) {
+          await expect(run(agent, 'hello')).rejects.toBe(error);
+          expect(doGenerate).toHaveBeenCalledTimes(1);
+        }
+        expect((await run(agent, 'hello')).finalOutput).toBe('Recovered');
+        expect(doGenerate).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    test.each([
+      'application/json; charset=utf-8',
+      'text/event-stream',
+      undefined,
+    ])(
+      'only treats a streaming 429 as an HTTP denial for JSON responses (%s)',
+      async (contentType) => {
+        const error = new APICallError({
+          message: 'Request failed',
+          url: 'https://example.invalid',
+          requestBodyValues: {},
+          statusCode: 429,
+          responseHeaders: {
+            'x-should-retry': 'false',
+            ...(contentType ? { 'content-type': contentType } : {}),
+          },
+        });
+        const doStream = vi
+          .fn()
+          .mockRejectedValueOnce(error)
+          .mockResolvedValue({
+            stream: partsStream([
+              { type: 'text-delta', id: 'text-1', delta: 'Recovered' },
+              { type: 'finish', finishReason: 'stop' },
+            ]),
+          });
+        const agent = new Agent({
+          name: 'Stream retry test',
+          model: aisdk(
+            stubModel({ doStream }, { provider: 'openai.responses' }),
+          ),
+          modelSettings: {
+            retry: {
+              maxRetries: 1,
+              backoff: { initialDelayMs: 0 },
+              policy: retryPolicies.providerSuggested(),
+            },
+          },
+        });
+        const result = await run(agent, 'hello', { stream: true });
+        if (contentType === 'application/json; charset=utf-8') {
+          await expect(result.completed).rejects.toBe(error);
+          expect(doStream).toHaveBeenCalledTimes(1);
+        } else {
+          await result.completed;
+          expect(result.finalOutput).toBe('Recovered');
+          expect(doStream).toHaveBeenCalledTimes(2);
+        }
+      },
+    );
 
     test('getRetryAdvice honors explicit non-retryable AI SDK errors', () => {
       const aiSdkError = new APICallError({

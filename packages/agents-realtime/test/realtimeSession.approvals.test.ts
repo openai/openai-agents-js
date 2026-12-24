@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
+import { ScriptedRealtimeTransport } from '../src/testing';
 import { FakeTransport, TEST_TOOL } from './stubs';
 import {
   ModelBehaviorError,
@@ -25,6 +26,84 @@ describe('RealtimeSession', () => {
     session = new RealtimeSession(agent, { transport });
     await session.connect({ apiKey: 'test' });
   });
+
+  it.each([true, false])(
+    'keeps Realtime approval and both strict input checks aligned with dispatch (omission=%s)',
+    async (omission) => {
+      const checked: unknown[] = [];
+      const server = new MCPServerStdio({
+        command: 'unused',
+        name: 'strict-search',
+        toolInputGuardrails: [
+          {
+            type: 'tool_input',
+            name: 'cap',
+            run: async ({ toolCall }) => {
+              Reflect.set(toolCall, 'arguments', '{"limit":10}');
+              return ToolGuardrailFunctionOutputFactory.allow();
+            },
+          },
+          {
+            type: 'tool_input',
+            name: 'inspect',
+            run: async ({ toolCall }) => {
+              checked.push(JSON.parse(toolCall.arguments));
+              return ToolGuardrailFunctionOutputFactory.allow();
+            },
+          },
+        ],
+      });
+      vi.spyOn(server, 'listTools').mockResolvedValue([
+        {
+          name: 'search',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              limit: { type: 'integer' },
+              note: { type: ['string', 'null'] },
+            },
+            required: [],
+            additionalProperties: false,
+          },
+        },
+      ]);
+      const invoke = vi.spyOn(server, 'callTool').mockResolvedValue([]);
+      const agent = new RealtimeAgent({
+        name: 'Lookup',
+        mcpServers: [server],
+        mcpConfig: { convertSchemasToStrict: true, toolNeedsApproval: true },
+      });
+      const localTransport = new FakeTransport();
+      const local = new RealtimeSession(agent, {
+        transport: localTransport,
+        toolExecution: { preApprovalInputGuardrails: true },
+      });
+      await local.connect({ apiKey: 'test' });
+      const request = waitForEvent<any[]>(local, 'tool_approval_requested');
+      const raw = omission
+        ? '{"limit":null,"note":null}'
+        : '{"limit":1000,"note":"keep"}';
+      localTransport.emit('function_call', {
+        type: 'function_call',
+        name: 'search',
+        arguments: raw,
+        callId: 'lookup',
+        responseId: 'response',
+      });
+      const [, , { approvalItem }] = await request;
+      const expected = omission
+        ? { note: null }
+        : { limit: 1000, note: 'keep' };
+      expect(JSON.parse(approvalItem.arguments)).toStrictEqual(expected);
+      expect(approvalItem.rawItem.arguments).toBe(raw);
+      expect(invoke).not.toHaveBeenCalled();
+      await local.approve(approvalItem);
+      expect(checked).toStrictEqual([expected, expected]);
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(invoke.mock.calls[0][1]).toStrictEqual(expected);
+      local.close();
+    },
+  );
 
   it.each(['approve', 'reject'] as const)(
     'keeps opted-in local MCP %s decisions per call after a failed standing decision',
@@ -282,6 +361,75 @@ describe('RealtimeSession', () => {
     expect(execute).not.toHaveBeenCalled();
     await current.approve(await request());
     expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('skips an approved tool when the peer disconnects during its input guardrail', async () => {
+    let entered!: () => void;
+    let release!: () => void;
+    const guardrailEntered = new Promise<void>(
+      (resolve) => (entered = resolve),
+    );
+    const guardrailGate = new Promise<void>((resolve) => (release = resolve));
+    const execute = vi.fn(async () => 'confirmed');
+    const guarded = tool({
+      name: 'confirm_order',
+      description: 'Confirm an order.',
+      parameters: z.object({}),
+      needsApproval: true,
+      inputGuardrails: [
+        {
+          name: 'check_order',
+          run: async () => {
+            entered();
+            await guardrailGate;
+            return ToolGuardrailFunctionOutputFactory.allow();
+          },
+        },
+      ],
+      execute,
+    });
+    const peer = new ScriptedRealtimeTransport();
+    const agent = new RealtimeAgent({ name: 'Orders', tools: [guarded] });
+    const current = new RealtimeSession(agent, { transport: peer });
+    const sessionStart = vi.fn();
+    const agentStart = vi.fn();
+    current.on('agent_tool_start', sessionStart);
+    agent.on('agent_tool_start', agentStart);
+    const request = async (responseId: string) => {
+      const pending = waitForEvent<any[]>(current, 'tool_approval_requested');
+      peer.emit('function_call', {
+        type: 'function_call',
+        name: guarded.name,
+        arguments: '{}',
+        callId: 'same-call',
+        responseId,
+      });
+      return (await pending)[2].approvalItem;
+    };
+    const outputs = () =>
+      peer.calls.filter((call) => call.method === 'sendFunctionCallOutput');
+
+    await current.connect({ apiKey: 'test' });
+    const approval = current.approve(await request('first'));
+    await guardrailEntered;
+    peer.disconnect();
+    await current.connect({ apiKey: 'test' });
+    release();
+    await approval;
+
+    expect(sessionStart).not.toHaveBeenCalled();
+    expect(agentStart).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(outputs()).toHaveLength(0);
+
+    await current.approve(await request('second'));
+    expect(sessionStart).toHaveBeenCalledOnce();
+    expect(agentStart).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+    expect(outputs()).toMatchObject([
+      { toolCall: { responseId: 'second' }, output: 'confirmed' },
+    ]);
+    current.close();
   });
 
   it.each(['approve', 'reject'] as const)(

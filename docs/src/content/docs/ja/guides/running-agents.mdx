@@ -6,6 +6,7 @@ canonicalHeadingIds:
     id: 'runner-lifecycle-and-configuration'
     aliases:
       - 'runner-のライフサイクルと設定'
+      - 'ランナーのライフサイクルと設定'
   - depth: 3
     id: 'the-agent-loop'
     aliases:
@@ -14,6 +15,7 @@ canonicalHeadingIds:
     id: 'runner-lifecycle'
     aliases:
       - 'runner-のライフサイクル'
+      - 'ランナーのライフサイクル'
   - depth: 3
     id: 'run-arguments'
     aliases:
@@ -35,6 +37,7 @@ canonicalHeadingIds:
     id: 'choose-one-memory-strategy'
     aliases:
       - 'メモリ戦略の選択'
+      - 'メモリ管理方式の選択'
   - depth: 3
     id: 'conversations--chat-threads'
     aliases:
@@ -50,11 +53,15 @@ canonicalHeadingIds:
       - '1-会話全体での-conversationid'
       - '1-会話全体に対する-conversationid'
       - '1-会話全体に使用する-conversationid'
+      - '1-会話全体に対する-conversationid-の使用'
+      - '1-会話全体での-conversationid-の利用'
   - depth: 5
     id: '2-previousresponseid-to-continue-from-the-last-turn'
     aliases:
       - '2-最後のターンから継続する-previousresponseid'
       - '2-前のターンから継続するための-previousresponseid'
+      - '2-前のターンからの継続に使う-previousresponseid'
+      - '2-previousresponseid-による直前のターンからの継続'
   - depth: 2
     id: 'hooks-and-customization'
     aliases:
@@ -64,6 +71,7 @@ canonicalHeadingIds:
     aliases:
       - 'モデル入力フィルターの呼び出し'
       - 'モデル呼び出し入力フィルター'
+      - 'モデル入力フィルター'
   - depth: 3
     id: 'tool-error-formatter'
     aliases:
@@ -88,6 +96,11 @@ canonicalHeadingIds:
     aliases:
       - 'エラーと復旧'
   - depth: 3
+    id: 'check-tool-results-before-retrying'
+    aliases:
+      - '再試行前のツール結果の確認'
+      - '再試行前のツール実行結果の確認'
+  - depth: 3
     id: 'error-handlers'
     aliases:
       - 'エラーハンドラー'
@@ -110,15 +123,15 @@ import conversationIdExample from '../../../../../../examples/docs/running-agent
 import previousResponseIdExample from '../../../../../../examples/docs/running-agents/previousResponseId.ts?raw';
 import modelInputIdentityExample from '../../../../../../examples/docs/running-agents/modelInputIdentity.ts?raw';
 
-エージェントは単独では何もしません。`Runner` クラスまたは `run()` ユーティリティで **実行** します。
+エージェントは単独では何も行いません。`Runner` クラスまたは `run()` ユーティリティを使って **実行** します。
 
-> ターンの実行、イベントのストリーミング、会話状態の管理を行いたい場合は、[エージェント](/openai-agents-js/ja/guides/agents)を読んでからこのページをお読みください。エージェントをどのように定義するか検討している段階であれば、まず[エージェント](/openai-agents-js/ja/guides/agents)から始めてください。
+> [エージェント](/openai-agents-js/ja/guides/agents)を読んだあと、ターンの実行、イベントのストリーミング、会話状態の管理を行う段階になったら、このページをお読みください。エージェントをどう定義するか検討している段階なら、まず[エージェント](/openai-agents-js/ja/guides/agents)をお読みください。
 
 <Code lang="typescript" code={helloWorldExample} title="シンプルな実行" />
 
-カスタムのランナーが不要な場合は、シングルトンのデフォルト `Runner` インスタンスを使用する `run()` ユーティリティも利用できます。
+カスタムランナーが不要なら、デフォルトの `Runner` インスタンスをシングルトンとして利用する `run()` ユーティリティも使えます。
 
-または、独自のランナーインスタンスを作成することもできます。
+また、独自のランナーインスタンスを作成することもできます。
 
 <Code
   lang="typescript"
@@ -126,63 +139,63 @@ import modelInputIdentityExample from '../../../../../../examples/docs/running-a
   title="シンプルな実行"
 />
 
-エージェントを実行すると、最終出力と実行の全履歴を含む[エージェントの実行結果](/openai-agents-js/ja/guides/results)オブジェクトが返されます。
+エージェントを実行すると、最終出力と実行の全履歴が含まれる[エージェントの実行結果](/openai-agents-js/ja/guides/results)オブジェクトが返ります。
 
-## Runner のライフサイクルと設定
+## ランナーのライフサイクルと設定
 
 ### エージェントループ
 
-Runner の run メソッドを使用する際は、開始エージェントと入力を渡します。入力には、文字列（ユーザーメッセージとして扱われます）、または OpenAI Responses API の項目である入力項目のリストを指定できます。
+`Runner` の `run` メソッドを使うときは、開始エージェントと入力を渡します。入力には、ユーザーメッセージとして扱われる文字列か、OpenAI Responses API の項目からなる入力項目のリストを指定できます。
 
-その後、ランナーは次のループを実行します。
+ランナーは次のループを実行します。
 
 1. 現在の入力で、現在のエージェントのモデルを呼び出します。
-2. LLM のレスポンスを確認します。
-   - **最終出力** → 結果を返します。
-   - **ハンドオフ** → 新しいエージェントに切り替え、蓄積された会話履歴を保持して、1 に戻ります。
-   - **ツール呼び出し** → ツールを実行し、その結果を会話に追加して、1 に戻ります。
-3. `maxTurns` が `null` でない限り、`maxTurns` に達すると [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) をスローします。
+2. LLM の応答を確認します。
+   - **最終出力** → 実行結果を返します。
+   - **ハンドオフ** → 新しいエージェントに切り替え、蓄積された会話履歴を保持したまま、手順 1 に戻ります。
+   - **ツール呼び出し** → ツールを実行し、その実行結果を会話に追加して、手順 1 に戻ります。
+3. 次のターンで `maxTurns` を超える場合、デフォルトではランナーが [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) をスローします。再試行する前に、[ツールの実行結果を確認してください](#check-tool-results-before-retrying)。
 
 <Aside type="note">
-  LLM の出力が「最終出力」と見なされる条件は、
-  期待する型のテキスト出力が生成され、ツール呼び出しがないことです。
+  LLM の出力が「最終出力」とみなされるのは、
+  目的の型のテキスト出力が生成され、ツール呼び出しがない場合です。
 </Aside>
 
-#### Runner のライフサイクル
+#### ランナーのライフサイクル
 
-アプリの起動時に `Runner` を作成し、複数のリクエストで再利用してください。このインスタンスには、モデルプロバイダーやトレーシングオプションなどのグローバル設定が保存されます。まったく異なる設定が必要な場合にのみ、別の `Runner` を作成してください。シンプルなスクリプトでは、内部でデフォルトのランナーを使用する `run()` を呼び出すこともできます。
+アプリの起動時に `Runner` を作成し、リクエスト間で再利用します。インスタンスには、モデルプロバイダーやトレーシングのオプションなど、グローバル設定が保持されます。まったく異なる構成が必要な場合にのみ、別の `Runner` を作成してください。シンプルなスクリプトでは、内部でデフォルトのランナーを使う `run()` も呼び出せます。
 
-### 実行引数
+### 実行時の引数
 
-`run()` メソッドには、実行を開始する最初のエージェント、実行への入力、一連のオプションを渡します。
+`run()` メソッドには、実行を開始するエージェント、その実行への入力、一連のオプションを渡します。
 
-入力には、文字列（ユーザーメッセージとして扱われます）、[入力項目](/openai-agents-js/openai/agents-core/type-aliases/agentinputitem)のリスト、または[人間の介入（HITL）](/openai-agents-js/ja/guides/human-in-the-loop)を伴うエージェントを構築する場合には [`RunState`](/openai-agents-js/openai/agents-core/classes/runstate) オブジェクトを指定できます。
+入力には、文字列（ユーザーメッセージとして扱われます）、[入力項目](/openai-agents-js/openai/agents-core/type-aliases/agentinputitem)のリスト、または[人間の介入（HITL）](/openai-agents-js/ja/guides/human-in-the-loop)を組み込んだエージェントを構築する場合は [`RunState`](/openai-agents-js/openai/agents-core/classes/runstate) オブジェクトを指定できます。
 
 追加のオプションは次のとおりです。
 
 | オプション | デフォルト | 説明 |
 | --- | --- | --- |
-| `stream` | `false` | `true` の場合、呼び出しは `StreamedRunResult` を返し、モデルからイベントが届くたびにそれを発行します。 |
-| `context` | – | すべてのツール / ガードレール / ハンドオフに渡されるコンテキストオブジェクトです。詳しくは[コンテキスト管理](/openai-agents-js/ja/guides/context)をご覧ください。 |
-| `maxTurns` | `10` | 安全のための上限です。到達すると [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) をスローします。上限を無効にするには `null` を渡してください。 |
-| `signal` | – | キャンセル用の `AbortSignal` です。 |
-| `session` | – | セッションの永続化実装です。[セッション](/openai-agents-js/ja/guides/sessions)をご覧ください。 |
-| `sessionInputCallback` | – | セッション履歴と新しい入力をマージするカスタムロジックです。モデル呼び出しの前に実行されます。[セッション](/openai-agents-js/ja/guides/sessions)をご覧ください。 |
-| `callModelInputFilter` | – | モデルを呼び出す直前に、モデル入力（項目と任意の instructions）を編集するフックです。[モデル呼び出し入力フィルター](#call-model-input-filter)をご覧ください。 |
-| `toolErrorFormatter` | – | モデルに返すツールエラーメッセージをカスタマイズするフックです。[ツールエラーフォーマッター](#tool-error-formatter)をご覧ください。 |
-| `reasoningItemIdPolicy` | – | 以前の実行項目をモデル入力に戻す際に、推論項目の `id` を保持するか省略するかを制御します。[推論項目の ID ポリシー](#reasoning-item-id-policy)をご覧ください。 |
-| `tracing` | – | 実行ごとのトレーシング設定の上書きです。デフォルトのタスク / ターンのスパン階層を省略するには、`includeTaskAndTurnSpans: false` を設定してください。 |
-| `sandbox` | – | `SandboxAgent` の実行に使用するサンドボックスクライアント、稼働中のセッション、セッション状態、スナップショット、マニフェストの上書き、または同時実行数の上限です。[コンセプト](/openai-agents-js/ja/guides/sandbox-agents/concepts)をご覧ください。 |
-| `toolExecution` | – | ローカルツール呼び出しの SDK 側の実行設定です。`toolExecution.maxFunctionToolConcurrency` で同時に実行する関数ツールの数を制限し、`toolExecution.preApprovalInputGuardrails` で承認リクエストが保留状態になる前に関数ツールの入力ガードレールを実行できます。 |
-| `toolNotFoundBehavior` | `'raise_error'` | モデルが生成した、解決できない関数ツール呼び出しの扱いを制御します。モデルに見えるツールエラーを返して実行を継続するには、`'return_error_to_model'` を使用してください。 |
-| `toolNameCollisionPolicy` | `'warn'` | 有効な関数ツールとハンドオフの名前の衝突を制御します。警告を出して現在の呼び出し先として選ばれたものだけを公開する代わりに、モデルへのリクエスト前に失敗させるには、`'error'` を使用してください。 |
-| `errorHandlers` | – | サポートされている実行時エラーのハンドラーです。[エラーハンドラー](#error-handlers)をご覧ください。 |
-| `conversationId` | – | サーバー側の会話を再利用します（OpenAI Responses API + Conversations API のみ）。 |
-| `previousResponseId` | – | 会話を作成せずに、前回の Responses API 呼び出しから継続します（OpenAI Responses API のみ）。 |
+| `stream` | `false` | `true` の場合、呼び出しは `StreamedRunResult` を返し、モデルからイベントを受け取るたびに発行します。 |
+| `context` | – | すべてのツール、ガードレール、ハンドオフに渡されるコンテキストオブジェクトです。詳しくは[コンテキスト管理](/openai-agents-js/ja/guides/context)を参照してください。 |
+| `maxTurns` | `10` | 1 回の実行で許可されるモデルターンの最大数です。`null` を渡すと制限がなくなります。 |
+| `signal` | – | キャンセルに使用する `AbortSignal` です。 |
+| `session` | – | セッションを永続化する実装です。[セッション](/openai-agents-js/ja/guides/sessions)を参照してください。 |
+| `sessionInputCallback` | – | セッション履歴と新しい入力をマージするためのカスタムロジックです。モデルの呼び出し前に実行されます。[セッション](/openai-agents-js/ja/guides/sessions)を参照してください。 |
+| `callModelInputFilter` | – | モデルを呼び出す直前にモデル入力（入力項目と、オプションの `instructions`）を編集するフックです。[モデル入力フィルター](#call-model-input-filter)を参照してください。 |
+| `toolErrorFormatter` | – | モデルに返すツールエラーメッセージをカスタマイズするフックです。[ツールエラーフォーマッター](#tool-error-formatter)を参照してください。 |
+| `reasoningItemIdPolicy` | – | 以前の実行項目をモデル入力に戻すときに、推論項目の `id` を保持するか省略するかを制御します。[推論項目の ID ポリシー](#reasoning-item-id-policy)を参照してください。 |
+| `tracing` | – | 実行ごとにトレーシング設定を上書きします。`includeTaskAndTurnSpans: false` を設定すると、デフォルトのタスクとターンのスパン階層を省略できます。 |
+| `sandbox` | – | `SandboxAgent` の実行に使うサンドボックスクライアント、稼働中のセッション、セッション状態、スナップショット、マニフェストの上書き設定、または同時実行数の上限です。[コンセプト](/openai-agents-js/ja/guides/sandbox-agents/concepts)を参照してください。 |
+| `toolExecution` | – | ローカルツール呼び出しの SDK 側の実行設定です。`toolExecution.maxFunctionToolConcurrency` で関数ツールの同時実行数を制限し、`toolExecution.preApprovalInputGuardrails` で承認リクエストが保留になる前に関数ツールの入力ガードレールを実行できます。 |
+| `toolNotFoundBehavior` | `'raise_error'` | モデルが出力した関数ツール呼び出しの参照先が見つからない場合の動作を制御します。`'return_error_to_model'` を使うと、モデルにツールエラーを返して実行を続けます。 |
+| `toolNameCollisionPolicy` | `'warn'` | 有効な関数ツールとハンドオフの間で名前が衝突した場合の動作を制御します。`'error'` を使うと、警告を出して現在の呼び出し先だけを公開する代わりに、モデルへのリクエスト前にエラーになります。 |
+| `errorHandlers` | – | 対応している実行時エラーのハンドラーです。[エラーハンドラー](#error-handlers)を参照してください。 |
+| `conversationId` | – | サーバー側の会話を再利用します（OpenAI Responses API と Conversations API の組み合わせのみ）。 |
+| `previousResponseId` | – | 会話を作成せずに、直前の Responses API 呼び出しから続けます（OpenAI Responses API のみ）。 |
 
 ### ストリーミング
 
-ストリーミングでは、LLM の実行中にもイベントが公開されます。`StreamedRunResult` は実行の進行に伴って情報を蓄積します。実行結果の `completed` Promise が解決されると、実行結果のサマリープロパティには新しく生成されたすべての出力が含まれます。`for await` ループを使用して、ストリーミングイベントを反復処理できます。詳しくは[ストリーミング](/openai-agents-js/ja/guides/streaming)をご覧ください。
+ストリーミングでは、LLM の実行中にイベントも受け取れます。`StreamedRunResult` は、実行が進むにつれて情報を蓄積します。実行結果の `completed` プロミスが解決すると、サマリープロパティに新しく生成されたすべての出力が含まれます。`for await` ループでストリーミングイベントを反復処理できます。詳しくは[ストリーミング](/openai-agents-js/ja/guides/streaming)を参照してください。
 
 ### 実行設定
 
@@ -190,121 +203,128 @@ Runner の run メソッドを使用する際は、開始エージェントと�
 
 | フィールド | 型 | 用途 |
 | --- | --- | --- |
-| `model` | `string \| Model` | `model` を省略したエージェントのデフォルトモデルです。エージェント自身のモデル名または `Model` インスタンスが優先されます。ハンドオフ後も、受け取り側のエージェントに同じルールが適用されます。 |
-| `modelProvider` | `ModelProvider` | モデル名を解決します。デフォルトは OpenAI プロバイダーです。 |
-| `modelSettings` | `ModelSettings` | エージェントごとの設定を上書きするグローバルな調整パラメーターです。オプトインのリトライ設定などの詳細は、[モデル](/openai-agents-js/ja/guides/models#modelsettings)をご覧ください。 |
-| `handoffInputFilter` | `HandoffInputFilter` | ハンドオフの実行時に入力項目を変更します（ハンドオフ自体でまだ定義されていない場合）。 |
-| `inputGuardrails` | `InputGuardrail[]` | _最初の_ ユーザー入力に適用されるガードレールです。 |
-| `outputGuardrails` | `OutputGuardrail[]` | _最終_ 出力に適用されるガードレールです。 |
+| `model` | `string \| Model` | `model` を指定していないエージェントのデフォルトモデルです。エージェント固有のモデル名や `Model` インスタンスが優先されます。ハンドオフ後も、引き継ぎ先のエージェントに同じルールが適用されます。 |
+| `modelProvider` | `ModelProvider` | モデル名を解決します。デフォルトは OpenAI のプロバイダーです。 |
+| `modelSettings` | `ModelSettings` | エージェントのデフォルトのモデル設定です。各フィールドでは、エージェント固有の設定が優先されます。オプトインの再試行設定など、詳しくは[モデル](/openai-agents-js/ja/guides/models#modelsettings)を参照してください。 |
+| `handoffInputFilter` | `HandoffInputFilter` | ハンドオフ時に入力項目を変更します（ハンドオフ自体にフィルターが定義されていない場合）。 |
+| `inputGuardrails` | `InputGuardrail[]` | _最初の_ ユーザー入力に適用するガードレールです。 |
+| `outputGuardrails` | `OutputGuardrail[]` | _最終_ 出力に適用するガードレールです。 |
 | `tracingDisabled` | `boolean` | OpenAI のトレーシングを完全に無効にします。 |
-| `traceIncludeSensitiveData` | `boolean` | スパンの発行は継続しながら、LLM / ツールの入力と出力をトレースから除外します。 |
-| `workflowName` | `string` | Traces ダッシュボードに表示され、関連する実行をグループ化するのに役立ちます。 |
+| `traceIncludeSensitiveData` | `boolean` | スパンを引き続き発行しながら、LLM とツールの入出力をトレースから除外します。 |
+| `workflowName` | `string` | トレースダッシュボードに表示され、関連する実行をグループ化するのに役立ちます。 |
 | `traceId` / `groupId` | `string` | SDK に生成させる代わりに、トレース ID またはグループ ID を手動で指定します。 |
-| `traceMetadata` | `Record<string, string>` | すべてのスパンに付与する任意のメタデータです。 |
-| `tracing` | `TracingConfig` | エクスポート用の API キーや `includeTaskAndTurnSpans` を含む、Runner レベルのトレーシングのデフォルト設定です。個々の実行オプションでこれらの値を上書きできます。 |
-| `sessionInputCallback` | `SessionInputCallback` | このランナーでのすべての実行に適用される、デフォルトの履歴マージ戦略です。 |
-| `callModelInputFilter` | `CallModelInputFilter` | 各モデル呼び出しの前にモデル入力を編集するグローバルフックです。 |
+| `traceMetadata` | `Record<string, string>` | 各スパンに付加する任意のメタデータです。 |
+| `tracing` | `TracingConfig` | エクスポート用 API キーや `includeTaskAndTurnSpans` など、ランナーレベルのトレーシングのデフォルト設定です。実行ごとのオプションで上書きできます。 |
+| `sessionInputCallback` | `SessionInputCallback` | このランナーでのすべての実行に適用される、履歴のデフォルトのマージ方法です。 |
+| `callModelInputFilter` | `CallModelInputFilter` | モデルを呼び出すたびに、その直前にモデル入力を編集するグローバルフックです。 |
 | `toolErrorFormatter` | `ToolErrorFormatter` | モデルに返すツールエラーメッセージをカスタマイズするグローバルフックです。 |
-| `reasoningItemIdPolicy` | `ReasoningItemIdPolicy` | 生成された項目を後続のモデル呼び出しへの入力として再利用する際に、推論項目の `id` を保持するか省略するかを決めるデフォルトのポリシーです。 |
-| `sandbox` | `SandboxRunConfig` | `SandboxAgent` の実行に使用するデフォルトのサンドボックスランタイム設定です。 |
-| `toolExecution` | `ToolExecutionConfig` | ローカルツール呼び出しの SDK 側のデフォルト実行設定です。`maxFunctionToolConcurrency` は、各ターンのローカル関数ツールの同時実行数を制限します。未設定または `null` の場合、そのターンで生成されたすべての関数ツール呼び出しを開始します。`preApprovalInputGuardrails` は、承認リクエストが保留状態になる前に関数ツールの入力ガードレールを実行する機能を有効にします。 |
-| `toolNotFoundBehavior` | `ToolNotFoundBehavior` | 解決できない関数ツール呼び出しに対するデフォルトの動作です。`'raise_error'` は `ModelBehaviorError` を発生させます。`'return_error_to_model'` はモデルに見えるツールエラーを返し、実行を継続できるようにします。 |
-| `toolNameCollisionPolicy` | `ToolNameCollisionPolicy` | 有効な関数ツールとハンドオフの名前に対するデフォルトの衝突ポリシーです。`'warn'` はログを記録し、現在の呼び出し先として選ばれたものを公開します。`'error'` はモデルが呼び出される前に `UserError` を発生させます。 |
+| `reasoningItemIdPolicy` | `ReasoningItemIdPolicy` | 生成された項目を後続のモデル入力として再利用するときに、推論項目の `id` を保持するか省略するかを決めるデフォルトのポリシーです。 |
+| `sandbox` | `SandboxRunConfig` | `SandboxAgent` の実行に使うサンドボックスのデフォルトの実行時設定です。 |
+| `toolExecution` | `ToolExecutionConfig` | ローカルツール呼び出しの SDK 側のデフォルトの実行設定です。`maxFunctionToolConcurrency` は、各ターンでのローカル関数ツールの同時実行数を制限します。未設定または `null` の場合は、そのターンで発行されたすべての関数ツール呼び出しを開始します。`preApprovalInputGuardrails` を有効にすると、承認リクエストが保留になる前に関数ツールの入力ガードレールを実行します。 |
+| `toolNotFoundBehavior` | `ToolNotFoundBehavior` | 関数ツール呼び出しの参照先が見つからない場合のデフォルトの動作です。`'raise_error'` は `ModelBehaviorError` をスローし、`'return_error_to_model'` はモデルにツールエラーを返して実行を続けます。 |
+| `toolNameCollisionPolicy` | `ToolNameCollisionPolicy` | 有効な関数ツールとハンドオフの間で名前が衝突した場合のデフォルトの動作です。`'warn'` は警告をログに記録し、現在の呼び出し先だけを公開します。`'error'` はモデルの呼び出し前に `UserError` をスローします。 |
 
-`toolExecution.maxFunctionToolConcurrency` は `1` 以上の整数でなければなりません。この設定は、ローカル関数ツールの SDK 側での実行のみを制限します。プロバイダー側の `modelSettings.parallelToolCalls` は変更しません。
+`toolExecution.maxFunctionToolConcurrency` は 1 以上の整数でなければなりません。この設定で制限されるのは、ローカル関数ツールの SDK 側での実行のみです。プロバイダー側の `modelSettings.parallelToolCalls` は変更されません。
 
-`toolExecution.preApprovalInputGuardrails` はデフォルトで無効です。`true` に設定すると、承認が必要なローカル関数ツールは、SDK が承認待ちによる中断を記録する前に入力ガードレールを実行します。ガードレールが `rejectContent` を返した場合、SDK は承認を求める代わりに、その拒否メッセージをツール出力として返します。ガードレールが呼び出しを許可した場合も承認リクエストは発生し、承認処理が完了した後のツール実行の直前に、同じ入力ガードレールが再度実行されます。
+`toolExecution.preApprovalInputGuardrails` はデフォルトで無効です。`true` に設定すると、承認が必要なローカル関数ツールは、SDK が承認待ちの中断を記録する前に入力ガードレールを実行します。ガードレールが `rejectContent` を返すと、SDK は承認を求めず、その拒否メッセージをツール出力として返します。ガードレールが呼び出しを許可した場合は承認リクエストが発行され、承認処理が完了したあとのツール実行直前に、同じ入力ガードレールが再度実行されます。
 
-`toolNameCollisionPolicy` が制御するのは、有効な関数ツールとハンドオフの間の名前の衝突のみです。名前空間付きツール、遅延ツール、ローカル MCP ツール名の重複に対する既存の厳格な検証は変わりません。
+`toolNameCollisionPolicy` が制御するのは、有効な関数ツールとハンドオフの間の名前衝突のみです。名前空間付きツール、遅延ツール、ローカル MCP ツール名の重複に対する既存の厳格な検証は変わりません。
 
 ## 状態と会話の管理
 
-### メモリ戦略の選択
+### メモリ管理方式の選択
 
-状態を次のターンに引き継ぐには、一般的に次の 4 つの方法があります。
+次のターンに状態を引き継ぐ一般的な方法は 4 つあります。
 
-| 戦略 | 状態の保存場所 | 適した用途 | 次のターンで渡すもの |
+| 方式 | 状態の保存先 | 適した用途 | 次のターンで渡すもの |
 | --- | --- | --- | --- |
-| `result.history` | アプリのメモリ | 小規模なチャットループ、完全な手動制御、任意のプロバイダー | `result.history` |
-| `session` | 独自のストレージ + SDK | チャット状態の永続化、再開可能な実行、カスタムストア | 同じ `session` インスタンス（またはストアを利用するインスタンス） |
-| `conversationId` | OpenAI Conversations API | ワーカー / サービス間で共有するサーバー側の状態 | 同じ `conversationId` と、新しいユーザーターンのみ |
-| `previousResponseId` | OpenAI Responses API のみ | 会話を作成しない、最もシンプルなサーバー管理の継続方法 | `result.lastResponseId` と、新しいユーザーターンのみ |
+| `result.history` | アプリのメモリ | 送信する履歴をアプリ側で選ぶ小規模なチャットループ（任意のプロバイダーに対応） | `result.history` と新しいユーザーメッセージ |
+| `session` | アプリのストレージと SDK | チャット状態の永続化、再開可能な実行、カスタムストア | 新しいユーザーメッセージと、同じ `session`（または同じ履歴を読み込む別のインスタンス）のみ |
+| `conversationId` | OpenAI Conversations API | ワーカーやサービス間でのサーバー側の状態共有 | 同じ `conversationId` と新しいユーザーターンのみ |
+| `previousResponseId` | OpenAI Responses API のみ | 会話を作成せず、サーバー管理で続ける最もシンプルな方法 | `result.lastResponseId` と新しいユーザーターンのみ |
 
-`result.history` と `session` はクライアントで管理されます。`conversationId` と `previousResponseId` は OpenAI で管理され、OpenAI Responses API を使用する場合にのみ適用されます。ほとんどのアプリケーションでは、会話ごとに 1 つの永続化戦略を選んでください。クライアント管理の履歴とサーバー管理の状態を混在させると、両方のレイヤーを意図的に調整しない限り、コンテキストが重複する可能性があります。
+`result.history` と `session` はクライアントが管理します。`conversationId` と `previousResponseId` は OpenAI が管理し、OpenAI Responses API を使用している場合にのみ適用されます。ほとんどのアプリケーションでは、会話ごとに 1 つの永続化方式を選びます。意図的に両方の状態を突き合わせて調整するのでなければ、クライアント管理の履歴とサーバー管理の状態を併用すると、コンテキストが重複することがあります。
 
-サンドボックスエージェントでは、稼働中のサンドボックスワークスペースという別の状態レイヤーが加わります。会話履歴には通常の SDK の `session`、`conversationId`、または `previousResponseId` を使用し、サンドボックスのファイルシステムの状態には `sandbox.session`、`sandbox.sessionState`、`RunState`、またはスナップショットを使用してください。ワークスペースのライフサイクルについては、[コンセプト](/openai-agents-js/ja/guides/sandbox-agents/concepts)をご覧ください。
+サンドボックスエージェントには、稼働中のサンドボックスワークスペースという別の状態レイヤーがあります。会話履歴には通常の SDK の `session`、`conversationId`、または `previousResponseId` を使い、サンドボックスのファイルシステムの状態には `sandbox.session`、`sandbox.sessionState`、`RunState`、またはスナップショットを使います。ワークスペースのライフサイクルについては、[コンセプト](/openai-agents-js/ja/guides/sandbox-agents/concepts)を参照してください。
 
 ### 会話 / チャットスレッド
 
-`runner.run()`（または `run()` ユーティリティ）の各呼び出しは、アプリケーションレベルの会話における 1 つの **ターン** を表します。`RunResult` のどこまでをエンドユーザーに表示するかは自由に選べます。`finalOutput` だけを表示する場合もあれば、生成されたすべての項目を表示する場合もあります。
+`runner.run()`（または `run()` ユーティリティ）の呼び出し 1 回が、アプリケーションレベルの会話における 1 **ターン** に相当します。`RunResult` のどこまでをエンドユーザーに表示するかは、アプリ側で決められます。`finalOutput` だけを表示することも、生成されたすべての項目を表示することもできます。
 
 <Code lang="typescript" code={chatLoopExample} title="会話履歴を引き継ぐ例" />
 
-対話形式のバージョンについては、[チャットのコード例](https://github.com/openai/openai-agents-js/tree/main/examples/basic/chat.ts)をご覧ください。
+対話形式のバージョンは、[チャットのコード例](https://github.com/openai/openai-agents-js/tree/main/examples/basic/chat.ts)を参照してください。
+
+完了したツール呼び出しには、エージェントがリクエストした内容が記録されます。ユーザーがあとから値を変更しても、元のツール引数は変更しないでください。
+
+たとえば、ツールが数量 1 の注文フォームを表示したとします。ユーザーが数量を 3 に変更してフォームを送信した場合は、「数量を 3 に変更しました」のように、新しいユーザーメッセージとして変更内容を渡します。
+
+- 履歴を自分で管理する場合は、`result.history` の項目に新しいメッセージを追加した配列を作成します。その配列を `run()` に渡します。
+- [セッション](/openai-agents-js/ja/guides/sessions)を使う場合は、新しいメッセージだけを同じ `session` とともに `run()` に渡します。デフォルトでは、ランナーが新しいメッセージの前に保存済みの履歴を追加します。
 
 #### サーバー管理の会話
 
-毎ターン、ローカルの会話履歴全体を送信する代わりに、OpenAI Responses API に会話履歴を永続化させることができます。これは、長い会話や複数のサービスを連携させる場合に便利です。以下のどちらのサーバー管理方式でも、各リクエストには新しいターンの入力のみを渡してください。API が以前の状態を再利用します。詳しくは、[会話状態ガイド](https://developers.openai.com/api/docs/guides/conversation-state)をご覧ください。
+ターンごとにローカルの会話履歴全体を送る代わりに、OpenAI Responses API に会話履歴を永続化させることができます。長い会話や複数のサービスを連携させる場合に便利です。以下のどちらのサーバー管理方式でも、リクエストごとに新しいターンの入力だけを渡します。API は以前の状態を再利用します。詳しくは[会話状態のガイド](https://developers.openai.com/api/docs/guides/conversation-state)を参照してください。
 
-OpenAI は、サーバー側の状態を再利用する 2 つの方法を提供しています。
+OpenAI には、サーバー側の状態を再利用する方法が 2 つあります。
 
-##### 1. 会話全体に使用する `conversationId`
+##### 1. 会話全体での `conversationId` の利用
 
-[Conversations API](https://platform.openai.com/docs/api-reference/conversations/create) で会話を一度作成すれば、その ID を各ターンで再利用できます。SDK は新しく生成された項目だけを自動的に含めます。
+[Conversations API](https://platform.openai.com/docs/api-reference/conversations/create) を使って会話を一度作成し、各ターンでその ID を再利用できます。SDK は新しく生成された項目だけを自動的に含めます。
 
 <Code
   lang="typescript"
   code={conversationIdExample}
-  title="サーバー上の会話の再利用"
+  title="サーバー側の会話の再利用"
 />
 
-##### 2. 前のターンから継続するための `previousResponseId`
+##### 2. `previousResponseId` による直前のターンからの継続
 
-Responses API だけで始めたい場合は、前のレスポンスで返された ID を使用して各リクエストを連結できます。これにより、完全な会話リソースを作成せずに、ターンをまたいでコンテキストを維持できます。
+Responses API だけで始めたい場合は、直前の応答で返された ID を使って、リクエストを順につなげられます。これにより、会話リソースを別途作成しなくても、ターンをまたいでコンテキストを保持できます。
 
 <Code
   lang="typescript"
   code={previousResponseIdExample}
-  title="previousResponseId による連結"
+  title="previousResponseId によるリクエストの連結"
 />
 
-`conversationId` と `previousResponseId` は同時に使用できません。システム間で共有できる名前付きの会話リソースが必要な場合は `conversationId` を使用し、あるレスポンスから次のレスポンスへ継続するための、最も手軽な SDK レベルの基本コンポーネントだけが必要な場合は `previousResponseId` を使用してください。
+`conversationId` と `previousResponseId` は同時に使用できません。システム間で共有できる名前付きの会話リソースが必要なら `conversationId` を使います。ある応答から次の応答へと、SDK レベルで最も低コストな基本機能を使って処理を継続するだけなら `previousResponseId` を使います。
 
 ## フックとカスタマイズ
 
-### モデル呼び出し入力フィルター
+### モデル入力フィルター
 
-モデルが呼び出される _直前_ にモデル入力を編集するには、`callModelInputFilter` を使用します。このフックは、現在のエージェント、コンテキスト、結合された入力項目（セッション履歴がある場合はそれも含みます）を受け取ります。更新した `input` 配列と任意の `instructions` を返すことで、機密データのマスキング、古いメッセージの削除、システム向けの追加の指示の挿入ができます。
+`callModelInputFilter` を使うと、モデルが呼び出される _直前_ にモデル入力を編集できます。このフックは、現在のエージェント、コンテキスト、結合済みの入力項目（セッション履歴がある場合はそれも含む）を受け取ります。更新した `input` 配列と、必要に応じて `instructions` を返すことで、機密データをマスキングしたり、古いメッセージを除外したり、追加のシステム指示を挿入したりできます。
 
-`runner.run(..., { callModelInputFilter })` で実行ごとに設定するか、`Runner` の設定（`RunConfig` の `callModelInputFilter`）でデフォルトとして設定してください。
+実行ごとに `runner.run(..., { callModelInputFilter })` で設定するか、`Runner` の設定（`RunConfig` の `callModelInputFilter`）でデフォルトとして設定します。
 
-戻り値は `ModelInputData` オブジェクト（`{ input: AgentInputItem[], instructions? }`）でなければなりません。`input` フィールドは必須で、配列でなければなりません。それ以外の形式を返すと `UserError` がスローされます。
+戻り値は `ModelInputData` オブジェクト `{ input: AgentInputItem[], instructions? }` でなければなりません。`input` フィールドは必須で、配列である必要があります。それ以外の形式を返すと、`UserError` がスローされます。
 
-デフォルトでは、SDK はフィルターを呼び出す前に入力をコピーします。ローカルセッションを使用する場合、フィルターはランナーが保存する新しい入力を変更できます。既存の履歴は書き換えません。モデルリクエストから除外したツールの結果も、セッションには保存される場合があります。セッションに含めるべきではない機密フィールドは、ツールの戻り値から除外してください。
+デフォルトでは、SDK はフィルターを呼び出す前に入力をコピーします。ローカルセッションを使う場合、フィルターはランナーが保存する新しい入力を変更できますが、既存の履歴は書き換えません。モデルへのリクエストから除外したツールの実行結果が、セッションに保存されることもあります。セッションに保存すべきでない機密フィールドは、ツールの戻り値に含めないでください。
 
-フィルターがオブジェクトの同一性に基づいて、繰り返し行われるモデル呼び出し間で処理をメモ化する場合は、そのフィルターに `preserveInputIdentity = true` を設定してください。すると SDK は、SDK が準備した各項目が準備済みの入力内にある限り、その同一性を保持します。ただし、各フィルター呼び出しに渡される配列自体は新しいものです。このオプションは、呼び出し元が所有し、最初に `run()` に渡したオブジェクトの同一性は保持しません。
+モデルを繰り返し呼び出す間で、フィルターがオブジェクトの同一性に基づいて処理結果をメモ化する場合は、フィルターに `preserveInputIdentity = true` を設定してください。SDK が準備した各項目は、準備済みの入力に含まれている間、同一性が保持されます。ただし、フィルターの呼び出しごとに新しい配列が渡されます。このオプションは、呼び出し元が最初に `run()` に渡したオブジェクトの同一性を保持するものではありません。
 
 <Code
   lang="typescript"
   code={modelInputIdentityExample}
-  title="準備済み入力項目の同一性の保持"
+  title="準備済みの入力項目の同一性の保持"
 />
 
-このモードがオプトインなのは、SDK が準備済みの項目やそのネストされた値を凍結しないためです。フィルターと、フィルターが呼び出すすべてのヘルパーは、項目を不変として扱い、直接変更するのではなく置換用の値を返す必要があります。フィルターから戻った後も、モデルリクエストとセッション入力は独立したコピーのままです。
+SDK は準備済みの項目やそのネストされた値を凍結しないため、このモードはオプトインです。フィルターと、そのフィルターが呼び出すすべてのヘルパーは、項目を不変として扱い、直接変更するのではなく置き換え用の値を返さなければなりません。フィルターが戻ったあとも、モデルへのリクエストとセッション入力には、元の項目から切り離されたコピーが使われます。
 
-`conversationId` または `previousResponseId` を使用する場合、このフックは次の Responses API 呼び出し用に準備されたペイロードに対して実行されます。以前のサーバー管理のコンテキストは API が復元するため、その呼び出しでフィルタリングされる配列は、過去の履歴全体ではなく、新しいターンの差分だけを表している場合があります。この最終フィルターステップの前に、保存された履歴と現在のターンのマージ方法を変更する必要がある場合は、`sessionInputCallback` を使用してください。
+`conversationId` または `previousResponseId` を使用する場合、フックは次の Responses API 呼び出し用に準備されたペイロードに対して実行されます。サーバー側で管理されている以前のコンテキストは API によって復元されるため、その呼び出しでフィルターに渡される配列には、以前の履歴全体ではなく、新しいターンの差分だけが含まれている場合があります。この最後のフィルター処理より前に、保存済みの履歴と現在のターンのマージ方法を変更する必要がある場合は、`sessionInputCallback` を使用してください。
 
 ### ツールエラーフォーマッター
 
-モデルに返すツールエラーメッセージをカスタマイズするには、`toolErrorFormatter` を使用します。これにより、SDK のデフォルトメッセージの代わりに、ドメイン固有の文言（たとえば、コンプライアンスに関する案内）を返せます。
+`toolErrorFormatter` を使うと、モデルに返すツールエラーメッセージをカスタマイズできます。これにより、SDK のデフォルトメッセージの代わりに、用途に合わせた文言（たとえばコンプライアンス上の指針）を返せます。
 
-フォーマッターは、実行ごとに設定することも（`runner.run(..., { toolErrorFormatter })`）、`RunConfig` でグローバルに設定することもできます（`new Runner(...)` の `toolErrorFormatter`）。
+フォーマッターは、実行ごとに（`runner.run(..., { toolErrorFormatter })`）、または `RunConfig` でグローバルに（`new Runner(...)`）設定できます。
 
-このフォーマッターは、承認拒否に対するグローバルなフォールバックです。`result.state.reject(interruption, { message: '...' })` で特定の中断に対する承認を拒否した場合、その呼び出し固有の `message` が `toolErrorFormatter` より優先されます。どちらも指定されていない場合、SDK はデフォルトの拒否テキスト `Tool execution was not approved.` にフォールバックします。
+このフォーマッターは、承認リクエストが却下された場合のグローバルなフォールバックです。`result.state.reject(interruption, { message: '...' })` で特定の中断を却下すると、その呼び出しで指定した `message` が `toolErrorFormatter` よりも優先されます。どちらも指定されていない場合、SDK はデフォルトの却下メッセージ `Tool execution was not approved.` を使用します。
 
-このフォーマッターは、`toolNotFoundBehavior: 'return_error_to_model'` が解決できない関数ツール呼び出しをモデルに見えるツール出力に変換する場合にも実行されます。その場合のデフォルトメッセージは `Tool '<name>' not found.` です。
+また、`toolNotFoundBehavior: 'return_error_to_model'` によって、参照先が見つからない関数ツール呼び出しがモデルに返されるツール出力に変換されるときにも、このフォーマッターが実行されます。その場合のデフォルトメッセージは `Tool '<name>' not found.` です。
 
-フォーマッターは次の情報を受け取ります。
+フォーマッターは次の値を受け取ります。
 
 - `kind`（`'approval_rejected'` または `'tool_not_found'`）
 - `toolType`（`'function'`、`'computer'`、`'shell'`、または `'apply_patch'`）
@@ -313,89 +333,102 @@ Responses API だけで始めたい場合は、前のレスポンスで返され
 - `defaultMessage`（現在のエラー種別に対する SDK のフォールバックメッセージ）
 - `runContext`
 
-メッセージを上書きするには文字列を返し、SDK のデフォルトを維持するには `undefined` を返してください。フォーマッターが例外をスローした場合（または文字列以外の値を返した場合）、SDK は警告をログに記録し、現在のエラー種別のデフォルトメッセージにフォールバックします。
+メッセージを上書きするには文字列を返し、SDK のデフォルトのままにするには `undefined` を返します。フォーマッターが例外をスローした場合（または文字列以外の値を返した場合）、SDK は警告をログに記録し、そのエラー種別のデフォルトメッセージを使用します。
 
 ### 推論項目の ID ポリシー
 
-SDK が以前に生成した実行項目を、後続のモデル入力用の `AgentInputItem[]` に戻す際に、推論項目の `id` フィールドを保持するかどうかを制御するには、`reasoningItemIdPolicy` を使用します。
+`reasoningItemIdPolicy` を使うと、SDK が以前に生成された実行項目を後続のモデル入力用に `AgentInputItem[]` に戻すときに、推論項目の `id` フィールドを保持するかどうかを制御できます。
 
-これは、SDK が生成済みのモデル項目を入力として再利用する次のような場面に影響します。
+このポリシーは、SDK がモデルの生成項目を入力として再利用する、次のような箇所に適用されます。
 
-- 同じ実行内での後続のモデル呼び出し（たとえば、ツール実行後）
-- 生成済みの項目を入力 / 履歴として再利用する後続のターン
+- 同じ実行内での後続のモデル呼び出し（たとえばツールの実行後）
+- 生成された項目を入力や履歴として再利用する後続のターン
 - 保存済みの `RunState` から再開した実行
-- `result.history` / `result.output` のような派生的な実行結果ビュー（モデル入力と同じ形式の配列）
-- `'preserve'`（デフォルト）は推論項目の ID を保持します。
-- `'omit'` は、推論項目が入力として送り返される前に `id` フィールドを取り除きます。
-- 推論項目以外には影響しません。
+- `result.history` / `result.output` のような実行結果から派生するビュー（モデル入力と同じ形式の配列）
+- `'preserve'`（デフォルト）は、推論項目の ID を保持します。
+- `'omit'` は、推論項目が入力として送り返される前に、その項目から `id` フィールドを削除します。
+- 推論項目以外の項目には影響しません。
 
-この設定で **変更されない** ものは次のとおりです。
+次のものは **変更されません**。
 
-- 元のモデルレスポンス（`result.rawResponses`）
+- 元のモデル応答（`result.rawResponses`）
 - 実行項目（`result.newItems`）
 - プロバイダーから返された、現在のターンのモデル出力
 
-つまり、このポリシーは、SDK が以前に生成された項目から **次の入力** を構築する際に適用されます。
+つまり、このポリシーは、SDK が過去に生成された項目から **次の入力** を組み立てる際に適用されます。
 
-このポリシーは、実行ごとに設定することも（`runner.run(..., { reasoningItemIdPolicy: 'omit' })`）、ランナーのデフォルトとして設定することもできます（`new Runner({ reasoningItemIdPolicy: 'omit', ... })`）。保存済みの `RunState` から再開する場合、上書きしない限り、以前に決定されたポリシーが再利用されます。
+ポリシーは、実行ごとに（`runner.run(..., { reasoningItemIdPolicy: 'omit' })`）、またはランナーのデフォルトとして（`new Runner({ reasoningItemIdPolicy: 'omit', ... })`）設定できます。保存済みの `RunState` から再開する場合は、上書きしない限り、以前に確定したポリシーが再利用されます。
 
 #### `callModelInputFilter` との関係
 
-`reasoningItemIdPolicy` は `callModelInputFilter` より前に適用されます。カスタムの動作が必要な場合は、`callModelInputFilter` で準備済みの入力を確認し、モデル呼び出しの前に推論 ID を手動で再追加または削除できます。
+`reasoningItemIdPolicy` は `callModelInputFilter` より先に適用されます。カスタムの動作が必要な場合は、`callModelInputFilter` で準備済みの入力を確認し、モデルの呼び出し前に推論項目の ID を手動で追加し直したり、削除したりすることもできます。
 
 #### `'omit'` の使用場面
 
-再利用する推論項目を ID のない形に正規化したい場合は、`'omit'` を使用してください（たとえば、転送 / 再利用するモデル入力をシンプルに保つ場合や、アプリのパイプラインの連携要件に合わせる場合です）。
+入力として再利用する推論項目を ID のない形式にそろえたい場合は、`'omit'` を使用してください。たとえば、転送または再利用するモデル入力を簡素化したい場合や、アプリのパイプラインにおける連携要件に合わせたい場合に使えます。
 
-バックエンド / プロバイダーが、再利用された推論項目をリクエスト検証エラーで拒否する場合にも、トラブルシューティングの選択肢として役立ちます（たとえば、後続の入力に含まれる推論項目 ID に関連する HTTP `400` エラーなどです）。そのような場合、`'omit'` で再利用される推論 ID を取り除くことで、バックエンドが新しいリクエストでは無効と見なす ID の送信を避けられます。
+また、入力として再利用した推論項目が、リクエスト検証エラーによってバックエンドやプロバイダーに拒否される場合にも、トラブルシューティングのオプションとして役立ちます。たとえば、後続の入力に含まれる推論項目の ID に関連する HTTP `400` エラーが該当します。このような場合、`'omit'` で推論項目の ID を削除すると、新しいリクエストでは無効とバックエンドが判断する ID を送らずに済みます。
 
-再利用する入力でも SDK に推論項目の ID を引き継がせたい場合で、連携先がその ID を受け入れる場合は、`'preserve'` を維持してください。
+再利用する入力に推論項目の ID を引き継がせたい場合で、連携先がその ID を受け付けるのであれば、`'preserve'` のままにしてください。
 
 ## エラーと復旧
 
+### 再試行前のツール実行結果の確認
+
+`maxTurns: 1` の場合でも、最初のターンでツールがメールを送信することはできます。エージェントがその処理の完了を確認するには、もう 1 ターン必要なことがあります。再試行する前に、ツールがすでにメールを送信していないか確認してください。
+
+`MaxTurnsExceededError` をキャッチしたら、`error.state?.history` を確認します。この履歴には、実行への入力に含まれていた以前のツールの実行結果も含まれる場合があります。関数ツールの場合は、`callId` で `function_call_result` と呼び出しを照合し、その `output` を読み取ります。
+
+実行で生成された[新しい項目](/openai-agents-js/ja/guides/results#new-items)を確認するには、`RunToolCallOutputItem` インスタンスを探し、その `output` フィールドを読み取ります。
+
+- [ストリーミング](/openai-agents-js/ja/guides/streaming)で実行する場合は、ストリームを反復処理するとき、または `stream.completed` を待機するときに、`MaxTurnsExceededError` をキャッチします。その後、`stream.newItems` を確認します。
+- [`errorHandlers.maxTurns`](#error-handlers) を使う場合は、フォールバックの応答を返す前に `runData.newItems` を確認します。
+
+[セッション](/openai-agents-js/ja/guides/sessions#inspecting-and-editing-history)を使う場合は、`await session.getItems()` を呼び出して、ランナーが保存した内容を確認してください。同じ項目をセッションに再度追加しないでください。
+
 ### エラーハンドラー
 
-サポートされている実行時エラーをスローする代わりに最終出力に変換するには、`errorHandlers` を使用します。サポートされているキーは `maxTurns`、`modelRefusal`、`invalidFinalOutput` です。
+`errorHandlers` を使うと、対応している実行時エラーが発生した場合に、例外をスローする代わりに最終出力を返せます。対応するキーは `maxTurns`、`modelRefusal`、`invalidFinalOutput` です。
 
-- `errorHandlers.maxTurns` は、最大ターン数のエラーのみを処理します。
-- `errorHandlers.modelRefusal` は、[`ModelRefusalError`](/openai-agents-js/openai/agents-core/classes/modelrefusalerror) として通知されるモデルの拒否を処理します。
-- `errorHandlers.invalidFinalOutput` は、構造化された最終出力がない場合や、出力スキーマの検証に失敗した場合に発生する [`ModelBehaviorError`](/openai-agents-js/openai/agents-core/classes/modelbehaviorerror) インスタンスを処理します。このハンドラーは、モデルをリトライしたり、ツールの副作用を再発生させたりすることなく、検証済みのフォールバックを返します。
-- `errorHandlers.default` は、サポートされている種別のフォールバックとして使用されます。
-- ハンドラーは `{ error, context, runData }` を受け取り、`{ finalOutput, includeInHistory? }` を返すことができます。返される `finalOutput` は、現在のエージェントの `outputType` と一致しなければなりません。structured outputs の場合、SDK は実行を完了する前にフォールバックを検証します。`undefined` を返すと、そのエラーに対するデフォルトの動作が維持されます。
+- `errorHandlers.maxTurns` は、最大ターン数に関するエラーのみを処理します。
+- `errorHandlers.modelRefusal` は、[`ModelRefusalError`](/openai-agents-js/openai/agents-core/classes/modelrefusalerror) として報告されるモデルの拒否を処理します。
+- `errorHandlers.invalidFinalOutput` は、構造化された最終出力がない場合や、出力がスキーマ検証に失敗した場合に発生する [`ModelBehaviorError`](/openai-agents-js/openai/agents-core/classes/modelbehaviorerror) を処理します。ハンドラーは、モデル呼び出しを再試行したり、ツールによる副作用を再度発生させたりせずに、検証済みのフォールバックを返します。
+- `errorHandlers.default` は、対応しているエラー種別のフォールバックとして使用されます。
+- ハンドラーは `{ error, context, runData }` を受け取り、`{ finalOutput, includeInHistory? }` を返せます。返される `finalOutput` は、現在のエージェントの `outputType` と一致しなければなりません。structured outputs の場合、SDK は実行を完了する前にフォールバックを検証します。`undefined` を返すと、そのエラーに対するデフォルトの動作が維持されます。
 
 ### 例外
 
-SDK は、キャッチ可能な少数のエラーをスローします。
+SDK は、キャッチ可能な次の例外をスローします。
 
-- [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) – `maxTurns` に到達
-- [`ModelBehaviorError`](/openai-agents-js/openai/agents-core/classes/modelbehaviorerror) – モデルが無効な出力を生成（不正な形式の JSON、未知のツールなど）
-- [`ModelRefusalError`](/openai-agents-js/openai/agents-core/classes/modelrefusalerror) – モデルが要求された出力の生成を拒否
-- [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror) – タイムアウトしたモデルリクエストの試行が、リトライ処理後も最終的な失敗として残存
-- [`InputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/inputguardrailtripwiretriggered) / [`OutputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/outputguardrailtripwiretriggered) – ガードレール違反
-- [`ToolInputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/toolinputguardrailtripwiretriggered) / [`ToolOutputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/tooloutputguardrailtripwiretriggered) – ツールのガードレール違反
-- [`GuardrailExecutionError`](/openai-agents-js/openai/agents-core/classes/guardrailexecutionerror) – ガードレールの完了に失敗
-- [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror) – `timeoutBehavior: 'raise_exception'` を使用する関数ツールが `timeoutMs` を超過
-- [`ToolCallError`](/openai-agents-js/openai/agents-core/classes/toolcallerror) – タイムアウト以外のエラーで関数ツールの実行に失敗
-- [`UserError`](/openai-agents-js/openai/agents-core/classes/usererror) – 設定またはユーザー入力に起因してスローされる任意のエラー
+- [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) – 次のターンで `maxTurns` を超えます。
+- [`ModelBehaviorError`](/openai-agents-js/openai/agents-core/classes/modelbehaviorerror) – モデルが無効な出力を生成しました（例: 不正な形式の JSON、不明なツール）。
+- [`ModelRefusalError`](/openai-agents-js/openai/agents-core/classes/modelrefusalerror) – モデルがリクエストされた出力の生成を拒否しました。
+- [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror) – 再試行処理後も、モデルへのリクエストのタイムアウトが最終的な失敗原因となりました。
+- [`InputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/inputguardrailtripwiretriggered) / [`OutputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/outputguardrailtripwiretriggered) – ガードレール違反が発生しました。
+- [`ToolInputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/toolinputguardrailtripwiretriggered) / [`ToolOutputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/tooloutputguardrailtripwiretriggered) – ツールのガードレール違反が発生しました。
+- [`GuardrailExecutionError`](/openai-agents-js/openai/agents-core/classes/guardrailexecutionerror) – ガードレールの実行が完了しませんでした。
+- [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror) – `timeoutBehavior: 'raise_exception'` を使う関数ツールが `timeoutMs` を超えました。
+- [`ToolCallError`](/openai-agents-js/openai/agents-core/classes/toolcallerror) – タイムアウト以外のエラーにより、関数ツールの実行が失敗しました。
+- [`UserError`](/openai-agents-js/openai/agents-core/classes/usererror) – 設定またはユーザー入力に起因してスローされるエラーです。
 
-これらのエラーは `AgentsError` を継承し、`error.state` に現在の `RunState` を含む場合があります。
+これらのエラーは `AgentsError` を継承しており、`error.state` に現在の `RunState` が含まれる場合があります。
 
-実行が失敗する前に、ツールが処理を完了している場合があります。たとえば、あるツールがテーブルを予約し、別のツールが失敗した場合、`ToolCallError.state` とセッション履歴のどちらにも予約結果が含まれないことがあります。実行をリトライまたは再開する前に、予約サービスで確認してください。
+実行が失敗する前に、ツールの処理が完了している場合があります。たとえば、あるツールがテーブルを予約したあとに別のツールが失敗すると、`ToolCallError.state` とセッション履歴のどちらにも予約結果が含まれないことがあります。実行を再試行または再開する前に、予約サービスで確認してください。
 
-サービスが冪等性キーをサポートしている場合は、最初の試行前に各予約にキーを割り当ててください。モデルが新しいツール呼び出し ID で同じ予約をリクエストした場合でも、リトライではそのキーを再利用してください。
+サービスが冪等性キーに対応している場合は、最初の試行前に予約ごとにキーを割り当ててください。モデルが新しいツール呼び出し ID で同じ予約をリクエストした場合でも、再試行時には同じキーを再利用してください。
 
-以下は、`GuardrailExecutionError` を処理するコード例です。入力ガードレールは最初のユーザー入力に対してのみ実行されるため、この例では元の入力とコンテキストで実行を最初からやり直します。また、保存された状態を再利用して、モデルを再度呼び出すことなく出力ガードレールをリトライする方法も示しています。
+以下は、`GuardrailExecutionError` を処理するコード例です。入力ガードレールは最初のユーザー入力に対してのみ実行されるため、この例では元の入力とコンテキストで実行をやり直します。また、保存済みの状態を再利用して、モデルを再度呼び出さずに出力ガードレールを再試行する方法も示します。
 
 <Code
   lang="typescript"
   code={runningAgentsExceptionExample}
-  title="ガードレール実行エラー"
+  title="ガードレールの実行エラー"
 />
 
-入力と出力のリトライの違いは次のとおりです。
+入力ガードレールと出力ガードレールの再試行の違い:
 
-- 入力ガードレールは、実行の最初のユーザー入力に対してのみ実行されるため、リトライするには同じ入力 / コンテキストで新しい実行を開始する必要があります。保存された `state` を渡しても、入力ガードレールは再実行されません。
-- 出力ガードレールはモデルのレスポンス後に実行されるため、`GuardrailExecutionError` に保存された `state` を再利用して、モデルを再度呼び出すことなく出力ガードレールを再実行できます。
+- 入力ガードレールは実行の最初のユーザー入力に対してのみ実行されるため、再試行するには同じ入力とコンテキストで新しい実行を開始する必要があります。保存済みの `state` を渡しても、入力ガードレールは再実行されません。
+- 出力ガードレールはモデルの応答後に実行されるため、`GuardrailExecutionError` の保存済みの `state` を再利用して、モデルを再度呼び出さずに出力ガードレールを再実行できます。
 
 上のコード例を実行すると、次の出力が表示されます。
 
@@ -410,9 +443,9 @@ Output guardrail tripped after retry with saved state
 
 ## 関連ガイド
 
-- 実行前のエージェントの定義については、[エージェント](/openai-agents-js/ja/guides/agents)をご覧ください。
-- `finalOutput`、実行項目、中断、再開状態については、[エージェントの実行結果](/openai-agents-js/ja/guides/results)をご覧ください。
-- SDK が管理する永続的なメモリについては、[セッション](/openai-agents-js/ja/guides/sessions)をご覧ください。
-- 実行ループで使用する機能については、[ツール](/openai-agents-js/ja/guides/tools)をご覧ください。
-- プロバイダーの設定と Responses トランスポートについては、[モデル](/openai-agents-js/ja/guides/models)をご覧ください。
-- 本番運用に備えて、[ガードレール](/openai-agents-js/ja/guides/guardrails)や[トレーシング](/openai-agents-js/ja/guides/tracing)を追加してください。
+- エージェントを実行する前に定義する方法は、[エージェント](/openai-agents-js/ja/guides/agents)を参照してください。
+- `finalOutput`、実行項目、中断、再開用の状態については、[エージェントの実行結果](/openai-agents-js/ja/guides/results)を参照してください。
+- SDK が管理する永続的なメモリについては、[セッション](/openai-agents-js/ja/guides/sessions)を参照してください。
+- 実行ループで利用できる機能については、[ツール](/openai-agents-js/ja/guides/tools)を参照してください。
+- プロバイダーの設定と Responses のトランスポートについては、[モデル](/openai-agents-js/ja/guides/models)を参照してください。
+- 本番運用に備えるには、[ガードレール](/openai-agents-js/ja/guides/guardrails)や[トレーシング](/openai-agents-js/ja/guides/tracing)を追加してください。

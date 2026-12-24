@@ -528,6 +528,7 @@ describe('model timeout', () => {
     await vi.advanceTimersByTimeAsync(25);
 
     await rejection;
+    expect(result.failureStage).toBe('model');
     expect(model.calls).toBe(1);
   });
 

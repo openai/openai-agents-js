@@ -1,5 +1,26 @@
 # @openai/agents-core
 
+## 0.25.0
+
+### Minor Changes
+
+- 825a3d9: fix(mcp): Align strict local MCP approvals and input guardrails with dispatch while preserving explicit nulls. Reject unverifiable requests or restore again to review them. The SDK blocks changed arguments after approval. Upgrade workers before sharing RunState 1.28 checkpoints for tool-level approvals with null arguments and save them with state.toString() or JSON.stringify(state) (openai/openai-agents-python#6830).
+
+### Patch Changes
+
+- 4ee7865: fix(core): Isolate computer creation and cleanup across runs sharing a context (openai/openai-agents-python#6856).
+- 6f259ac: fix(openai): Explain how to replace saved prompts in agent configuration and Chat Completions diagnostics.
+- e5a3a6e: feat(core): add opt-in cooperative cancellation to non-streaming runs
+- ffa3a8a: fix(deps): bump tar from 8.1.0 to 8.1.1
+- 943aca0: docs(core): clarify that the sending agent emits `agent_handoff` with the receiving agent as `nextAgent` (openai/openai-agents-python#6726)
+- e6ecda0: fix(agents-core): preserve streamed run failures during cleanup and reconcile failed input appends on live resume, including plain text in Conversations (openai/openai-agents-python#6831, openai/openai-agents-python#6775, openai/openai-agents-python#6771)
+- 89b6170: feat(tracing): Let integrations inspect registered trace processors and remove their own instances without shutting them down, following openai/openai-agents-python#6688. Use `supportsTraceProcessorManagement()` before registering if an older SDK may have installed the global provider.
+- dd57782: test(core): cover patch result and hosted MCP approval delivery after serialized resume (openai/openai-agents-python#6862)
+- f207890: fix: improve tool tracing, session cleanup, and approval handling across SDKs
+- d0a1dfd: feat(core): Identify terminal model and guardrail failures with `StreamedRunResult.failureStage` (openai/openai-agents-python#6727).
+- ffb0c77: fix(core): reject equally strong matches across repeated anchors in applyDiff (openai/openai-agents-python#6861)
+- 3ec770d: fix(core): recheck pending shell and apply_patch tools on approval resume
+
 ## 0.24.0
 
 ### Minor Changes

@@ -38,8 +38,8 @@ Input guardrails run in three steps:
 
 ### Execution modes
 
-- `runInParallel: true` (default) starts input guardrails concurrently with agent execution. Concurrent execution minimizes latency, but the model may already have consumed tokens or run tools if the guardrail later triggers.
-- `runInParallel: false` runs the guardrail **before** calling the model, preventing token spend and tool execution when the guardrail blocks the request. Use this when you prefer safety and cost over latency.
+- `runInParallel: true` (default) lets the agent start while the input guardrail runs. This can reduce latency, but the model request may already have incurred costs or triggered tool calls when the check finishes. In a streaming run, your app can receive text before the guardrail rejects the input or fails to complete.
+- Set `runInParallel: false` if the input guardrail must pass before the runner calls the agent's model. The guardrail itself can still fail.
 
 ## Output guardrails
 
@@ -86,7 +86,11 @@ Tool guardrails apply to function tools you define with `tool()` and to tools co
 
 ## Tripwires
 
-When a guardrail fails, it signals this via a tripwire. The runner first waits for sibling guardrails that started in the same batch to settle and records their completed results. The runner then throws the corresponding error and halts further run processing. With parallel input guardrails, model or tool work may already have started as described in [Execution modes](#execution-modes).
+An input or output guardrail triggers a tripwire when it returns `tripwireTriggered: true`. A guardrail can also fail before it returns a decision. For example, an input guardrail might throw a timeout error when it calls a service. The runner wraps the timeout error in [`GuardrailExecutionError`](/openai-agents-js/guides/running-agents#exceptions). Catching only `InputGuardrailTripwireTriggered` misses this error.
+
+In both cases, the runner waits for the other guardrails in the same batch to settle and records their [completed results](/openai-agents-js/guides/results#guardrail-results) before throwing the error.
+
+In a streaming run, a guardrail can fail after `run()` returns the stream. Handle errors from both the `for await` loop and `await stream.completed`.
 
 ## Implementing a guardrail
 

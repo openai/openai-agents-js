@@ -1872,7 +1872,7 @@ describe('Tool', () => {
     expect(t.name).toBe('computer_use_preview');
   });
 
-  it('computerTool initializes computer per run context when an initializer is provided', async () => {
+  it('computerTool initializes computer per run when an initializer is provided', async () => {
     const initializer = vi.fn(async (): Promise<Computer> => ({
       environment: 'mac' as const,
       dimensions: [1, 1],
@@ -1888,12 +1888,14 @@ describe('Tool', () => {
     }));
     const t = computerTool({ name: 'comp', computer: initializer });
 
-    const ctxA = new RunContext();
-    const ctxB = new RunContext();
+    const stateA = { _context: new RunContext() };
+    const stateB = { _context: new RunContext() };
 
-    const compA1 = await resolveComputer({ tool: t, runContext: ctxA });
-    const compA2 = await resolveComputer({ tool: t, runContext: ctxA });
-    const compB1 = await resolveComputer({ tool: t, runContext: ctxB });
+    const [compA1, compA2] = await Promise.all([
+      resolveComputer({ tool: t, state: stateA }),
+      resolveComputer({ tool: t, state: stateA }),
+    ]);
+    const compB1 = await resolveComputer({ tool: t, state: stateB });
 
     expect(initializer).toHaveBeenCalledTimes(2);
     expect(compA1).toBe(compA2);
@@ -1917,10 +1919,10 @@ describe('Tool', () => {
     };
     const initSpy = vi.fn();
     const t = computerTool({ computer: staticComp });
-    const ctx = new RunContext();
+    const state = { _context: new RunContext() };
 
-    const first = await resolveComputer({ tool: t, runContext: ctx });
-    const second = await resolveComputer({ tool: t, runContext: ctx });
+    const first = await resolveComputer({ tool: t, state });
+    const second = await resolveComputer({ tool: t, state });
 
     expect(first).toBe(staticComp);
     expect(second).toBe(staticComp);
@@ -1944,15 +1946,15 @@ describe('Tool', () => {
       create,
     };
     const t = computerTool({ computer: staticComp });
-    const ctx = new RunContext();
+    const state = { _context: new RunContext() };
 
-    const resolved = await resolveComputer({ tool: t, runContext: ctx });
+    const resolved = await resolveComputer({ tool: t, state });
 
     expect(resolved).toBe(staticComp);
     expect(create).not.toHaveBeenCalled();
   });
 
-  it('supports lifecycle initializers with dispose per run context', async () => {
+  it('supports lifecycle initializers with dispose per run', async () => {
     let counter = 0;
     const makeComputer = (label: string) =>
       ({
@@ -1982,18 +1984,21 @@ describe('Tool', () => {
         dispose,
       },
     });
-    const ctx = new RunContext();
+    const state = { _context: new RunContext() };
 
-    const first = await resolveComputer({ tool: t, runContext: ctx });
+    const first = await resolveComputer({ tool: t, state });
     expect(initializer).toHaveBeenCalledTimes(1);
     expect(dispose).not.toHaveBeenCalled();
 
-    await disposeResolvedComputers({ runContext: ctx });
+    await disposeResolvedComputers(state);
 
-    const second = await resolveComputer({ tool: t, runContext: ctx });
+    const second = await resolveComputer({ tool: t, state });
     expect(initializer).toHaveBeenCalledTimes(2);
     expect(dispose).toHaveBeenCalledTimes(1);
-    expect(dispose).toHaveBeenCalledWith({ runContext: ctx, computer: first });
+    expect(dispose).toHaveBeenCalledWith({
+      runContext: state._context,
+      computer: first,
+    });
     expect(second).not.toBe(first);
   });
 
@@ -2021,15 +2026,13 @@ describe('Tool', () => {
         },
       },
     });
-    const ctx = new RunContext();
+    const state = { _context: new RunContext() };
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(true);
 
-    await resolveComputer({ tool: t, runContext: ctx });
-    await expect(disposeResolvedComputers({ runContext: ctx })).resolves.toBe(
-      undefined,
-    );
-    await resolveComputer({ tool: t, runContext: ctx });
+    await resolveComputer({ tool: t, state });
+    await expect(disposeResolvedComputers(state)).resolves.toBe(undefined);
+    await resolveComputer({ tool: t, state });
 
     expect(initializer).toHaveBeenCalledTimes(2);
     expect(warnSpy).toHaveBeenCalledWith(

@@ -56,6 +56,16 @@ export class TraceProvider {
     this.#multiProcessor.addTraceProcessor(processor);
   }
 
+  /** Return a frozen snapshot of this provider's processors in registration order. */
+  getProcessors(): readonly TracingProcessor[] {
+    return this.#multiProcessor.getProcessors();
+  }
+
+  /** Remove all registrations of this instance and leave cleanup to its owner. */
+  removeProcessor(processor: TracingProcessor): void {
+    this.#multiProcessor.removeProcessor(processor);
+  }
+
   /**
    * Set the list of processors. This will replace any existing processors.
    *

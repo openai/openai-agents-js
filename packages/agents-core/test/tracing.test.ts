@@ -20,7 +20,16 @@ import {
 
 import { z } from 'zod';
 import { tool } from '../src/tool';
-import { defineToolInputGuardrail } from '../src/toolGuardrail';
+import {
+  ToolCallError,
+  ToolInputGuardrailTripwireTriggered,
+  ToolOutputGuardrailTripwireTriggered,
+} from '../src/errors';
+import {
+  defineToolInputGuardrail,
+  type ToolGuardrailFunctionOutput,
+  ToolGuardrailFunctionOutputFactory as decision,
+} from '../src/toolGuardrail';
 import { Trace, NoopTrace } from '../src/tracing/traces';
 
 import {
@@ -53,6 +62,9 @@ import {
   dispatchSpanStart,
   dispatchTrace,
   addTraceProcessor,
+  supportsTraceProcessorManagement,
+  getTraceProcessors,
+  removeTraceProcessor,
   setTraceProcessors,
   setTracingDisabled,
   setTracingIdGenerator,
@@ -426,6 +438,25 @@ describe('Trace & Span lifecycle', () => {
     }
   });
 
+  it('reports an older global provider before an integration registers', () => {
+    const legacy = { registerProcessor: vi.fn(), setProcessors: vi.fn() };
+    vi.stubGlobal(Symbol.for('openai.agents.core.traceProvider'), legacy);
+    try {
+      const processor = new TestProcessor();
+      const guidance = /upgrade.*@openai\/agents-core.*same version/i;
+      expect(supportsTraceProcessorManagement()).toBe(false);
+      expect(getTraceProcessors).toThrow(guidance);
+      expect(() => removeTraceProcessor(processor)).toThrow(guidance);
+      expect(legacy.registerProcessor).not.toHaveBeenCalled();
+      expect(legacy.setProcessors).not.toHaveBeenCalled();
+
+      addTraceProcessor(processor);
+      expect(legacy.registerProcessor).toHaveBeenCalledWith(processor);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('deduplicates provider shutdown calls', async () => {
     const provider = new TraceProvider();
     const processor = new TestProcessor();
@@ -682,6 +713,288 @@ describe('Runner tracing configuration', () => {
     return { promise, resolve };
   }
 
+  function guardedLookup(
+    check: (stage: 'input' | 'output') => Promise<ToolGuardrailFunctionOutput>,
+    output = 'unavailable',
+    needsApproval = false,
+  ) {
+    const execute = vi.fn(async () => output);
+    const agent = new Agent({
+      name: 'Reader',
+      model: new ScriptedModel([
+        [functionCall('lookup', { key: 'private-key' }, { callId: 'read' })],
+      ]),
+      toolUseBehavior: 'stop_on_first_tool',
+      tools: [
+        tool({
+          name: 'lookup',
+          description: 'Read a value.',
+          parameters: z.object({ key: z.string() }),
+          needsApproval,
+          inputGuardrails: [{ name: 'policy', run: () => check('input') }],
+          outputGuardrails: [{ name: 'policy', run: () => check('output') }],
+          execute,
+        }),
+      ],
+    });
+    return { agent, execute };
+  }
+
+  it.each(['allow', 'input', 'output'])(
+    'traces tool guardrail decisions for identical results (%s)',
+    async (blockedAt) => {
+      for (const traceIncludeSensitiveData of [false, true]) {
+        const processor = new TestProcessor();
+        setTraceProcessors([processor]);
+        const { agent, execute } = guardedLookup(
+          async (stage) =>
+            blockedAt === stage
+              ? decision.rejectContent('unavailable', 'private-info')
+              : decision.allow('private-info'),
+          blockedAt === 'output' ? 'private-result' : 'unavailable',
+        );
+        const result = await new Runner({ traceIncludeSensitiveData }).run(
+          agent,
+          'go',
+        );
+        expect(result.finalOutput).toBe('unavailable');
+        expect(execute).toHaveBeenCalledTimes(blockedAt === 'input' ? 0 : 1);
+        const parent = processor.spansEnded.find(
+          (s) => s.spanData.type === 'function',
+        )!;
+        expect(parent.error).toBeNull();
+        expect(parent.spanData.output).toBe(
+          traceIncludeSensitiveData ? 'unavailable' : '',
+        );
+        const checks = processor.spansEnded.filter(
+          (s) => s.spanData.type === 'guardrail',
+        );
+        const expected = [
+          {
+            type: 'guardrail',
+            name: 'Tool input (policy)',
+            triggered: blockedAt === 'input',
+          },
+        ];
+        if (blockedAt !== 'input') {
+          expected.push({
+            type: 'guardrail',
+            name: 'Tool output (policy)',
+            triggered: blockedAt === 'output',
+          });
+        }
+        expect(checks.map((s) => s.spanData)).toEqual(expected);
+        for (const check of checks) {
+          expect(check.parentId).toBe(parent.spanId);
+          expect(check.traceId).toBe(parent.traceId);
+          expect(check.error).toBeNull();
+        }
+        if (!traceIncludeSensitiveData) {
+          expect(JSON.stringify(processor.spansEnded)).not.toMatch(
+            /private-|unavailable/,
+          );
+        }
+      }
+    },
+  );
+
+  it.each(['input', 'output'] as const)(
+    'records a streamed %s tripwire as a decision and fails the function',
+    async (stage) => {
+      const processor = new TestProcessor();
+      setTraceProcessors([processor]);
+      const { agent, execute } = guardedLookup(async (current) =>
+        current === stage
+          ? decision.throwException('private-info')
+          : decision.allow(),
+      );
+      const result = await new Runner({ traceIncludeSensitiveData: false }).run(
+        agent,
+        'go',
+        { stream: true },
+      );
+      const error = await result.completed.catch((e) => e);
+      expect(error).toBeInstanceOf(ToolCallError);
+      expect(error.error).toBeInstanceOf(
+        stage === 'input'
+          ? ToolInputGuardrailTripwireTriggered
+          : ToolOutputGuardrailTripwireTriggered,
+      );
+      expect(execute).toHaveBeenCalledTimes(stage === 'input' ? 0 : 1);
+      const parent = processor.spansEnded.find(
+        (s) => s.spanData.type === 'function',
+      )!;
+      expect(parent.error).toMatchObject({ message: 'Error running tool' });
+      const checks = processor.spansEnded.filter(
+        (s) => s.spanData.type === 'guardrail',
+      );
+      expect(checks.at(-1)).toMatchObject({
+        parentId: parent.spanId,
+        spanData: { name: `Tool ${stage} (policy)`, triggered: true },
+        error: null,
+      });
+      expect(JSON.stringify(processor.spansEnded)).not.toContain('private-');
+    },
+  );
+
+  it('keeps callback error details out of the guardrail span', async () => {
+    const processor = new TestProcessor();
+    setTraceProcessors([processor]);
+    const failure = Object.assign(new Error('private-message'), {
+      data: { detail: 'private-data' },
+    });
+    const { agent } = guardedLookup(async () => {
+      throw failure;
+    });
+    const error = await new Runner({ traceIncludeSensitiveData: false })
+      .run(agent, 'go')
+      .catch((e) => e);
+    expect(error.error).toBe(failure);
+    const check = processor.spansEnded.find(
+      (s) => s.spanData.type === 'guardrail',
+    );
+    expect(check?.error).toEqual({ message: 'Guardrail execution failed' });
+    expect(check?.spanData.triggered).toBe(false);
+    expect(JSON.stringify(processor.spansEnded)).not.toContain('private-');
+  });
+
+  it('traces only the execution checks after preapproval and resume', async () => {
+    const processor = new CallIdProcessor();
+    setTraceProcessors([processor]);
+    const check = vi.fn(async () => decision.allow());
+    const { agent, execute } = guardedLookup(check, 'ok', true);
+    const runner = new Runner({
+      toolExecution: { preApprovalInputGuardrails: true },
+    });
+    const first = await runner.run(agent, 'go');
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(
+      processor.spansStarted.some((s) => s.spanData.type === 'guardrail'),
+    ).toBe(false);
+    expect(processor.onFunctionToolCallId).not.toHaveBeenCalled();
+    const state = await RunState.fromString(agent, first.state.toString());
+    state.approve(state.getInterruptions()[0]);
+    await runner.run(agent, state);
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(execute).toHaveBeenCalledOnce();
+    const parent = processor.spansEnded.find(
+      (s) => s.spanData.type === 'function',
+    )!;
+    expect(processor.onFunctionToolCallId).toHaveBeenCalledExactlyOnceWith(
+      parent,
+      'read',
+    );
+    expect(
+      processor.spansEnded
+        .filter((s) => s.parentId === parent.spanId)
+        .map((s) => s.spanData.name),
+    ).toEqual(['Tool input (policy)', 'Tool output (policy)']);
+  });
+
+  it.each([true, false])(
+    'isolates browser guardrail spans from a concurrent tool failure (disabled=%s)',
+    async (disabled) => {
+      const processor = new TestProcessor();
+      setTraceProcessors([processor]);
+      const reading = gate();
+      const executing = gate();
+      const checking = gate();
+      const handled = gate();
+      const read = tool({
+        name: 'read',
+        description: 'Read a value.',
+        parameters: z.object({}),
+        execute: async () => {
+          reading.resolve();
+          await executing.promise;
+          return 'ok';
+        },
+        outputGuardrails: [
+          {
+            name: 'policy',
+            run: async () => {
+              checking.resolve();
+              await handled.promise;
+              return decision.allow();
+            },
+          },
+        ],
+      });
+      const fail = tool({
+        name: 'fail',
+        description: 'Fail during the check.',
+        parameters: z.object({}),
+        execute: async () => {
+          executing.resolve();
+          await checking.promise;
+          throw new Error('private-failure');
+        },
+        errorFunction: () => {
+          handled.resolve();
+          return 'unavailable';
+        },
+      });
+      const reader = new Agent({
+        name: 'Reader',
+        model: new ScriptedModel([
+          [
+            functionCall('read', {}, { callId: 'a' }),
+            ...(disabled ? [] : [functionCall('fail', {}, { callId: 'b' })]),
+          ],
+          [assistantMessage('done')],
+        ]),
+        tools: disabled ? [read] : [read, fail],
+      });
+      setTracingContextStorage(new BrowserAsyncLocalStorage());
+      try {
+        const run = new Runner({ traceIncludeSensitiveData: false }).run(
+          reader,
+          'go',
+        );
+        if (disabled) {
+          await reading.promise;
+          const sibling = new Agent({
+            name: 'Untraced',
+            model: new ScriptedModel([
+              [functionCall('fail', {}, { callId: 'b' })],
+            ]),
+            tools: [fail],
+            toolUseBehavior: 'stop_on_first_tool',
+          });
+          const result = await new Runner({ tracingDisabled: true }).run(
+            sibling,
+            'go',
+          );
+          expect(result.finalOutput).toBe('unavailable');
+        }
+        await run;
+      } finally {
+        setTracingContextStorage();
+      }
+      const functions = processor.spansEnded.filter(
+        (s) => s.spanData.type === 'function',
+      );
+      const checks = processor.spansEnded.filter(
+        (s) => s.spanData.type === 'guardrail',
+      );
+      expect(checks).toHaveLength(1);
+      expect(checks[0].parentId).toBe(
+        functions.find((s) => s.spanData.name === 'read')?.spanId,
+      );
+      expect(checks[0].error).toBeNull();
+      const failed = functions.find((s) => s.spanData.name === 'fail');
+      if (disabled) expect(failed).toBeUndefined();
+      else
+        expect(failed?.error).toMatchObject({
+          message: 'Error running tool (non-fatal)',
+          data: { tool_name: 'fail' },
+        });
+      expect(JSON.stringify(processor.spansEnded)).not.toContain(
+        'private-failure',
+      );
+    },
+  );
+
   it.each([false, true])(
     'associates each function tool call ID with its own span (stream=%s)',
     async (stream) => {
@@ -755,6 +1068,18 @@ describe('Runner tracing configuration', () => {
         (span) => span.spanData.type === 'function',
       );
       expect(spans).toHaveLength(3);
+      for (const [callId, parent] of associated) {
+        const checks = ordinary.spansEnded.filter(
+          (s) => s.parentId === parent.spanId,
+        );
+        expect(checks.map((s) => s.spanData)).toEqual([
+          {
+            type: 'guardrail',
+            name: 'Tool input (block)',
+            triggered: callId === 'private-blocked',
+          },
+        ]);
+      }
       for (const span of spans) {
         expect([...associated.values()]).toContain(span);
         expect(observer.spansEnded).toContain(span);
@@ -888,6 +1213,24 @@ describe('Runner tracing configuration', () => {
     },
   );
 
+  it('preserves pending call IDs on a miss and stops them on removal', async () => {
+    const observer = new CallIdProcessor();
+    const other = new TestProcessor();
+    setTraceProcessors([observer]);
+    observer.onSpanStart = async (span) => {
+      if (span.spanData.type === 'function') removeTraceProcessor(other);
+    };
+
+    const runner = new Runner();
+    await runner.run(lookupAgent('missing'), 'go');
+    addTraceProcessor(other);
+    await runner.run(lookupAgent('removed'), 'go');
+    await runner.run(lookupAgent('next'), 'go');
+    expect(
+      observer.onFunctionToolCallId.mock.calls.map(([, id]) => id),
+    ).toEqual(['missing', 'next']);
+  });
+
   it('does not start a tool cancelled during the notification', async () => {
     const controller = new AbortController();
     const processor = new CallIdProcessor();
@@ -966,7 +1309,7 @@ describe('Runner tracing configuration', () => {
     setTraceProcessors([processor]);
     await withTrace('outer', async () => {
       await new Runner({ tracingDisabled: true }).run(
-        lookupAgent('disabled'),
+        guardedLookup(async () => decision.allow()).agent,
         'go',
       );
       await withFunctionSpan(
@@ -977,7 +1320,13 @@ describe('Runner tracing configuration', () => {
       );
     });
     setTracingDisabled(true);
-    await new Runner().run(lookupAgent('noop'), 'go');
+    await new Runner().run(
+      guardedLookup(async () => decision.allow()).agent,
+      'go',
+    );
+    expect(
+      processor.spansStarted.some((s) => s.spanData.type === 'guardrail'),
+    ).toBe(false);
     expect(processor.onFunctionToolCallId).not.toHaveBeenCalled();
   });
 
@@ -2377,6 +2726,78 @@ describe('completed trace dispatch helpers', () => {
     expect(processor.tracesEnded).toHaveLength(0);
     expect(processor.spansStarted).toHaveLength(0);
     expect(processor.spansEnded).toHaveLength(0);
+  });
+
+  it('keeps an ordered snapshot of registrations across additions and replacements', () => {
+    const first = new TestProcessor();
+    const second = new TestProcessor();
+    setTraceProcessors([first, second, first]);
+    expect(supportsTraceProcessorManagement()).toBe(true);
+    const snapshot = getTraceProcessors();
+
+    addTraceProcessor(second);
+    expect(getTraceProcessors()).toHaveLength(4);
+    setTraceProcessors([]);
+    expect(getTraceProcessors()).toHaveLength(0);
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    expect(snapshot).toHaveLength(3);
+    expect(snapshot[0]).toBe(first);
+    expect(snapshot[1]).toBe(second);
+    expect(snapshot[2]).toBe(first);
+  });
+
+  it('detaches every registration of one instance and leaves cleanup to its owner', async () => {
+    const first = new TestProcessor();
+    const owned = new TestProcessor();
+    const last = new TestProcessor();
+    const survivorShutdown = vi.spyOn(first, 'shutdown');
+    const survivorFlush = vi.spyOn(first, 'forceFlush');
+    const shutdown = vi.spyOn(owned, 'shutdown');
+    const flush = vi.spyOn(owned, 'forceFlush');
+    setTraceProcessors([first, owned, last, owned]);
+    const snapshot = getTraceProcessors();
+
+    removeTraceProcessor(owned);
+    removeTraceProcessor(owned);
+    expect(snapshot).toHaveLength(4);
+    const remaining = getTraceProcessors();
+    expect(remaining).toHaveLength(2);
+    expect(remaining[0]).toBe(first);
+    expect(remaining[1]).toBe(last);
+
+    expect(survivorShutdown).not.toHaveBeenCalled();
+    await getGlobalTraceProvider().forceFlush();
+    expect(survivorFlush).toHaveBeenCalledOnce();
+    setTraceProcessors([]);
+    expect(survivorShutdown).toHaveBeenCalledOnce();
+    expect(flush).not.toHaveBeenCalled();
+    expect(shutdown).not.toHaveBeenCalled();
+  });
+
+  it('finishes the current event in order and uses the new list for the next event', async () => {
+    const events: string[] = [];
+    const first = new TestProcessor();
+    const later = new TestProcessor();
+    first.onTraceStart = async () => {
+      events.push('first start');
+      await Promise.resolve();
+      removeTraceProcessor(later);
+    };
+    later.onTraceStart = async () => {
+      events.push('later start');
+    };
+    first.onTraceEnd = async () => {
+      events.push('first end');
+    };
+    later.onTraceEnd = async () => {
+      events.push('later end');
+    };
+    setTracingDisabled(false);
+    setTraceProcessors([first, later]);
+
+    await dispatchTrace(new Trace({ name: 'remove during start' }));
+    expect(events).toEqual(['first start', 'later start', 'first end']);
+    expect(getTraceProcessors()).toEqual([first]);
   });
 
   it('dispatches completed traces and spans through global helpers', async () => {

@@ -8,6 +8,7 @@ import {
   RunItem,
 } from '../items';
 import logger from '../logger';
+import type { RunConfig } from '../run';
 import { RunState } from '../runState';
 import type { AgentInputItem } from '../types';
 import type {
@@ -21,7 +22,7 @@ import {
   runInputGuardrails,
   splitInputGuardrails,
 } from './guardrails';
-import { prepareModelInputItems } from './items';
+import { prepareModelInputItems, toAgentInputList } from './items';
 import { agentItemRangeMatches } from './sessionItems';
 import { retainedUsersForTurn } from './sessionPersistence';
 import { ensureAgentSpan } from './tracing';
@@ -32,6 +33,7 @@ import type { ProcessedResponse } from './types';
 type GuardrailHandlers = {
   onParallelPromise?: (promise: Promise<InputGuardrailResult[]>) => void;
   onParallelError?: (error: unknown) => void;
+  onBlockingError?: (error: unknown) => void;
   onParallelTripwire?: () => void;
 };
 
@@ -144,6 +146,7 @@ type PrepareTurnOptions<
   continuingInterruptedTurn: boolean;
   serverConversationTracker?: ServerConversationTracker;
   inputGuardrailDefs: InputGuardrailDefinition[];
+  inputGuardrailInputFormat?: RunConfig['inputGuardrailInputFormat'];
   guardrailHandlers?: GuardrailHandlers;
   emitAgentStart?: (
     context: RunState<TContext, TAgent>['_context'],
@@ -166,8 +169,6 @@ export async function prepareTurn<
     preserveTurnPersistenceOnResume,
     continuingInterruptedTurn,
     serverConversationTracker,
-    inputGuardrailDefs,
-    guardrailHandlers,
     emitAgentStart,
     onAgentSpanReady,
     agentSpanParent,
@@ -215,10 +216,8 @@ export async function prepareTurn<
     cache.guardrailPrefix = undefined;
   }
   await runInputGuardrailsForTurn(
-    state,
-    inputGuardrailDefs,
+    options,
     isResumingFromInterruption,
-    guardrailHandlers,
     retainedUsers,
   );
 
@@ -369,6 +368,7 @@ export async function checkHandoffInput(
   tracker: GuardrailTracker,
   serverConversationTracker?: ServerConversationTracker,
   signal?: AbortSignal,
+  onErrorObserved?: (error: unknown) => void,
 ): Promise<void> {
   // Staged input has a separate admission check that can still be running.
   await tracker.awaitCompletion();
@@ -390,7 +390,7 @@ export async function checkHandoffInput(
       ...check,
       run: (args) => check.run({ ...args, input: structuredClone(input) }),
     }));
-    await runInputGuardrails(state, checks, { input });
+    await runInputGuardrails(state, checks, { input, onErrorObserved });
   } finally {
     state._checkingHandoffInput = false;
   }
@@ -400,10 +400,13 @@ async function runInputGuardrailsForTurn<
   TContext,
   TAgent extends Agent<TContext, AgentOutputType>,
 >(
-  state: RunState<TContext, TAgent>,
-  runnerGuardrails: InputGuardrailDefinition[],
+  {
+    state,
+    inputGuardrailDefs: runnerGuardrails,
+    inputGuardrailInputFormat,
+    guardrailHandlers: handlers = {},
+  }: PrepareTurnOptions<TContext, TAgent>,
   isResumingFromInterruption: boolean,
-  handlers: GuardrailHandlers = {},
   retainedUsers?: AgentInputItem[],
 ): Promise<void> {
   const guardrailInput =
@@ -439,8 +442,15 @@ async function runInputGuardrailsForTurn<
       : undefined;
   const runGroup = (group: InputGuardrailDefinition[], parallel = false) => {
     const options = {
-      input,
-      onErrorObserved: parallel ? handlers.onParallelError : undefined,
+      input:
+        input ??
+        (inputGuardrailInputFormat === 'input_items' &&
+        typeof state._originalInput === 'string'
+          ? toAgentInputList(state._originalInput)
+          : undefined),
+      onErrorObserved: parallel
+        ? handlers.onParallelError
+        : handlers.onBlockingError,
       onTripwireObserved: parallel ? handlers.onParallelTripwire : undefined,
     };
     if (!prefix || !Array.isArray(input))

@@ -13,6 +13,7 @@ import {
   CloudflareSandboxSession,
 } from '../../src/sandbox/cloudflare';
 import { CloudflareBucketMountStrategy } from '../../src/sandbox/cloudflare/mounts';
+import * as workspaceTar from '../../src/sandbox/shared/archive';
 import { resolvedRemotePathFromValidationCommand } from './remotePathValidation';
 import { makeTarArchive } from './tarFixture';
 import {
@@ -2159,6 +2160,134 @@ describe('CloudflareSandboxClient', () => {
         body: expect.any(ArrayBuffer),
       }),
     );
+  });
+
+  test('clears file privilege bits only on the tar sent to the worker for hydration', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    const archiveWithMode = (mode: number, directoryType: '\0' | '5') =>
+      makeTarArchive([
+        { name: 'shared/', type: directoryType, mode: 0o2775 },
+        { name: 'run', content: 'script', mode },
+        { name: 'link', type: '2', linkName: 'run' },
+      ]);
+    const original = archiveWithMode(0o6775, '\0');
+    vi.mocked(global.fetch).mockResolvedValueOnce(
+      new Response(original.slice()),
+    );
+
+    const archive = await session.persistWorkspace();
+    expect(archive).toEqual(original);
+    // Bytes surrounding a caller-provided view must stay out of the request.
+    const storage = new Uint8Array(archive.byteLength + 2).fill(0xff);
+    const view = storage.subarray(1, -1);
+    view.set(archive);
+    await session.hydrateWorkspace(view);
+
+    const request = vi.mocked(global.fetch).mock.lastCall?.[1];
+    expect(request?.body).toBeInstanceOf(ArrayBuffer);
+    expect(new Uint8Array(request?.body as ArrayBuffer)).toEqual(
+      archiveWithMode(0o775, '5'),
+    );
+    expect(view).toEqual(original);
+  });
+
+  test('sends the prepared TAR buffer without copying it again or sharing caller storage', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    const original = makeTarArchive([{ name: 'run', mode: 0o6755 }]);
+    const input = original.slice().buffer;
+    // Observe the real preparation result to distinguish reuse from an equal copy.
+    const prepare = vi.spyOn(workspaceTar, 'prepareWorkspaceTarForHydration');
+    try {
+      await session.hydrateWorkspace(input);
+      const body = vi.mocked(global.fetch).mock.lastCall?.[1]?.body;
+      expect(body).toBe(prepare.mock.results[0].value.buffer);
+      expect(body).not.toBe(input);
+      expect(new Uint8Array(input)).toEqual(original);
+      expect(new Uint8Array(body as ArrayBuffer)).toEqual(
+        makeTarArchive([{ name: 'run', mode: 0o755 }]),
+      );
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  test.each([
+    ['BZh91AY&SY', 'compressed tar input not allowed'],
+    ['intro\rbegin-base64 0644 notes\n', 'encoded tar input not allowed'],
+  ])(
+    'rejects an input filter signature before Worker upload (case %#)',
+    async (name, reason) => {
+      const client = new CloudflareSandboxClient({
+        workerUrl: 'https://worker.example.com',
+      });
+      const session = await client.create(new Manifest());
+      vi.mocked(global.fetch).mockClear();
+      // Only the filename matches a filter signature. There is no payload.
+      const archive = makeTarArchive([{ name }]);
+
+      await expect(session.hydrateWorkspace(archive)).rejects.toMatchObject({
+        details: { reason },
+      });
+      expect(global.fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  test('checks first-header metadata before sending the archive to the worker', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    vi.mocked(global.fetch).mockClear();
+    const archive = makeTarArchive([
+      { name: 'long', type: 'L', rawUid: 'invalid', content: 'report.txt\0' },
+      { name: 'file' },
+    ]);
+
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+      /invalid octal uid/,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  test('checks extension header checksums before reading sizes or contacting the worker', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    vi.mocked(global.fetch).mockClear();
+    const archive = makeTarArchive([
+      { name: 'long', type: 'L', content: 'docs/readme\0' },
+      { name: 'short', content: 'text' },
+    ]);
+    // Invalidate both the size and the checksum.
+    archive[124] = 0x38;
+
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+      /invalid tar header checksum/,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  test('rejects a symlink with a payload before contacting the worker', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    vi.mocked(global.fetch).mockClear();
+    const archive = makeTarArchive([
+      { name: 'link', type: '2', linkName: 'file', content: 'unexpected' },
+    ]);
+
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+      /nonzero symlink size/,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 
   test('rejects external symlink targets before hydrating workspace archives', async () => {
