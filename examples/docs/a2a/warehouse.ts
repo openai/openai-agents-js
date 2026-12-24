@@ -73,9 +73,22 @@ const rpc = new JsonRpcTransportHandler(handler);
 const app = Fastify();
 app.get('/.well-known/agent-card.json', async () => AgentCard.toJSON(card));
 
+type RpcBody = {
+  method: unknown;
+  params?: { message?: { parts?: unknown } };
+};
+
 // Only accept local demo lookups and task reads.
-app.post<{ Body: Record<string, unknown> }>('/rpc', async ({ body }, reply) => {
+app.post<{ Body: RpcBody }>('/rpc', async ({ body }, reply) => {
   if (body.method === 'SendMessage') {
+    // The A2A decoder expects raw bytes as a base64 string.
+    const parts = body.params?.message?.parts;
+    if (
+      Array.isArray(parts) &&
+      parts.some((part) => part?.raw != null && typeof part.raw !== 'string')
+    ) {
+      return reply.code(400).send();
+    }
     const { message } = SendMessageRequest.fromJSON(body.params);
     if (message?.role !== Role.ROLE_USER || message.taskId) {
       return reply.code(400).send();
