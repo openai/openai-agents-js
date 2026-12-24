@@ -1,0 +1,26 @@
+{
+  "private": true,
+  "name": "skills",
+  "dependencies": {
+    "@openai/agents": "workspace:*",
+    "openai": "^7.79.0",
+    "zod": "^4.6.7"
+  },
+  "scripts": {
+    "build-check": "tsc --noEmit",
+    "start:basic": "node basic.ts",
+    "start:github-skill": "node github-skill.ts",
+    "start:local-skill": "node local-skill.ts",
+    "start:sandbox-bridge": "node sandbox-bridge.ts",
+    "start:badge-approval": "node workflows/badge-approval.ts",
+    "start:incident-updates": "node workflows/incident-updates.ts",
+    "start:refund": "node workflows/refund.ts",
+    "start:returns-audit": "node workflows/returns-audit.ts",
+    "start": "node basic.ts",
+    "import-skill": "node openai-skills.ts"
+  },
+  "engines": {
+    "node": "^22.18.0 || ^24.0.0 || >=26.0.0"
+  },
+  "type": "module"
+}

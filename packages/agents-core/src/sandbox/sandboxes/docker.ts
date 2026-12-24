@@ -80,6 +80,7 @@ import {
   assertLocalWorkspaceManifestMetadataSupported,
   joinSandboxLogicalPath,
   materializeLocalWorkspaceManifest,
+  withNewWorkspace,
   materializeLocalWorkspaceManifestMounts,
   restoreLocalWorkspaceManifestStickyPermissions,
   pathExists,
@@ -1292,43 +1293,45 @@ export class DockerSandboxClient implements SandboxClient<
     validateMountEnvironmentCredentialBoundaries(manifest, environment);
     await ensureDockerAvailable();
     await this.retryFailedCreateCleanups();
-    const workspaceRootPath = await mkdtemp(
+    const image = resolvedOptions.image ?? DEFAULT_DOCKER_IMAGE;
+    const defaultUser = getHostDockerUser();
+    const sessionIdentity = randomUUID();
+    const { workspaceRootPath, container } = await withNewWorkspace(
       join(
         resolvedOptions.workspaceBaseDir ?? tmpdir(),
         'openai-agents-docker-sandbox-',
       ),
-    );
-
-    await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
-      concurrencyLimits: resolvedOptions.concurrencyLimits,
-      allowLocalBindMounts: false,
-      allowIdentityMetadata: true,
-      supportsMount: isSupportedDockerCreateMount,
-      materializeMount: async ({ logicalPath, entry }) => {
-        await materializeDockerMountPoint(
+      async (workspaceRootPath) => {
+        await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
+          concurrencyLimits: resolvedOptions.concurrencyLimits,
+          allowLocalBindMounts: false,
+          allowIdentityMetadata: true,
+          supportsMount: isSupportedDockerCreateMount,
+          materializeMount: async ({ logicalPath, entry }) => {
+            await materializeDockerMountPoint(
+              workspaceRootPath,
+              manifest.root,
+              logicalPath,
+              entry,
+            );
+          },
+        });
+        await prepareDockerWorkspaceRoot(workspaceRootPath, manifest);
+        const container = await startDockerContainer({
+          image,
+          manifest,
+          manifestRoot: manifest.root,
           workspaceRootPath,
-          manifest.root,
-          logicalPath,
-          entry,
-        );
+          sessionIdentity,
+          environment,
+          defaultUser,
+          exposedPorts: configuredExposedPorts,
+          networkMode,
+          labels,
+        });
+        return { workspaceRootPath, container };
       },
-    });
-    await prepareDockerWorkspaceRoot(workspaceRootPath, manifest);
-    const image = resolvedOptions.image ?? DEFAULT_DOCKER_IMAGE;
-    const defaultUser = getHostDockerUser();
-    const sessionIdentity = randomUUID();
-    const container = await startDockerContainer({
-      image,
-      manifest,
-      manifestRoot: manifest.root,
-      workspaceRootPath,
-      sessionIdentity,
-      environment,
-      defaultUser,
-      exposedPorts: configuredExposedPorts,
-      networkMode,
-      labels,
-    });
+    );
     try {
       const session = new DockerSandboxSession({
         state: {

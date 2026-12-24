@@ -42,6 +42,7 @@ export type TurnSpanData = SpanDataBase & {
   turn: number;
   agent_name: string;
   usage?: TurnUsageData;
+  skills?: { instructions?: (string | null)[]; read_skill?: (string | null)[] };
 };
 
 export type FunctionSpanData = SpanDataBase & {
@@ -374,6 +375,7 @@ function serializeSpanData(spanData: SpanData): SpanData | CustomSpanData {
         sdk_span_type: 'turn',
         turn: spanData.turn,
         agent_name: spanData.agent_name,
+        ...(spanData.skills ? { skills: spanData.skills } : {}),
         ...(spanData.usage
           ? { usage: serializeRunnerUsage(spanData.usage) }
           : {}),

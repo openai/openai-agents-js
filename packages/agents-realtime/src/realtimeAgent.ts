@@ -30,8 +30,7 @@ export type RealtimeAgentConfiguration<TContext = UnknownContext> = Partial<
    * Any other `RealtimeAgent` instances the agent is able to hand off to.
    */
   handoffs?: (
-    | RealtimeAgent<TContext>
-    | Handoff<RealtimeContextData<TContext>, TextOutput>
+    RealtimeAgent<TContext> | Handoff<RealtimeContextData<TContext>, TextOutput>
   )[];
   /**
    * The voice intended to be used by the agent. If another agent already spoke during the
@@ -74,6 +73,25 @@ export class RealtimeAgent<TContext = UnknownContext> extends Agent<
    */
   readonly voice?: string;
 
+  protected override get skillMode() {
+    return 'realtime' as const;
+  }
+  override clone(
+    config: Partial<
+      AgentConfiguration<RealtimeContextData<TContext>, TextOutput>
+    >,
+  ): RealtimeAgent<TContext> {
+    return super.clone(config) as RealtimeAgent<TContext>;
+  }
+
+  protected override createClone(
+    config: AgentConfiguration<RealtimeContextData<TContext>, TextOutput>,
+  ) {
+    return new RealtimeAgent<TContext>({
+      ...config,
+      voice: this.voice,
+    } as RealtimeAgentConfiguration<TContext>);
+  }
   constructor(config: RealtimeAgentConfiguration<TContext>) {
     super(
       config as AgentConfiguration<RealtimeContextData<TContext>, TextOutput>,

@@ -1,3 +1,4 @@
+import { skillTools } from '../skills/catalog';
 import {
   checkCancellation,
   joinPreparation,
@@ -134,6 +135,7 @@ async function collectAgentCapabilities<TContext>(
   const configuredTools = (await executionAgent.getAllTools(
     state._context,
     state._currentAgentSpan,
+    state,
   )) as Tool<TContext>[];
   checkCancellation(state._context);
   const runtimeLoadedTools = state.getToolSearchRuntimeTools(
@@ -250,7 +252,14 @@ export function resolveModelVisibleToolNameCollisions<TContext>(
     return { tools, handoffs };
   }
 
-  if (collisionPolicy === 'error') {
+  if (
+    collisionPolicy === 'error' ||
+    topLevelDuplicates.some(([, entries]) =>
+      entries.some(
+        (e) => e.kind === 'function tool' && skillTools.has(tools[e.index]),
+      ),
+    )
+  ) {
     throwToolNameCollisionError(topLevelDuplicates);
   }
 

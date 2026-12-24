@@ -30,6 +30,8 @@ import {
   clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
+  hasRealtimeSkillCatalog,
+  shareRealtimeSkillSelections,
   hasDynamicFunctionToolApprovalPolicy,
   hasInspectableFunctionToolArguments,
   getToolInvocationApproval,
@@ -562,9 +564,24 @@ export class RealtimeSession<
   async #prepareAgent(
     agent: SessionRealtimeAgent<TBaseContext>,
   ): Promise<PreparedRealtimeAgentState<TBaseContext>> {
+    // Wrapped handoffs can return a regular Agent, whose catalog can authorize execution.
+    if (
+      (agent.skills?.length || agent.plugins?.length) &&
+      !hasRealtimeSkillCatalog(agent)
+    )
+      throw new UserError('Realtime skills require a RealtimeAgent target.');
+    const dispatchSnapshot: RealtimeDispatchSnapshot<TBaseContext> = {
+      agent,
+      functionTools: [],
+      handoffs: [],
+    };
     const [handoffs, agentTools] = await Promise.all([
       (agent as RealtimeAgent<TBaseContext>).getEnabledHandoffs(this.#context),
-      (agent as RealtimeAgent<TBaseContext>).getAllTools(this.#context),
+      (agent as RealtimeAgent<TBaseContext>).getAllTools(
+        this.#context,
+        undefined,
+        dispatchSnapshot,
+      ),
     ]);
     const handoffTools = handoffs.map((handoff) =>
       handoff.getHandoffAsFunctionTool(),
@@ -576,6 +593,8 @@ export class RealtimeSession<
     );
 
     validateRealtimeToolNames(functionTools, handoffs);
+    dispatchSnapshot.functionTools = functionTools;
+    dispatchSnapshot.handoffs = handoffs;
 
     const hasToolsDefined =
       typeof agent.tools !== 'undefined' ||
@@ -587,17 +606,21 @@ export class RealtimeSession<
         hasToolsDefined || hasHandoffsDefined
           ? [...realtimeTools.map(toRealtimeToolDefinition), ...handoffTools]
           : undefined,
-      dispatchSnapshot: {
-        agent,
-        functionTools,
-        handoffs,
-      },
+      dispatchSnapshot,
     };
   }
 
   #applyPreparedAgent(
     prepared: PreparedRealtimeAgentState<TBaseContext>,
   ): void {
+    // Overlapping updates can change the active agent while tools are being prepared.
+    const current = this.#currentDispatchSnapshot;
+    if (
+      this.#connectedGeneration === this.#connectionGeneration &&
+      current?.agent === prepared.agent
+    ) {
+      shareRealtimeSkillSelections(current, prepared.dispatchSnapshot);
+    }
     this.#currentAgent = prepared.agent;
     this.#currentTools = prepared.toolDefinitions;
     this.#currentDispatchSnapshot = prepared.dispatchSnapshot;

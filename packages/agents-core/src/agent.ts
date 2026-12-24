@@ -1,3 +1,7 @@
+import { SkillConfig, type SkillConfigOptions } from './skills/config';
+import type { Skill } from './skills/skill';
+import type { Plugin } from './skills/plugin';
+import { installSkills, catalogOf, resolvedMcpServers } from './skills/catalog';
 import {
   nestedRunners,
   ChildCheckpointError,
@@ -409,6 +413,10 @@ export interface AgentConfiguration<
    * the same place.
    */
   mcpServers: MCPServer[];
+  /** Direct procedures and trusted plugin bundles share one catalog. */
+  skills?: readonly Skill[];
+  plugins?: readonly Plugin[];
+  skillConfig?: SkillConfigOptions;
 
   /** Configuration for MCP servers used by this agent. */
   mcpConfig: {
@@ -619,6 +627,12 @@ export class Agent<
   outputType: TOutput = 'text' as TOutput;
   toolUseBehavior: ToolUseBehavior;
   resetToolChoice: boolean;
+  readonly skills: readonly Skill[];
+  readonly plugins: readonly Plugin[];
+  readonly skillConfig: SkillConfig;
+  protected get skillMode(): 'agent' | 'sandbox' | 'realtime' {
+    return 'agent';
+  }
   private _toolsExplicitlyConfigured: boolean;
   private readonly _modelSettingsExplicitlyConfigured: boolean;
 
@@ -642,6 +656,10 @@ export class Agent<
     this._toolsExplicitlyConfigured = config.tools !== undefined;
     this.mcpServers = config.mcpServers ?? [];
     this.mcpConfig = config.mcpConfig ?? {};
+    this.skills = Object.freeze([...(config.skills ?? [])]);
+    this.plugins = Object.freeze([...(config.plugins ?? [])]);
+    this.skillConfig = new SkillConfig(config.skillConfig);
+    installSkills(this, this.skillMode);
     this.inputGuardrails = config.inputGuardrails ?? [];
     this.outputGuardrails = config.outputGuardrails ?? [];
     if (config.outputType) {
@@ -785,7 +803,7 @@ export class Agent<
           ? this.modelSettings
           : undefined;
 
-    const cloned = new Agent({
+    const cloned = this.createClone({
       ...this,
       ...config,
       modelSettings,
@@ -802,7 +820,22 @@ export class Agent<
       // Preserve storage policy without making generated model defaults explicit.
       cloned.modelSettings.store = this.modelSettings.store;
     }
+    if (
+      this.skillConfig.scriptRuntime &&
+      !cloned.skillConfig.scriptRuntime &&
+      catalogOf(cloned)?.usesHost
+    ) {
+      throw new UserError(
+        'Removing the runtime would enable host execution. Disable scripts or construct a new agent.',
+      );
+    }
     return cloned;
+  }
+
+  protected createClone(
+    config: AgentConfiguration<TContext, TOutput>,
+  ): Agent<TContext, TOutput> {
+    return new Agent(config);
   }
 
   /**
@@ -1256,11 +1289,12 @@ export class Agent<
   async getSystemPrompt(
     runContext: RunContext<TContext>,
   ): Promise<string | undefined> {
-    if (typeof this.instructions === 'function') {
-      return await this.instructions(runContext, this);
-    }
-
-    return this.instructions;
+    const prompt =
+      typeof this.instructions === 'function'
+        ? await this.instructions(runContext, this)
+        : this.instructions;
+    const catalog = catalogOf(this)?.instructions;
+    return catalog ? [prompt, catalog].filter(Boolean).join('\n\n') : prompt;
   }
 
   /**
@@ -1286,11 +1320,12 @@ export class Agent<
     runContext: RunContext<TContext>,
     tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
-    if (this.mcpServers.length > 0) {
+    const mcpServers = resolvedMcpServers(this);
+    if (mcpServers.length > 0) {
       const includeServerInToolNames =
         this.mcpConfig.includeServerInToolNames === true;
       return getAllMcpTools({
-        mcpServers: this.mcpServers,
+        mcpServers,
         runContext,
         agent: getPublicAgent(this),
         convertSchemasToStrict: this.mcpConfig.convertSchemasToStrict === true,
@@ -1317,6 +1352,8 @@ export class Agent<
         .map((tool) => tool.name),
     );
 
+    for (const name of catalogOf(this)?.toolNames ?? [])
+      reservedToolNames.add(name);
     const enabledHandoffs = await this.getEnabledHandoffs(runContext);
     for (const handoff of enabledHandoffs) {
       reservedToolNames.add(handoff.toolName);
@@ -1333,6 +1370,7 @@ export class Agent<
   async getAllTools(
     runContext: RunContext<TContext>,
     tracingParent?: Span<any>,
+    owner?: object,
   ): Promise<Tool<TContext>[]> {
     const mcpTools = await this.getMcpTools(runContext, tracingParent);
     const enabledTools = await getEnabledAgentTools(
@@ -1340,7 +1378,11 @@ export class Agent<
       runContext,
       this.tools,
     );
-    return [...mcpTools, ...enabledTools];
+    return [
+      ...mcpTools,
+      ...enabledTools,
+      ...(catalogOf(this)?.tools(owner ?? {}) ?? []),
+    ];
   }
 
   hasExplicitToolConfig(): boolean {

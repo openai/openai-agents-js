@@ -1,3 +1,5 @@
+import { setSkillClientProvider } from '@openai/agents-core/utils/internal';
+import OpenAI from 'openai';
 import { loadEnv } from '@openai/agents-core/_shims';
 import METADATA from './metadata';
 import type { OpenAIClient } from './openaiClient';
@@ -38,6 +40,7 @@ export function setOpenAIResponsesTransport(value: 'http' | 'websocket') {
 
 export function setDefaultOpenAIClient(client: OpenAIClient) {
   _defaultOpenAIClient = client;
+  setSkillClientProvider(() => getDefaultOpenAIClient<OpenAI>());
 }
 
 export function getDefaultOpenAIClient<
@@ -48,6 +51,11 @@ export function getDefaultOpenAIClient<
 
 export function setDefaultOpenAIKey(key: string) {
   _defaultOpenAIKey = key;
+  setSkillClientProvider(
+    () =>
+      getDefaultOpenAIClient<OpenAI>() ??
+      new OpenAI({ apiKey: getDefaultOpenAIKey() }),
+  );
 }
 
 export function getDefaultOpenAIKey(): string | undefined {
