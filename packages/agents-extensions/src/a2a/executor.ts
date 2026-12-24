@@ -220,10 +220,7 @@ class Publication {
         !artifact.artifactId.trim() ||
         this.ids.has(artifact.artifactId) ||
         !artifact.parts.length ||
-        artifact.parts.some((part) => !part.content) ||
-        !artifact.parts.some(
-          ({ content }) => content?.$case !== 'text' || content.value.trim(),
-        )
+        artifact.parts.some((part) => !part.content)
       )
         throw new Error('Expected nonempty artifacts with unique IDs.');
       this.ids.add(artifact.artifactId);

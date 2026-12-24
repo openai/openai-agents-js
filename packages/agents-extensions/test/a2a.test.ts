@@ -755,6 +755,8 @@ describe('A2AClient', () => {
   );
 
   it.each([
+    { artifacts: [{ artifactId: 'a', parts: [] }] },
+    { artifacts: [{ artifactId: 'a', parts: [{}] }] },
     { artifacts: [{ artifactId: 'a', parts: [{ raw: 'not base64' }] }] },
     { history: [{ ...message, parts: [{ url: 42 }] }] },
     {
