@@ -80,6 +80,18 @@ export class OpenAIConversationsSession
         ];
       }
 
+      if (item.type === 'message' && item.role === 'developer') {
+        // Preserve the OpenAI role without treating an instruction as assistant output.
+        const { id, type, role, content, status } = item;
+        return [
+          {
+            type: 'unknown',
+            id,
+            providerData: { type, role, content, status },
+          },
+        ];
+      }
+
       if (item.type === 'message' && item.role === 'user') {
         const message = item as APIConversationMessage;
         return [
