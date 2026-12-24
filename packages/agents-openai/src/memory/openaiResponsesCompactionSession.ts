@@ -405,7 +405,8 @@ export class OpenAIResponsesCompactionSession
       : undefined;
     // Refresh after the request so rollback does not revive items that expired during the await.
     try {
-      const previousItems = await this.getAllUnderlyingSessionItems();
+      // The underlying session may clear the array returned by getItems in place.
+      const previousItems = [...(await this.getAllUnderlyingSessionItems())];
       try {
         await this.replaceUnderlyingSessionItems({
           outputItems,
@@ -526,8 +527,7 @@ export class OpenAIResponsesCompactionSession
       return;
     }
 
-    // Detach caller-owned input before queuing the write so storage and both
-    // compaction views see the same values, preserving opaque provider metadata.
+    // Detach caller-owned input before queuing the write, preserving opaque provider metadata.
     const snapshot = snapshotTestingValue(items);
     await this.runMutationOperation(async () => {
       const ownsGeneration = this.ownsCompaction(ownership);
@@ -539,32 +539,21 @@ export class OpenAIResponsesCompactionSession
           this.retainedWindow.length += snapshot.length;
         }
       }
+      // A write may commit before rejecting, and the store may drop older items on append.
+      // The next compaction must use the history the store retained.
+      this.responseId = undefined;
+      this.compactionCandidateItems = undefined;
+      this.sessionItems = undefined;
       try {
         await this.underlyingSession.addItems(snapshot);
       } catch (error) {
         this.retainedWindow = undefined;
-        // The backend may have committed before its acknowledgement was lost. Cached history
-        // cannot distinguish that outcome, so force the next compaction decision to reload it.
-        this.compactionCandidateItems = undefined;
-        this.sessionItems = undefined;
         throw error;
       } finally {
         this.mutationGeneration = {};
       }
       if (ownsGeneration && ownership) {
         this.compactionOwnership.set(ownership, this.mutationGeneration);
-      }
-      if (this.compactionCandidateItems) {
-        const candidates = selectCompactionCandidateItems(snapshot);
-        if (candidates.length > 0) {
-          this.compactionCandidateItems = [
-            ...this.compactionCandidateItems,
-            ...candidates,
-          ];
-        }
-      }
-      if (this.sessionItems) {
-        this.sessionItems = [...this.sessionItems, ...snapshot];
       }
     });
   }

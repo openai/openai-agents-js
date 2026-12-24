@@ -1016,7 +1016,61 @@ describe('OpenAIResponsesCompactionSession', () => {
     expect(compact).not.toHaveBeenCalled();
   });
 
-  it('replaces history after compaction and reuses the stored response id', async () => {
+  it('keeps the stored response id across an empty append', async () => {
+    const compact = vi.fn().mockResolvedValue({ output: [] });
+    const session = new OpenAIResponsesCompactionSession({
+      client: { responses: { compact } } as any,
+      shouldTriggerCompaction: () => false,
+    });
+
+    await session.runCompaction({ responseId: 'resp_old' });
+    await session.addItems([]);
+    await session.runCompaction({ force: true });
+
+    expect(compact).toHaveBeenCalledWith({
+      model: expect.any(String),
+      previous_response_id: 'resp_old',
+    });
+  });
+
+  it.each([false, true])(
+    'requires a fresh response id after an append (lost acknowledgement=%s)',
+    async (failNextAppend) => {
+      const compact = vi.fn().mockResolvedValue({ output: [] });
+      const underlyingSession = new CommitThenRejectAppendSession();
+      const session = new OpenAIResponsesCompactionSession({
+        client: { responses: { compact } } as any,
+        underlyingSession,
+        compactionMode: 'previous_response_id',
+        shouldTriggerCompaction: () => false,
+      });
+
+      await session.runCompaction({ responseId: 'resp_old' });
+      underlyingSession.failNextAppend = failNextAppend;
+      const append = session.addItems([
+        { type: 'message', role: 'user', content: 'new note' },
+      ]);
+      if (failNextAppend) {
+        await expect(append).rejects.toThrow('append acknowledgement lost');
+      } else {
+        await append;
+      }
+
+      await expect(
+        session.runCompaction({ force: true }),
+      ).rejects.toBeInstanceOf(UserError);
+      expect(compact).not.toHaveBeenCalled();
+      expect(await session.getItems()).toMatchObject([{ content: 'new note' }]);
+
+      await session.runCompaction({ force: true, responseId: 'resp_new' });
+      expect(compact).toHaveBeenCalledWith({
+        model: expect.any(String),
+        previous_response_id: 'resp_new',
+      });
+    },
+  );
+
+  it('compacts the replaced history and its follow-up together', async () => {
     const compact = vi
       .fn()
       .mockResolvedValueOnce({
@@ -1094,10 +1148,12 @@ describe('OpenAIResponsesCompactionSession', () => {
     await session.runCompaction({ force: true });
 
     expect(compact).toHaveBeenCalledTimes(2);
-    expect(compact).toHaveBeenLastCalledWith({
-      previous_response_id: 'resp_store',
-      model: 'gpt-5.6-luna',
-    });
+    const request = compact.mock.calls[1][0];
+    expect(request).not.toHaveProperty('previous_response_id');
+    expect(request.input).toMatchObject([
+      { role: 'assistant', content: [{ text: 'compacted output' }] },
+      { role: 'assistant', content: [{ text: 'follow up' }] },
+    ]);
     expect(await session.getItems()).toEqual([
       {
         type: 'message',
@@ -2272,6 +2328,61 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
       expect.objectContaining({ content: output[0].content }),
     ]);
   });
+
+  it.each([
+    ['clear', undefined],
+    ['clear', 2],
+    ['add', undefined],
+    ['add', 2],
+  ] as const)(
+    'restores history after an in-place clear and a failed %s (budget %s)',
+    async (failureStage, maxRollbackItems) => {
+      const expected: AgentInputItem[] = [
+        history[0],
+        { ...history[1], providerData: { source: 'original' } },
+      ];
+      const stored = structuredClone(expected);
+      const error = new Error('replacement failed');
+      let failAdd = failureStage === 'add';
+      const underlyingSession: Session = {
+        getSessionId: async () => 'in-place',
+        getItems: async (limit) =>
+          limit === undefined || limit >= stored.length
+            ? stored
+            : stored.slice(stored.length - limit),
+        clearSession: async () => {
+          stored.length = 0;
+          if (failureStage === 'clear') {
+            throw error;
+          }
+        },
+        addItems: async (items) => {
+          if (failAdd) {
+            failAdd = false;
+            throw error;
+          }
+          stored.push(...items);
+        },
+        popItem: async () => stored.pop(),
+      };
+      const session = new OpenAIResponsesCompactionSession({
+        underlyingSession,
+        maxRollbackItems,
+        client: {
+          responses: { compact: vi.fn().mockResolvedValue({ output }) },
+        } as any,
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(session.runCompaction({ force: true })).rejects.toBe(
+          error,
+        );
+        await expect(session.getItems()).resolves.toEqual(expected);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
 
   it.each(['clear', 'add'] as const)(
     'restores the post-API snapshot after a failing %s without reviving removed items',

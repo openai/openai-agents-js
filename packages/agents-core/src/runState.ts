@@ -59,9 +59,11 @@ import {
   getCurrentTurnFunctionOutputs,
   interruptedCallbackOutputs,
   completedToolMayStopResume,
+  hasPendingHandoff,
 } from './runner/currentTurnFunctionOutputs';
 import { AgentToolUseTracker } from './runner/toolUseTracker';
 import { nextStepSchema, NextStep } from './runner/steps';
+import { deferredInputTools } from './runner/pendingInput';
 import {
   createToolRunFunction,
   type ProcessedResponse,
@@ -164,6 +166,7 @@ import {
   getHandoffToolInvocationName,
   getHostedMcpApprovalToolName,
   getToolInvocationCallId,
+  hasLocalToolDecision,
   getToolInvocationFingerprint,
   getToolInvocationNameFromFingerprint,
   stableStringify,
@@ -241,8 +244,9 @@ import {
  * - 1.26: Preserves exact approval decisions independently of tool defaults.
  * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
  * - 1.28: Binds durable local MCP tool approvals to the reviewed arguments.
+ * - 1.29: Preserves local approval continuations and approvals awaiting a Session write.
  */
-export const CURRENT_SCHEMA_VERSION = '1.28' as const;
+export const CURRENT_SCHEMA_VERSION = '1.29' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
   '1.0',
   '1.1',
@@ -272,6 +276,7 @@ export const SUPPORTED_SCHEMA_VERSIONS = [
   '1.25',
   '1.26',
   '1.27',
+  '1.28',
   CURRENT_SCHEMA_VERSION,
 ] as const;
 type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
@@ -281,7 +286,9 @@ type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
 type CompatibleRunStateJSON = Omit<
   z.infer<typeof SerializedRunState>,
   '$schemaVersion' | 'mcpApprovalAgents' | 'requiresHandoffInputGuardrails'
-> & { $schemaVersion: Exclude<SupportedSchemaVersion, '1.27' | '1.28'> };
+> & {
+  $schemaVersion: Exclude<SupportedSchemaVersion, '1.27' | '1.28' | '1.29'>;
+};
 const $schemaVersion = z.enum(SUPPORTED_SCHEMA_VERSIONS);
 
 function schemaVersionSupportsV118State(
@@ -324,7 +331,11 @@ function schemaVersionSupportsV124State(
 }
 
 function schemaVersionSupportsV127State(version: unknown): boolean {
-  return version === '1.27' || version === CURRENT_SCHEMA_VERSION;
+  return (
+    version === '1.27' ||
+    version === '1.28' ||
+    version === CURRENT_SCHEMA_VERSION
+  );
 }
 
 function schemaVersionSupportsV116State(
@@ -364,6 +375,7 @@ type PendingSessionHistoryTransaction = z.infer<
 >;
 
 const pendingSessionWriteBaseSchema = {
+  unpublishedApprovals: z.literal(true).optional(),
   sessionId: z.string().min(1),
   alreadyPersistedCount: z.number().int().min(0),
   persistedItemCount: z.number().int().min(1),
@@ -412,6 +424,7 @@ export type PendingSessionWrite = z.infer<typeof pendingSessionWriteSchema>;
 
 type PendingSessionWriteItemOwnership = Pick<
   PendingSessionWrite,
+  | 'unpublishedApprovals'
   | 'sessionId'
   | 'alreadyPersistedCount'
   | 'persistedItemCount'
@@ -440,6 +453,7 @@ export function getPendingSessionWriteAppendItems(
     state._currentTurnSessionHistoryTransactionInputItems ?? [];
   if (
     (inputPrefix.length > 0 &&
+      !pending.unpublishedApprovals &&
       state._currentTurnSessionHistoryTransactionSessionId === undefined) ||
     (state._currentTurnSessionHistoryTransactionSessionId !== undefined &&
       state._currentTurnSessionHistoryTransactionSessionId !==
@@ -452,18 +466,19 @@ export function getPendingSessionWriteAppendItems(
   return normalizeItemsForSessionPersistence([...inputPrefix, ...ownedItems]);
 }
 
-// Only the original live state can authorize recovery of an input-only append.
+// Only the original live state can authorize recovery of an input-only write.
 // A null entry blocks unsafe retries without retaining unverifiable input.
+export type PendingStreamInput = {
+  sessionId: string;
+  items: AgentInputItem[];
+  operation: 'append' | 'replace' | 'replaceWithCompaction';
+  beforeItems: AgentInputItem[];
+  comparableItems: AgentInputItem[];
+};
+
 export const pendingStreamInputs = new WeakMap<
   RunState<any, any>,
-  {
-    sessionId: string;
-    items: AgentInputItem[];
-    evidence: {
-      beforeItems: AgentInputItem[];
-      comparableAppendItems: AgentInputItem[];
-    };
-  } | null
+  PendingStreamInput | null
 >();
 
 type PendingSessionWriteTerminalProducer = {
@@ -2257,6 +2272,7 @@ export const SerializedRunState = z.object({
     .optional()
     .default({}),
   lastProcessedResponse: serializedProcessedResponseSchema.optional(),
+  sessionApprovalContinuation: z.literal(true).optional(),
   currentTurnPersistedItemCount: z.number().int().min(0).optional(),
   currentTurnSessionWriteCompactedItemCount: z.number().int().min(0).optional(),
   currentTurnDeferredSessionItemIndexes: z
@@ -2631,6 +2647,24 @@ type ToolSearchRuntimeToolState<TContext = UnknownContext> = {
   nextOrder: number;
 };
 
+// Restoration validates call bindings even before their first publication.
+function interruptionSnapshots(
+  state: RunState<any, any>,
+): RunToolApprovalItem[] {
+  if (state._currentStep?.type !== 'next_step_interruption') {
+    return [];
+  }
+  const interruptions = state._currentStep.data.interruptions;
+  return Array.isArray(interruptions)
+    ? (interruptions as RunToolApprovalItem[]).map((item) =>
+        state._context._bindMcpApprovalRequest(
+          cloneInterruptionSnapshot(item),
+          item,
+        ),
+      )
+    : [];
+}
+
 function cloneInterruptionSnapshot(
   interruption: RunToolApprovalItem,
 ): RunToolApprovalItem {
@@ -2977,6 +3011,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * output still gets stored.
    */
   public _currentTurnPersistedItemCount: number;
+  /** @internal A local approval has resolved and the run has not yet paused or completed. */
+  public _sessionApprovalContinuation = false;
   /**
    * Persisted-item count whose resumed-write recovery input compaction has settled.
    */
@@ -3560,6 +3596,11 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Stages input for admission immediately before the next resumed model call.
+   * When a server-managed turn defers all staged input through the input filter,
+   * more input can be appended while a function tool runs with `run_llm_again`.
+   * If the same response requests a function tool and a handoff, stage input before
+   * deciding approvals. The receiving agent can see it after transfer, or the source
+   * agent if it handles a handoff error. This leaves tool arguments and approvals unchanged.
    */
   addInput(input: string | AgentInputItem[]): void {
     const currentStep = this._currentStep;
@@ -3580,14 +3621,17 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       );
     }
     if (currentStep.type === 'next_step_interruption') {
-      if (currentStep.data?.responseAccepted === true) {
+      if (
+        currentStep.data?.responseAccepted === true &&
+        !deferredInputTools.get(currentStep)?.active
+      ) {
         throw new UserError(
           'Cannot add input while an accepted model response is awaiting local processing',
           this,
         );
       }
       const toolUseBehavior = this._currentAgent.toolUseBehavior;
-      const interruptions = this.getInterruptions();
+      const interruptions = interruptionSnapshots(this);
       const stopsBeforeNextModel =
         (typeof toolUseBehavior === 'object' &&
           completedToolMayStopResume(this, toolUseBehavior.stopAtToolNames)) ||
@@ -3601,7 +3645,16 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
                   getToolCallName(item.rawItem) === toolName),
             ),
           ));
-      if (stopsBeforeNextModel || typeof toolUseBehavior === 'function') {
+      // A pending handoff takes precedence over tool finalization. After a
+      // decision, a failed invocation or filter can leave the same step in place.
+      if (
+        (stopsBeforeNextModel || typeof toolUseBehavior === 'function') &&
+        !(
+          hasPendingHandoff(this) &&
+          interruptions.some((item) => item.rawItem.type === 'function_call') &&
+          !hasLocalToolDecision(this._context, interruptions)
+        )
+      ) {
         throw new UserError(
           'Cannot add input to an interrupted RunState whose tool result may end the run',
           this,
@@ -3623,21 +3676,11 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   }
 
   /**
-   * Returns all interruptions if the current step is an interruption otherwise returns an empty array.
+   * Returns pending approvals ready for review. New approvals in a resumed mixed turn wait for their Session write.
    */
   getInterruptions(): RunToolApprovalItem[] {
-    if (this._currentStep?.type !== 'next_step_interruption') {
-      return [];
-    }
-    const interruptions = this._currentStep.data.interruptions;
-    return Array.isArray(interruptions)
-      ? (interruptions as RunToolApprovalItem[]).map((item) =>
-          this._context._bindMcpApprovalRequest(
-            cloneInterruptionSnapshot(item),
-            item,
-          ),
-        )
-      : [];
+    if (this._pendingSessionWrite?.unpublishedApprovals) return [];
+    return interruptionSnapshots(this);
   }
 
   /** @internal Proves a propagated approval belongs to exactly one pending child invocation. */
@@ -3829,7 +3872,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
-   * or JSON.stringify(state) for local MCP approvals or handoff input guardrails.
+   * or JSON.stringify(state) for local MCP approvals, handoff input guardrails or resumed Session approvals.
    * An unconfirmed streamed input write prevents saving until live reconciliation succeeds.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
@@ -3844,7 +3887,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const snapshot = this.#serialize(options);
     if (schemaVersionSupportsV127State(snapshot.$schemaVersion)) {
       throw new UserError(
-        'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals or handoff input guardrails.',
+        'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals, handoff input guardrails or resumed Session approvals.',
       );
     }
     return snapshot;
@@ -3997,6 +4040,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
           : [];
       },
     );
+    const retainSessionInput =
+      (this._currentTurnSessionHistoryTransactionSessionId !== undefined ||
+        this._currentTurnSessionHistoryTransactionInputItems?.length) &&
+      ownsSessionInput(this);
     const output = {
       $schemaVersion: CURRENT_SCHEMA_VERSION,
       ...(mcpApprovalAgents.length ? { mcpApprovalAgents } : {}),
@@ -4092,6 +4139,13 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
         ambiguousToolInvocationCallIds,
         agentIdentity.byAgent,
       ),
+      // Existing approval write checkpoints already record the continuation.
+      ...(this._sessionApprovalContinuation &&
+      this._currentStep?.type === 'next_step_run_again' &&
+      this._pendingSessionWrite === undefined &&
+      this._currentTurnSessionWriteCompactedItemCount === undefined
+        ? { sessionApprovalContinuation: true }
+        : {}),
       currentTurnPersistedItemCount: this._currentTurnPersistedItemCount,
       currentTurnSessionWriteCompactedItemCount:
         this._currentTurnSessionWriteCompactedItemCount,
@@ -4105,10 +4159,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
         this._currentTurnBlockedSessionStartIndex,
       currentTurnExecutedWithSessionBinding:
         this._currentTurnSessionHistoryTransactionSessionId !== undefined &&
-        hasBlockedOutputExecutionEffect(
-          this._generatedItems,
-          this._currentTurnPersistedItemCount,
-        )
+        retainSessionInput
           ? true
           : undefined,
       currentTurnSessionInputItems:
@@ -4116,10 +4167,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
           this._currentTurnSessionHistoryTransactionSessionId === undefined) &&
         this._currentTurnSessionHistoryTransactionInputItems !== undefined &&
         this._currentTurnSessionHistoryTransactionInputItems.length > 0 &&
-        hasBlockedOutputExecutionEffect(
-          this._generatedItems,
-          this._currentTurnPersistedItemCount,
-        )
+        retainSessionInput
           ? this._currentTurnSessionHistoryTransactionInputItems
           : undefined,
       pendingSessionHistoryTransaction: this._pendingSessionHistoryTransaction,
@@ -4168,10 +4216,17 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       ),
     );
     if (
+      state.sessionApprovalContinuation ||
+      state.pendingSessionWrite?.unpublishedApprovals ||
+      nestedVersions.has(CURRENT_SCHEMA_VERSION)
+    )
+      return state;
+    state.$schemaVersion = '1.28';
+    if (
       state.context.approvalInvocations?.some(
         (entry) => entry.approvedMcpArguments,
       ) ||
-      nestedVersions.has(CURRENT_SCHEMA_VERSION)
+      nestedVersions.has('1.28')
     )
       return state;
     state.$schemaVersion = '1.27';
@@ -4781,12 +4836,33 @@ function assertSchemaVersionSupportsPendingSessionWrite(
       (stateJson.currentTurnExecutedWithSessionBinding !== undefined ||
         stateJson.currentTurnSessionInputItems !== undefined)) ||
     (stateJson.currentTurnSessionInputItems !== undefined &&
+      !pending.unpublishedApprovals &&
       stateJson.currentTurnExecutedWithSessionBinding !== true) ||
     stateJson.conversationId !== undefined ||
     stateJson.previousResponseId !== undefined
   ) {
     throw new UserError('RunState pending Session write is invalid.');
   }
+}
+
+/** @internal Cleanup and serialization must retain the same Session input prefix. */
+export function ownsSessionInput(state: RunState<any, any>): boolean {
+  return (
+    state._pendingSessionWrite?.unpublishedApprovals === true ||
+    hasBlockedOutputExecutionEffect(
+      state._generatedItems,
+      state._currentTurnPersistedItemCount,
+    )
+  );
+}
+
+/** @internal Local results that can accompany an approval in a resumed Session append. */
+export function isLocalSessionToolOutput(item: RunItem): boolean {
+  return (
+    item.type === 'tool_call_output_item' ||
+    (item.type === 'tool_search_output_item' &&
+      getToolSearchExecution(item.rawItem) === 'client')
+  );
 }
 
 export function assertPendingSessionWriteOwnership(
@@ -4797,6 +4873,18 @@ export function assertPendingSessionWriteOwnership(
     routing?: CurrentFunctionRouting;
   } = {},
 ): void {
+  if (
+    pending.unpublishedApprovals &&
+    (state._currentStep?.type !== 'next_step_interruption' ||
+      !state._currentStep.data.interruptions?.length ||
+      !state._generatedItems
+        .slice(pending.alreadyPersistedCount)
+        .some(isLocalSessionToolOutput))
+  ) {
+    throw new UserError(
+      'RunState pending Session write has no mixed approval turn.',
+    );
+  }
   const pendingCompaction = pending.phase === 'compaction_pending';
   const ownsTerminalToolFinalization =
     state._currentStep?.type === 'next_step_final_output' &&
@@ -7639,12 +7727,35 @@ function restoreRunContext<TContext>(
   const hasReviewedArguments = invocations.some(
     (entry) => entry.approvedMcpArguments !== undefined,
   );
+  if (
+    stateJson.sessionApprovalContinuation &&
+    stateJson.currentStep?.type !== 'next_step_run_again'
+  ) {
+    throw new UserError(
+      'RunState Session approval continuation requires a pending model turn.',
+    );
+  }
+  const requiresNewReader =
+    stateJson.sessionApprovalContinuation ||
+    stateJson.pendingSessionWrite?.unpublishedApprovals ||
+    Object.values(stateJson.pendingAgentToolRuns).some(
+      (child) =>
+        readChildSnapshot(child)?.$schemaVersion === CURRENT_SCHEMA_VERSION,
+    );
   if (schemaVersion === CURRENT_SCHEMA_VERSION) {
+    if (!requiresNewReader)
+      throw new UserError(
+        'RunState schema 1.29 requires resumed Session approvals in this run or a child.',
+      );
+  } else if (requiresNewReader) {
+    throw new UserError(
+      'Resumed Session approvals require RunState schema 1.29.',
+    );
+  } else if (schemaVersion === '1.28') {
     if (
       !hasReviewedArguments &&
       !Object.values(stateJson.pendingAgentToolRuns).some(
-        (child) =>
-          readChildSnapshot(child)?.$schemaVersion === CURRENT_SCHEMA_VERSION,
+        (child) => readChildSnapshot(child)?.$schemaVersion === '1.28',
       )
     ) {
       throw new UserError(
@@ -7978,6 +8089,11 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     stateJson.toolOutputGuardrailResults as ToolOutputGuardrailResult[];
 
   state._currentStep = stateJson.currentStep;
+  state._sessionApprovalContinuation =
+    state._currentStep?.type === 'next_step_run_again' &&
+    (stateJson.sessionApprovalContinuation === true ||
+      stateJson.pendingSessionWrite !== undefined ||
+      stateJson.currentTurnSessionWriteCompactedItemCount !== undefined);
 
   state._originalInput = stateJson.originalInput;
   state._pendingInput = structuredClone(stateJson.pendingInput ?? []);
@@ -8275,11 +8391,11 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         ),
       );
     }
-    for (const interruption of state.getInterruptions()) {
+    for (const interruption of interruptionSnapshots(state)) {
       context._bindLegacyApprovalInvocation(interruption);
     }
   }
-  const interruptions = state.getInterruptions();
+  const interruptions = interruptionSnapshots(state);
   for (const toolRun of state._lastProcessedResponse?.functions ?? []) {
     const call = toolRun.toolCall;
     const owner =

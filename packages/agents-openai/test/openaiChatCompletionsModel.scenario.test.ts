@@ -14,6 +14,7 @@ import { CHAT_COMPLETIONS_EMPTY_TRUNCATION_ERROR } from '../src/openaiChatComple
 import { HEADERS } from '../src/defaults';
 
 type ChunkDelta = {
+  role?: 'assistant';
   content?: string;
   refusal?: string;
   reasoning?: string;
@@ -91,6 +92,80 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
         type: 'response_done',
         response: { output: [{ type: outputType }], usage: { totalTokens: 3 } },
       });
+    },
+  );
+
+  it.each([
+    { stopAt: 'response_done', tracing: true, expectOutput: true },
+    {
+      stopAt: 'response_done',
+      tracing: 'enabled_without_data',
+      expectOutput: false,
+    },
+    { stopAt: 'output_text_delta', tracing: true, expectOutput: false },
+  ] as const)(
+    'records generation output on close at $stopAt with tracing=$tracing',
+    async ({ stopAt, tracing, expectOutput }) => {
+      const usage = {
+        prompt_tokens: 7,
+        completion_tokens: 5,
+        total_tokens: 12,
+      };
+      // Only the initial role chunk identifies the model behind the requested alias.
+      const terminal = makeChunk({});
+      terminal.model = '';
+      terminal.choices[0].finish_reason = 'stop';
+      const model = streamedModel([
+        { ...makeChunk({ role: 'assistant' }), model: 'served-model' },
+        { ...makeChunk({ content: 'Hello' }), model: '' },
+        terminal,
+        { ...makeChunk({}, usage), choices: [], model: '' },
+      ]);
+      const generations: AgentsCore.GenerationSpanData[] = [];
+      const processor: AgentsCore.TracingProcessor = {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {},
+        async onSpanEnd(span) {
+          if (span.spanData.type === 'generation') {
+            generations.push(span.spanData);
+          }
+        },
+        async forceFlush() {},
+        async shutdown() {},
+      };
+      AgentsCore.addTraceProcessor(processor);
+      setTracingDisabled(false);
+      try {
+        await withTrace('stream-close', async () => {
+          for await (const event of model.getStreamedResponse({
+            ...streamedRequest,
+            tracing,
+          })) {
+            if (event.type === 'model') {
+              event.event.model = 'edited-by-consumer';
+            }
+            if (event.type === stopAt) return;
+          }
+          throw new Error(`Missing ${stopAt}`);
+        });
+      } finally {
+        setTracingDisabled(true);
+        AgentsCore.removeTraceProcessor(processor);
+      }
+      expect(generations).toHaveLength(1);
+      expect(generations[0].model).toBe('gpt-stream');
+      if (expectOutput) {
+        expect(generations[0].output).toMatchObject([
+          {
+            model: 'served-model',
+            choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+            usage,
+          },
+        ]);
+      } else {
+        expect(generations[0].output).toBeUndefined();
+      }
     },
   );
 
@@ -452,6 +527,32 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 
+  it('derives a missing streamed total without changing raw usage', async () => {
+    const usage = { prompt_tokens: 11, completion_tokens: 7 };
+    const terminal = makeChunk({ content: 'done' }, usage);
+    terminal.choices[0].finish_reason = 'stop';
+    const agent = new Agent({
+      name: 'Usage',
+      model: streamedModel([terminal]),
+      modelSettings: { preserveRawUsage: true },
+    });
+
+    const result = await new Runner().run(agent, 'hello', { stream: true });
+    await result.completed;
+
+    expect(result.rawResponses[0].rawUsage).toEqual({
+      prompt_tokens: 11,
+      completion_tokens: 7,
+    });
+    expect(result.runContext.usage).toMatchObject({
+      requests: 1,
+      inputTokens: 11,
+      outputTokens: 7,
+      totalTokens: 18,
+      requestUsageEntries: [{ totalTokens: 18 }],
+    });
+  });
+
   it('preserves usage reported on a non-final chunk when the terminal chunk has no usage', async () => {
     // Some OpenAI-compatible providers or gateways may emit a later chunk
     // without usage after reporting usage: usage arrives on a non-final
@@ -690,7 +791,7 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
         };
         const model = new OpenAIChatCompletionsModel(
           client as any,
-          'gpt-stream',
+          'requested-alias',
         );
         const request: any = {
           input: 'hello',
@@ -717,6 +818,7 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
           .map((result) => result.value as AgentsCore.Span<any>)
           .find((span) => span?.spanData?.type === 'generation');
         expect(generationSpan?.spanData.output?.[0]).toMatchObject({
+          model: 'gpt-stream',
           choices: [],
           usage: {
             prompt_tokens: 11,
@@ -748,6 +850,16 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
       'reported',
       { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
       { requests: 1, inputTokens: 11, outputTokens: 7, totalTokens: 18 },
+    ],
+    [
+      'missing the total',
+      { prompt_tokens: 11, completion_tokens: 7 },
+      { requests: 1, inputTokens: 11, outputTokens: 7, totalTokens: 18 },
+    ],
+    [
+      'explicitly zero in total',
+      { prompt_tokens: 11, completion_tokens: 7, total_tokens: 0 },
+      { requests: 1, inputTokens: 11, outputTokens: 7, totalTokens: 0 },
     ],
     [
       'omitted',

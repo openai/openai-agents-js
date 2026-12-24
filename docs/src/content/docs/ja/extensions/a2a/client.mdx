@@ -1,0 +1,123 @@
+---
+title: A2A でリモートエージェントを呼び出す
+description: Discover an A2A service, send a message, read artifacts, continue a task, and recover from a lost reply.
+canonicalHeadingIds:
+  - depth: 2
+    id: 'quickstart'
+    aliases:
+      - 'クイックスタート'
+  - depth: 2
+    id: 'discover-an-agent'
+    aliases:
+      - 'エージェントの検出'
+  - depth: 2
+    id: 'read-a-message-or-task'
+    aliases:
+      - 'メッセージまたはタスクの読み取り'
+  - depth: 2
+    id: 'continue-a-conversation'
+    aliases:
+      - '会話の継続'
+  - depth: 2
+    id: 'respond-to-an-input-request'
+    aliases:
+      - '入力要求への応答'
+  - depth: 2
+    id: 'monitor-and-cancel-tasks'
+    aliases:
+      - 'タスクの監視とキャンセル'
+  - depth: 2
+    id: 'recover-from-a-lost-reply'
+    aliases:
+      - '応答が失われた場合の復旧'
+  - depth: 2
+    id: 'call-a-remote-agent-from-a-tool'
+    aliases:
+      - 'ツールからのリモートエージェントの呼び出し'
+---
+
+import { Code } from '@astrojs/starlight/components';
+import lookup from '../../../../../../../examples/docs/a2a/lookup.ts?raw';
+import followUp from '../../../../../../../examples/docs/a2a/followUp.ts?raw';
+import poll from '../../../../../../../examples/docs/a2a/poll.ts?raw';
+
+[`A2AClient`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aclient/) を使って、1 つのリモートエージェントを呼び出します。アプリケーションから直接リクエストを送信することも、[関数ツール](#call-a-remote-agent-from-a-tool)を通じて特定の操作を公開することもできます。
+
+## クイックスタート
+
+[拡張機能をインストール](/openai-agents-js/ja/extensions/a2a/#install-the-extension)し、[倉庫サービスを起動](/openai-agents-js/ja/extensions/a2a/executor/#quickstart)します。以下のコードを同じプロジェクトに `lookup.ts` として保存します。この倉庫サービスは、在庫レポートを 1 件含むタスクを返します。在庫数を使う前に、タスクの状態を確認し、データを検証してください。
+
+<Code lang="typescript" code={lookup} title="lookup.ts" />
+
+別のターミナルで、在庫照会を実行します。
+
+```bash
+npx tsx lookup.ts
+```
+
+`blue mugs: 7 available` と表示されます。このデモは、青いマグカップの在庫照会とタスクの読み取りに対応しています。以下の追加応答とキャンセルの例は、それぞれの操作をサポートするサービスを対象としています。
+
+## エージェントの検出
+
+[エージェントカード](https://a2a-protocol.org/v1.0.0/topics/agent-discovery/)には、サービスのスキルとインターフェースが記載されています。カードの内容を確認するには、`await client.discover()` を呼び出します。倉庫サービスは `inventory` スキルを公開しています。
+
+エンドポイントと認証情報は、アプリケーションコードで指定してください。カードのテキスト、メッセージ、成果物は、信頼できないデータとして扱ってください。[`A2AClientOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2aclientoptions/) には、固定の `rpcUrl` と、カードの取得元を 1 つ指定します。
+
+- 同一オリジンの `cardUrl` を指定した場合、クライアントは各 RPC の前にカードを取得し、一致する A2A 1.0 JSON-RPC インターフェースがあることを確認します。`cardHeaders` と `rpcHeaders` は別々に設定してください。カードの取得リクエストは、デフォルトでは匿名で送信されます。
+- 信頼できる `card` を指定した場合、クライアントは構築時にスナップショットを検証し、コピーします。スナップショットを更新したら、新しいクライアントを作成してください。
+
+`127.0.0.1` または `[::1]` へのループバック HTTP 接続を除き、HTTPS を使用してください。URL に認証情報、クエリ文字列、フラグメントを含めてはいけません。クライアントは再利用できないストリーミングリクエストボディを送信し、リダイレクトと、エンコーディングが `identity` ではないレスポンスを拒否します。各 JSON-RPC リクエストは 64 KiB 以内、各レスポンスは 1 MiB 以内に収めてください。カスタム `fetch` は、中断シグナルに従い、ボディと認証情報の境界を維持し、リトライやリダイレクトを行わないようにする必要があります。
+
+## メッセージまたはタスクの読み取り
+
+[`sendMessage()`](https://a2a-protocol.org/v1.0.0/specification/#311-send-message) は、テキストまたは `Part` オブジェクトの配列を受け取ります。JSON 値を送信するには、データパートを使います。シリアライズした JSON が含まれていても、文字列を `sendMessage()` に直接渡すとテキストパートになります。[`A2ASendOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2asendoptions/) の `acceptedOutputModes` に、読み取れる形式を指定してください。
+
+RPC が成功しても、失敗したタスクが返ることがあります。まず `'parts' in reply` を確認し、タスクであれば `reply.status?.state` を確認します。表では、SDK の `TaskState.TASK_STATE_*` 定数の末尾部分を使っています。
+
+| 応答 | 次に行うこと |
+| --- | --- |
+| `Message` | メッセージの各パートを読み取ります。ポーリング対象のタスクがない場合もあります。 |
+| `SUBMITTED` または `WORKING` | タスク ID を保存し、[更新を確認します](#monitor-and-cancel-tasks)。 |
+| `INPUT_REQUIRED` | サービスが必要としている情報を確認し、[タスクを続行します](#respond-to-an-input-request)。 |
+| `AUTH_REQUIRED` | サービスの認証フローに従います。メッセージに認証情報を含めないでください。 |
+| `COMPLETED` | 成果物を読み取ります。サービスは、複数のパートを含む成果物を複数返すことができます。 |
+| `FAILED`、`REJECTED`、または `CANCELED` | 終了状態に応じて処理します。すでに何らかの影響が生じていないか確認してください。 |
+
+## 会話の継続
+
+同じ会話で新しいリクエストを送るには、前回の応答に `contextId` があれば `sendMessage()` に渡します。たとえば、青いマグカップの在庫数を確認した後、倉庫サービスが[緑のマグカップの在庫照会](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/conversation.ts)を受け付ける場合があります。照会ごとに別のタスクが作成されることがあります。
+
+識別子は、所有元のサービスおよび認証済みユーザーと関連付けて保存してください。[エージェントにどの履歴を見せるか](/openai-agents-js/ja/extensions/a2a/executor/#maintain-conversation-history)は、サービスが制御します。コンテキスト ID を共有するだけでは、以前のメッセージはモデルに渡りません。
+
+## 入力要求への応答
+
+倉庫サービスから、どの拠点を確認するか尋ねられたとします。タスクが呼び出し元に属しており、その呼び出し元に東拠点を選ぶ権限があることを確認してから、既存のタスクに応答します。
+
+<Code lang="typescript" code={followUp} title="followUp.ts" />
+
+`continueTask()` はまず `GetTask` を呼び出し、状態が `INPUT_REQUIRED` であることを確認して、コンテキストを検証または復元します。この読み取りと送信の間に、サービス側でタスクの状態が変わることがあります。競合する応答は順に処理し、新しい返信を確認してください。[承認待ちで一時停止した場合](/openai-agents-js/ja/extensions/a2a/executor/#handle-approvals)、実行側は、承認に関する判断が独立した権限に基づいて行われたことを確認します。
+
+## タスクの監視とキャンセル
+
+早期の応答を要求するには、`returnImmediately: true` を設定します。その場合でもタスクがすでに完了していることがあるため、状態を確認してください。保存済みの ID には `getTask(id, { contextId })` を、このサービスから取得したタスクには `refreshTask(task)` を使います。
+
+<Code lang="typescript" code={poll} title="poll.ts" />
+
+このヘルパーは、最大 5 回の読み取りを行い、最新のスナップショットを返します。タスクがまだ実行中なら、次にいつ確認するかはアプリケーションが決めます。クライアント操作ごとに個別の `timeoutMs` の制限時間（デフォルトは 30 秒）があり、検出、事前の読み取り、RPC のすべてに適用されます。
+
+ローカル呼び出しを中断すると、シグナルの中断理由が伝播しますが、リモート側の処理は続くことがあります。リモート側にキャンセルを要求するには、`cancelTask(id, { contextId })` を呼び出します。コンテキストを指定すると、クライアントは事前の読み取りでそのコンテキストを確認します。返された状態を調べて、キャンセルされたことを確認してください。[タスクのキャンセル](https://a2a-protocol.org/v1.0.0/specification/#315-cancel-task)を参照してください。
+
+## 応答が失われた場合の復旧
+
+予約が成功しても応答が失われた場合、リクエストを再送すると在庫を二重に予約するおそれがあります。クライアントが書き込みを自動でリトライすることはありません。[`A2AError`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aerror/) には `reason` と、それとは別に `outcomeUnknown` フラグがあります。このフラグが `true` の場合や、呼び出し元が送信後に書き込みを中断した場合は、それ以上リクエストを送る前に処理結果を確認してください。
+
+1. タスク ID がある場合は、`getTask()` で元のタスクを読み取ります。タスクがまだ入力待ちであることは、書き込みが失敗した証拠にはなりません。
+2. ID を受け取る前に最初の応答が失われた場合は、送信前に保存しておいた業務上の識別子で注文を照会します。サービスが処理結果を確認できない場合は、処理を止め、人手で確認してください。
+
+`messageId` を再利用するだけでは、重複排除は保証されません。[キャンセルの応答が失われた場合のコード例](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/reconcile.ts)を参照してください。
+
+## ツールからのリモートエージェントの呼び出し
+
+[色を指定した在庫確認](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/stock-tool.ts)など、用途を限定した[ツール](/openai-agents-js/ja/guides/tools/)を関数ツールとして公開します。URL、認証情報、アクセスが許可されたタスク ID は、アプリケーションコードで管理してください。応答を検証し、モデルに必要なフィールドだけを返します。
+
+書き込み操作では、ツールのデフォルトのエラー処理によってモデルが再試行することがあります。[予約のコード例](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/reservation.ts)では、アプリケーションが `ToolCallError.error` を調べて注文の処理結果を照合できるように、`errorFunction: null` を設定しています。[リポジトリのクライアントコード例](https://github.com/openai/openai-agents-js/tree/main/examples/a2a)では、ポート 8754 で稼働する別の Python 製倉庫サービスを使います。

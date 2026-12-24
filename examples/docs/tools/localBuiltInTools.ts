@@ -42,7 +42,7 @@ const editor: Editor = {
 
 const agent = new Agent({
   name: 'Local tools agent',
-  model: 'gpt-6.2-sol',
+  model: 'gpt-6.1-terra',
   tools: [
     computerTool({ computer }),
     shellTool({ shell, needsApproval: true }),

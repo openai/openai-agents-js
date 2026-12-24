@@ -1,0 +1,90 @@
+---
+title: Serving an agent with A2A
+description: Connect an Agents SDK agent to an A2A request handler, publish results, and resume tasks after approval.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import warehouse from '../../../../../../examples/docs/a2a/warehouse.ts?raw';
+
+Use [`A2AExecutor`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aexecutor/) to run an `Agent` when an A2A request arrives. The A2A SDK's `DefaultRequestHandler` manages the public task. The executor maps the message to agent input, runs the agent, and publishes the result as an artifact.
+
+## Quickstart
+
+[Install the extension](/openai-agents-js/extensions/a2a/#install-the-extension), then add Fastify to serve the Agent Card and JSON-RPC endpoint.
+
+```bash
+npm install fastify@^5
+```
+
+Save the following code as `warehouse.ts`. This single-user demo accepts stock checks for blue mugs and reads of existing tasks. It uses a scripted response, disables tracing, and keeps tasks in memory. Keep this unauthenticated service on loopback and use only test data.
+
+<Code lang="typescript" code={warehouse} title="warehouse.ts" />
+
+Start the server and leave it running.
+
+```bash
+npx tsx warehouse.ts
+```
+
+Open [the local Agent Card](http://127.0.0.1:8765/.well-known/agent-card.json) to check the `inventory` skill. Run the [client lookup](/openai-agents-js/extensions/a2a/client/#quickstart) in another terminal. You can repeat the lookup. Stop the server with Ctrl+C when you finish.
+
+## Map messages to agent input
+
+By default, the executor joins text parts and JSON-encoded data parts with newlines. The warehouse uses `inputMapper(message)` to accept a single product name. A mapper can return a string or an array of agent input items. An empty result or a thrown error fails the new task before preparation. The executor skips this mapper on approval resumption.
+
+With `@a2a-js/sdk` 1.3.0, the JSON-RPC decoder drops the content of a top-level null data part before the mapper sees it. Wrap nullable values in an object such as `{ "data": { "value": null } }`.
+
+## Return results as artifacts
+
+The default output mapper returns one artifact. When both formats are available, a string becomes a `text/plain` part and a structured result becomes an `application/json` data part. If the client accepts only text, the mapper encodes a structured result as JSON text. If the client requests neither supported format, the executor fails a new task before preparation or leaves an approval paused. Omitting `acceptedOutputModes` allows both formats.
+
+To expose selected fields or return several artifacts, supply `outputMapper(result, request)` in [`A2AExecutorOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2aexecutoroptions/). For example, return the stock count and keep the shelf location private. The custom mapper must honor the client's output modes. Give each artifact a unique ID within the task and at least one nonempty part. Return an empty array only when the task already has an artifact.
+
+## Prepare each run
+
+Use `prepare(request)` to resolve application data for each attempt. Return [`A2ARunOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2arunoptions/) with any of the following fields.
+
+| Field | Use it for |
+| --- | --- |
+| `context` | [Local data](/openai-agents-js/guides/context/) for tools, such as the warehouses the caller can access. |
+| `session` | A [Session](/openai-agents-js/guides/sessions/) instance that supplies conversation history. |
+| `hooks` | A function that registers event listeners on the request's Runner. |
+
+The input mapper, preparation callback, and output mapper can be synchronous or asynchronous. Keep preparation safe to repeat. It runs before each approval check, even when a decision is pending.
+
+### Maintain conversation history
+
+When the client [reuses a context ID](/openai-agents-js/extensions/a2a/client/#continue-a-conversation), the service can associate a second task with the same conversation. To let the agent recall the first lookup, verify the caller's access and resolve the same session for that owner and context in `prepare`. The A2A task store records public work separately from the session the Runner reads.
+
+## Publish progress and artifacts
+
+The warehouse uses [`withPublisher()`](/openai-agents-js/openai/agents-extensions/a2a/functions/withpublisher/) to register an `agent_start` listener. The listener calls [`publish('Checking stock')`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2apublisher/) to send a `WORKING` update. Pass a complete `Artifact` to publish an intermediate result. Bind a fresh publisher to `hooks` or `context` on each run. Await asynchronous setup in `prepare` and keep the publisher factory synchronous.
+
+Publish only while the run is active. The call queues a public event synchronously. The handler stores and delivers it separately. The executor uses a non-streaming `Runner.run()`. The [A2A event stream](https://a2a-protocol.org/v1.0.0/topics/streaming-and-async/) carries task updates and artifacts, without model tokens.
+
+The quickstart client receives the task snapshot. To observe individual events, run the [in-process streaming example](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/executor.ts) from a built SDK checkout with `pnpm -F a2a exec tsx executor.ts`. It prints `Checking stock` and `7 blue mugs` without a server or API key.
+
+## Handle approvals
+
+For a tool that requires [human approval](/openai-agents-js/guides/human-in-the-loop/), provide an [`A2AApprovalHandler`](/openai-agents-js/openai/agents-extensions/a2a/interfaces/a2aapprovalhandler/) as `approvals`. Without a handler, an interruption fails the task. A service supporting approvals must also accept authorized follow-ups on existing tasks.
+
+1. **Save the pause.** In `save(request, state)`, store the private `RunState` with the authenticated owner, task, context, and approval generation. Throw if persistence fails. The executor reports `INPUT_REQUIRED` after a successful save.
+2. **Collect a decision.** Approve or reject the actual interruption through a trusted application flow. A message saying "approved" grants no authority.
+3. **Check for a decision.** A [follow-up](/openai-agents-js/extensions/a2a/client/#respond-to-an-input-request) with nonempty text or JSON triggers preparation and `claim(request, context)`. The follow-up stays out of the model input. Return `null` while the decision is pending.
+4. **Resume once.** Verify ownership and task liveness. Restore trusted state, apply the authorized decision, and atomically claim the current generation before returning the `RunState` instance. The resumed Runner uses the context in that state. Use `RunState.fromStringWithContext()` with `contextStrategy: 'replace'` to bind fresh runtime context when restoring a snapshot.
+
+If a temporary failure occurs during resume preparation or claim, throw [`A2ARetryableResumeError`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aretryableresumeerror/) only when no decision was consumed and both steps can safely repeat. The task stays paused. Other errors in these steps fail the task. The executor never automatically retries or releases a claim. If a reservation might have succeeded, reconcile the order and saved decision before retrying.
+
+## Handle cancellation and shutdown
+
+[Cancellation](/openai-agents-js/extensions/a2a/client/#monitor-and-cancel-tasks) is cooperative. A caller can see `CANCELED` before a tool finishes cleanup. Previously published artifacts and external writes can survive cancellation or failure. Have tools honor their abort signals and keep shared resources open until cleanup finishes.
+
+With `@a2a-js/sdk` 1.3.0, drain `sendMessageStream()` through completion or interruption even if a downstream subscriber disconnects. Ending iteration early can stop the handler from storing later events while the run continues. If cancellation races with a buffered final event, read the stored task with `getTask()` to confirm the final state.
+
+## Before deploying
+
+- Authenticate callers and authorize each task and context before dispatch. Check the decoded message role against `Role.ROLE_USER` before calling the handler. The handler can store a follow-up in history before the executor checks its role.
+- Serialize sends per task through the final store update, including across workers. Route cancellation to the worker running the task and use the same event bus manager. If a paused task's bus can change, coordinate cancellation with follow-up dispatch.
+- Replace the in-memory task store when work must survive restarts. Expire canceled and stale approval checkpoints. Keep credentials, checkpoints, and internal tool output out of public events and task history.
+
+See the [deployment and approval notes](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/README.md#approval-boundary) for event bus cleanup and cancellation races.

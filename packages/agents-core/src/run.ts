@@ -97,6 +97,7 @@ import {
   canResumeStreamInput,
   createSessionPersistenceTracker,
   getSessionCompactionState,
+  getMixedTurnSessionWrite,
   hasPendingStreamInput,
   bindSessionCompactionState,
   prepareSessionCompactionExchange,
@@ -160,6 +161,7 @@ import {
   handleInterruptedOutcome,
   isAcceptedResponseCheckpoint,
   markAcceptedResponseProcessingStarted,
+  primeServerConversation,
   markAcceptedResponseFinalizationStarted,
   resumeAcceptedModelResponse,
   resumeInterruptedTurn,
@@ -233,6 +235,8 @@ export type {
   ToolExecutionConfig,
   ToolNameCollisionPolicy,
 } from './runner/runConfig';
+
+type ResumedSessionWrite = ResumedSessionWritePreparation | 'publish_approvals';
 
 function hasRetainableBlockedOutputEffect(state: RunState<any, any>): boolean {
   return hasBlockedOutputExecutionEffect(
@@ -373,6 +377,15 @@ export type RunConfig = {
    * A list of input guardrails to run on the initial run input.
    */
   inputGuardrails?: InputGuardrail[];
+
+  /**
+   * How initial agent and runner input guardrails receive prepared strings.
+   * Both streaming and non-streaming runs preserve strings by default.
+   * Use 'input_items' to pass a single user message in an array instead.
+   * Prepared arrays, including session history, stay unchanged. This option
+   * does not affect model or result input, staged input, or handoff checks.
+   */
+  inputGuardrailInputFormat?: 'preserve' | 'input_items';
 
   /**
    * A list of output guardrails to run on the final output of the run.
@@ -685,6 +698,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       handoffInputFilter: config.handoffInputFilter,
       runHandoffInputGuardrails: config.runHandoffInputGuardrails,
       inputGuardrails: config.inputGuardrails,
+      inputGuardrailInputFormat: config.inputGuardrailInputFormat,
       outputGuardrails: config.outputGuardrails,
       tracingDisabled: config.tracingDisabled ?? false,
       traceIncludeSensitiveData: config.traceIncludeSensitiveData ?? true,
@@ -925,6 +939,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       (hasPendingStreamInput(resumedState) ||
         resumedState._pendingSessionWrite !== undefined ||
         resumedState._currentTurnSessionWriteCompactedItemCount !== undefined ||
+        (session &&
+          !serverManagesConversation &&
+          resumedState._sessionApprovalContinuation) ||
         resumedStateRequiresInputCompaction ||
         resumedState._currentStep?.type === 'next_step_interruption')
         ? acquireResumedSessionWriteOperation(resumedState)
@@ -943,7 +960,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       let provisionalSessionHistoryTransactionSessionId: string | undefined;
       let provisionalSessionHistoryTransactionInputItems:
         AgentInputItem[] | undefined;
-      let pendingSessionWriteReconciled = false;
+      let resumedWrite: ResumedSessionWrite | undefined;
       if (resumingFromState) {
         assertAcceptedResponseContinuationAuthority(
           resumedState!,
@@ -960,16 +977,31 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           session,
           this.#agentHasOutputGuardrail(resumedState!._currentAgent),
         );
-        pendingSessionWriteReconciled =
-          await reconcilePendingSessionWriteBeforeRun(session, resumedState!, {
+        resumedWrite = await reconcilePendingSessionWriteBeforeRun(
+          session,
+          resumedState!,
+          {
             serverManagesConversation,
             operationAlreadyOwned:
               releaseResumedSessionWriteOperation !== undefined,
-          });
+          },
+        );
         resumedState!.setReasoningItemIdPolicy(reasoningItemIdPolicy);
         await prepareSessionHistoryTransactionsForRun(session, resumedState!, {
           serverManagesConversation,
         });
+        // Reconcile the previous append under its frozen policy. Only then
+        // bind the next model turn to this run's reasoning ID policy.
+        if (
+          session &&
+          !serverManagesConversation &&
+          resumedState!._sessionApprovalContinuation
+        ) {
+          resumedWrite = await prepareResumedSessionWrite(
+            session,
+            resumedState!,
+          );
+        }
         if (!hadSessionBinding) {
           provisionalSessionHistoryTransactionSessionId =
             resumedState!._currentTurnSessionHistoryTransactionSessionId;
@@ -1052,7 +1084,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   : undefined,
             },
             effectiveInvocationSpanParent,
-            pendingSessionWriteReconciled,
+            resumedWrite,
             sessionCompaction,
           );
           if (releaseResumedSessionWriteOperation) {
@@ -1094,7 +1126,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 );
               }
             : undefined,
-          pendingSessionWriteReconciled,
+          resumedWrite,
           sessionCompaction,
         );
         checkCancellation(runContext);
@@ -1342,7 +1374,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       result: RunResult<TContext, TAgent>,
       options?: SessionPersistenceOptions,
     ) => Promise<void>,
-    pendingSessionWriteReconciled = false,
+    resumedWrite?: ResumedSessionWrite,
     sessionCompaction?: SessionCompactionState,
   ): Promise<RunResult<TContext, TAgent>> {
     return withNewSpanContext(async () => {
@@ -1424,15 +1456,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         : undefined;
 
       if (serverConversationTracker && isResumedState) {
-        serverConversationTracker.primeFromState({
-          originalInput: state._originalInput,
-          generatedItems: state._generatedItems,
-          modelResponses: state._modelResponses,
-        });
-        state.setConversationContext(
-          serverConversationTracker.conversationId,
-          serverConversationTracker.previousResponseId,
-        );
+        primeServerConversation(state, serverConversationTracker);
       }
       const toolErrorFormatter =
         options.toolErrorFormatter ?? this.config.toolErrorFormatter;
@@ -1476,6 +1500,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
 
       // Tracks when we resume an approval interruption so the next run-again step stays in the same turn.
       let continuingInterruptedTurn = false;
+      let resumedSessionWritePreparation:
+        ResumedSessionWritePreparation | undefined;
       let runError: unknown;
       const attemptedRunErrorHandlers = new WeakSet<object>();
       let currentTurnSpan: ReturnType<typeof startTurnSpan> | undefined;
@@ -1494,7 +1520,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const resumedStateHasPersistedToolOutput =
         isResumedState && hasPersistedToolOutput(state);
       let approvedToolCheckpointCompacted =
-        pendingSessionWriteReconciled ||
         state._currentTurnSessionWriteCompactedItemCount ===
           state._currentTurnPersistedItemCount ||
         (resumedStateHasPersistedToolOutput &&
@@ -1734,6 +1759,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       };
 
       try {
+        if (resumedWrite === 'publish_approvals') {
+          completedResultPersisted = true;
+          return completeResult(new RunResult<TContext, TAgent>(state));
+        }
+        resumedSessionWritePreparation = resumedWrite;
         while (true) {
           // if we don't have a current step, we treat this as a new run
           state._currentStep = state._currentStep ?? {
@@ -1782,8 +1812,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
 
             const { interruptedOutcome, approvedToolCheckpointDeferred } =
               await (async () => {
-                let resumedSessionWritePreparation:
-                  ResumedSessionWritePreparation | undefined;
                 this.#captureResponseGuardrailBoundary(state, false);
                 const outcome = await resumeInterruptedTurn({
                   state,
@@ -1932,6 +1960,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               continuingInterruptedTurn: wasContinuingInterruptedTurn,
               serverConversationTracker,
               inputGuardrailDefs: this.inputGuardrailDefs,
+              inputGuardrailInputFormat: this.config.inputGuardrailInputFormat,
               guardrailHandlers: {
                 onParallelPromise: guardrailTracker.setPromise,
                 onParallelError: guardrailTracker.setError,
@@ -2238,7 +2267,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             await guardrailTracker.awaitCompletion();
 
             checkCancellation(state._context);
-            markAcceptedResponseProcessingStarted(state);
+            markAcceptedResponseProcessingStarted(
+              state,
+              pendingInputItems.length > 0 && admittedPendingInput.length === 0,
+            );
 
             this.#captureResponseGuardrailBoundary(state, true);
             const turnResult = await resolveTurnAfterModelResponse(
@@ -2270,6 +2302,18 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               toolsUsed: state._lastProcessedResponse?.toolsUsed ?? [],
               resetTurnPersistence: !isResumedState,
             });
+            const mixedWrite = getMixedTurnSessionWrite(
+              resumedSessionWritePreparation,
+              turnResult,
+              this.#agentHasOutputGuardrail(state._currentAgent),
+            );
+            if (mixedWrite) {
+              const result = new RunResult<TContext, TAgent>(state);
+              await persistNonStreamingResult(result, mixedWrite);
+              completedResultPersisted = true;
+              options.signal?.throwIfAborted();
+              return completeResult(result);
+            }
             if (options.signal?.aborted) {
               const guardedFinalOutput =
                 turnResult.nextStep.type === 'next_step_final_output' &&
@@ -2469,7 +2513,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     sandboxMemoryRunContext?: SandboxMemoryPersistenceContext,
     taskSpan?: RunnerSpanLifecycle<TaskSpanData>,
     invocationSpanParent?: Span<any> | Trace,
-    pendingSessionWriteReconciled = false,
+    resumedWrite?: ResumedSessionWrite,
   ): Promise<void> {
     const resolvedReasoningItemIdPolicy =
       options.reasoningItemIdPolicy ??
@@ -2514,15 +2558,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     };
 
     if (serverConversationTracker && isResumedState) {
-      serverConversationTracker.primeFromState({
-        originalInput: result.state._originalInput,
-        generatedItems: result.state._generatedItems,
-        modelResponses: result.state._modelResponses,
-      });
-      result.state.setConversationContext(
-        serverConversationTracker.conversationId,
-        serverConversationTracker.previousResponseId,
-      );
+      primeServerConversation(result.state, serverConversationTracker);
     }
     const toolErrorFormatter =
       options.toolErrorFormatter ?? this.config.toolErrorFormatter;
@@ -2535,13 +2571,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       !this.config.tracingDisabled && includeTaskAndTurnSpans(options.tracing);
     // Tracks when we resume an approval interruption so the next run-again step stays in the same turn.
     let continuingInterruptedTurn = false;
+    let resumedSessionWritePreparation:
+      ResumedSessionWritePreparation | undefined;
     let runFailure: { error: unknown } | undefined;
     const attemptedRunErrorHandlers = new WeakSet<object>();
     let suppressStreamInputPersistence = false;
     const resumedStateHasPersistedToolOutput =
       isResumedState && hasPersistedToolOutput(result.state);
     let approvedToolCheckpointCompacted =
-      pendingSessionWriteReconciled ||
       result.state._currentTurnSessionWriteCompactedItemCount ===
         result.state._currentTurnPersistedItemCount ||
       (resumedStateHasPersistedToolOutput &&
@@ -2811,6 +2848,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     };
 
     try {
+      if (resumedWrite === 'publish_approvals') {
+        streamStepItemsToRunResult(result, result.state.getInterruptions());
+        return;
+      }
+      resumedSessionWritePreparation = resumedWrite;
       while (true) {
         // Let the current action batch settle, but never start new work after
         // cancellation once a turn has already begun. Preserve the existing
@@ -2878,8 +2920,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           }
 
           const interruptedOutcome = await (async () => {
-            let resumedSessionWritePreparation:
-              ResumedSessionWritePreparation | undefined;
             this.#captureResponseGuardrailBoundary(result.state, false);
             const outcome = await resumeInterruptedTurn({
               state: result.state,
@@ -3007,6 +3047,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             continuingInterruptedTurn: wasContinuingInterruptedTurn,
             serverConversationTracker,
             inputGuardrailDefs: this.inputGuardrailDefs,
+            inputGuardrailInputFormat: this.config.inputGuardrailInputFormat,
             guardrailHandlers: {
               onParallelPromise: guardrailTracker.setPromise,
               onParallelTripwire: guardrailTracker.markTripwireTriggered,
@@ -3479,8 +3520,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             result.state,
             processedResponse,
           );
+          // Hosted approvals can already be present before local tools run.
+          // Dispatch them from the resolved step once we know what must be saved.
           const streamableItems = filterSuppressedToolCallItems(
-            processedResponse.newItems,
+            resumedSessionWritePreparation
+              ? processedResponse.newItems.filter(
+                  (item) => item.type !== 'tool_approval_item',
+                )
+              : processedResponse.newItems,
             suppressedToolCalls,
           );
 
@@ -3491,7 +3538,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             streamStepItemsToRunResult(result, streamableItems);
           }
 
-          markAcceptedResponseProcessingStarted(result.state);
+          markAcceptedResponseProcessingStarted(
+            result.state,
+            pendingInputItems.length > 0 && admittedPendingInput.length === 0,
+          );
 
           this.#captureResponseGuardrailBoundary(result.state, true);
           const turnResult = await resolveTurnAfterModelResponse(
@@ -3521,10 +3571,24 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             session: serverManagesConversation ? undefined : options.session,
             toolsUsed: processedResponse.toolsUsed,
             resetTurnPersistence: !isResumedState,
-            onStepItems: (step) => {
-              addStepToRunResult(result, step, { skipItems: preToolItems });
-            },
           });
+          const mixedWrite = getMixedTurnSessionWrite(
+            resumedSessionWritePreparation,
+            turnResult,
+            this.#agentHasOutputGuardrail(result.state._currentAgent),
+          );
+          if (mixedWrite) {
+            // Keep completed tool events observable even if saving the pause fails.
+            for (const item of turnResult.newStepItems) {
+              if (item.type === 'tool_approval_item') preToolItems.add(item);
+            }
+            addStepToRunResult(result, turnResult, { skipItems: preToolItems });
+            await saveStreamResultWithCompactionOwnership(mixedWrite);
+            // Propagated child approvals have no generated placeholder.
+            streamStepItemsToRunResult(result, result.state.getInterruptions());
+            return;
+          }
+          addStepToRunResult(result, turnResult, { skipItems: preToolItems });
           if (turnResult.nextStep.type !== 'next_step_final_output') {
             finishRunnerSpan(currentTurnSpan);
             setRunStateTurnSpanParent(result.state, undefined);
@@ -3723,7 +3787,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     provisionalSessionHistoryTransactionInputItems?: AgentInputItem[],
     sandboxMemoryRunContext?: SandboxMemoryPersistenceContext,
     invocationSpanParent?: Span<any> | Trace,
-    pendingSessionWriteReconciled = false,
+    resumedWrite?: ResumedSessionWrite,
     sessionCompaction?: SessionCompactionState,
   ): Promise<StreamedRunResult<TContext, TAgent>> {
     options = options ?? ({} as StreamRunOptions<TContext>);
@@ -3849,7 +3913,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         sandboxMemoryRunContext,
         taskSpan,
         invocationSpanParent,
-        pendingSessionWriteReconciled,
+        resumedWrite,
       ).then(
         () => {
           result._done();

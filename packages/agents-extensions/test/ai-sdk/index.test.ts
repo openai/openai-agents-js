@@ -17,6 +17,7 @@ import {
   run,
   RunContext,
   Runner,
+  StreamedRunResult,
   tool,
   toolNamespace,
   withTrace,
@@ -169,6 +170,87 @@ describe('AiSdkModel end-to-end scenarios', () => {
       content: 'structured without transform',
     });
   });
+
+  test.each([false, true])(
+    'preserves Unicode in separately encoded transformed messages (stream: %s)',
+    async (stream) => {
+      // Reproduce the GPT-5.4 progress update and fenced answer around reasoning.
+      const progress = 'Checking the answer.';
+      const json = '{"message":"Thanks!😀","digits":"1234"}';
+      const answer = '```json\n' + json + '\n```';
+      const content = [
+        { type: 'reasoning', text: 'Starting' },
+        { type: 'text', text: progress },
+        { type: 'reasoning', text: 'Verifying' },
+        { type: 'text', text: answer },
+      ] as const;
+      const usage = { inputTokens: 1, outputTokens: 3, totalTokens: 4 };
+      const model = aisdk(
+        stubModel({
+          async doGenerate() {
+            return {
+              content: [...content],
+              usage,
+              finishReason: 'stop',
+              warnings: [],
+            };
+          },
+          async doStream() {
+            return {
+              stream: partsStream([
+                ...content.map(({ type, text }, index) => ({
+                  type: `${type}-delta`,
+                  id: String(index),
+                  delta: text,
+                })),
+                { type: 'finish', finishReason: 'stop', usage },
+              ]),
+            };
+          },
+        }),
+        {
+          transformOutputText(text) {
+            return (
+              text.match(/```(?:json)?\s*([\s\S]*?)\s*```/)?.[1]?.trim() ?? text
+            );
+          },
+        },
+      );
+      const agent = new Agent({ name: 'Verifier', model });
+      const result = stream
+        ? await run(agent, 'Verify the digits.', { stream: true })
+        : await run(agent, 'Verify the digits.');
+      const textParts = (items: protocol.ModelItem[]) =>
+        items.flatMap((item) =>
+          item.type === 'message' && item.role === 'assistant'
+            ? item.content.flatMap((part) =>
+                part.type === 'output_text' ? [part.text] : [],
+              )
+            : [],
+        );
+      if (result instanceof StreamedRunResult) {
+        let deltas = '';
+        let finalized: string[] | undefined;
+        for await (const event of result) {
+          if (event.type !== 'raw_model_stream_event') continue;
+          if (event.data.type === 'output_text_delta')
+            deltas += event.data.delta;
+          if (event.data.type === 'response_done') {
+            finalized = textParts(event.data.response.output);
+          }
+        }
+        await result.completed;
+        expect(deltas).toBe(progress + answer);
+        expect(finalized).toEqual(textParts(result.history));
+      }
+      expect(result.finalOutput).toBe(json);
+      const parts = textParts(result.history);
+      expect(parts).toHaveLength(2);
+      expect(parts.map((text) => Buffer.from(text).toString()).join('')).toBe(
+        json,
+      );
+    },
+  );
 
   test('supports structured final output via transformOutputText', async () => {
     const model = aisdk(

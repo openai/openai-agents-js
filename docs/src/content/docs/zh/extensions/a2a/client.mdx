@@ -1,0 +1,123 @@
+---
+title: 使用 A2A 调用远程智能体
+description: Discover an A2A service, send a message, read artifacts, continue a task, and recover from a lost reply.
+canonicalHeadingIds:
+  - depth: 2
+    id: 'quickstart'
+    aliases:
+      - '快速上手'
+  - depth: 2
+    id: 'discover-an-agent'
+    aliases:
+      - '智能体发现'
+  - depth: 2
+    id: 'read-a-message-or-task'
+    aliases:
+      - '消息或任务的读取'
+  - depth: 2
+    id: 'continue-a-conversation'
+    aliases:
+      - '会话延续'
+  - depth: 2
+    id: 'respond-to-an-input-request'
+    aliases:
+      - '输入请求的响应'
+  - depth: 2
+    id: 'monitor-and-cancel-tasks'
+    aliases:
+      - '任务监控与取消'
+  - depth: 2
+    id: 'recover-from-a-lost-reply'
+    aliases:
+      - '回复丢失后的恢复'
+  - depth: 2
+    id: 'call-a-remote-agent-from-a-tool'
+    aliases:
+      - '通过工具调用远程智能体'
+---
+
+import { Code } from '@astrojs/starlight/components';
+import lookup from '../../../../../../../examples/docs/a2a/lookup.ts?raw';
+import followUp from '../../../../../../../examples/docs/a2a/followUp.ts?raw';
+import poll from '../../../../../../../examples/docs/a2a/poll.ts?raw';
+
+使用 [`A2AClient`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aclient/) 调用一个远程智能体。应用可以直接发送请求，也可以通过[函数工具](#call-a-remote-agent-from-a-tool)公开某项特定操作。
+
+## 快速上手
+
+[安装扩展](/openai-agents-js/zh/extensions/a2a/#install-the-extension)，然后[启动仓库服务](/openai-agents-js/zh/extensions/a2a/executor/#quickstart)。将以下代码保存为同一项目中的 `lookup.ts`。此仓库服务会返回一个包含一份库存报告的任务。使用库存数量前，请检查任务状态并验证数据。
+
+<Code lang="typescript" code={lookup} title="lookup.ts" />
+
+在另一个终端中运行查询。
+
+```bash
+npx tsx lookup.ts
+```
+
+你应该会看到 `blue mugs: 7 available`。此演示支持查询蓝色马克杯的库存和读取任务。下文的补充输入和取消示例适用于支持这些操作的服务。
+
+## 智能体发现
+
+[智能体卡片](https://a2a-protocol.org/v1.0.0/topics/agent-discovery/)描述服务的技能和接口。调用 `await client.discover()` 查看卡片。仓库服务对外公布了 `inventory` 技能。
+
+在应用代码中选择端点和凭据。将卡片文本、消息和产物视为不可信数据。在 [`A2AClientOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2aclientoptions/) 中，提供固定的 `rpcUrl`，并指定一种卡片来源。
+
+- 使用同源的 `cardUrl` 时，客户端会在每次 RPC 调用前获取卡片，并检查是否存在匹配的 A2A 1.0 JSON-RPC 接口。分别设置 `cardHeaders` 和 `rpcHeaders`。卡片请求默认不携带凭据。
+- 使用可信的 `card` 时，客户端会在构造时验证并复制该快照。刷新快照时，请创建新的客户端。
+
+除通过 `127.0.0.1` 或 `[::1]` 进行的环回 HTTP 通信外，一律使用 HTTPS。URL 不得包含凭据、查询字符串或片段。客户端发送只能使用一次的流式请求体，并拒绝重定向和非 `identity` 响应编码。每个 JSON-RPC 请求不得超过 64 KiB，每个响应不得超过 1 MiB。自定义 `fetch` 必须遵循中止信号，不得改变请求体或突破凭据的使用边界，也不得重试或跟随重定向。
+
+## 消息或任务的读取
+
+[`sendMessage()`](https://a2a-protocol.org/v1.0.0/specification/#311-send-message) 接受文本或 `Part` 对象数组。要发送 JSON 值，请使用数据部分。直接向 `sendMessage()` 传入字符串会创建文本部分，即使字符串中包含序列化的 JSON。通过 [`A2ASendOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2asendoptions/) 中的 `acceptedOutputModes` 指定应用能够读取的格式。
+
+RPC 调用成功也可能返回失败的任务。先检查 `'parts' in reply`，如果回复是任务，再检查 `reply.status?.state`。下表使用 SDK 中 `TaskState.TASK_STATE_*` 常量的后缀。
+
+| 回复 | 后续操作 |
+| --- | --- |
+| `Message` | 读取消息的各个部分。可能没有可轮询的任务。 |
+| `SUBMITTED` 或 `WORKING` | 保存任务 ID 并[检查更新](#monitor-and-cancel-tasks)。 |
+| `INPUT_REQUIRED` | 确认服务需要哪些信息，然后[继续任务](#respond-to-an-input-request)。 |
+| `AUTH_REQUIRED` | 遵循服务的身份验证流程。不要在消息中传递凭据。 |
+| `COMPLETED` | 读取产物。服务可以返回多个产物，每个产物可以包含多个部分。 |
+| `FAILED`、`REJECTED` 或 `CANCELED` | 处理终止结果，并检查是否已产生任何影响。 |
+
+## 会话延续
+
+在同一会话中发送新请求时，如果上一条回复包含 `contextId`，请将其传给 `sendMessage()`。例如，查询蓝色马克杯的库存后，仓库服务可能支持[再查询一次绿色马克杯的库存](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/conversation.ts)。每次查询都可以创建自己的任务。
+
+保存标识符时，将其与所属服务及通过身份验证的用户关联起来。由服务控制[智能体能看到哪些历史记录](/openai-agents-js/zh/extensions/a2a/executor/#maintain-conversation-history)。仅共享上下文 ID 不会把之前的消息提供给模型。
+
+## 输入请求的响应
+
+假设仓库服务询问要查询哪个站点。确认任务属于调用方，且调用方有权选择东部站点后，在现有任务中提交答案。
+
+<Code lang="typescript" code={followUp} title="followUp.ts" />
+
+`continueTask()` 首先调用 `GetTask`，检查任务是否处于 `INPUT_REQUIRED` 状态，并验证或找回上下文。服务可能在读取与发送之间改变任务状态。请串行提交可能相互冲突的答复，并检查新的回复。对于[等待审批而暂停的任务](/openai-agents-js/zh/extensions/a2a/executor/#handle-approvals)，执行器会检查是否有经过独立授权的决定。
+
+## 任务监控与取消
+
+设置 `returnImmediately: true` 可请求尽早返回回复。即使如此，也应检查状态，因为任务可能已经完成。对于已保存的任务 ID，请使用 `getTask(id, { contextId })`；对于此服务返回的任务，请使用 `refreshTask(task)`。
+
+<Code lang="typescript" code={poll} title="poll.ts" />
+
+此辅助函数最多读取五次，然后返回最新快照。如果任务仍在运行，由应用决定何时再次检查。每次客户端操作都有独立的 `timeoutMs` 时间预算（默认 30 秒），涵盖发现、预先读取和 RPC 调用。
+
+中止本地调用会传递信号中的中止原因，但远程任务可能继续运行。要请求取消远程任务，请调用 `cancelTask(id, { contextId })`。如果提供了上下文，客户端会先读取任务以验证上下文。检查返回状态以确认任务是否已取消。请参阅[取消任务](https://a2a-protocol.org/v1.0.0/specification/#315-cancel-task)。
+
+## 回复丢失后的恢复
+
+如果库存预留成功，但回复丢失，再发送一次请求可能导致重复预留。客户端绝不会自动重试写入操作。[`A2AError`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aerror/) 提供 `reason` 和单独的 `outcomeUnknown` 标志。如果该标志为真，或者调用方在写入请求发出后将其中止，请先确认操作结果，再发送任何其他请求。
+
+1. 如果已有任务 ID，请使用 `getTask()` 读取原始任务。任务仍在等待输入，并不意味着写入失败。
+2. 如果在收到任务 ID 前就丢失了首条回复，请用发送请求前保存的业务标识符查询订单。如果服务无法确认结果，请停止操作并交由人工审核。
+
+仅复用 `messageId` 并不能保证去重。请参阅[取消回复丢失的示例](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/reconcile.ts)。
+
+## 通过工具调用远程智能体
+
+提供一个用途明确的函数工具（参见[工具](/openai-agents-js/zh/guides/tools/)），例如[按颜色查询库存](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/stock-tool.ts)。将 URL、凭据和已获授权的任务 ID 保留在应用代码中。验证回复，并且只返回模型所需的字段。
+
+对于写入操作，默认的工具错误处理可能让模型再次尝试。[库存预留示例](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/reservation.ts)设置了 `errorFunction: null`，以便应用检查 `ToolCallError.error` 并核对订单状态。[代码仓库中的客户端示例](https://github.com/openai/openai-agents-js/tree/main/examples/a2a)使用在 8754 端口运行的独立 Python 仓库服务。

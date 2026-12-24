@@ -190,7 +190,15 @@ class RunResultBase<
    * For the model data that can be used as inputs for the next agent run, use the `output` property.
    */
   get newItems(): RunItem[] {
-    return this.state._generatedItems;
+    const items = this.state._generatedItems;
+    const pending = this.state._pendingSessionWrite;
+    return pending?.unpublishedApprovals
+      ? items.filter(
+          (item, index) =>
+            index < pending.alreadyPersistedCount ||
+            item.type !== 'tool_approval_item',
+        )
+      : items;
   }
 
   /**

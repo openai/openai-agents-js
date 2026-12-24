@@ -1,0 +1,123 @@
+---
+title: A2A로 원격 에이전트 호출하기
+description: Discover an A2A service, send a message, read artifacts, continue a task, and recover from a lost reply.
+canonicalHeadingIds:
+  - depth: 2
+    id: 'quickstart'
+    aliases:
+      - '빠른-시작'
+  - depth: 2
+    id: 'discover-an-agent'
+    aliases:
+      - '에이전트-검색'
+  - depth: 2
+    id: 'read-a-message-or-task'
+    aliases:
+      - '메시지-또는-작업-읽기'
+  - depth: 2
+    id: 'continue-a-conversation'
+    aliases:
+      - '대화-이어가기'
+  - depth: 2
+    id: 'respond-to-an-input-request'
+    aliases:
+      - '입력-요청에-대한-응답'
+  - depth: 2
+    id: 'monitor-and-cancel-tasks'
+    aliases:
+      - '작업-모니터링-및-취소'
+  - depth: 2
+    id: 'recover-from-a-lost-reply'
+    aliases:
+      - '응답-유실-시-복구'
+  - depth: 2
+    id: 'call-a-remote-agent-from-a-tool'
+    aliases:
+      - '도구에서-원격-에이전트-호출'
+---
+
+import { Code } from '@astrojs/starlight/components';
+import lookup from '../../../../../../../examples/docs/a2a/lookup.ts?raw';
+import followUp from '../../../../../../../examples/docs/a2a/followUp.ts?raw';
+import poll from '../../../../../../../examples/docs/a2a/poll.ts?raw';
+
+[`A2AClient`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aclient/)를 사용해 원격 에이전트 하나를 호출합니다. 애플리케이션에서 직접 요청을 보내거나 [함수 도구](#call-a-remote-agent-from-a-tool)를 통해 특정 작업을 제공할 수 있습니다.
+
+## 빠른 시작
+
+[확장 프로그램을 설치](/openai-agents-js/ko/extensions/a2a/#install-the-extension)하고 [창고 서비스를 시작](/openai-agents-js/ko/extensions/a2a/executor/#quickstart)합니다. 다음 코드를 같은 프로젝트에 `lookup.ts`로 저장합니다. 이 창고 서비스는 재고 보고서 하나가 포함된 작업을 반환합니다. 재고 수량을 사용하기 전에 작업 상태를 확인하고 데이터를 검증합니다.
+
+<Code lang="typescript" code={lookup} title="lookup.ts" />
+
+두 번째 터미널에서 조회를 실행합니다.
+
+```bash
+npx tsx lookup.ts
+```
+
+`blue mugs: 7 available`이 표시됩니다. 이 데모는 파란색 머그잔 재고 조회와 작업 조회를 지원합니다. 아래의 후속 응답 및 취소 예제는 해당 작업을 지원하는 서비스를 기준으로 설명합니다.
+
+## 에이전트 검색
+
+[에이전트 카드](https://a2a-protocol.org/v1.0.0/topics/agent-discovery/)는 서비스의 스킬과 인터페이스를 설명합니다. `await client.discover()`를 호출해 카드를 확인합니다. 창고 서비스는 `inventory` 스킬을 제공합니다.
+
+엔드포인트와 인증 정보는 애플리케이션 코드에서 지정합니다. 카드 텍스트, 메시지, 아티팩트는 신뢰할 수 없는 데이터로 취급합니다. [`A2AClientOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2aclientoptions/)에는 고정된 `rpcUrl`과 카드 소스 하나를 지정합니다.
+
+- 동일 출처의 `cardUrl`을 지정하면 클라이언트는 각 RPC 전에 카드를 가져와 일치하는 A2A 1.0 JSON-RPC 인터페이스가 있는지 확인합니다. `cardHeaders`와 `rpcHeaders`는 별도로 설정합니다. 카드 요청은 기본적으로 인증 정보 없이 전송됩니다.
+- 신뢰할 수 있는 `card`를 지정하면 클라이언트는 생성 시 스냅샷을 검증하고 복사합니다. 스냅샷을 갱신할 때는 새 클라이언트를 생성합니다.
+
+`127.0.0.1` 또는 `[::1]`의 루프백 HTTP를 제외하고는 HTTPS를 사용합니다. URL에는 인증 정보, 쿼리 문자열, 프래그먼트가 없어야 합니다. 클라이언트는 한 번만 사용할 수 있는 스트리밍 요청 본문을 전송하며, 리디렉션과 `identity` 이외의 인코딩이 적용된 응답을 거부합니다. 각 JSON-RPC 요청은 64 KiB, 각 응답은 1 MiB를 넘지 않도록 합니다. 커스텀 `fetch`는 중단 신호를 준수하고 본문과 인증 정보의 경계를 유지하며 재시도나 리디렉션을 수행하지 않아야 합니다.
+
+## 메시지 또는 작업 읽기
+
+[`sendMessage()`](https://a2a-protocol.org/v1.0.0/specification/#311-send-message)는 텍스트나 `Part` 객체 배열을 받습니다. JSON 값은 데이터 파트로 보냅니다. 직렬화된 JSON이 포함되어 있더라도 문자열을 `sendMessage()`에 직접 전달하면 텍스트 파트가 생성됩니다. [`A2ASendOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2asendoptions/)의 `acceptedOutputModes`에 읽을 수 있는 형식을 지정합니다.
+
+RPC가 성공해도 실패 상태인 작업을 반환할 수 있습니다. 먼저 `'parts' in reply`를 확인한 다음, 응답이 작업이면 `reply.status?.state`를 확인합니다. 아래 표에서는 SDK의 `TaskState.TASK_STATE_*` 상수에서 접두사를 제외한 이름을 사용합니다.
+
+| 응답 | 다음 단계 |
+| --- | --- |
+| `Message` | 메시지의 파트를 읽습니다. 상태를 조회할 작업이 없을 수도 있습니다. |
+| `SUBMITTED` 또는 `WORKING` | 작업 ID를 저장하고 [상태 업데이트를 확인합니다](#monitor-and-cancel-tasks). |
+| `INPUT_REQUIRED` | 서비스에 어떤 입력이 필요한지 확인하고 [작업을 계속합니다](#respond-to-an-input-request). |
+| `AUTH_REQUIRED` | 서비스의 인증 절차를 따릅니다. 메시지에 인증 정보를 넣지 않습니다. |
+| `COMPLETED` | 아티팩트를 읽습니다. 서비스는 여러 아티팩트를 반환할 수 있으며, 각 아티팩트에는 여러 파트가 포함될 수 있습니다. |
+| `FAILED`, `REJECTED` 또는 `CANCELED` | 종료 결과를 처리합니다. 이미 발생한 변경 사항이나 영향이 있는지 확인합니다. |
+
+## 대화 이어가기
+
+같은 대화에서 새 요청을 보내려면 이전 응답에 `contextId`가 있을 경우 이를 `sendMessage()`에 전달합니다. 예를 들어 창고 서비스에서 파란색 머그잔 수량을 확인한 뒤 [초록색 머그잔을 추가로 조회](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/conversation.ts)할 수 있습니다. 조회마다 별도의 작업이 생성될 수 있습니다.
+
+식별자는 해당 식별자가 속한 서비스 및 인증된 사용자와 함께 저장합니다. 에이전트가 [어떤 대화 기록을 볼 수 있는지](/openai-agents-js/ko/extensions/a2a/executor/#maintain-conversation-history)는 서비스가 결정합니다. 컨텍스트 ID를 공유하는 것만으로는 이전 메시지가 모델에 전달되지 않습니다.
+
+## 입력 요청에 대한 응답
+
+창고 서비스에서 어느 지점의 재고를 확인할지 묻는다고 가정합니다. 작업이 호출자에게 속하고 호출자에게 동부 지점을 선택할 권한이 있는지 확인한 뒤 기존 작업에 응답합니다.
+
+<Code lang="typescript" code={followUp} title="followUp.ts" />
+
+`continueTask()`는 먼저 `GetTask`를 호출해 상태가 `INPUT_REQUIRED`인지 확인하고 컨텍스트를 검증하거나 복구합니다. 서비스의 상태는 이 조회와 응답 전송 사이에 바뀔 수 있습니다. 여러 응답이 경합하는 경우 순차적으로 전송하고, 새 응답을 확인합니다. [승인 대기로 일시 중지된 경우](/openai-agents-js/ko/extensions/a2a/executor/#handle-approvals), 실행기는 별도로 권한을 확인한 승인 결정이 있는지 확인합니다.
+
+## 작업 모니터링 및 취소
+
+`returnImmediately: true`를 설정해 조기 응답을 요청합니다. 이 경우에도 작업이 이미 완료되었을 수 있으므로 상태를 확인합니다. 저장한 ID로 조회하려면 `getTask(id, { contextId })`를, 이 서비스에서 받은 작업을 갱신하려면 `refreshTask(task)`를 사용합니다.
+
+<Code lang="typescript" code={poll} title="poll.ts" />
+
+이 헬퍼는 최대 다섯 번 조회한 뒤 최신 스냅샷을 반환합니다. 작업이 여전히 실행 중이면 애플리케이션에서 다음 조회 시점을 결정합니다. 각 클라이언트 작업에는 검색, 사전 조회, RPC를 모두 포함하는 별도의 `timeoutMs` 제한 시간(기본값 30초)이 적용됩니다.
+
+로컬 호출을 중단하면 신호에 담긴 중단 사유가 전달되며, 원격 작업은 계속 실행될 수 있습니다. 원격 작업의 취소를 요청하려면 `cancelTask(id, { contextId })`를 호출합니다. 컨텍스트를 전달하면 클라이언트는 사전 조회를 통해 이를 확인합니다. 반환된 상태를 확인해 취소가 완료되었는지 확인합니다. [작업 취소](https://a2a-protocol.org/v1.0.0/specification/#315-cancel-task)를 참고하세요.
+
+## 응답 유실 시 복구
+
+예약은 성공했지만 응답이 유실된 경우, 다시 요청하면 재고가 중복으로 예약될 수 있습니다. 클라이언트는 쓰기 요청을 자동으로 재시도하지 않습니다. [`A2AError`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aerror/)는 `reason`과 별도의 `outcomeUnknown` 플래그를 제공합니다. 이 플래그가 true이거나 호출자가 쓰기 요청을 전송한 뒤 중단했다면, 다른 요청을 보내기 전에 처리 결과를 확인합니다.
+
+1. 작업 ID가 있으면 `getTask()`로 원래 작업을 조회합니다. 작업이 아직 입력을 기다리고 있다고 해서 쓰기 요청이 실패했다고 단정할 수는 없습니다.
+2. ID를 받기 전에 첫 응답이 유실되었다면 요청을 보내기 전에 저장한 비즈니스 식별자로 주문을 조회합니다. 서비스에서 처리 결과를 확인할 수 없다면 추가 처리를 중단하고 수동으로 검토합니다.
+
+`messageId`를 재사용하는 것만으로는 중복 처리를 방지할 수 없습니다. [취소 응답 유실 예제](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/reconcile.ts)를 참고하세요.
+
+## 도구에서 원격 에이전트 호출
+
+[색상별 재고 확인](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/stock-tool.ts)처럼 범위가 제한된 [함수 도구](/openai-agents-js/ko/guides/tools/)를 제공합니다. URL, 인증 정보, 사용 권한이 확인된 작업 ID는 애플리케이션 코드에서 관리합니다. 응답을 검증하고 모델에 필요한 필드만 반환합니다.
+
+쓰기 작업에서는 도구의 기본 오류 처리로 인해 모델이 다시 시도할 수 있습니다. [예약 예제](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/reservation.ts)는 애플리케이션에서 `ToolCallError.error`를 확인하고 실제 주문 처리 결과를 대조할 수 있도록 `errorFunction: null`을 설정합니다. [저장소의 클라이언트 코드 예제](https://github.com/openai/openai-agents-js/tree/main/examples/a2a)는 포트 8754에서 실행되는 별도의 Python 창고 서비스를 사용합니다.

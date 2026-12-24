@@ -1,0 +1,127 @@
+---
+title: A2A でエージェントを公開する
+description: Connect an Agents SDK agent to an A2A request handler, publish results, and resume tasks after approval.
+canonicalHeadingIds:
+  - depth: 2
+    id: 'quickstart'
+    aliases:
+      - 'クイックスタート'
+  - depth: 2
+    id: 'map-messages-to-agent-input'
+    aliases:
+      - 'メッセージからエージェント入力への変換'
+  - depth: 2
+    id: 'return-results-as-artifacts'
+    aliases:
+      - 'アーティファクトとしての結果の返却'
+  - depth: 2
+    id: 'prepare-each-run'
+    aliases:
+      - '実行ごとの準備'
+  - depth: 3
+    id: 'maintain-conversation-history'
+    aliases:
+      - '会話履歴の維持'
+  - depth: 2
+    id: 'publish-progress-and-artifacts'
+    aliases:
+      - '進捗とアーティファクトの公開'
+  - depth: 2
+    id: 'handle-approvals'
+    aliases:
+      - '承認の処理'
+  - depth: 2
+    id: 'handle-cancellation-and-shutdown'
+    aliases:
+      - 'キャンセルとシャットダウンの処理'
+  - depth: 2
+    id: 'before-deploying'
+    aliases:
+      - 'デプロイ前の確認事項'
+---
+
+import { Code } from '@astrojs/starlight/components';
+import warehouse from '../../../../../../../examples/docs/a2a/warehouse.ts?raw';
+
+A2A リクエストを受信したときに `Agent` を実行するには、[`A2AExecutor`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aexecutor/) を使用します。A2A SDK の `DefaultRequestHandler` が公開タスクを管理します。エグゼキューターはメッセージをエージェントの入力に変換し、エージェントを実行して、結果をアーティファクトとして公開します。
+
+## クイックスタート
+
+[拡張機能をインストール](/openai-agents-js/ja/extensions/a2a/#install-the-extension)してから、Agent Card と JSON-RPC エンドポイントを提供するために Fastify を追加します。
+
+```bash
+npm install fastify@^5
+```
+
+以下のコードを `warehouse.ts` として保存します。この単一ユーザー向けのデモでは、青いマグカップの在庫確認と、既存タスクの読み取りを受け付けます。あらかじめ用意した応答を使用し、トレーシングを無効にして、タスクをメモリ内に保持します。このサービスには認証がないため、ループバックインターフェースでのみ動かし、テストデータだけを使用してください。
+
+<Code lang="typescript" code={warehouse} title="warehouse.ts" />
+
+サーバーを起動し、そのまま実行しておきます。
+
+```bash
+npx tsx warehouse.ts
+```
+
+[ローカルの Agent Card](http://127.0.0.1:8765/.well-known/agent-card.json) を開き、`inventory` スキルを確認します。別のターミナルで[クライアントからの在庫照会](/openai-agents-js/ja/extensions/a2a/client/#quickstart)を実行します。照会は繰り返し実行できます。確認が終わったら、Ctrl+C でサーバーを停止します。
+
+## メッセージからエージェント入力への変換
+
+デフォルトでは、エグゼキューターはテキストパートと JSON にエンコードしたデータパートを改行で連結します。在庫管理デモでは `inputMapper(message)` を使用し、商品名を 1 つだけ受け付けます。マッパーは文字列またはエージェント入力アイテムの配列を返せます。マッパーが空の結果を返すか、エラーをスローすると、新規タスクは準備に入る前に失敗します。承認後の再開時には、エグゼキューターはこのマッパーを呼び出しません。
+
+`@a2a-js/sdk` 1.3.0 では、データパートの最上位の値が null の場合、JSON-RPC デコーダーがその内容をマッパーに渡す前に破棄します。null になり得る値は、`{ "data": { "value": null } }` のようにオブジェクトでラップしてください。
+
+## アーティファクトとしての結果の返却
+
+デフォルトの出力マッパーは、アーティファクトを 1 つ返します。両方の形式を使用できる場合、文字列は `text/plain` パートに、構造化された結果は `application/json` データパートになります。クライアントがテキストのみを受け入れる場合、マッパーは構造化された結果を JSON テキストにエンコードします。クライアントがサポート対象のどちらの形式も要求しない場合、エグゼキューターは新規タスクを準備前に失敗させるか、承認待ちで一時停止中のタスクをそのままにします。`acceptedOutputModes` を省略すると、両方の形式が許可されます。
+
+特定のフィールドだけを公開したり、複数のアーティファクトを返したりするには、[`A2AExecutorOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2aexecutoroptions/) に `outputMapper(result, request)` を指定します。たとえば、在庫数を返し、棚の位置は非公開にできます。カスタムマッパーは、クライアントが指定した出力モードに従う必要があります。各アーティファクトには、タスク内で一意の ID と、空でないパートを少なくとも 1 つ指定してください。空の配列を返せるのは、タスクにすでにアーティファクトがある場合に限ります。
+
+## 実行ごとの準備
+
+`prepare(request)` を使用して、試行ごとに必要なアプリケーションデータを取得します。[`A2ARunOptions`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2arunoptions/) に、次のフィールドを必要に応じて指定して返します。
+
+| フィールド | 用途 |
+| --- | --- |
+| `context` | 呼び出し元がアクセスできる倉庫など、ツールが使用する[ローカルデータ](/openai-agents-js/ja/guides/context/) |
+| `session` | 会話履歴を提供する[セッション](/openai-agents-js/ja/guides/sessions/)インスタンス |
+| `hooks` | リクエストの Runner にイベントリスナーを登録する関数 |
+
+入力マッパー、準備コールバック、出力マッパーは、同期でも非同期でも実装できます。準備処理は、安全に繰り返せるようにしてください。承認の判断がまだ保留中の場合も、承認状況を確認するたびに、その前に準備処理が実行されます。
+
+### 会話履歴の維持
+
+クライアントが[コンテキスト ID を再利用](/openai-agents-js/ja/extensions/a2a/client/#continue-a-conversation)すると、サービスは 2 つ目のタスクを同じ会話に関連付けられます。エージェントが最初の照会を思い出せるようにするには、呼び出し元のアクセス権を確認し、`prepare` で同じ所有者とコンテキストに対応する同じセッションを取得します。A2A のタスクストアは、公開タスクの情報を、Runner が読み取るセッションとは別に記録します。
+
+## 進捗とアーティファクトの公開
+
+在庫管理デモでは、[`withPublisher()`](/openai-agents-js/openai/agents-extensions/a2a/functions/withpublisher/) を使用して `agent_start` リスナーを登録します。このリスナーは [`publish('Checking stock')`](/openai-agents-js/openai/agents-extensions/a2a/type-aliases/a2apublisher/) を呼び出して、`WORKING` の更新を送信します。中間結果を公開するには、必要なフィールドをすべて備えた `Artifact` を渡します。実行ごとに新しいパブリッシャーを `hooks` または `context` に紐付けてください。非同期のセットアップは `prepare` 内で完了を待ち、パブリッシャーのファクトリーは同期関数のままにしてください。
+
+イベントは実行中にのみ公開してください。この呼び出しは公開イベントを同期的にキューに追加します。ハンドラーは別途、そのイベントを保存して配信します。エグゼキューターは、ストリーミングを行わない `Runner.run()` を使用します。[A2A イベントストリーム](https://a2a-protocol.org/v1.0.0/topics/streaming-and-async/)で配信されるのはタスクの更新とアーティファクトで、モデルのトークンは含まれません。
+
+クイックスタートのクライアントは、タスクのスナップショットを受け取ります。個々のイベントを確認するには、ビルド済みの SDK チェックアウトから `pnpm -F a2a exec tsx executor.ts` を実行して、[同一プロセス内でのストリーミングのコード例](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/executor.ts)を実行します。サーバーや API キーを使わずに、`Checking stock` と `7 blue mugs` が表示されます。
+
+## 承認の処理
+
+[人間の介入（HITL）](/openai-agents-js/ja/guides/human-in-the-loop/)による承認が必要なツールでは、`approvals` に [`A2AApprovalHandler`](/openai-agents-js/openai/agents-extensions/a2a/interfaces/a2aapprovalhandler/) を指定します。ハンドラーを指定しない場合、中断が発生するとタスクは失敗します。承認に対応するサービスは、既存タスクに対する、権限を確認済みのフォローアップも受け付ける必要があります。
+
+1. **一時停止時の状態を保存します。** `save(request, state)` で、非公開の `RunState` を、認証済みの所有者、タスク、コンテキスト、承認の世代と関連付けて保存します。永続化に失敗した場合は、エラーをスローしてください。保存に成功すると、エグゼキューターは `INPUT_REQUIRED` を報告します。
+2. **承認の判断を受け付けます。** 信頼できるアプリケーションフローを通じて、実際に発生した中断を承認または拒否します。メッセージに「承認済み」と書かれていても、それだけでは承認として扱いません。
+3. **判断が下されたかを確認します。** 空でないテキストまたは JSON を含む[フォローアップ](/openai-agents-js/ja/extensions/a2a/client/#respond-to-an-input-request)を受け取ると、準備処理が実行され、`claim(request, context)` が呼び出されます。フォローアップはモデルへの入力に含まれません。判断が保留中の場合は `null` を返します。
+4. **一度だけ再開します。** 所有権と、タスクがまだ有効であることを確認します。信頼できる状態を復元し、正規の手順で下された判断を適用したうえで、現在の世代の再開権をアトミックに取得してから、`RunState` インスタンスを返します。再開した Runner は、その状態に含まれるコンテキストを使用します。スナップショットを復元するときに新しいランタイムコンテキストを紐付けるには、`contextStrategy: 'replace'` を指定して `RunState.fromStringWithContext()` を使用します。
+
+再開時の準備処理や再開権の取得で一時的な障害が発生した場合は、承認の判断がまだ消費されておらず、両方の処理を安全に繰り返せる場合に限り、[`A2ARetryableResumeError`](/openai-agents-js/openai/agents-extensions/a2a/classes/a2aretryableresumeerror/) をスローしてください。タスクは一時停止したままになります。これらの処理でほかのエラーが発生した場合、タスクは失敗します。エグゼキューターは自動で再試行せず、取得済みの再開権も自動で解放しません。予約が成功している可能性がある場合は、注文の状態と保存済みの判断を照合し、整合性を確認してから再試行してください。
+
+## キャンセルとシャットダウンの処理
+
+[キャンセル](/openai-agents-js/ja/extensions/a2a/client/#monitor-and-cancel-tasks)は協調的に行われます。ツールのクリーンアップが終わる前に、呼び出し元に `CANCELED` が表示されることがあります。すでに公開されたアーティファクトや外部への書き込みは、キャンセルや失敗の後も残ることがあります。ツールが中断シグナルに従うようにし、クリーンアップが完了するまでは共有リソースを閉じないでください。
+
+`@a2a-js/sdk` 1.3.0 では、下流の購読側が切断されても、`sendMessageStream()` が完了または中断するまでイベントを受け取り続けてください。反復処理を途中で打ち切ると、実行が続いていても、ハンドラーが後続のイベントを保存しなくなることがあります。キャンセルの処理が、バッファリングされた最終イベントの処理と競合した場合は、`getTask()` で保存済みのタスクを読み取り、最終状態を確認してください。
+
+## デプロイ前の確認事項
+
+- ディスパッチの前に、呼び出し元を認証し、各タスクとコンテキストへのアクセスを認可してください。ハンドラーを呼び出す前に、デコード済みメッセージのロールが `Role.ROLE_USER` であることを確認してください。エグゼキューターがロールを確認する前に、ハンドラーがフォローアップを履歴に保存することがあります。
+- 複数のワーカーにまたがる場合も含め、タスクごとの送信処理は、ストアの最終更新が完了するまで直列化してください。キャンセルはタスクを実行しているワーカーにルーティングし、同じイベントバスマネージャーを使用してください。一時停止中のタスクのバスが変わる可能性がある場合は、キャンセルとフォローアップのディスパッチが競合しないように調整してください。
+- 再起動後も作業を保持する必要がある場合は、インメモリのタスクストアを置き換えてください。キャンセル済み、または古くなった承認チェックポイントは失効させてください。認証情報、チェックポイント、ツールの内部出力を、公開イベントやタスク履歴に含めないでください。
+
+イベントバスのクリーンアップとキャンセル時の競合については、[デプロイと承認に関する注意事項](https://github.com/openai/openai-agents-js/blob/main/examples/a2a/README.md#approval-boundary)を参照してください。

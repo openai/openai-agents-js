@@ -1,0 +1,237 @@
+{
+  "$schemaVersion": "1.28",
+  "currentTurn": 1,
+  "currentAgent": {
+    "name": "HistoricalAgent"
+  },
+  "originalInput": "hello",
+  "modelResponses": [
+    {
+      "usage": {
+        "requests": 0,
+        "inputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 0,
+        "inputTokensDetails": [],
+        "outputTokensDetails": []
+      },
+      "output": [
+        {
+          "providerData": {},
+          "id": "fc_lookup-call",
+          "type": "function_call",
+          "callId": "lookup-call",
+          "name": "lookup",
+          "status": "completed",
+          "arguments": "{\"note\":null}"
+        }
+      ],
+      "responseId": "fixture-response"
+    }
+  ],
+  "context": {
+    "usage": {
+      "requests": 0,
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "inputTokensDetails": [],
+      "outputTokensDetails": []
+    },
+    "approvals": {},
+    "functionApprovals": [
+      {
+        "agentIdentity": "HistoricalAgent",
+        "approvals": {
+          "[\"bare\",\"lookup\"]": {
+            "approved": ["lookup-call"],
+            "rejected": []
+          }
+        }
+      }
+    ],
+    "approvalInvocations": [
+      {
+        "agentIdentity": "HistoricalAgent",
+        "invocations": {
+          "lookup-call": "{\"caller\":{\"type\":\"direct\"},\"payload\":{\"format\":\"json\",\"value\":{\"note\":null}},\"toolName\":\"[\\\"bare\\\",\\\"lookup\\\"]\",\"type\":\"function_call\"}"
+        },
+        "approvedMcpArguments": {
+          "lookup-call": "{\"note\":null}"
+        },
+        "approvals": {}
+      }
+    ],
+    "context": {
+      "fixture": "minimal"
+    }
+  },
+  "toolUseTracker": {
+    "HistoricalAgent": ["lookup"]
+  },
+  "maxTurns": 3,
+  "noActiveAgentRun": false,
+  "inputGuardrailResults": [],
+  "initialInputGuardrailsCompleted": true,
+  "outputGuardrailResults": [],
+  "toolInputGuardrailResults": [],
+  "toolOutputGuardrailResults": [],
+  "currentTurnInProgress": true,
+  "currentStep": {
+    "type": "next_step_interruption",
+    "data": {
+      "interruptions": [
+        {
+          "type": "tool_approval_item",
+          "rawItem": {
+            "id": "fc_lookup-call",
+            "type": "function_call",
+            "name": "lookup",
+            "callId": "lookup-call",
+            "status": "completed",
+            "arguments": "{\"note\":null}",
+            "providerData": {}
+          },
+          "agent": {
+            "name": "HistoricalAgent"
+          },
+          "toolName": "lookup",
+          "functionToolStateKey": "[\"bare\",\"lookup\"]"
+        }
+      ]
+    }
+  },
+  "lastModelResponse": {
+    "usage": {
+      "requests": 0,
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "inputTokensDetails": [],
+      "outputTokensDetails": []
+    },
+    "output": [
+      {
+        "providerData": {},
+        "id": "fc_lookup-call",
+        "type": "function_call",
+        "callId": "lookup-call",
+        "name": "lookup",
+        "status": "completed",
+        "arguments": "{\"note\":null}"
+      }
+    ],
+    "responseId": "fixture-response"
+  },
+  "generatedItems": [
+    {
+      "type": "tool_call_item",
+      "rawItem": {
+        "providerData": {},
+        "id": "fc_lookup-call",
+        "type": "function_call",
+        "callId": "lookup-call",
+        "name": "lookup",
+        "status": "completed",
+        "arguments": "{\"note\":null}"
+      },
+      "agent": {
+        "name": "HistoricalAgent"
+      }
+    },
+    {
+      "type": "tool_approval_item",
+      "rawItem": {
+        "providerData": {},
+        "id": "fc_lookup-call",
+        "type": "function_call",
+        "callId": "lookup-call",
+        "name": "lookup",
+        "status": "completed",
+        "arguments": "{\"note\":null}"
+      },
+      "agent": {
+        "name": "HistoricalAgent"
+      },
+      "toolName": "lookup",
+      "functionToolStateKey": "[\"bare\",\"lookup\"]"
+    }
+  ],
+  "currentResponseGeneratedItemOwnership": {
+    "generatedItemStartIndex": 0,
+    "generatedItemEndIndexExclusive": 2,
+    "interruptionGeneratedItemIndexes": [1],
+    "toolOutputGuardrailResultStartIndex": 0
+  },
+  "pendingAgentToolRuns": {},
+  "pendingAgentToolRunAliases": {},
+  "lastProcessedResponse": {
+    "newItems": [
+      {
+        "type": "tool_call_item",
+        "rawItem": {
+          "providerData": {},
+          "id": "fc_lookup-call",
+          "type": "function_call",
+          "callId": "lookup-call",
+          "name": "lookup",
+          "status": "completed",
+          "arguments": "{\"note\":null}"
+        },
+        "agent": {
+          "name": "HistoricalAgent"
+        }
+      }
+    ],
+    "toolsUsed": ["lookup"],
+    "handoffs": [],
+    "functions": [
+      {
+        "toolCall": {
+          "id": "fc_lookup-call",
+          "type": "function_call",
+          "name": "lookup",
+          "callId": "lookup-call",
+          "status": "completed",
+          "arguments": "{\"note\":null}",
+          "providerData": {}
+        },
+        "tool": {
+          "type": "function",
+          "name": "lookup",
+          "description": "",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "note": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [],
+            "additionalProperties": true
+          },
+          "strict": false,
+          "deferLoading": false,
+          "timeoutBehavior": "error_as_result",
+          "inputGuardrails": [],
+          "outputGuardrails": []
+        },
+        "mcpToolBinding": {
+          "serverName": "historical",
+          "toolName": "lookup",
+          "serverIndex": 0
+        }
+      }
+    ],
+    "functionToolsNotFound": [],
+    "computerActions": [],
+    "shellActions": [],
+    "applyPatchActions": [],
+    "mcpApprovalRequests": []
+  },
+  "currentTurnPersistedItemCount": 0,
+  "completedToolInvocations": [],
+  "completedToolInvocationEvidence": [],
+  "ambiguousToolInvocationCallIds": [],
+  "trace": null
+}

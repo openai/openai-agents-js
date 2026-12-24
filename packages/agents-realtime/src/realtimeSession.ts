@@ -443,6 +443,7 @@ export class RealtimeSession<
   // Explicit updates and tool handoffs compete for the same session configuration.
   #agentUpdateId = 0;
   #committedAgentUpdateId = 0;
+  #connectingGeneration: number | undefined;
   #connectedGeneration: number | undefined;
   // Other transports retain their turn-based audio start behavior.
   #playingAudio: { part?: PlaybackPart } | undefined;
@@ -749,8 +750,7 @@ export class RealtimeSession<
       (phase !== 'preview' ||
         (this.#connectedGeneration === undefined &&
           this.#transport.status === 'disconnected')) &&
-      (connectionGeneration === undefined ||
-        connectionGeneration === this.#connectionGeneration)
+      connectionGeneration === this.#connectionGeneration
     ) {
       this.#lastSessionConfig = fullConfig;
     }
@@ -801,7 +801,12 @@ export class RealtimeSession<
   async getInitialSessionConfig(
     overrides: Partial<RealtimeSessionConfig> = {},
   ): Promise<Partial<RealtimeSessionConfig>> {
-    const generation = this.#connectionGeneration;
+    // A transport can still report disconnected while resolving credentials.
+    // Capture eligibility before awaiting a preview that may outlast the attempt.
+    const generation =
+      this.#connectingGeneration === this.#connectionGeneration
+        ? undefined
+        : this.#connectionGeneration;
     const prepared = await this.#prepareAgent(this.initialAgent);
     return this.#getSessionConfig('preview', overrides, prepared, generation);
   }
@@ -2187,6 +2192,20 @@ export class RealtimeSession<
   async connect(options: RealtimeSessionConnectOptions) {
     this.#resetConnection();
     const connectionGeneration = this.#connectionGeneration;
+    this.#connectingGeneration = connectionGeneration;
+    try {
+      await this.#connect(options, connectionGeneration);
+    } finally {
+      if (this.#connectingGeneration === connectionGeneration) {
+        this.#connectingGeneration = undefined;
+      }
+    }
+  }
+
+  async #connect(
+    options: RealtimeSessionConnectOptions,
+    connectionGeneration: number,
+  ) {
     const prepared = await this.#prepareAgent(this.initialAgent);
     if (connectionGeneration !== this.#connectionGeneration) {
       return;
@@ -2232,9 +2251,6 @@ export class RealtimeSession<
     this.#connectedGeneration = connectionGeneration;
     this.#history = [];
     this.#context.context.history = this.#history;
-    // Ensure the cached lastSessionConfig includes everything passed as the initial session config
-    // (the call above already set it via #getSessionConfig but in case additional overrides were
-    // passed directly here in the future we could merge them). For now it's a no-op.
 
     this.emit('history_updated', this.#history);
   }
