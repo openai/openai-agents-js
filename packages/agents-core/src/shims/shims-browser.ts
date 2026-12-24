@@ -241,3 +241,6 @@ class BrowserTimer implements Timer {
 }
 const timer = new BrowserTimer();
 export { timer };
+export async function skillHost(): Promise<typeof import('../skills/node')> {
+  throw new Error('Local skill sources require Node.js.');
+}

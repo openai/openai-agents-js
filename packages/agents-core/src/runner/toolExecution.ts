@@ -1,4 +1,5 @@
 import { checkToolWorker, ChildCheckpointError } from './providerRecords';
+import { graphHasSkills } from '../runStateIdentity';
 import {
   nativeActionName,
   startResumedNativeAction,
@@ -27,6 +28,7 @@ import {
 import {
   getAgentToolSourceAgent,
   getAgentToolHandoffConfig,
+  getGraphSource,
   preparedAgentToolResumes,
   preparedAgentToolState,
 } from '../agentToolSourceRegistry';
@@ -449,6 +451,18 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
         availableFunctionTools: toolRun.availableFunctionTools,
         tool: { ...toolRun.tool, outputSchema: undefined },
       });
+    }
+    // A foreign invocation cannot publish an interrupted child to this runner.
+    const child = getGraphSource(toolRun.tool, true)?.agent;
+    if (
+      child &&
+      !getAgentToolSourceAgent(toolRun.tool) &&
+      graphHasSkills(child)
+    ) {
+      throw new UserError(
+        'Use the same SDK module for the Runner and Agent.asTool() when the child uses skills.',
+        state,
+      );
     }
     const pending = state._pendingFunctionToolApprovals
       .get(agent)

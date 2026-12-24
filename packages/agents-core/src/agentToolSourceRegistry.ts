@@ -1,3 +1,4 @@
+import { sharedRegistry } from './utils/sharedRegistry';
 import type { RunToolApprovalItem } from './items';
 import type { Agent } from './agent';
 import type {
@@ -29,6 +30,24 @@ type AgentToolHandoffConfig = {
   ) => Promise<ChildState>;
 };
 
+// Only the public graph edge crosses module boundaries. Context and approval
+// callbacks stay with the SDK instance that created the invocation.
+type AgentTool = FunctionTool<any, any, any>;
+const graphSources = sharedRegistry(
+  'agentToolSources',
+  () =>
+    new WeakMap<
+      AgentTool['invoke'],
+      { tool: AgentTool; agent: Agent<any, any> }
+    >(),
+);
+
+export function getGraphSource(tool: Tool<any>, includeForeign: boolean) {
+  return includeForeign && tool.type === 'function'
+    ? graphSources.get(tool.invoke)
+    : getAgentToolSource(tool);
+}
+
 // toolNamespace clones the tool but retains its invocation closure.
 const agentToolSources = new WeakMap<
   FunctionTool<any, any, any>['invoke'],
@@ -45,6 +64,7 @@ export function registerAgentToolSourceAgent(
   config: AgentToolHandoffConfig,
 ): void {
   agentToolSources.set(tool.invoke, { tool, agent, config });
+  graphSources.set(tool.invoke, { tool, agent });
 }
 
 // Only the bound invocation can consume the state whose enabled tools we checked.

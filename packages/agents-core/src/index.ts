@@ -373,3 +373,16 @@ export * as protocol from './types/protocol';
  * 2. calling setTraceProcessors, which sets the processors and discards the default one
  */
 addTraceProcessor(defaultProcessor());
+export { Skill, type SkillOptions } from './skills/skill';
+export { Plugin, type PluginOptions } from './skills/plugin';
+export { GitSource } from './skills/sources';
+export {
+  SkillConfig,
+  type SkillConfigOptions,
+  type SkillPermission,
+} from './skills/config';
+export {
+  ScriptRuntime,
+  type ScriptRuntimeOptions,
+  type SkillScriptRunner,
+} from './skills/runtime';

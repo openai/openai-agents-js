@@ -95,6 +95,32 @@ type LocalWorkspaceManifestMetadataOptions = {
   supportsMount?: (entry: Mount | TypedMount) => boolean;
 };
 
+// Staging can seal a populated directory before a sibling fails. Never follow a mount symlink.
+async function restoreOwnerAccess(path: string): Promise<void> {
+  const info = await lstat(path);
+  if (!info.isDirectory()) return;
+  if ((info.mode & 0o700) !== 0o700) await chmod(path, 0o700);
+  for (const entry of await readdir(path, { withFileTypes: true })) {
+    if (entry.isDirectory()) await restoreOwnerAccess(join(path, entry.name));
+  }
+}
+
+// Only freshly allocated workspaces belong to this operation. Never roll back a resumed workspace.
+export async function withNewWorkspace<T>(
+  prefix: string,
+  initialize: (root: string) => Promise<T>,
+): Promise<T> {
+  const root = await mkdtemp(prefix);
+  try {
+    return await initialize(root);
+  } catch (error) {
+    // Preserve the primary error and still attempt removal if permission restoration fails.
+    await restoreOwnerAccess(root).catch(() => undefined);
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function materializeLocalWorkspaceManifest(
   manifest: Manifest,
   workspaceRootPath: string,
@@ -1548,7 +1574,14 @@ async function runLimited<T>(
       }
     },
   );
-  await Promise.all(workers);
+  try {
+    await Promise.all(workers);
+  } catch (error) {
+    // Stop assigning work and wait for writers before the caller removes the workspace.
+    nextIndex = items.length;
+    await Promise.allSettled(workers);
+    throw error;
+  }
 }
 
 function resolveManifestEntryConcurrency(

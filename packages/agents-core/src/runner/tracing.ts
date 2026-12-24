@@ -1,3 +1,4 @@
+import { catalogOf } from '../skills/catalog';
 import { Agent } from '../agent';
 import { Handoff } from '../handoff';
 import { ModelTracing } from '../model';
@@ -248,6 +249,7 @@ function startAgentSpanForInterruptedResume<TContext>(
   span.start();
   setCurrentSpan(span);
   notifyAgentRunStart(span);
+  catalogOf(agent)?.traceResolution();
   return span;
 }
 
@@ -470,5 +472,6 @@ export function ensureAgentSpan<TContext>(
   span.start();
   setCurrentSpan(span);
   notifyAgentRunStart(span);
+  catalogOf(agent)?.traceResolution();
   return span;
 }

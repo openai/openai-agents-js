@@ -30,6 +30,9 @@ export class SandboxAgent<
   TContext = UnknownContext,
   TOutput extends AgentOutputType = TextOutput,
 > extends Agent<TContext, TOutput> {
+  protected override get skillMode() {
+    return 'sandbox' as const;
+  }
   readonly [SANDBOX_AGENT_BRAND] = true;
   defaultManifest?: Manifest;
   baseInstructions?: SandboxBaseInstructions<TContext, TOutput>;
@@ -63,6 +66,10 @@ export class SandboxAgent<
     return new SandboxAgent<TContext, TOutput>({
       name: config.name ?? this.name,
       instructions: config.instructions ?? this.instructions,
+      skills: config.skills ?? this.skills,
+      plugins: config.plugins ?? this.plugins,
+      skillConfig:
+        'skillConfig' in config ? config.skillConfig : this.skillConfig,
       prompt: config.prompt ?? this.prompt,
       handoffDescription: config.handoffDescription ?? this.handoffDescription,
       handoffs: config.handoffs ?? this.handoffs,
