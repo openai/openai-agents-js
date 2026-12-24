@@ -1912,7 +1912,11 @@ export class OpenAIResponsesModel implements Model {
    * @returns A promise that resolves to the response from the model.
    */
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
-    const { response, rawUsage, preservedUsage } = await withResponseSpan(
+    const withSpan: typeof withResponseSpan =
+      request.tracing === false
+        ? (fn) => fn(createResponseSpan({ disabled: true }))
+        : withResponseSpan;
+    const { response, rawUsage, preservedUsage } = await withSpan(
       async (span) => {
         const redactedResponseIdEndpointWasTrusted =
           request.tracing === 'enabled_without_data' &&
