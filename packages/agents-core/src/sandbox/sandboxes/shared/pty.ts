@@ -68,17 +68,24 @@ def forward_signal(signum, _frame):
 signal.signal(signal.SIGTERM, forward_signal)
 signal.signal(signal.SIGINT, forward_signal)
 
+os.set_blocking(fd, False)
 exit_status = 0
 stdin_open = True
+pending = b''
 drain_remaining = None
 
 # The target PID owns completion; descendants may keep the terminal open.
 while drain_remaining is None or drain_remaining > 0:
     readable = [fd]
+    writable = []
+    # Finish one chunk before accepting more input, while still draining output.
     if stdin_open and drain_remaining is None:
-        readable.append(sys.stdin.fileno())
+        if pending:
+            writable.append(fd)
+        else:
+            readable.append(sys.stdin.fileno())
     try:
-        ready, _, _ = select.select(readable, [], [], 0.1 if drain_remaining is None else 0)
+        ready, write_ready, _ = select.select(readable, writable, [], 0.1 if drain_remaining is None else 0)
     except OSError:
         break
 
@@ -88,6 +95,8 @@ while drain_remaining is None or drain_remaining > 0:
     if fd in ready:
         try:
             data = os.read(fd, 4096 if drain_remaining is None else min(4096, drain_remaining))
+        except BlockingIOError:
+            data = None
         except OSError as exc:
             if exc.errno == errno.EIO:
                 data = b''
@@ -97,7 +106,7 @@ while drain_remaining is None or drain_remaining > 0:
             os.write(sys.stdout.fileno(), data)
             if drain_remaining is not None:
                 drain_remaining -= len(data)
-        else:
+        elif data == b'':
             break
 
     if drain_remaining is None:
@@ -112,11 +121,20 @@ while drain_remaining is None or drain_remaining > 0:
             fcntl.ioctl(fd, termios.FIONREAD, available)
             drain_remaining = available[0]
 
-    if stdin_open and drain_remaining is None and sys.stdin.fileno() in ready:
-        data = os.read(sys.stdin.fileno(), 4096)
-        if data:
-            os.write(fd, data)
-        else:
+    if drain_remaining is not None:
+        continue
+    if sys.stdin.fileno() in ready:
+        pending = os.read(sys.stdin.fileno(), 4096)
+        stdin_open = bool(pending)
+    if fd in write_ready:
+        try:
+            written = os.write(fd, pending)
+            pending = pending[written:]
+        except BlockingIOError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EIO, errno.EPIPE):
+                raise
             stdin_open = False
 
 try:
@@ -172,7 +190,7 @@ export function spawnInPseudoTerminal(
     env[PTY_BRIDGE_GID_ENV] = String(runAs.gid);
   }
 
-  return spawn(
+  const bridge = spawn(
     pythonExecutable,
     ['-IS', '-c', PTY_BRIDGE_SCRIPT, executable, ...args],
     {
@@ -181,6 +199,10 @@ export function spawnInPseudoTerminal(
       stdio: 'pipe',
     },
   );
+  bridge.stdin.on('error', () => {
+    // The bridge can exit with input still buffered. Its close event owns the final status.
+  });
+  return bridge;
 }
 
 function assertPtyBridgePythonAvailable(

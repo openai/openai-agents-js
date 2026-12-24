@@ -302,7 +302,84 @@ describe('UnixLocalSandboxClient process sessions', () => {
     expect(finished).toContain('hello stdin');
   });
 
-  it('drains PTY output when the child exits while forwarding stdin', async () => {
+  it.each(['drain', 'exit', 'stop'] as const)(
+    'keeps PTY output flowing with buffered input (%s)',
+    async (action) => {
+      const session = await new UnixLocalSandboxClient({
+        workspaceBaseDir: rootDir,
+      }).create(new Manifest());
+      const paste = 'pasted é\n'.repeat(65536);
+      const expected = Buffer.from(paste + 'end');
+      try {
+        // A real raw terminal lets us fill both directions without echo or line limits.
+        const started = await session.exec({
+          cmd: `exec python3 -c '
+import os, signal, sys, tty
+tty.setraw(0)
+os.write(1, b">")
+first = os.read(0, 1)
+sys.stdout.buffer.write(b"@" * 131072 + b"!")
+sys.stdout.buffer.flush()
+if "${action}" == "stop":
+    signal.pause()
+if "${action}" == "exit":
+    sys.exit(7)
+with open("received", "wb") as f:
+    f.write(first + sys.stdin.buffer.read(${expected.length - 1}))
+'`,
+          shell: '/bin/sh',
+          login: false,
+          tty: true,
+          yieldTimeMs: 0,
+        });
+        const sessionId = started.sessionId!;
+        if (!started.output.includes('>')) {
+          expect(
+            await waitForOutputContaining(session, sessionId, '>'),
+          ).toContain('>');
+        }
+        const first = await session.writeStdin({
+          sessionId,
+          chars: paste,
+          yieldTimeMs: 0,
+        });
+        if (action === 'stop') {
+          if (!first.includes('!')) {
+            const response = await waitForOutputContaining(
+              session,
+              sessionId,
+              '!',
+            );
+            expect(response.includes('!')).toBe(true);
+          }
+          await session.stop();
+          expect(await session.writeStdin({ sessionId })).toContain(
+            'session not found',
+          );
+          return;
+        }
+        const output =
+          action === 'exit'
+            ? await collectActiveCommandOutput(session, first)
+            : first + (await writeUntilExit(session, sessionId, 'end'));
+        expect(output.match(/@/g)?.length).toBe(131072);
+        expect(output.includes('!')).toBe(true);
+        const code = action === 'exit' ? 7 : 0;
+        expect(output.includes(`Process exited with code ${code}`)).toBe(true);
+        if (action === 'drain') {
+          const received = await readFile(
+            join(session.state.workspaceRootPath, 'received'),
+          );
+          expect(received.equals(expected)).toBe(true);
+        }
+      } finally {
+        await session.close();
+      }
+    },
+    10000,
+  );
+
+  it('drains PTY output when the child exits after partial stdin writes', async () => {
     const originalPython = process.env.OPENAI_AGENTS_PYTHON;
     const pythonPath = await whichPython();
     const controlledPython = join(rootDir, 'controlled-python');
@@ -325,9 +402,11 @@ def waitpid_after_stdin(pid, options):
 
 def write_with_stdin_marker(fd, data):
     global forwarded_stdin
-    written = original_write(fd, data)
-    if fd > 2 and data == b'hello stdin\n':
-        forwarded_stdin = True
+    if fd <= 2:
+        return original_write(fd, data)
+    # Force short terminal writes and wait for exit only after the full line.
+    written = original_write(fd, data[:3])
+    forwarded_stdin = data[:written].endswith(b'\n')
     return written
 
 os.write = write_with_stdin_marker
@@ -347,7 +426,7 @@ exec(script)
 
     try {
       const started = await session.execCommand({
-        cmd: 'read value; printf "%s\\n" "$value"; exit 7',
+        cmd: 'read value; test "$value" = "hello stdin" || exit 1; printf "%s\\n" "$value"; exit 7',
         shell: '/bin/sh',
         login: false,
         tty: true,
