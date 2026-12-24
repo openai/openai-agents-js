@@ -39,7 +39,7 @@ import type {
 import type { RunResult, StreamedRunResult } from './result';
 import { getHandoff, type Handoff } from './handoff';
 import { StreamRunOptions, RunConfig, Runner } from './run';
-import { RunState } from './runState';
+import { buildRunStateFromString, RunState } from './runState';
 import { getPublicAgent } from './agentToolConfiguration';
 import { getEnabledAgentTools } from './agentToolEnablement';
 import { selectModel } from './runner/modelSettings';
@@ -75,7 +75,10 @@ import {
   unsupportedStandardSchemaError,
 } from './utils/standardSchema';
 import { prepareOpenAIStrictToolSchema } from './utils/strictToolSchema';
-import { saveAgentToolRunResult } from './agentToolRunResults';
+import {
+  getParentRequests,
+  saveAgentToolRunResult,
+} from './agentToolRunResults';
 import {
   getPreparedAgentToolState,
   registerAgentToolSourceAgent,
@@ -920,7 +923,13 @@ export class Agent<
       const contextStrategy = resumeState?.contextStrategy ?? 'merge';
       if (contextStrategy === 'preferSerialized') return {};
       if (contextStrategy === 'merge' && context && runContext !== context) {
-        runContext._mergeApprovalState(context);
+        // A reused child context can retain the previous turn's decision.
+        // Start with the parent's live decisions and fill only missing ones.
+        const merged = context._cloneForRunStateDeserialization();
+        merged._mergeApprovalState(runContext, {
+          preserveCurrentDefault: true,
+        });
+        runContext._replaceApprovalState(merged);
       }
       return { contextOverride: runContext, contextStrategy };
     };
@@ -928,29 +937,35 @@ export class Agent<
       serialized: string,
       context: RunContext<TContext> | undefined,
       runContext: RunContext<TContext>,
+      parentRequests: readonly RunToolApprovalItem[],
       prepared?: RunState<TContext, TAgent>,
     ) => {
       const { contextStrategy } = resumeContext(context, runContext);
       if (!contextStrategy) {
         return (
-          prepared ?? RunState.fromString<TContext, TAgent>(this, serialized)
+          prepared ??
+          buildRunStateFromString<TContext, TAgent>(this, serialized, {
+            parentRequests,
+          })
         );
       }
       if (prepared) {
-        // Publish approval changes only when this invocation actually starts.
-        runContext._mergeApprovalState(prepared._context);
+        // The caller can change a default after preparation. Import this
+        // checkpoint with the same precedence as an ordinary serialized run.
+        runContext._mergeApprovalState(prepared._context, {
+          preserveCurrentDefault: true,
+        });
         if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
           runContext.toolInput = prepared._context.toolInput;
         }
         prepared._context = runContext;
         return prepared;
       }
-      return RunState.fromStringWithContext<TContext, TAgent>(
-        this,
-        serialized,
-        runContext,
-        { contextStrategy },
-      );
+      return buildRunStateFromString<TContext, TAgent>(this, serialized, {
+        contextOverride: runContext,
+        contextStrategy,
+        parentRequests,
+      });
     };
     const baseTool = tool<ToolInputParametersStrict, TContext, string>({
       name: resolvedToolName,
@@ -1009,6 +1024,7 @@ export class Agent<
             details.resumeState,
             context,
             runContext,
+            getParentRequests(details) ?? [],
             getPreparedAgentToolState(details),
           );
           if (context && runInput._context !== context) {
@@ -1200,11 +1216,12 @@ export class Agent<
           context,
           resolveContext(context, input)._cloneForRunStateDeserialization(),
         ),
-      restore: (serialized, context, input) =>
+      restore: (serialized, context, input, parentRequests) =>
         restore(
           serialized,
           context,
           resolveContext(context, input)._cloneForRunStateDeserialization(),
+          parentRequests,
         ),
     });
 
