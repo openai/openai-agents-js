@@ -413,6 +413,7 @@ export class OpenAIResponsesCompactionSession
           previousItems,
         });
       } finally {
+        // Even a successful replacement can evict items, so reload both views on demand.
         this.compactionCandidateItems = undefined;
         this.sessionItems = undefined;
         this.retainedWindow = undefined;
@@ -426,8 +427,6 @@ export class OpenAIResponsesCompactionSession
       );
       throw error;
     }
-    this.compactionCandidateItems = outputCompactionCandidateItems;
-    this.sessionItems = outputItems;
     this.retainedWindow = retainedWindow;
 
     logger.debug('compact: done %o', {
