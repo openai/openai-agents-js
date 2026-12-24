@@ -56,7 +56,8 @@ function checkStringList(value: unknown) {
     );
 }
 
-function checkParts(parts: unknown, reason: 'request' | 'protocol') {
+function checkParts(parts: unknown, kind: 'request' | 'message' | 'artifact') {
+  const reason = kind === 'request' ? 'request' : 'protocol';
   requireValue(Array.isArray(parts), reason);
   let nonempty = false;
   for (const value of parts) {
@@ -82,7 +83,7 @@ function checkParts(parts: unknown, reason: 'request' | 'protocol') {
     }
     if (key !== 'text' || id(part.text)) nonempty = true;
   }
-  requireValue(nonempty, reason);
+  requireValue(kind === 'artifact' ? parts.length > 0 : nonempty, reason);
 }
 
 // Only explicit JSON null can lose its content tag after validation.
@@ -121,7 +122,7 @@ function checkMessage(
   checkStringList(raw.extensions);
   checkStringList(raw.referenceTaskIds);
   checkStringList(raw.reference_task_ids);
-  checkParts(raw.parts, 'protocol');
+  checkParts(raw.parts, 'message');
   return raw;
 }
 
@@ -148,7 +149,7 @@ function parseTask(value: unknown, taskId?: string, contextId?: string): Task {
       checkOptionalStrings(artifact.name, artifact.description);
       checkMetadata(artifact.metadata);
       checkStringList(artifact.extensions);
-      checkParts(artifact.parts, 'protocol');
+      checkParts(artifact.parts, 'artifact');
     }
   }
   const task = Task.fromJSON(raw);

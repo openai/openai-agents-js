@@ -123,6 +123,36 @@ describe('A2AExecutor', () => {
       { content: 'Stock\n{"sku":42}' },
     ]);
   });
+  it.each(['', ' \n'])(
+    'preserves blank tool output %j in task artifacts',
+    async (output) => {
+      const agent = new Agent({
+        name: 'Backup',
+        model: new ScriptedModel([
+          [functionCall('backup', {}, { callId: 'backup-1' })],
+        ]),
+        toolUseBehavior: 'stop_on_first_tool',
+        tools: [
+          tool({
+            name: 'backup',
+            description: 'Back up a file.',
+            parameters: z.object({}),
+            execute: async () => output,
+          }),
+        ],
+      });
+      const client = clientFor(server(agent));
+      const task = await client.sendMessage('Back up my file');
+      if (!('status' in task)) throw new Error('Expected a task.');
+      const expected = {
+        status: { state: TaskState.TASK_STATE_COMPLETED },
+        artifacts: [{ parts: [{ content: { $case: 'text', value: output } }] }],
+      };
+      expect(task).toMatchObject(expected);
+      expect(await client.getTask(task.id)).toMatchObject(expected);
+    },
+  );
+
   // Build the outgoing part without using the lossy JSON-RPC decoder.
   const nullData: Part = {
     ...Part.fromJSON({}),
