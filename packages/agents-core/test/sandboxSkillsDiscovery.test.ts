@@ -17,6 +17,69 @@ import { scriptedSandboxSession } from '../src/testing';
 import { RunContext } from '../src/runContext';
 
 describe('Skills discovery', () => {
+  it('skips invalid UTF-8 in lazy local skills when listing and loading', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agents-skill-utf8-'));
+    try {
+      for (const name of ['bad-description', 'bad-body', 'good']) {
+        mkdirSync(join(root, name));
+      }
+      writeFileSync(
+        join(root, 'bad-description', 'SKILL.md'),
+        '---\ndescription: Caf\xe9\n---\n',
+        'latin1',
+      );
+      writeFileSync(
+        join(root, 'bad-body', 'SKILL.md'),
+        '---\nname: good\n---\n\xff',
+        'latin1',
+      );
+      writeFileSync(
+        join(root, 'good', 'SKILL.md'),
+        '---\ndescription: Caf\uFFFD\n---\n',
+      );
+
+      const session = scriptedSandboxSession([
+        { method: 'pathExists', result: false },
+        { method: 'materializeEntry', result: undefined },
+      ]);
+      session.state.manifest = new Manifest({
+        extraPathGrants: [{ path: root, readOnly: true }],
+      });
+      const capability = skills({
+        lazyFrom: localDirLazySkillSource(root),
+      }).bind(session);
+      const instructions = await capability.instructions(
+        session.state.manifest,
+      );
+      expect(instructions).toContain('- good: Caf\uFFFD (file: .agents/good)');
+      expect(instructions).not.toContain('bad-description');
+      expect(instructions).not.toContain('bad-body');
+
+      const [loadSkill] = capability.tools();
+      if (loadSkill.type !== 'function') {
+        throw new Error('Expected a load_skill function tool.');
+      }
+      const load = (skill_name: string) =>
+        loadSkill.invoke(new RunContext(), JSON.stringify({ skill_name }));
+      await expect(load('bad-description')).resolves.toBe(
+        'An error occurred while running the tool.',
+      );
+      expect(session.calls).toHaveLength(0);
+      await expect(load('good')).resolves.toEqual({
+        status: 'loaded',
+        skill_name: 'good',
+        path: '.agents/good',
+      });
+      expect(session.calls[1].args[0]).toMatchObject({
+        path: '.agents/good',
+        entry: { type: 'local_dir', src: `${root}/good` },
+      });
+      session.assertComplete();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('drops the last eager skill when its file disappears between prompts', async () => {
     const entry = { name: 'review', path: 'review', type: 'dir' } as const;
     const session = scriptedSandboxSession([
