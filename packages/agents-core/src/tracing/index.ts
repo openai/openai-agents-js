@@ -20,6 +20,7 @@ export {
 export type { TraceContextSnapshot, TracingContextStorage } from './context';
 export * from './createSpans';
 export {
+  type AgentRunRef,
   BatchTraceProcessor,
   TracingExporter,
   TracingProcessor,

@@ -912,6 +912,7 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
               args.toolErrorFormatter,
               args.signal,
               validate,
+              args.state._currentAgentSpan,
             )
           : await executeApplyPatchOperations(
               args.agent,
@@ -922,6 +923,7 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
               args.toolErrorFormatter,
               args.signal,
               validate,
+              args.state._currentAgentSpan,
             );
       results.push(...items);
       if (

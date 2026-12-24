@@ -31,6 +31,7 @@ import {
   type OpenAIResponsesCompactionResult,
   type StreamEvent,
   type TracingProcessor,
+  type AgentRunRef,
 } from '../src';
 import type { MCPTool } from '../src/mcp';
 import { defaultProcessor } from '../src/tracing/processor';
@@ -967,6 +968,15 @@ describe('runner task and turn tracing', () => {
   });
 
   it('isolates task and turn usage for parallel nested agent tools', async () => {
+    const perAgent = new Map<string, number>();
+    Object.assign(processor, {
+      onModelCallEnd(agent: AgentRunRef, usage: Usage) {
+        perAgent.set(
+          agent.spanId,
+          (perAgent.get(agent.spanId) ?? 0) + usage.totalTokens,
+        );
+      },
+    });
     setTracingContextStorage(new BrowserAsyncLocalStorage());
     const waitForBothModels = createBarrier(2);
     const firstToolFinished = createDeferred();
@@ -1089,6 +1099,9 @@ describe('runner task and turn tracing', () => {
         span.spanData.name === innerToolB.name,
     );
 
+    expect(perAgent.get(nestedAgentSpanA!.spanId)).toBe(24);
+    expect(perAgent.get(nestedAgentSpanB!.spanId)).toBe(46);
+    expect(perAgent.get(outerTurnSpan!.parentId!)).toBe(0);
     expect(nestedFunctionSpanA?.parentId).toBe(outerTurnSpan?.spanId);
     expect(nestedFunctionSpanB?.parentId).toBe(outerTurnSpan?.spanId);
     expect(nestedTaskSpanA?.parentId).toBe(nestedFunctionSpanA?.spanId);
@@ -1935,6 +1948,9 @@ describe('runner task and turn tracing', () => {
   );
 
   it('attributes stream abort reconciliation usage to the open task and turn', async () => {
+    const onModelCallStart = vi.fn();
+    const onModelCallEnd = vi.fn();
+    Object.assign(processor, { onModelCallStart, onModelCallEnd });
     const agent = new Agent({
       name: 'Abort reconciliation usage agent',
       model: new AbortReconciliationUsageModel(),
@@ -1945,6 +1961,11 @@ describe('runner task and turn tracing', () => {
       conversationId: 'conversation-for-abort-reconciliation',
     });
     await result.completed;
+    expect(onModelCallStart).toHaveBeenCalledTimes(2);
+    expect(onModelCallEnd).toHaveBeenCalledExactlyOnceWith(
+      onModelCallStart.mock.calls[1][0],
+      expect.objectContaining({ requests: 1, totalTokens: 10 }),
+    );
 
     expect(result.state._context.usage).toMatchObject({
       requests: 1,

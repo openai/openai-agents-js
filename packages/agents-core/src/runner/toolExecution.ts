@@ -107,7 +107,8 @@ import { isAsyncStandardSchemaValidationError } from '../utils/standardSchema';
 import { toSmartString } from '../utils/smartString';
 import { withFunctionSpan, withHandoffSpan } from '../tracing/createSpans';
 import { getCurrentTrace } from '../tracing/context';
-import type { FunctionSpanData, Span } from '../tracing/spans';
+import { getGlobalTraceProvider } from '../tracing/provider';
+import type { AgentSpanData, FunctionSpanData, Span } from '../tracing/spans';
 import * as protocol from '../types/protocol';
 import { Computer } from '../computer';
 import type { ApplyPatchResult } from '../editor';
@@ -1419,6 +1420,7 @@ async function runApprovedFunctionTool<TContext>(
         }
         throw hookError;
       }
+      if (!signal?.aborted) notifyLocalToolStart(state._currentAgentSpan);
       refreshRedaction();
 
       let toolOutput: unknown;
@@ -2135,6 +2137,13 @@ async function handleToolApprovalDecision(options: {
   return { status: 'approved' };
 }
 
+function notifyLocalToolStart(agentSpan?: Span<AgentSpanData>) {
+  getGlobalTraceProvider()._notifyAgentActivity?.(
+    agentSpan,
+    (processor, agent) => processor.onLocalToolStart?.(agent),
+  );
+}
+
 function emitToolStart(
   runner: Runner,
   runContext: RunContext,
@@ -2156,13 +2165,15 @@ function startLocalAction(
   toolCall: protocol.ToolCallItem,
   signal?: AbortSignal,
   span?: Span<FunctionSpanData>,
+  agentSpan?: Span<AgentSpanData>,
 ): boolean {
   if (signal?.aborted) {
     markToolSpanCancelled(span);
     return false;
   }
   emitToolStart(runner, runContext, agent, tool, toolCall);
-  // A synchronous start hook can cancel the run before the host action starts.
+  if (!signal?.aborted) notifyLocalToolStart(agentSpan);
+  // A synchronous hook or observer can cancel before the host action starts.
   if (signal?.aborted) {
     if (span && runner.config.traceIncludeSensitiveData) {
       span.spanData.output = 'aborted';
@@ -2263,6 +2274,7 @@ export async function executeShellActions(
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
   validateResume?: (starting?: ToolRunShell | ToolRunApplyPatch) => void,
+  agentSpan?: Span<AgentSpanData>,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2347,6 +2359,7 @@ export async function executeShellActions(
             toolCall,
             signal,
             span,
+            agentSpan,
           );
         if (
           !(validateResume
@@ -2442,6 +2455,7 @@ export async function executeApplyPatchOperations(
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
   validateResume?: (starting?: ToolRunShell | ToolRunApplyPatch) => void,
+  agentSpan?: Span<AgentSpanData>,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2524,6 +2538,7 @@ export async function executeApplyPatchOperations(
             toolCall,
             signal,
             span,
+            agentSpan,
           );
         if (
           !(validateResume
@@ -2650,7 +2665,9 @@ export async function executeComputerActions(
   agent: Agent<any, any>,
   actions: ToolRunComputer[],
   runner: Runner,
-  state: Pick<RunState<any, any>, '_context'>,
+  state: Pick<RunState<any, any>, '_context'> & {
+    _currentAgentSpan?: Span<AgentSpanData>;
+  },
   customLogger: Logger | undefined = undefined,
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
@@ -2801,6 +2818,7 @@ export async function executeComputerActions(
 
         // Hooks: on_tool_start (global + agent)
         emitToolStart(runner, runContext, agent, computerTool, toolCall);
+        if (!signal?.aborted) notifyLocalToolStart(state._currentAgentSpan);
 
         let cancellationFinalizationAttempted = false;
         const buildStartedCancellationItem = () => {

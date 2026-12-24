@@ -1,4 +1,5 @@
 import type { FunctionSpanData, Span as TSpan } from './spans';
+import type { Usage } from '../usage';
 import { Trace } from './traces';
 import logger, { logModelAndToolActionError } from '../logger';
 import {
@@ -18,6 +19,9 @@ function isNoopSpan(span: Span): boolean {
     span.spanId === NOOP_TRACE_OR_SPAN_ID
   );
 }
+
+/** Identifies the runner's agent span without exposing its contents. */
+export type AgentRunRef = Readonly<{ traceId: string; spanId: string }>;
 
 /**
  * Interface for processing traces
@@ -44,6 +48,30 @@ export interface TracingProcessor {
    * Called when a span is started
    */
   onSpanStart(span: Span): Promise<void>;
+
+  /**
+   * Initialize counters before the runner starts work, including approved tools
+   * on resume. Preserve existing counters if resume reuses the same span.
+   * Runner callbacks run synchronously, independently of async span handlers.
+   * Manual spans and runs with disabled tracing never trigger these callbacks.
+   */
+  onAgentRunStart?(agent: AgentRunRef): void;
+
+  /**
+   * Called after local function, computer, shell or apply-patch start hooks
+   * return. Validation or a guardrail may still prevent function execution.
+   */
+  onLocalToolStart?(agent: AgentRunRef): void;
+
+  /** Called once before the first model attempt, regardless of retries. */
+  onModelCallStart?(agent: AgentRunRef): void;
+
+  /**
+   * Receive a private copy of the SDK counters recorded for this logical call,
+   * including retries and reported failures. Calls without recorded usage
+   * have no end notification. Provider metadata and endpoints are omitted.
+   */
+  onModelCallEnd?(agent: AgentRunRef, usage: Usage): void;
 
   /**
    * Receive the call ID for a runner function tool after span start. The
@@ -424,6 +452,38 @@ export class MultiTracingProcessor implements TracingProcessor {
     }
     // A replacement has a new identity even if the caller reuses the array.
     this.#processors = processors.slice();
+  }
+
+  /** @internal Stop dispatch if a callback replaces or removes processors. */
+  _notifyAgentActivity(
+    notify: (processor: TracingProcessor) => void | Promise<void>,
+    isActive: () => boolean,
+  ): void {
+    const failed = () => {
+      try {
+        logger.error('Tracing processor failed during agent activity');
+      } catch {
+        // Diagnostics must not interrupt the runner or other processors.
+      }
+    };
+    const processors = this.#processors;
+    const active = () => processors === this.#processors && isActive();
+    for (const processor of processors.slice()) {
+      if (!active()) return;
+      try {
+        const pending = notify(processor);
+        if (pending) void Promise.resolve(pending).catch(failed);
+        // A processor group can come from another copy of the package.
+        if (
+          '_notifyAgentActivity' in processor &&
+          typeof processor._notifyAgentActivity === 'function'
+        ) {
+          processor._notifyAgentActivity(notify, active);
+        }
+      } catch {
+        failed();
+      }
+    }
   }
 
   /** @internal Capture the recipients before any start handler can replace them. */
