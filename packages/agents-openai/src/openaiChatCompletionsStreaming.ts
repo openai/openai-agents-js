@@ -185,10 +185,20 @@ export async function* convertChatCompletionsStreamToResponses(
 
   const recognizeExtended = options.recognizeExtendedContentFilter === true;
   let filterRefusal: string | undefined;
+  let reportedModel: string | undefined;
   for await (const rawChunk of stream) {
     const chunk = recognizeExtended
       ? redactContentFilterReasons(rawChunk)
       : rawChunk;
+    // A gateway may report the resolved model only on the initial role chunk.
+    if (
+      reportedModel === undefined &&
+      typeof chunk.model === 'string' &&
+      chunk.model.trim()
+    ) {
+      reportedModel = chunk.model;
+    }
+
     // Usage is not always reported on the final chunk: some OpenAI-compatible
     // providers or gateways may emit a later chunk without usage after
     // reporting usage, so only overwrite it when the current chunk actually
@@ -397,6 +407,7 @@ export async function* convertChatCompletionsStreamToResponses(
     }
   }
 
+  response.model = reportedModel ?? response.model;
   const inputTokens = usage?.prompt_tokens ?? 0;
   const outputTokens = usage?.completion_tokens ?? 0;
   const totalTokens = usage?.total_tokens ?? inputTokens + outputTokens;
