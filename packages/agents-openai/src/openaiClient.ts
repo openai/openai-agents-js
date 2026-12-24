@@ -1,3 +1,5 @@
+import { isOpenAIBaseURL, providerOwnedClients } from './utils/openaiEndpoint';
+
 /**
  * An OpenAI client resolved through either the ESM or CommonJS declaration graph.
  *
@@ -7,5 +9,8 @@
  * same runtime client.
  */
 export type OpenAIClient =
-  | import('openai/index.mjs').OpenAI
-  | import('openai').OpenAI;
+  import('openai/index.mjs').OpenAI | import('openai').OpenAI;
+
+export function isProviderOpenAIClient(client: OpenAIClient): boolean {
+  return providerOwnedClients.has(client) && isOpenAIBaseURL(client.baseURL);
+}

@@ -5182,6 +5182,8 @@ describe('OpenAIResponsesModel', () => {
 
   it('merges prompt variables using input content transforms', async () => {
     await withTrace('test', async () => {
+      const rawImage =
+        'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGNQSFhAU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAKVJgD1zyg4fAAAAAElFTkSuQmCC';
       const fakeResponse = { id: 'res-prompt-vars', usage: {}, output: [] };
       const createMock = vi.fn().mockResolvedValue(fakeResponse);
       const fakeClient = {
@@ -5196,6 +5198,7 @@ describe('OpenAIResponsesModel', () => {
           variables: {
             name: 'Ada',
             avatar: { type: 'input_image', image: 'https://example.com/a.png' },
+            inline: { type: 'input_image', image: rawImage },
             document: { type: 'input_file', file: { id: 'file_doc' } },
           },
         },
@@ -5220,6 +5223,7 @@ describe('OpenAIResponsesModel', () => {
             detail: 'auto',
             image_url: 'https://example.com/a.png',
           },
+          inline: { type: 'input_image', detail: 'auto', image_url: rawImage },
           document: {
             type: 'input_file',
             file_id: 'file_doc',

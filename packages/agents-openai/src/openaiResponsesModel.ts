@@ -1,4 +1,7 @@
-import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
+import {
+  isOfficialOpenAIEndpoint,
+  isOpenAIBaseURL,
+} from './utils/openaiEndpoint';
 import {
   Model,
   Usage,
@@ -55,7 +58,7 @@ import {
   mergeQueryParamsIntoURL,
   splitResponsesTransportOverrides,
 } from './responsesTransportUtils';
-import type { OpenAIClient } from './openaiClient';
+import { isProviderOpenAIClient, type OpenAIClient } from './openaiClient';
 import { camelOrSnakeToSnakeCase } from './utils/providerData';
 import { normalizePromptCacheRetention } from './utils/modelSettings';
 import {
@@ -69,6 +72,7 @@ import {
   normalizeHostedMcpRequireApproval,
 } from '@openai/agents-core/utils';
 import {
+  formatBase64Image,
   reportModelFailureUsage,
   snapshotRawUsage,
 } from '@openai/agents-core/utils/internal';
@@ -105,11 +109,20 @@ type ResponsesCreateRequestSDKHeaders = ReturnType<
 
 type BuiltResponsesCreateRequest = {
   requestData: Record<string, any>;
+  userImages?: OpenAI.Responses.ResponseInputImage[];
   sdkRequestHeaders: ResponsesCreateRequestSDKHeaders;
   signal: AbortSignal | undefined;
   transportExtraHeaders?: Record<string, unknown>;
   transportExtraQuery?: Record<string, unknown>;
 };
+
+function formatUserImages(userImages: OpenAI.Responses.ResponseInputImage[]) {
+  for (const image of userImages) {
+    if (typeof image.image_url === 'string') {
+      image.image_url = formatBase64Image(image.image_url);
+    }
+  }
+}
 
 type WebSocketRequestTimeoutDeadline = {
   configuredTimeoutMs: number;
@@ -1666,6 +1679,9 @@ export class OpenAIResponsesModel implements Model {
     ) {
       requestOptions.maxRetries = 0;
     }
+    if (builtRequest.userImages && isProviderOpenAIClient(this._client)) {
+      formatUserImages(builtRequest.userImages);
+    }
     const responsePromise = this._client.responses.create(
       builtRequest.requestData,
       requestOptions,
@@ -1716,7 +1732,8 @@ export class OpenAIResponsesModel implements Model {
     request: ModelRequest,
     stream: boolean,
   ): BuiltResponsesCreateRequest {
-    const input = getInputItems(request.input);
+    const userImages: OpenAI.Responses.ResponseInputImage[] = [];
+    const input = getInputItems(request.input, userImages);
     const prompt = getPrompt(request.prompt);
     // When a prompt template already declares a model, skip sending the agent's default model.
     // If the caller explicitly requests an override, include the resolved model name in the request.
@@ -1891,6 +1908,9 @@ export class OpenAIResponsesModel implements Model {
       transportExtraHeaders: transportOverrides.extraHeaders,
       transportExtraQuery: transportOverrides.extraQuery,
     };
+    if (userImages.length && requestData.input === input) {
+      builtRequest.userImages = userImages;
+    }
 
     if (logger.dontLogModelData || logger.dontLogToolData) {
       logger.debug('Calling LLM');
@@ -2526,6 +2546,13 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
     headers: Record<string, string>;
   }> {
     const wsURL = this.#prepareWebSocketURL(builtRequest.transportExtraQuery);
+    // A queued call may use a different endpoint once it acquires the lock.
+    if (
+      builtRequest.userImages &&
+      isOpenAIBaseURL(new URL('.', wsURL).href.replace(/^wss:/, 'https:'))
+    ) {
+      formatUserImages(builtRequest.userImages);
+    }
     const headers = await this.#mergeWebSocketHeaders(
       wsURL,
       builtRequest.transportExtraHeaders,

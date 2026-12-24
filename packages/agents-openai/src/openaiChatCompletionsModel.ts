@@ -42,7 +42,7 @@ import {
 import { protocol } from '@openai/agents-core';
 import { getOpenAIRetryAdvice } from './retryAdvice';
 import { normalizePromptCacheRetention } from './utils/modelSettings';
-import type { OpenAIClient } from './openaiClient';
+import { isProviderOpenAIClient, type OpenAIClient } from './openaiClient';
 import {
   contentFilterRefusal,
   redactContentFilterReasons,
@@ -771,6 +771,7 @@ export class OpenAIChatCompletionsModel implements Model {
     const parallelToolCalls = request.modelSettings.parallelToolCalls;
 
     const messages = itemsToMessages(request.input, {
+      formatBase64Images: isProviderOpenAIClient(this.#client),
       strictFeatureValidation: this.#strictFeatureValidation,
     });
     if (request.systemInstructions) {
