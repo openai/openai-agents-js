@@ -204,8 +204,12 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#handleUnsupportedPrompt(request);
     this.#handleUnsupportedReasoningSettings(request);
 
+    const withSpan: typeof withGenerationSpan =
+      request.tracing === false
+        ? (fn) => fn(createGenerationSpan({ disabled: true }))
+        : withGenerationSpan;
     const { response, rawResponse, rawUsage, preservedUsage, requestId } =
-      await withGenerationSpan(
+      await withSpan(
         async (span) => {
           span.spanData.model = this.#model;
           span.spanData.model_config = request.modelSettings
