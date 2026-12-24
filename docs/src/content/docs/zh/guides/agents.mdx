@@ -6,6 +6,7 @@ canonicalHeadingIds:
     id: 'choose-the-next-guide'
     aliases:
       - '后续指南选择'
+      - '后续指南的选择'
   - depth: 2
     id: 'agent-fundamentals'
     aliases:
@@ -28,6 +29,7 @@ canonicalHeadingIds:
       - 'openai-平台映射'
       - '与-openai-平台的对应关系'
       - '与-openai-平台概念的对应关系'
+      - 'openai-平台概念映射'
   - depth: 2
     id: 'composition-patterns'
     aliases:
@@ -60,6 +62,10 @@ canonicalHeadingIds:
     id: 'lifecycle-hooks'
     aliases:
       - '生命周期钩子'
+  - depth: 4
+    id: 'count-function-executions'
+    aliases:
+      - '函数执行次数统计'
   - depth: 3
     id: 'guardrails'
     aliases:
@@ -80,6 +86,7 @@ canonicalHeadingIds:
     aliases:
       - '无限循环防护'
       - '无限循环的预防'
+      - '无限循环的防止'
   - depth: 2
     id: 'related-guides'
     aliases:
@@ -95,37 +102,38 @@ import agentsAsTools from '../../../../../../examples/docs/agents/agentsAsTools.
 import agentWithHandoffs from '../../../../../../examples/docs/agents/agentWithHandoffs.ts?raw';
 import agentWithDynamicInstructions from '../../../../../../examples/docs/agents/agentWithDynamicInstructions.ts?raw';
 import agentWithLifecycleHooks from '../../../../../../examples/docs/agents/agentWithLifecycleHooks.ts?raw';
+import countFunctionExecutions from '../../../../../../examples/docs/agents/countFunctionExecutions.ts?raw';
 import agentCloning from '../../../../../../examples/docs/agents/agentCloning.ts?raw';
 import agentForcingToolUse from '../../../../../../examples/docs/agents/agentForcingToolUse.ts?raw';
 import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolUseBehavior.ts?raw';
 
-智能体是 OpenAI Agents SDK 的主要构建单元。**智能体**是配置了以下内容的大语言模型（LLM）：
+智能体是 OpenAI Agents SDK 的核心组件。**智能体**是配置了以下内容的大语言模型（LLM）：
 
-- **指令**：告诉模型*它是谁*以及*该如何回应*的系统提示。
+- **指令**：告诉模型*它是谁*以及*应如何回应*的系统提示。
 - **模型**：要调用的 OpenAI 模型，以及可选的模型调优参数。
-- **工具**：LLM 可以调用以完成任务的一组函数或 API。
+- **工具**：LLM 可以调用来完成任务的一组函数或 API。
 
 <Code lang="typescript" code={simpleAgent} title="智能体的基本定义" />
 
-> 如需定义或自定义单个 `Agent`，请阅读本页。如果您正在决定多个智能体应如何协作，请参阅[智能体编排](/openai-agents-js/zh/guides/multi-agent)。
+> 如果你要定义或自定义单个 `Agent`，请阅读本页。如果你要决定多个智能体如何协作，请阅读[智能体编排](/openai-agents-js/zh/guides/multi-agent)。
 
-### 后续指南选择
+### 后续指南的选择
 
-本页是定义智能体的入口。您可以根据接下来要做的决定，查阅对应的指南。
+本页是定义智能体的入口。请根据接下来要做的决定，查阅对应的指南。
 
-| 如果您想...... | 请参阅 |
+| 如果你想...... | 接下来阅读 |
 | --- | --- |
 | 选择模型 | [模型](/openai-agents-js/zh/guides/models) |
 | 为智能体添加能力 | [工具](/openai-agents-js/zh/guides/tools) |
 | 为结构化数据选择验证库 | [模式验证](/openai-agents-js/zh/guides/schemas) |
 | 为智能体提供隔离的文件系统工作区 | [概念](/openai-agents-js/zh/guides/sandbox-agents/concepts) |
-| 在管理者模式和交接模式之间做选择 | [智能体编排](/openai-agents-js/zh/guides/multi-agent) |
+| 在管理器和交接之间做选择 | [智能体编排](/openai-agents-js/zh/guides/multi-agent) |
 | 配置交接行为 | [交接](/openai-agents-js/zh/guides/handoffs) |
 | 执行对话轮次、流式传输事件或管理状态 | [运行智能体](/openai-agents-js/zh/guides/running-agents) |
-| 不调用实际服务即可测试智能体工作流 | [测试](/openai-agents-js/zh/guides/testing) |
-| 查看最终输出或运行条目，或恢复运行 | [执行结果](/openai-agents-js/zh/guides/results) |
+| 不调用实际服务，测试智能体工作流 | [测试](/openai-agents-js/zh/guides/testing) |
+| 检查最终输出或运行项，或恢复运行 | [执行结果](/openai-agents-js/zh/guides/results) |
 
-本页余下部分将详细介绍 `Agent` 的各项功能。
+本页其余部分将详细介绍智能体的各项功能。
 
 ---
 
@@ -133,126 +141,126 @@ import toolUseBehaviorExample from '../../../../../../examples/docs/agents/toolU
 
 ### 基本配置
 
-`Agent` 构造函数接收一个配置对象。下表列出了最常用的属性。
+`Agent` 构造函数接受一个配置对象。下表列出了最常用的属性。
 
-| 属性 | 必填 | 说明 |
+| 属性 | 是否必填 | 说明 |
 | --- | --- | --- |
 | `name` | 是 | 简短易读的标识符。 |
 | `instructions` | 是 | 系统提示（字符串**或**函数，参见[动态指令](#dynamic-instructions)）。 |
-| `handoffDescription` | 否 | 将此智能体作为交接工具提供时使用的简短描述。 |
-| `handoffs` | 否 | 将对话交给专门的智能体。参见[组合模式](#composition-patterns)和[交接](/openai-agents-js/zh/guides/handoffs)。 |
+| `handoffDescription` | 否 | 将此智能体作为交接工具提供时使用的简短说明。 |
+| `handoffs` | 否 | 将对话交给专用智能体。参见[组合模式](#composition-patterns)和[交接](/openai-agents-js/zh/guides/handoffs)指南。 |
 | `model` | 否 | 模型名称**或**自定义的 [`Model`](/openai-agents-js/openai/agents/interfaces/model/) 实现。 |
 | `modelSettings` | 否 | 调优参数（temperature、top_p 等）。参见[模型](/openai-agents-js/zh/guides/models#modelsettings)。如果所需属性不在顶层，可以将其放在 `providerData` 下。 |
 | `tools` | 否 | 模型可调用的 [`Tool`](/openai-agents-js/openai/agents/type-aliases/tool/) 实例数组。参见[工具](/openai-agents-js/zh/guides/tools)。 |
-| `mcpServers` | 否 | 为智能体提供工具的 MCP 服务器。参见 [MCP 集成](/openai-agents-js/zh/guides/mcp)。 |
+| `mcpServers` | 否 | 为智能体提供工具的 MCP 服务器。参见 [MCP 集成](/openai-agents-js/zh/guides/mcp)指南。 |
 | `mcpConfig` | 否 | 本地 MCP 工具的选项，例如严格模式、错误处理，以及为工具名称添加服务器前缀。参见[智能体级 MCP 配置](/openai-agents-js/zh/guides/mcp#agent-level-mcp-configuration)。 |
-| `inputGuardrails` | 否 | 应用于此智能体链中首条用户输入的护栏。参见[护栏](/openai-agents-js/zh/guides/guardrails)。 |
+| `inputGuardrails` | 否 | 应用于此智能体链中的首条用户输入的护栏。参见[护栏](/openai-agents-js/zh/guides/guardrails)。 |
 | `outputGuardrails` | 否 | 应用于此智能体最终输出的护栏。参见[护栏](/openai-agents-js/zh/guides/guardrails)。 |
-| `outputType` | 否 | 返回结构化输出，而非纯文本。参见[输出类型](#output-types)和[执行结果](/openai-agents-js/zh/guides/results#final-output)。 |
-| `toolUseBehavior` | 否 | 控制 SDK 是将函数工具的执行结果传回模型，还是将其用作本次运行的最终输出。参见[强制使用工具](#forcing-tool-use)。 |
-| `resetToolChoice` | 否 | 在调用工具后将 `toolChoice` 重置为默认值（默认为 `true`），以防止工具调用陷入循环。参见[强制使用工具](#forcing-tool-use)。 |
-| `handoffOutputTypeWarningEnabled` | 否 | 在交接涉及不同输出类型时发出警告（默认为 `true`）。参见[执行结果](/openai-agents-js/zh/guides/results#final-output)。 |
+| `outputType` | 否 | 返回结构化输出，而不是纯文本。参见[输出类型](#output-types)和[执行结果](/openai-agents-js/zh/guides/results#final-output)。 |
+| `toolUseBehavior` | 否 | 控制 SDK 是将函数工具的结果发回模型，还是将某个函数工具的结果用作本次运行的最终输出。参见[强制使用工具](#forcing-tool-use)。 |
+| `resetToolChoice` | 否 | 在调用工具后将 `toolChoice` 重置为默认值（默认为 `true`），防止循环调用工具。参见[强制使用工具](#forcing-tool-use)。 |
+| `handoffOutputTypeWarningEnabled` | 否 | 交接的输出类型不同时发出警告（默认为 `true`）。参见[执行结果](/openai-agents-js/zh/guides/results#final-output)。 |
 
-<Code lang="typescript" code={agentWithTools} title="带工具的智能体" />
+<Code lang="typescript" code={agentWithTools} title="配备工具的智能体" />
 
 ---
 
 ### 上下文
 
-智能体**以上下文类型为泛型参数**，例如 `Agent<TContext, TOutput>`。*上下文*是由您创建并传给 `Runner.run()` 的依赖注入对象。它会传递给每个工具、护栏、交接等，可用于存储状态或提供共享服务（如数据库连接、用户元数据和功能开关）。
+智能体**以上下文类型作为泛型参数**，即 `Agent<TContext, TOutput>`。*上下文*是由你创建并传入 `Runner.run()` 的依赖注入对象。它会传递给每个工具、护栏和交接等，可用于存储状态或提供共享服务（数据库连接、用户元数据、功能开关等）。
 
-<Code lang="typescript" code={agentWithContext} title="带上下文的智能体" />
+<Code lang="typescript" code={agentWithContext} title="带有上下文的智能体" />
 
 ---
 
 ### 输出类型
 
-默认情况下，智能体返回**纯文本**（`string`）。如果希望模型返回结构化对象，可以设置 `outputType` 属性。SDK 接受以下值：
+默认情况下，智能体返回**纯文本**（`string`）。如果希望模型返回结构化对象，可以指定 `outputType` 属性。SDK 接受以下类型：
 
 1. [Zod](https://github.com/colinhacks/zod) 模式（`z.object({...})`）。
-2. 支持转换为 Standard JSON Schema 且受 SDK 支持的 Standard Schema 值。
+2. 受支持且可通过 Standard JSON Schema 转换的 Standard Schema 值。
 3. 任何与 JSON Schema 兼容的对象。
 
 <Code
   lang="typescript"
   code={agentWithZodOutputType}
-  title="使用 Zod 实现结构化输出"
+  title="使用 Zod 的结构化输出"
 />
 
-设置 `outputType` 后，SDK 会自动使用 [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)，而不是纯文本。
+指定 `outputType` 后，SDK 会自动使用 [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)，而不是纯文本。
 
-Zod 模式和受支持的 Standard Schema 值会在本地验证解析后的输出，并保留推断出的输出类型。原始 JSON Schema 描述了模型必须遵循的输出约定，但解析后的结果类型仍为 `unknown`。有关 Standard Schema 示例及支持的验证范围，请参阅[模式验证](/openai-agents-js/zh/guides/schemas)。
+Zod 和受支持的 Standard Schema 值会在本地验证解析后的输出，并保留推断出的输出类型。原始 JSON Schema 描述模型必须遵循的输出约定，但解析后的结果类型仍为 `unknown`。有关 Standard Schema 示例及支持的验证范围，请参见[模式验证](/openai-agents-js/zh/guides/schemas)。
 
 ---
 
-### 与 OpenAI 平台概念的对应关系
+### OpenAI 平台概念映射
 
-有些智能体概念与 OpenAI 平台概念直接对应，另一些则是在运行智能体时配置，而不是在定义智能体时配置。
+有些智能体概念与 OpenAI 平台上的概念直接对应，另一些则是在运行智能体时配置的，而不是在定义智能体时配置的。
 
 | SDK 概念 | OpenAI 指南 | 适用场景 |
 | --- | --- | --- |
-| `outputType` | [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) | 智能体应返回带类型的 JSON 或经过模式验证的对象，而不是文本。 |
-| `tools` / 托管工具 | [工具指南](https://developers.openai.com/api/docs/guides/tools) | 模型需要搜索、检索、执行代码，或调用您的函数或工具。 |
-| `conversationId` / `previousResponseId` | [对话状态](https://developers.openai.com/api/docs/guides/conversation-state) | 您希望 OpenAI 在各轮对话之间持久保存或串联对话状态。 |
+| `outputType` | [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) | 智能体应返回有类型的 JSON 或通过模式验证的对象，而不是文本。 |
+| `tools` / 托管工具 | [工具指南](https://developers.openai.com/api/docs/guides/tools) | 模型需要搜索、检索、执行代码，或调用你的函数或工具。 |
+| `conversationId` / `previousResponseId` | [会话状态](https://developers.openai.com/api/docs/guides/conversation-state) | 希望 OpenAI 在多个对话轮次之间持久化或串联会话状态。 |
 
-`conversationId` 和 `previousResponseId` 是运行时控制项，不是 `Agent` 构造函数的字段。如需使用这些 SDK 入口，请参阅[运行智能体](/openai-agents-js/zh/guides/running-agents)。
+`conversationId` 和 `previousResponseId` 是运行时控制选项，而不是 `Agent` 构造函数的字段。有关这些 SDK 入口，请参见[运行智能体](/openai-agents-js/zh/guides/running-agents)。
 
 ---
 
 ## 组合模式
 
-智能体参与更大规模的工作流时，最常用到以下两种 SDK 入口：
+当智能体参与更大的工作流时，最常用的是 SDK 的以下两种模式：
 
-1. **管理者（agents as tools）**：由一个中心智能体主导对话，并调用以工具形式提供的专门智能体。
-2. **交接**：智能体将控制权移交给一个专门的智能体，后者成为当前活跃的智能体。
+1. **管理器（agents as tools）**：由一个中心智能体负责对话，并调用作为工具公开的专用智能体。
+2. **交接**：智能体将控制权移交给专用智能体，后者成为当前活动的智能体。
 
-您可以在同一次运行中结合使用这两种模式。管理者模式便于集中实施护栏或速率限制。交接模式则允许专门的智能体直接回复用户。有关模式选择的建议，请参阅[智能体编排](/openai-agents-js/zh/guides/multi-agent)。
+你可以在同一次运行中结合使用这两种模式。管理器可以集中实施护栏或速率限制。交接则允许专用智能体直接回应用户。有关如何选择模式，请参见[智能体编排](/openai-agents-js/zh/guides/multi-agent)。
 
-#### 管理者（agents as tools）
+#### 管理器（agents as tools）
 
-管理者将专门的智能体作为工具调用，并根据它们的执行结果生成最终答复。详情请参阅[工具](/openai-agents-js/zh/guides/tools#4-agents-as-tools)。
+管理器将专用智能体作为工具调用，并利用它们的结果生成最终答案。详情请参见[工具](/openai-agents-js/zh/guides/tools#4-agents-as-tools)指南。
 
 <Code lang="typescript" code={agentsAsTools} title="Agents as tools" />
 
 #### 交接
 
-接手的智能体会保持活跃，直到发生下一次交接或本次运行结束。控制权不会自动返回给上一个智能体。要[允许交接回上一个智能体](/openai-agents-js/zh/guides/multi-agent/#core-sdk-patterns)，请将上一个智能体添加到接手智能体的 `handoffs` 中。模型会在生成最终输出前决定是否通过这一路径交接。有关配置选项，请参阅[交接](/openai-agents-js/zh/guides/handoffs)。
+专用智能体会保持活动状态，直到发生下一次交接或本次运行结束。控制权不会自动交回给上一个智能体。要[允许交回控制权](/openai-agents-js/zh/guides/multi-agent/#core-sdk-patterns)，请将上一个智能体添加到专用智能体的 `handoffs` 中。模型会在生成最终输出前决定是否使用这条交接路径。有关配置选项，请参见[交接](/openai-agents-js/zh/guides/handoffs)指南。
 
 <Code lang="typescript" code={agentWithHandoffs} title="支持交接的智能体" />
 
-如果各交接目标可能返回不同的输出类型，请优先使用 `Agent.create(...)`，而不是 `new Agent(...)`。这样，TypeScript 就能推断整个交接图中所有可能的 `finalOutput` 类型的联合类型，并避免触发由 `handoffOutputTypeWarningEnabled` 控制的运行时警告。有关端到端示例，请参阅[执行结果](/openai-agents-js/zh/guides/results#final-output)。
+如果交接目标可能返回不同的输出类型，请优先使用 `Agent.create(...)`，而不是 `new Agent(...)`。这样，TypeScript 就能推断出交接图中 `finalOutput` 所有可能形状的联合类型，并避免触发由 `handoffOutputTypeWarningEnabled` 控制的运行时警告。端到端示例见[执行结果](/openai-agents-js/zh/guides/results#final-output)指南。
 
 ---
 
-## 高级配置与运行时控制
+## 高级配置和运行时控制
 
 ### 动态指令
 
-`instructions` 可以是**函数**，而不必是字符串。该函数接收当前的 `RunContext` 和 `Agent` 实例，并可返回字符串*或* `Promise<string>`。
+`instructions` 可以是**函数**，而不必是字符串。该函数接收当前的 `RunContext` 和智能体实例，并可以返回字符串*或* `Promise<string>`。
 
 <Code
   lang="typescript"
   code={agentWithDynamicInstructions}
-  title="带动态指令的智能体"
+  title="使用动态指令的智能体"
 />
 
 同步函数和 `async` 函数均受支持。
 
 ---
 
-### 动态提示
+### 动态提示词
 
-要替换已保存的 OpenAI 提示，请使用[动态指令](#dynamic-instructions)，根据可信上下文构建智能体的指令。将用户消息单独作为第二个参数传给 `run()`。有关迁移细节，请参阅[模型](/openai-agents-js/zh/guides/models#prompt)。
+要替换已保存的 OpenAI 提示词，请使用[动态指令](#dynamic-instructions)，根据可信上下文构建智能体的指令。将用户消息单独作为第二个参数传给 `run()`。迁移详情请参见[模型](/openai-agents-js/zh/guides/models#prompt)。
 
 ---
 
 ### 生命周期钩子
 
-在高级用例中，您可以通过监听事件来观察智能体的生命周期。
+在高级用法中，你可以通过监听事件来观察智能体的生命周期。
 
-`Agent` 实例只发出与该实例相关的生命周期事件，而 `Runner` 会将整次运行中同名的事件汇集到一个事件流中发出。在多智能体工作流中，这有助于您集中观察交接和工具调用。
+`Agent` 实例发出与该实例相关的生命周期事件，而 `Runner` 会将整次运行中同名的事件汇集到一个事件流中。这对多智能体工作流很有用，因为你可以在同一处观察交接和工具调用。
 
-共同支持的事件名称如下：
+两者共用的事件名称如下：
 
 | 事件 | Agent 钩子参数 | Runner 钩子参数 |
 | --- | --- | --- |
@@ -262,76 +270,94 @@ Zod 模式和受支持的 Standard Schema 值会在本地验证解析后的输�
 | `agent_tool_start` | `(context, tool, { toolCall })` | `(context, agent, tool, { toolCall })` |
 | `agent_tool_end` | `(context, tool, result, { toolCall })` | `(context, agent, tool, result, { toolCall })` |
 
-请在移交控制权的智能体上监听 `agent_handoff`。当 Triage 将控制权移交给 Billing 时，Triage 会发出该事件，其中 Billing 为 `nextAgent`。`Runner` 的监听器收到的 `fromAgent` 为 Triage，`toAgent` 为 Billing。
+请在移交控制权的智能体上监听 `agent_handoff`。当 Triage 向 Billing 交接时，Triage 会发出该事件，并将 Billing 作为 `nextAgent`。`Runner` 的监听器收到的 `fromAgent` 是 Triage，`toAgent` 是 Billing。
 
-通过 `handoff()` 配置的 [`onHandoff` 回调](/openai-agents-js/zh/guides/handoffs#handoff-inputs)会在这些事件发出之前运行。
+通过 `handoff()` 配置的 [`onHandoff` 回调](/openai-agents-js/zh/guides/handoffs#handoff-inputs)会在这些事件发出前运行。
 
 <Code
   lang="typescript"
   code={agentWithLifecycleHooks}
-  title="带生命周期钩子的智能体"
+  title="带有生命周期钩子的智能体"
 />
+
+#### 函数执行次数统计
+
+要统计函数工具的执行次数，请在 `execute` 开始时记录 `details.toolCall.callId`。使用同一个 ID 将这次执行与其生命周期事件对应起来。操作成功后，再单独统计成功次数。
+
+SDK 可以在不调用 `execute` 的情况下同时发出 `agent_tool_start` 和 `agent_tool_end` 事件。当 SDK 在准备参数时检测到 Zod 验证错误，或工具输入护栏返回 `rejectContent` 时，就可能出现这种情况。
+
+此示例使用[脚本化模型](/openai-agents-js/zh/guides/testing)发起三次工具调用，不发送任何 API 请求。
+
+<Code
+  lang="typescript"
+  code={countFunctionExecutions}
+  title="函数执行次数统计"
+/>
+
+每种事件都触发了三次，但 `execute` 只启动了两次，成功了一次。Zod 在 `execute` 开始前拒绝了 `"abc"`。`zero` 调用进入了 `execute`，但由于 JavaScript 中 `10 / 0` 返回 `Infinity`，回调显式抛出了错误。
+
+在本例中，默认错误处理程序会为两次失败分别返回一个工具结果。即使设置了 `errorFunction: null`，运行器也会在 `execute` 抛出错误时发出 `agent_tool_end`，然后再传播该错误。
 
 ---
 
 ### 护栏
 
-护栏可用于验证或转换用户输入和智能体输出。通过 `inputGuardrails` 和 `outputGuardrails` 数组配置护栏。详情请参阅[护栏](/openai-agents-js/zh/guides/guardrails)。
+护栏允许你验证或转换用户输入和智能体输出。通过 `inputGuardrails` 和 `outputGuardrails` 数组配置护栏。详情请参见[护栏](/openai-agents-js/zh/guides/guardrails)指南。
 
 ---
 
 ### 智能体的克隆与复制
 
-如果需要在现有智能体的基础上稍作修改，请使用 `clone()` 方法。它会返回一个全新的 `Agent` 实例。
+想在现有智能体的基础上做少量修改？使用 `clone()` 方法即可得到一个全新的 `Agent` 实例。
 
 <Code lang="typescript" code={agentCloning} title="智能体克隆" />
 
-`clone()` 不会复制 `tools`、`handoffs`、`mcpServers`、`inputGuardrails` 或 `outputGuardrails` 等列表属性。如果克隆配置中省略了其中某个属性，原智能体和克隆智能体就会共享同一个数组。通过任一智能体修改该数组，都会影响两者。要让克隆智能体拥有自己的数组，请传入一个新数组，例如 `tools: [...agent.tools, extraTool]`。新数组中的原有条目仍引用同一批工具或交接对象。将列表属性显式传为 `undefined` 也算提供了该属性，此时该列表会被初始化为空，而不会继承原数组。
+`clone()` 不会复制 `tools`、`handoffs`、`mcpServers`、`inputGuardrails` 或 `outputGuardrails` 等列表属性。如果克隆配置中省略了某个此类属性，原智能体和克隆智能体将共享同一个数组，因此通过任一智能体修改数组都会影响两者。要让克隆智能体拥有自己的数组，可以传入新数组，例如 `tools: [...agent.tools, extraTool]`；新数组中的条目仍引用相同的工具或交接对象。将列表属性显式设为 `undefined` 也算提供了该属性，此时该列表会初始化为空，而不是沿用原数组。
 
 ---
 
 ### 强制使用工具
 
-提供工具并不保证 LLM 会调用工具。您可以通过 `modelSettings.toolChoice` **强制**使用工具：
+提供工具并不保证 LLM 会调用工具。可以通过 `modelSettings.toolChoice` **强制**使用工具：
 
-1. `'auto'`（默认值）——由 LLM 决定是否使用工具。
-2. `'required'`——LLM *必须*调用工具，但可以自行选择调用哪个。
-3. `'none'`——LLM *不得*调用工具。
-4. 具体的工具名称，例如 `'calculator'`——LLM 必须调用该工具。
+1. `'auto'`（默认）：由 LLM 决定是否使用工具。
+2. `'required'`：LLM _必须调用工具_（可以自行选择调用哪个工具）。
+3. `'none'`：LLM *不得*调用工具。
+4. 具体工具名称，例如 `'calculator'`：LLM 必须调用该工具。
 
-对于只读请求，请仅提供只读工具。如果用户询问工单状态，而可用工具只能添加评论或关闭工单，`toolChoice: 'required'` 会迫使模型从这些工具中选择。因此，第一次调用就可能更改工单。在 `resetToolChoice` 采用默认设置时，SDK 只有在智能体使用工具后，才会取消后续模型请求中的强制选择。如果模型也应能在不调用工具的情况下回答，请使用 `'auto'`。
+对于只读请求，只应提供只读工具。如果用户询问工单状态，而可用工具只能添加评论或关闭工单，`toolChoice: 'required'` 会迫使模型从这些工具中选择。因此，第一次调用就可能更改工单。使用默认的 `resetToolChoice` 设置时，SDK 只有在智能体用过工具之后，才会为后续模型请求清除强制选项。如果希望模型也能不调用工具就直接回答，请使用 `'auto'`。
 
-当可用工具是 OpenAI Responses 中的 `computerTool()` 时，`toolChoice: 'computer'` 有特殊含义：它会强制调用正式发布的内置计算机操作工具，而不是将 `'computer'` 视为普通函数名称。SDK 也支持与预览版兼容的计算机操作工具选择值，以兼容旧版集成，但新代码应优先使用 `'computer'`。如果没有可用的计算机操作工具，该字符串的行为与其他函数工具名称相同。
+如果在 OpenAI Responses 中可以使用 `computerTool()`，`toolChoice: 'computer'` 会有特殊行为：它会强制调用正式发布的内置计算机操作工具，而不会将 `'computer'` 视为普通函数名。SDK 也接受与预览版兼容的选择器，以支持较早的集成，但新代码应优先使用 `'computer'`。如果没有可用的计算机操作工具，该字符串的行为与其他函数工具名称相同。
 
 <Code lang="typescript" code={agentForcingToolUse} title="强制使用工具" />
 
-使用延迟加载的 Responses 工具（例如 `toolNamespace()`、设置了 `deferLoading: true` 的函数工具，或设置了 `deferLoading: true` 的托管 MCP 工具）时，请将 `modelSettings.toolChoice` 保持为 `'auto'`。SDK 不允许按名称强制调用延迟加载的工具或内置的 `tool_search` 辅助工具，因为模型需要自行决定何时加载这些工具的定义。有关工具搜索的完整配置，请参阅[工具](/openai-agents-js/zh/guides/tools#deferred-tool-loading-with-tool-search)。
+使用延迟加载的 Responses 工具时，例如 `toolNamespace()`、设置了 `deferLoading: true` 的函数工具，或设置了 `deferLoading: true` 的托管 MCP 工具，请将 `modelSettings.toolChoice` 保持为 `'auto'`。SDK 不允许按名称强制调用延迟加载的工具或内置的 `tool_search` 辅助工具，因为模型需要自行决定何时加载这些工具定义。有关工具搜索的完整配置，请参见[工具](/openai-agents-js/zh/guides/tools#deferred-tool-loading-with-tool-search)指南。
 
-#### 无限循环防护
+#### 无限循环的防止
 
-调用工具后，SDK 会自动将 `toolChoice` 重置为 `'auto'`，防止模型陷入反复调用工具的无限循环。您可以通过 `resetToolChoice` 标志或配置 `toolUseBehavior` 来覆盖这一行为：
+调用工具后，SDK 会自动将 `toolChoice` 重置为 `'auto'`。这可以防止模型不断尝试调用工具，陷入无限循环。你可以通过 `resetToolChoice` 标志或配置 `toolUseBehavior` 来覆盖此行为：
 
-- `'run_llm_again'`（默认值）——将工具的执行结果传给 LLM，再次运行模型。
-- `'stop_on_first_tool'`——将第一个工具的执行结果作为最终答复。
-- `{ stopAtToolNames: ['my_tool'] }`——调用任一列出的工具时结束运行。
-- `(context, toolResults) => ...`——自定义函数，返回是否应结束运行。
+- `'run_llm_again'`（默认）：将工具结果传给 LLM，再次运行模型。
+- `'stop_on_first_tool'`：将第一个工具结果作为最终答案。
+- `{ stopAtToolNames: ['my_tool'] }`：调用列表中的任一工具时停止。
+- `(context, toolResults) => ...`：自定义函数，返回本次运行是否应结束。
 
 <Code
   lang="typescript"
   code={toolUseBehaviorExample}
-  title="获得第一个函数工具的执行结果后结束运行"
+  title="在获得第一个函数工具结果后停止"
 />
 
-注意：`toolUseBehavior` 仅适用于**函数工具**。托管工具的执行结果始终会传回模型处理。
+注意：`toolUseBehavior` 仅适用于**函数工具**。托管工具的结果始终会交回模型处理。
 
 ---
 
 ## 相关指南
 
-- [模型](/openai-agents-js/zh/guides/models)：模型选择和提供方配置。
+- [模型](/openai-agents-js/zh/guides/models)：选择模型和配置模型提供方。
 - [工具](/openai-agents-js/zh/guides/tools)：函数工具、托管工具、MCP 和 `agent.asTool()`。
-- [智能体编排](/openai-agents-js/zh/guides/multi-agent)：如何在管理者模式、交接模式和代码驱动的编排之间做选择。
-- [交接](/openai-agents-js/zh/guides/handoffs)：如何配置向专门的智能体移交控制权。
-- [运行智能体](/openai-agents-js/zh/guides/running-agents)：执行对话轮次、流式传输和对话状态。
-- [执行结果](/openai-agents-js/zh/guides/results)：`finalOutput`、运行条目和恢复运行所需的状态。
-- 在侧边栏的 **@openai/agents** 下查阅完整的 TypeDoc 参考文档。
+- [智能体编排](/openai-agents-js/zh/guides/multi-agent)：在管理器、交接和代码驱动的编排之间做选择。
+- [交接](/openai-agents-js/zh/guides/handoffs)：配置向专用智能体的委派。
+- [运行智能体](/openai-agents-js/zh/guides/running-agents)：执行对话轮次、流式传输和管理会话状态。
+- [执行结果](/openai-agents-js/zh/guides/results)：`finalOutput`、运行项和恢复运行所需的状态。
+- 在侧边栏的 **@openai/agents** 下查看完整的 TypeDoc 参考文档。
