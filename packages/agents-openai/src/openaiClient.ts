@@ -7,5 +7,7 @@
  * same runtime client.
  */
 export type OpenAIClient =
-  | import('openai/index.mjs').OpenAI
-  | import('openai').OpenAI;
+  import('openai/index.mjs').OpenAI | import('openai').OpenAI;
+
+// Supplied clients can reroute requests after the adapter selects the token field.
+export const providerOwnedClients = new WeakSet<OpenAIClient>();
