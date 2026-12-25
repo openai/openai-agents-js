@@ -14,7 +14,7 @@ import {
   type RemoteMountCommand,
   type RemoteMountCommandResult,
 } from '../shared/inContainerMounts';
-import { readOptionalString, shellQuote } from '../shared';
+import { isRecord, readOptionalString, shellQuote } from '../shared';
 import { validateCredentialPair as validateSandboxCredentialPair } from '@openai/agents-core/sandbox/internal';
 
 const GCSFUSE_VERSION = '3.4.4';
@@ -145,6 +145,7 @@ export class BlaxelDriveMount implements Mount {
 }
 
 export type BlaxelDriveApi = {
+  list?(): Promise<unknown>;
   mount(
     driveName: string,
     mountPath: string,
@@ -324,12 +325,39 @@ export async function mountBlaxelDrive(args: {
   }
 
   const config = buildBlaxelDriveMountConfig(args.entry, args.mountPath);
-  await args.drives.mount(
+  const result = await args.drives.mount(
     config.driveName,
     config.mountPath,
     config.drivePath,
     config.readOnly,
   );
+  if (isRecord(result)) {
+    const details = { provider: 'blaxel', operation: 'mount drive' };
+    if (result.success === false) {
+      throw new SandboxMountError(
+        'Blaxel drive mount failed.',
+        details,
+        'mount_failed',
+      );
+    }
+    if (config.readOnly && result.readOnly === false) {
+      // Undo the mount at the validated target, never a provider-supplied path.
+      const message = 'Blaxel reported a writable mount for a read-only drive.';
+      try {
+        await unmountBlaxelDrive({
+          drives: args.drives,
+          mountPath: config.mountPath,
+        });
+      } catch {
+        throw new SandboxMountError(
+          message + ' Drive cleanup failed.',
+          { ...details, cleanupFailed: true },
+          'mount_failed',
+        );
+      }
+      throw new SandboxMountError(message, details, 'mount_failed');
+    }
+  }
   return config;
 }
 
@@ -338,7 +366,13 @@ export async function unmountBlaxelDrive(args: {
   drives?: BlaxelDriveApi;
 }): Promise<void> {
   if (args.drives?.unmount) {
-    await args.drives.unmount(args.mountPath);
+    const result = await args.drives.unmount(args.mountPath);
+    if (isRecord(result) && result.success === false) {
+      throw new SandboxMountError('Blaxel drive unmount failed.', {
+        provider: 'blaxel',
+        operation: 'unmount drive',
+      });
+    }
   }
 }
 

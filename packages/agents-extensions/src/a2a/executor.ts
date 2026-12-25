@@ -24,6 +24,7 @@ import {
   type UnknownContext,
   type TextOutput,
 } from '@openai/agents-core';
+import { disableModelCheckpoints } from '@openai/agents-core/utils/internal';
 
 type MaybePromise<T> = T | Promise<T>;
 type Input = string | AgentInputItem[];
@@ -220,10 +221,7 @@ class Publication {
         !artifact.artifactId.trim() ||
         this.ids.has(artifact.artifactId) ||
         !artifact.parts.length ||
-        artifact.parts.some((part) => !part.content) ||
-        !artifact.parts.some(
-          ({ content }) => content?.$case !== 'text' || content.value.trim(),
-        )
+        artifact.parts.some((part) => !part.content)
       )
         throw new Error('Expected nonempty artifacts with unique IDs.');
       this.ids.add(artifact.artifactId);
@@ -336,6 +334,7 @@ export class A2AExecutor<
           throw new Error('Empty input.');
       }
       const runner = new Runner(runConfig);
+      disableModelCheckpoints(runner);
       let context: C | undefined;
       let session: Session | undefined;
       try {

@@ -15,7 +15,11 @@ import { hasLocalToolDecision } from '../toolInvocation';
 import type { SingleStepResult } from './steps';
 import type { ProcessedResponse } from './types';
 import type { ResumedSessionWritePreparation } from './sessionPersistence';
-import { getServerConversationOwner } from './conversation';
+import {
+  getServerConversationOwner,
+  type ServerConversationTracker,
+} from './conversation';
+import { deferredInputTools } from './pendingInput';
 import {
   preflightToolInvocations,
   interruptedAgentToolRunResults,
@@ -77,8 +81,31 @@ export function assertAcceptedResponseContinuationAuthority(
   }
 }
 
+export function primeServerConversation(
+  state: RunState<any, any>,
+  tracker: ServerConversationTracker,
+): void {
+  // Accepted response items can be appended after priming. Match their restored
+  // copies against server output before the next request is prepared.
+  const acceptedItems = isAcceptedResponseCheckpoint(state)
+    ? state._lastProcessedResponse?.newItems
+    : undefined;
+  tracker.primeFromState({
+    originalInput: state._originalInput,
+    generatedItems: acceptedItems
+      ? state._generatedItems.concat(acceptedItems)
+      : state._generatedItems,
+    modelResponses: state._modelResponses,
+  });
+  state.setConversationContext(
+    tracker.conversationId,
+    tracker.previousResponseId,
+  );
+}
+
 export function markAcceptedResponseProcessingStarted(
   state: RunState<any, any>,
+  deferredAllPendingInput = false,
 ): void {
   const currentStep = state._currentStep;
   if (
@@ -87,6 +114,13 @@ export function markAcceptedResponseProcessingStarted(
   ) {
     assertAcceptedResponseServerOwnership(state);
     currentStep.data.localProcessingStarted = true;
+    if (
+      deferredAllPendingInput &&
+      state._currentAgent.toolUseBehavior === 'run_llm_again' &&
+      (state._maxTurns === null || state._currentTurn < state._maxTurns)
+    ) {
+      deferredInputTools.set(currentStep, { active: 0 });
+    }
   }
 }
 
@@ -163,6 +197,21 @@ export async function resumeAcceptedModelResponse<
       'An accepted model response has unfinished local tool work and cannot be resumed safely; start a new run instead',
       state,
     );
+  }
+  // JSON restores the routed call and its history item as separate objects.
+  // Suppress the history copy too when the end hook already committed the pair.
+  const completed = state._completedToolInvocations.get(state._currentAgent);
+  if (completed && suppressedToolCalls.size) {
+    for (const item of state._lastProcessedResponse.newItems) {
+      if (
+        item.type === 'tool_call_item' &&
+        item.agent === state._currentAgent &&
+        item.rawItem.type === 'function_call' &&
+        completed.has(item.rawItem.callId)
+      ) {
+        suppressedToolCalls.add(item.rawItem);
+      }
+    }
   }
   checkCancellation(state._context);
   markAcceptedResponseProcessingStarted(state);
@@ -241,7 +290,8 @@ export function applyTurnResult<
   }
   if (
     resetTurnPersistence &&
-    turnResult.nextStep.type === 'next_step_run_again'
+    turnResult.nextStep.type === 'next_step_run_again' &&
+    !turnResult.nextStep.checkpointReason
   ) {
     state.resetTurnPersistence();
   }
@@ -249,6 +299,12 @@ export function applyTurnResult<
     responseAccepted && turnResult.nextStep.type === 'next_step_final_output'
       ? { ...turnResult.nextStep, responseAccepted: true }
       : turnResult.nextStep;
+  if (
+    turnResult.nextStep.type === 'next_step_interruption' ||
+    turnResult.nextStep.type === 'next_step_final_output'
+  ) {
+    state._sessionApprovalContinuation = false;
+  }
   state._finalOutputSource =
     turnResult.nextStep.type === 'next_step_final_output'
       ? (turnResult.finalOutputSource ?? 'turn_resolution')
@@ -314,10 +370,9 @@ export async function resumeInterruptedTurn<
     state.getInterruptions(),
   );
   const pendingHandoffs = state._lastProcessedResponse?.handoffs ?? [];
-  const preparation =
-    localToolDecided || pendingHandoffs.length > 0
-      ? await beforeResumedSideEffects?.()
-      : undefined;
+  // The local Session owns the continuation even when this decision belongs
+  // to a child. Only resumedSideEffects below controls an immediate append.
+  const preparation = await beforeResumedSideEffects?.();
   let unfilteredHandoffInput: ResumedSessionWritePreparation['handoffInput'];
   const turnResult = await resolveInterruptedTurn<TContext>(
     state._currentAgent,
@@ -385,6 +440,12 @@ export async function resumeInterruptedTurn<
     resetTurnPersistence: false,
     onStepItems: unfilteredHandoffInput ? undefined : onStepItems,
   });
+  // Input admission can commit separately before the next model request.
+  // Its persistence offset says nothing about the resolved approval.
+  state._sessionApprovalContinuation =
+    preparation !== undefined &&
+    (turnResult.nextStep.type === 'next_step_run_again' ||
+      turnResult.nextStep.type === 'next_step_handoff');
   finishCommittedNativeActions(state);
 
   if (turnResult.nextStep.type === 'next_step_run_again') {
@@ -462,7 +523,9 @@ export function handleInterruptedOutcome<
     case 'rerun_turn':
       // Preserve interruption context for preparation of the next model turn.
       setContinuingInterruptedTurn(true);
-      state._currentStep = undefined;
+      state._currentStep = state._sessionApprovalContinuation
+        ? outcome.nextStep
+        : undefined;
       return { shouldReturn: false, shouldContinue: true };
     case 'advance_step':
       setContinuingInterruptedTurn(false);

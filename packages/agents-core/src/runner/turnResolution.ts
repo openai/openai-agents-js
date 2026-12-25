@@ -1,3 +1,4 @@
+import { checkToolWorker } from './providerRecords';
 import { nativeActionName, validateNativeAction } from './nativeToolBinding';
 import {
   getLocalCompactionPairKey,
@@ -5,7 +6,10 @@ import {
 } from './toolResultCorrelation';
 import { z } from 'zod';
 import { Agent } from '../agent';
-import { getAgentToolSourceAgent } from '../agentToolSourceRegistry';
+import {
+  getAgentToolHandoffConfig,
+  getAgentToolSourceAgent,
+} from '../agentToolSourceRegistry';
 import type { RunResult } from '../result';
 import type { Handoff, HandoffInputData } from '../handoff';
 import { ModelBehaviorError, ModelRefusalError, UserError } from '../errors';
@@ -20,7 +24,11 @@ import {
 import logger, { logToolActionWarning } from '../logger';
 import { ModelResponse } from '../model';
 import type { RunConfig, Runner, ToolErrorFormatter } from '../run';
-import { hasResumableCallbackTool, RunState } from '../runState';
+import {
+  deferredAgentToolApprovals,
+  hasResumableCallbackTool,
+  RunState,
+} from '../runState';
 import {
   getCurrentTurnFunctionOutputs,
   interruptedCallbackOutputs,
@@ -344,6 +352,7 @@ function validateAgentToolSources<TContext>(
     return;
   }
   for (const run of functionRuns) {
+    getAgentToolHandoffConfig(run.tool)?.checkDeadline();
     const sourceAgent = getAgentToolSourceAgent(run.tool);
     if (sourceAgent) {
       validateAgent(sourceAgent);
@@ -912,6 +921,8 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
               args.toolErrorFormatter,
               args.signal,
               validate,
+              args.state._currentAgentSpan,
+              () => checkToolWorker(args.runner, args.state),
             )
           : await executeApplyPatchOperations(
               args.agent,
@@ -922,6 +933,8 @@ async function executeShellAndApplyPatchActionsInOrder<TContext>(args: {
               args.toolErrorFormatter,
               args.signal,
               validate,
+              args.state._currentAgentSpan,
+              () => checkToolWorker(args.runner, args.state),
             );
       results.push(...items);
       if (
@@ -1291,6 +1304,11 @@ export async function resolveInterruptedTurn<TContext>(
     },
   );
 
+  let resumeFailure: { error: unknown } | undefined;
+  const onResumeFailure = (error: unknown) => {
+    resumeFailure ??= { error };
+  };
+  const deferredCalls: ProcessedResponse<TContext>['functions'] = [];
   const functionResults = await executeFunctionToolCalls(
     agent,
     functionToolRuns,
@@ -1299,34 +1317,58 @@ export async function resolveInterruptedTurn<TContext>(
     toolErrorFormatter,
     agentToolParentRunConfig,
     signal,
+    undefined,
+    (error, run) => {
+      onResumeFailure(error);
+      if (run) deferredCalls.push(run);
+    },
   );
 
-  // Computer actions may require approval; only pending approved actions are executed on resume.
-  let resumeFailure: { error: unknown } | undefined;
-  let localResults: RunItem[] = [];
-  if (pendingComputerActions.length > 0) {
+  // Retain each completed call before the next approval can fail.
+  const localResults: RunItem[] = [];
+  let computerIndex = 0;
+  for (const action of pendingComputerActions) {
+    if (resumeFailure) break;
     try {
-      localResults = await executeComputerActions(
-        agent,
-        pendingComputerActions,
-        runner,
-        state,
-        undefined,
-        toolErrorFormatter,
-        signal,
+      localResults.push(
+        ...(await executeComputerActions(
+          agent,
+          [action],
+          runner,
+          state,
+          undefined,
+          toolErrorFormatter,
+          signal,
+        )),
       );
+      computerIndex++;
     } catch (error) {
-      // Commit completed siblings through the same partial step as native failures.
-      // The computer and the following local actions still need their approvals.
-      resumeFailure = { error };
-      localResults = pendingApprovalItems.filter(
-        (item) =>
-          item.agent === agent &&
-          (item.rawItem.type === 'computer_call' ||
-            item.rawItem.type === 'shell_call' ||
-            item.rawItem.type === 'apply_patch_call'),
-      );
+      onResumeFailure(error);
     }
+  }
+  if (resumeFailure) {
+    // Only retain approvals for work the runner deferred. Completed siblings
+    // publish their own results, including any new nested interruptions.
+    const deferredComputers = new Set(
+      pendingComputerActions
+        .slice(computerIndex)
+        .map((run) => run.toolCall.callId),
+    );
+    localResults.push(
+      ...pendingApprovalItems.filter(({ agent: owner, rawItem }) => {
+        if (owner !== agent) return false;
+        if (rawItem.type === 'function_call')
+          return deferredCalls.some(
+            (run) => run.toolCall.callId === rawItem.callId,
+          );
+        return (
+          (rawItem.type === 'computer_call' &&
+            deferredComputers.has(rawItem.callId)) ||
+          rawItem.type === 'shell_call' ||
+          rawItem.type === 'apply_patch_call'
+        );
+      }),
+    );
   }
 
   if (!resumeFailure && (shellRuns.length > 0 || applyPatchRuns.length > 0)) {
@@ -1334,9 +1376,7 @@ export async function resolveInterruptedTurn<TContext>(
       agent,
       sourceItems: originalPreStepItems,
       shellActions: shellRuns,
-      onResumeFailure: (error) => {
-        resumeFailure = { error };
-      },
+      onResumeFailure,
       applyPatchActions: applyPatchRuns,
       runner,
       state,
@@ -1406,14 +1446,30 @@ export async function resolveInterruptedTurn<TContext>(
 
   const additionalInterruptions = collectInterruptions([], localResults);
 
+  let collectedResults = 0;
   if (resumeFailure) {
+    // Equal child requests are rebound by occurrence in parent call order.
+    // Only deferred calls lack a result. Hosted MCP approvals follow the batch.
+    for (const run of functionToolRuns) {
+      if (deferredCalls.includes(run)) {
+        additionalInterruptions.push(
+          ...deferredAgentToolApprovals(state, run, pendingApprovalItems),
+        );
+      } else {
+        additionalInterruptions.push(
+          ...collectInterruptions([functionResults[collectedResults++]]),
+        );
+      }
+    }
     for (const approval of additionalInterruptions) {
       const identity = getApprovalIdentity(approval);
       if (identity) addApprovalIdentity(pendingApprovalIdentities, identity);
     }
   }
   const hostedMcpApprovals = await handleHostedMcpApprovals({
+    checkWorker: () => checkToolWorker(runner, state),
     deferDecisions: Boolean(resumeFailure),
+    onResumeFailure,
     requests: (processedResponse.mcpApprovalRequests ?? []).filter(
       (run) => !suppressedToolCalls.has(run.requestItem.rawItem),
     ),
@@ -1493,7 +1549,7 @@ export async function resolveInterruptedTurn<TContext>(
 
   if (resumeFailure) {
     const pending = collectInterruptions(
-      functionResults,
+      functionResults.slice(collectedResults),
       additionalInterruptions,
     );
     const partial = new SingleStepResult(
@@ -1748,6 +1804,7 @@ export async function resolveTurnAfterModelResponse<
 
   if (processedResponse.mcpApprovalRequests.length > 0) {
     await handleHostedMcpApprovals({
+      checkWorker: () => checkToolWorker(runner, state),
       requests: processedResponse.mcpApprovalRequests.filter(
         (run) => !suppressedToolCalls.has(run.requestItem.rawItem),
       ),
@@ -1842,7 +1899,11 @@ export async function resolveTurnAfterModelResponse<
   }
   const potentialFinalOutput =
     typeof lastMessageText === 'undefined'
-      ? undefined
+      ? !refusal &&
+        !excludeCommentary &&
+        newResponse.output.some((item) => item.type === 'clock_call_output')
+        ? ''
+        : undefined
       : getOutputText(newResponse, { excludeCommentary }) || lastMessageText;
 
   // Keep looping if any tool output placeholders still require an approval follow-up.
@@ -1893,6 +1954,23 @@ export async function resolveTurnAfterModelResponse<
     }
   }
 
+  if (
+    newResponse.checkpointReason ||
+    (newResponse.endTurn === false && !refusal)
+  ) {
+    return new SingleStepResult(
+      originalInput,
+      newResponse,
+      preStepItems,
+      newItems,
+      {
+        type: 'next_step_run_again',
+        ...(newResponse.checkpointReason && {
+          checkpointReason: newResponse.checkpointReason,
+        }),
+      },
+    );
+  }
   const isMissingStructuredFinalOutput =
     agent.outputType !== 'text' && !potentialFinalOutput;
 

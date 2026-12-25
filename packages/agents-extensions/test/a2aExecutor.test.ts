@@ -2,6 +2,8 @@ import { z } from 'zod';
 import {
   Agent,
   MemorySession,
+  Usage,
+  computerTool,
   RunContext,
   RunState,
   tool,
@@ -99,6 +101,36 @@ function setup(options?: A2AExecutorOptions) {
 }
 
 describe('A2AExecutor', () => {
+  it('disposes the computer when a model checkpoint terminates the task', async () => {
+    const computer = {
+      screenshot: () => 'image',
+      click: vi.fn(),
+      doubleClick: vi.fn(),
+      scroll: vi.fn(),
+      type: vi.fn(),
+      wait: vi.fn(),
+      move: vi.fn(),
+      keypress: vi.fn(),
+      drag: vi.fn(),
+    };
+    const dispose = vi.fn();
+    const model = new ScriptedModel([
+      { output: [], usage: new Usage(), checkpointReason: 'yield' },
+    ]);
+    const agent = new Agent({
+      name: 'Stock',
+      model,
+      tools: [computerTool({ computer: { create: () => computer, dispose } })],
+    });
+    const task = await server(agent).sendMessage(request(), context);
+    expect(task).toMatchObject({
+      status: { state: TaskState.TASK_STATE_FAILED },
+    });
+    expect(model.calls).toHaveLength(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledWith(expect.objectContaining({ computer }));
+  });
+
   it('runs a local agent and exposes one typed artifact', async () => {
     const { handler, model } = setup();
     const task = await handler.sendMessage(
@@ -123,6 +155,36 @@ describe('A2AExecutor', () => {
       { content: 'Stock\n{"sku":42}' },
     ]);
   });
+  it.each(['', ' \n'])(
+    'preserves blank tool output %j in task artifacts',
+    async (output) => {
+      const agent = new Agent({
+        name: 'Backup',
+        model: new ScriptedModel([
+          [functionCall('backup', {}, { callId: 'backup-1' })],
+        ]),
+        toolUseBehavior: 'stop_on_first_tool',
+        tools: [
+          tool({
+            name: 'backup',
+            description: 'Back up a file.',
+            parameters: z.object({}),
+            execute: async () => output,
+          }),
+        ],
+      });
+      const client = clientFor(server(agent));
+      const task = await client.sendMessage('Back up my file');
+      if (!('status' in task)) throw new Error('Expected a task.');
+      const expected = {
+        status: { state: TaskState.TASK_STATE_COMPLETED },
+        artifacts: [{ parts: [{ content: { $case: 'text', value: output } }] }],
+      };
+      expect(task).toMatchObject(expected);
+      expect(await client.getTask(task.id)).toMatchObject(expected);
+    },
+  );
+
   // Build the outgoing part without using the lossy JSON-RPC decoder.
   const nullData: Part = {
     ...Part.fromJSON({}),

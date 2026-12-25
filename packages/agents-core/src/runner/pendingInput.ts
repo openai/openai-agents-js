@@ -1,9 +1,15 @@
 import { UserError } from '../errors';
 import { RunInputItem } from '../items';
-import { RunState } from '../runState';
+import type { RunState } from '../runState';
 import type { AgentInputItem } from '../types';
+import { isDeadlineRenewal } from './providerRecords';
 import { getAgentInputItemKey } from './items';
 import { mapOwnedInputItemsAfterContextProcessing } from './sessionPersistence';
+import type { NextStep } from './steps';
+
+// Only live calls share this window. A restored checkpoint must never reopen it.
+// Parallel function calls can finish in either order.
+export const deferredInputTools = new WeakMap<NextStep, { active: number }>();
 
 type PendingInputPreparation = {
   turnInput: AgentInputItem[];
@@ -17,6 +23,47 @@ type PendingInputPreparation = {
  * Resolves which staged occurrences reached the model after filtering.
  */
 export function selectPendingInputForAdmission(
+  state: RunState<any, any>,
+  pendingItems: RunInputItem[],
+  preparation: PendingInputPreparation,
+): RunInputItem[] {
+  const step = state._currentStep;
+  if (
+    step?.type !== 'next_step_run_again' ||
+    step.checkpointReason !== 'reasoning_deadline_exceeded'
+  )
+    return selectFilteredItems(pendingItems, preparation);
+
+  // Retry the previously admitted occurrence without appending it a second time.
+  // Older identical updates in history cannot renew the current checkpoint.
+  const retry = step.renewalInputId
+    ? state._generatedItems.find(
+        (item): item is RunInputItem =>
+          item.type === 'input_item' && item.inputId === step.renewalInputId,
+      )
+    : undefined;
+  const candidates = retry ? [retry, ...pendingItems] : pendingItems;
+  const selected = selectFilteredItems(candidates, preparation);
+  if (
+    !selected.some(
+      (item) =>
+        isDeadlineRenewal(item.rawItem) &&
+        candidates.some(
+          (source) =>
+            source.inputId === item.inputId &&
+            isDeadlineRenewal(source.rawItem),
+        ),
+    )
+  )
+    throw new UserError(
+      'Resuming an expired reasoning deadline requires a fresh 24h renewal. Stage it with state.addInput() and preserve it in the model input filter.',
+    );
+  return retry
+    ? selected.filter((item) => item.inputId !== retry.inputId)
+    : selected;
+}
+
+function selectFilteredItems(
   pendingItems: RunInputItem[],
   preparation: PendingInputPreparation,
 ): RunInputItem[] {
@@ -148,6 +195,16 @@ export function commitPendingInput(
   const newlyStagedItems = preparedQueueIsIntact
     ? state._pendingInput.slice(sourceItems.length)
     : state._pendingInput.filter((item) => !sourceItemSet.has(item));
+  const step = state._currentStep;
+  if (
+    step?.type === 'next_step_run_again' &&
+    step.checkpointReason === 'reasoning_deadline_exceeded'
+  ) {
+    const renewal = admittedItems.find((item) =>
+      isDeadlineRenewal(item.rawItem),
+    );
+    if (renewal) step.renewalInputId = renewal.inputId;
+  }
   state._generatedItems.push(...admittedItems);
   state._pendingInput = [
     ...(preparedQueueIsIntact

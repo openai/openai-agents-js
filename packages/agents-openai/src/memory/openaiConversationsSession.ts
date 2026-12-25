@@ -1,3 +1,4 @@
+import { isTimingInput } from '@openai/agents-core/utils/internal';
 import OpenAI from 'openai';
 import type { AgentInputItem, Session } from '@openai/agents-core';
 import { getDefaultOpenAIClient, getDefaultOpenAIKey } from '../defaults';
@@ -76,6 +77,18 @@ export class OpenAIConversationsSession
             type: 'message',
             role: 'system',
             content: normalizeSystemMessageContent(message.content),
+          },
+        ];
+      }
+
+      if (item.type === 'message' && item.role === 'developer') {
+        // Preserve the OpenAI role without treating an instruction as assistant output.
+        const { id, type, role, content, status } = item;
+        return [
+          {
+            type: 'unknown',
+            id,
+            providerData: { type, role, content, status },
           },
         ];
       }
@@ -276,6 +289,10 @@ export class OpenAIConversationsSession
     items: AgentInputItem[],
     operation: 'append' | 'replace',
   ): Promise<void> {
+    if (items.some(isTimingInput))
+      throw new UserError(
+        'Conversations cannot store persistent reasoning history.',
+      );
     if (!items.length) {
       return;
     }

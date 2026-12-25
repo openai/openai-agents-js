@@ -292,6 +292,10 @@ export const prepareRunErrorFinalOutput = async <
     handlerResult.finalOutput,
   );
   validateRunErrorFinalOutput(state._currentAgent, outputText);
+  if (error instanceof MaxTurnsExceededError && state.checkpointReason) {
+    // The fallback settles the run without admitting held progress to the Session.
+    state._currentTurnPersistedItemCount = state._generatedItems.length;
+  }
   streamResult?._hideFinalOutput();
   state._lastTurnResponse = undefined;
   state._lastProcessedResponse = undefined;

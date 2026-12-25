@@ -25,6 +25,8 @@ type HandleHostedMcpApprovalsParams<TContext> = {
   functionResults: FunctionToolResult<TContext>[];
   appendIfNew: (item: RunItem) => void;
   deferDecisions?: boolean;
+  checkWorker?: () => void;
+  onResumeFailure?: (error: unknown) => void;
   resolveApproval?: ResolveApproval;
   resolveRejectionMessage?: ResolveRejectionMessage;
 };
@@ -45,11 +47,26 @@ export async function handleHostedMcpApprovals<TContext>({
   functionResults,
   appendIfNew,
   deferDecisions,
+  checkWorker,
+  onResumeFailure,
   resolveApproval,
   resolveRejectionMessage,
 }: HandleHostedMcpApprovalsParams<TContext>): Promise<HandleHostedMcpApprovalsResult> {
   const pendingApprovals = new Set<RunToolApprovalItem>();
   const pendingApprovalKeys = new Set<string>();
+
+  function canDecide() {
+    if (deferDecisions) return false;
+    try {
+      checkWorker?.();
+      return true;
+    } catch (error) {
+      if (!onResumeFailure) throw error;
+      onResumeFailure(error);
+      deferDecisions = true;
+      return false;
+    }
+  }
 
   for (const approvalRequest of requests) {
     const rawItem = approvalRequest.requestItem.rawItem;
@@ -68,8 +85,9 @@ export async function handleHostedMcpApprovals<TContext>({
     const approvalIdentity = getHostedMcpApprovalRequestIdentity(rawItem);
     const approvalRequestId = approvalIdentity?.requestId;
 
+    const active = canDecide();
     const approvalDecision =
-      !deferDecisions && typeof resolveApproval === 'function'
+      active && typeof resolveApproval === 'function'
         ? resolveApproval(rawItem)
         : undefined;
 
@@ -103,11 +121,14 @@ export async function handleHostedMcpApprovals<TContext>({
       continue;
     }
 
-    if (!deferDecisions && toolData?.on_approval && approvalRequestId) {
-      const approvalResult = await toolData.on_approval(
-        state._context,
-        approvalRequest.requestItem,
-      );
+    const approvalResult =
+      active && toolData?.on_approval && approvalRequestId
+        ? await toolData.on_approval(
+            state._context,
+            approvalRequest.requestItem,
+          )
+        : undefined;
+    if (approvalResult && approvalRequestId && canDecide()) {
       if (approvalResult.approve) {
         state.approve(approvalRequest.requestItem);
       } else {

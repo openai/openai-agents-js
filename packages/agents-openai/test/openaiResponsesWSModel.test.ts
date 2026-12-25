@@ -11,6 +11,9 @@ import OpenAI from 'openai';
 import type { ResponseStreamEvent as OpenAIResponseStreamEvent } from 'openai/resources/responses/responses';
 import {
   ModelBehaviorError,
+  Agent,
+  run,
+  RunState,
   type ModelRequest,
   setTraceProcessors,
   setTracingDisabled,
@@ -195,6 +198,219 @@ describe('OpenAIResponsesWSModel', () => {
     TestWebSocket.reset();
   });
 
+  it('rejects inherited prompt tools before opening a WebSocket for the clock', async () => {
+    const model = new OpenAIResponsesWSModel(createFakeClient(), 'gpt-ws');
+    const agent = new Agent({
+      name: 'Worker',
+      model,
+      prompt: { promptId: 'pmpt_test' },
+      modelSettings: {
+        reasoning: { experimental: { persistent: { deadline: '24h' } } },
+      },
+    });
+    await expect(run(agent, 'Start')).rejects.toThrow('explicit tools');
+    expect(TestWebSocket.instances).toHaveLength(0);
+  });
+
+  it.each([false, true])(
+    'validates the actual WebSocket terminal and retains completed slots, stream=%s',
+    async (stream) => {
+      const model = new OpenAIResponsesWSModel(createFakeClient(), 'gpt-ws');
+      const request: ModelRequest = {
+        systemInstructions: undefined,
+        input: 'ping',
+        modelSettings: {
+          reasoning: { experimental: { persistent: { deadline: '24h' } } },
+        },
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: false,
+      };
+      const reason = 'reasoning_deadline_exceeded';
+      const item = {
+        type: 'reasoning',
+        id: 'rs',
+        summary: [],
+        encrypted_content: 'opaque',
+      };
+      let terminal = 'response.incomplete';
+      TestWebSocket.onCreate = (socket) =>
+        socket.onSend(() => {
+          socket.queueJSON({
+            type: 'response.output_item.done',
+            output_index: 0,
+            item,
+            sequence_number: 0,
+          });
+          socket.queueJSON({
+            type: terminal,
+            response: {
+              id: 'resp',
+              status: 'incomplete',
+              incomplete_details: { reason },
+              output: [],
+            },
+            sequence_number: 1,
+          });
+        });
+      const read = async () => {
+        if (!stream) return withTrace('test', () => model.getResponse(request));
+        for await (const event of model.getStreamedResponse(request))
+          if (event.type === 'response_done') return event.response;
+        throw new Error('Missing terminal response.');
+      };
+      try {
+        expect(await read()).toMatchObject({
+          checkpointReason: reason,
+          output: [{ id: 'rs' }],
+        });
+        terminal = 'response.failed';
+        await expect(read()).rejects.toThrow('response.failed');
+      } finally {
+        await model.close();
+      }
+    },
+  );
+
+  it.each([
+    { sent: false, timeoutMs: 5000 },
+    { sent: true, timeoutMs: 5000 },
+    { sent: false, timeoutMs: undefined },
+    { sent: false, timeoutMs: 5000, reconnect: true },
+  ])(
+    'counts a renewal only after WS dispatch, sent=$sent, timeout=$timeoutMs, reconnect=$reconnect',
+    async ({ sent, timeoutMs, reconnect }) => {
+      const client = createFakeClient();
+      const model = new OpenAIResponsesWSModel(client, 'gpt-ws');
+      const agent = new Agent({
+        name: 'Worker',
+        model,
+        modelSettings: {
+          timeoutMs,
+          reasoning: { experimental: { persistent: { deadline: '24h' } } },
+        },
+      });
+      const controller = new AbortController();
+      let sends = 0;
+      TestWebSocket.onCreate = (socket) =>
+        socket.onSend(() => {
+          if (++sends === 1)
+            socket.queueJSON({
+              type: 'response.incomplete',
+              sequence_number: 0,
+              response: {
+                id: 'paused',
+                status: 'incomplete',
+                incomplete_details: { reason: 'reasoning_deadline_exceeded' },
+                output: [],
+              },
+            });
+          else controller.abort();
+        });
+      try {
+        const pause = await run(agent, 'Go', { maxTurns: 2 });
+        pause.state.addInput([
+          OpenAIResponsesWSModel.persistentReasoningUpdate(),
+        ]);
+        if (reconnect) {
+          const socket = TestWebSocket.instances[0]!;
+          socket.send = () => {
+            socket.close();
+            throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
+          };
+          TestWebSocket.onCreate = () => controller.abort();
+        } else if (!sent)
+          client._callApiKey.mockImplementationOnce(async () => {
+            controller.abort();
+            return false;
+          });
+        const result = await run(agent, pause.state, {
+          stream: true,
+          signal: controller.signal,
+        });
+        if (timeoutMs === undefined)
+          await expect(result.completed).rejects.toThrow('Request was aborted');
+        else await result.completed;
+        if (reconnect) expect(TestWebSocket.instances[1].sent).toHaveLength(0);
+        expect(sends).toBe(sent ? 2 : 1);
+        expect(result.currentTurn).toBe(sends);
+        const restored = await RunState.fromString(
+          agent,
+          result.state.toString(),
+        );
+        expect(restored.hasRemainingTurns).toBe(!sent);
+        if (!sent)
+          expect(restored.checkpointReason).toBe('reasoning_deadline_exceeded');
+      } finally {
+        await model.close();
+      }
+    },
+  );
+
+  it('preserves envelope success on collapsed WebSocket local shell turns', async () => {
+    const model = new OpenAIResponsesWSModel(createFakeClient(), 'gpt-ws');
+    const message = {
+      type: 'message',
+      id: 'm',
+      role: 'assistant',
+      status: 'completed',
+      phase: 'commentary',
+      content: [{ type: 'output_text', text: 'Working', annotations: [] }],
+    };
+    const call = {
+      type: 'shell_call',
+      id: 's',
+      call_id: 'c',
+      action: { commands: ['echo offline'] },
+      status: 'completed',
+    };
+    TestWebSocket.onCreate = (socket) =>
+      socket.onSend(() => {
+        socket.queueJSON({
+          type: 'response.output_item.done',
+          item: message,
+          output_index: 0,
+          sequence_number: 0,
+        });
+        socket.queueJSON({
+          type: 'response.completed',
+          response: { id: 'resp', output: [call] },
+          sequence_number: 1,
+        });
+      });
+    const read = (hosted: boolean) =>
+      withTrace('test', () =>
+        model.getResponse({
+          input: 'Go',
+          systemInstructions: undefined,
+          tracing: false,
+          outputType: 'text',
+          handoffs: [],
+          tools: [
+            {
+              type: 'shell',
+              name: 'shell',
+              environment: hosted
+                ? { type: 'container_auto' }
+                : { type: 'local' },
+            },
+          ],
+          modelSettings: {
+            reasoning: { experimental: { persistent: { deadline: '24h' } } },
+          },
+        }),
+      );
+    try {
+      expect((await read(false)).output.map((i) => i.type)).toEqual([
+        'message',
+        'shell_call',
+      ]);
+      await expect(read(true)).rejects.toBeInstanceOf(ModelBehaviorError);
+    } finally {
+      await model.close();
+    }
+  });
   it('sends keepalive pings and clears heartbeat timeouts on pong', async () => {
     vi.useFakeTimers();
     try {

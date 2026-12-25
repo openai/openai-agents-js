@@ -574,6 +574,10 @@ function snapshotScriptedResponse(
   const snapshot: ModelResponse = {
     output: snapshotTestingValue(response.output),
     usage: snapshotUsage(response.usage),
+    ...(response.endTurn !== undefined && { endTurn: response.endTurn }),
+    ...(response.checkpointReason && {
+      checkpointReason: response.checkpointReason,
+    }),
     ...(typeof response.responseId === 'undefined'
       ? {}
       : { responseId: response.responseId }),
@@ -750,6 +754,8 @@ async function* streamResponse(
     type: 'response_done',
     response: {
       id: response.responseId!,
+      endTurn: response.endTurn,
+      checkpointReason: response.checkpointReason,
       requestId: response.requestId,
       usage: {
         requests: response.usage.requests,

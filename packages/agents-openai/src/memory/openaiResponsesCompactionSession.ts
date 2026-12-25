@@ -1,3 +1,4 @@
+import { skipsAutomaticCompaction } from '@openai/agents-core/utils/internal';
 import OpenAI from 'openai';
 import {
   getLogger,
@@ -244,6 +245,15 @@ export class OpenAIResponsesCompactionSession
       let completeApprovalGroups = true;
       if (ownership !== undefined) {
         if (!modelExchange) return null;
+        // The latest owned exchange remains available to an explicit force request.
+        if (
+          modelExchange.opaque ||
+          modelExchange.items.some(skipsAutomaticCompaction)
+        ) {
+          this.responseId = modelExchange.responseId;
+          this.lastStore = args.store;
+          return null;
+        }
         if (
           (args.compactionMode ?? this.compactionMode) ===
             'previous_response_id' &&
@@ -389,6 +399,12 @@ export class OpenAIResponsesCompactionSession
     const compacted = await this.client.responses.compact(compactRequest);
 
     const outputItems = normalizeCompactionOutputItems(compacted.output ?? []);
+    if (
+      outputItems.some(
+        (item) => item.type === 'configuration_update' && item.reasoning,
+      )
+    )
+      throw new UserError('Compaction cannot change reasoning settings.');
     const outputCompactionCandidateItems =
       selectCompactionCandidateItems(outputItems);
     const marker = this.replayRetainedUserMessages
@@ -413,6 +429,7 @@ export class OpenAIResponsesCompactionSession
           previousItems,
         });
       } finally {
+        // Even a successful replacement can evict items, so reload both views on demand.
         this.compactionCandidateItems = undefined;
         this.sessionItems = undefined;
         this.retainedWindow = undefined;
@@ -426,8 +443,6 @@ export class OpenAIResponsesCompactionSession
       );
       throw error;
     }
-    this.compactionCandidateItems = outputCompactionCandidateItems;
-    this.sessionItems = outputItems;
     this.retainedWindow = retainedWindow;
 
     logger.debug('compact: done %o', {
@@ -527,8 +542,7 @@ export class OpenAIResponsesCompactionSession
       return;
     }
 
-    // Detach caller-owned input before queuing the write so storage and both
-    // compaction views see the same values, preserving opaque provider metadata.
+    // Detach caller-owned input before queuing the write, preserving opaque provider metadata.
     const snapshot = snapshotTestingValue(items);
     await this.runMutationOperation(async () => {
       const ownsGeneration = this.ownsCompaction(ownership);
@@ -540,32 +554,21 @@ export class OpenAIResponsesCompactionSession
           this.retainedWindow.length += snapshot.length;
         }
       }
+      // A write may commit before rejecting, and the store may drop older items on append.
+      // The next compaction must use the history the store retained.
+      this.responseId = undefined;
+      this.compactionCandidateItems = undefined;
+      this.sessionItems = undefined;
       try {
         await this.underlyingSession.addItems(snapshot);
       } catch (error) {
         this.retainedWindow = undefined;
-        // The backend may have committed before its acknowledgement was lost. Cached history
-        // cannot distinguish that outcome, so force the next compaction decision to reload it.
-        this.compactionCandidateItems = undefined;
-        this.sessionItems = undefined;
         throw error;
       } finally {
         this.mutationGeneration = {};
       }
       if (ownsGeneration && ownership) {
         this.compactionOwnership.set(ownership, this.mutationGeneration);
-      }
-      if (this.compactionCandidateItems) {
-        const candidates = selectCompactionCandidateItems(snapshot);
-        if (candidates.length > 0) {
-          this.compactionCandidateItems = [
-            ...this.compactionCandidateItems,
-            ...candidates,
-          ];
-        }
-      }
-      if (this.sessionItems) {
-        this.sessionItems = [...this.sessionItems, ...snapshot];
       }
     });
   }

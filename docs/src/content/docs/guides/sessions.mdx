@@ -204,9 +204,14 @@ Output guardrails impose a stricter boundary when an approved function-tool resu
 | `model` | `OpenAI.ResponsesModel` | Model used for compaction requests. Defaults to the SDK's current default OpenAI model. |
 | `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | Controls whether compaction uses server response chaining or local input items. |
 | `maxRollbackItems` | `number` | Maximum number of stored items in a rollback snapshot. Omit for unlimited snapshots. Use a positive integer smaller than `Number.MAX_SAFE_INTEGER`. |
+| `replayRetainedUserMessages` | `boolean` | On new runs with local history, send the leading user messages retained by standalone compaction to both the model and the input guardrails. Defaults to `false`. |
 | `shouldTriggerCompaction` | `(context) => boolean \| Promise<boolean>` | Custom trigger hook based on `responseId`, `compactionMode`, candidate items, and current session items. |
 
 `compactionMode: 'previous_response_id'` is useful when you are already chaining turns with Responses API response IDs. `compactionMode: 'input'` rebuilds compaction requests from the current session items instead, which is helpful when the response chain is unavailable or you want the underlying session contents to be the source of truth.
+
+When you enable `replayRetainedUserMessages`, reuse the same wrapper and make it the only writer to the underlying session. If anything else changes the session, discard the wrapper. A new wrapper must successfully compact the session itself before it can replay retained messages.
+
+Replay requires the full session history to start with the retained user messages followed by the latest compaction item. Runs with `sessionInputCallback`, `callModelInputFilter`, or server-managed history keep their usual input selection, as do handoffs and resumed runs. Replaying messages can increase token usage and trigger another automatic compaction.
 
 `runCompaction(args)` options:
 

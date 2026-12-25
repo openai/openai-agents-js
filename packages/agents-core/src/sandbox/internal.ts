@@ -28,6 +28,7 @@ export {
   copyValidatedMountEffectivePaths,
   copyTrustedMountCredentialRebindProvenance,
   configuredMountCredentialFields,
+  getLiveSandboxSessionKey,
   liveMountCredentialAuthorityMatches,
   liveMountEnvironmentAuthorityMatches,
   liveMountRuntimeAuthorityMatches,

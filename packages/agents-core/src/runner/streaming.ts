@@ -5,6 +5,7 @@ import {
   RunRawModelStreamEvent,
 } from '../events';
 import {
+  RunProviderItem,
   RunCompactionItem,
   RunHandoffCallItem,
   RunHandoffOutputItem,
@@ -69,6 +70,7 @@ function getRunItemStreamEventName(
   if (item instanceof RunReasoningItem) {
     return 'reasoning_item_created';
   }
+  if (item instanceof RunProviderItem) return 'provider_item_created';
   if (item instanceof RunCompactionItem) {
     return 'compaction_item_created';
   }

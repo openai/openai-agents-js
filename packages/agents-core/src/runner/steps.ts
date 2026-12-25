@@ -17,6 +17,9 @@ export const nextStepSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('next_step_run_again'),
+    checkpointReason: z.string().min(1).optional(),
+    // An admitted renewal may outlive a failed local write before dispatch.
+    renewalInputId: z.string().min(1).optional(),
   }),
   z.object({
     type: z.literal('next_step_interruption'),

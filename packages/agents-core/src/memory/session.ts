@@ -222,6 +222,8 @@ export interface OpenAIResponsesCompactionAwareSession extends Session {
       responseId?: string;
       reasoningItemIdPolicy?: 'preserve' | 'omit';
       replayedRetainedUsers?: true;
+      /** A request override prevents proving full model-visible history. */
+      opaque?: true;
     },
   ):
     | Promise<OpenAIResponsesCompactionResult | null>

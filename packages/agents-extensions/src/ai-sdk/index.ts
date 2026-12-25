@@ -1,3 +1,4 @@
+import { rejectPersistentReasoning } from '@openai/agents-core/utils/internal';
 import type {
   JSONSchema7,
   LanguageModelV2CallOptions,
@@ -890,6 +891,8 @@ function hasOpenAIRetryStop(
  * @returns The wrapped model.
  */
 export class AiSdkModel implements Model {
+  /** @internal */
+  readonly persistentReasoningMode = 'unsupported' as const;
   #model: LanguageModelCompatible;
   #options: AiSdkModelOptions;
   #logger = getLogger('openai-agents:extensions:ai-sdk');
@@ -1000,6 +1003,7 @@ export class AiSdkModel implements Model {
   }
 
   async getResponse(request: ModelRequest) {
+    rejectPersistentReasoning(request.modelSettings, request.input);
     return withOptionalGenerationSpan(request.tracing, async (span) => {
       try {
         if (span) {
@@ -1300,6 +1304,7 @@ export class AiSdkModel implements Model {
   async *getStreamedResponse(
     request: ModelRequest,
   ): AsyncIterable<ResponseStreamEvent> {
+    rejectPersistentReasoning(request.modelSettings, request.input);
     const span = request.tracing ? createGenerationSpan() : undefined;
     try {
       if (span) {

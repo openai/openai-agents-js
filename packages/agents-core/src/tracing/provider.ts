@@ -2,8 +2,18 @@ import { getCurrentSpan, getCurrentTrace } from './context';
 import { supportsProcessLifecycleEvents } from '@openai/agents-core/_shims';
 import { tracing } from '../config';
 import logger, { logModelAndToolActionError } from '../logger';
-import { MultiTracingProcessor, TracingProcessor } from './processor';
-import { NoopSpan, Span, SpanData, SpanOptions } from './spans';
+import {
+  type AgentRunRef,
+  MultiTracingProcessor,
+  TracingProcessor,
+} from './processor';
+import {
+  type AgentSpanData,
+  NoopSpan,
+  Span,
+  SpanData,
+  SpanOptions,
+} from './spans';
 import { NoopTrace, Trace, TraceOptions } from './traces';
 import {
   defaultTracingIdGenerator,
@@ -91,6 +101,23 @@ export class TraceProvider {
 
   setDisabled(disabled: boolean): void {
     this.#disabled = disabled;
+  }
+
+  /** @internal Only the runner can identify agent work across nested spans. */
+  _notifyAgentActivity(
+    span: Span<AgentSpanData> | undefined,
+    notify: (
+      processor: TracingProcessor,
+      agent: AgentRunRef,
+    ) => void | Promise<void>,
+  ): void {
+    if (!span || span.spanId === NOOP_TRACE_OR_SPAN_ID || this.#disabled)
+      return;
+    const agent = Object.freeze({ traceId: span.traceId, spanId: span.spanId });
+    this.#multiProcessor._notifyAgentActivity(
+      (processor) => notify(processor, agent),
+      () => !this.#disabled && span.endedAt === null,
+    );
   }
 
   setIdGenerator(idGenerator?: Partial<TracingIdGenerator>): void {

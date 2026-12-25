@@ -97,6 +97,7 @@ export {
 export { assistant, system, user } from './helpers/message';
 export {
   extractAllTextOutput,
+  RunProviderItem,
   RunCompactionItem,
   RunInputItem,
   RunHandoffCallItem,

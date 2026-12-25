@@ -117,6 +117,33 @@ export type HandoffEnabledFunction<TContext = UnknownContext> = (args: {
   agent: Agent<any, any>;
 }) => Promise<boolean>;
 
+// Only SDK-created callbacks guarantee a fixed recipient. A custom callback
+// can choose a different agent even when it has a declared target.
+const fixedTargets = new WeakMap<
+  Handoff<any, any>['onInvokeHandoff'],
+  Agent<any, any>
+>();
+
+/** @internal */
+export function getFixedHandoffTarget(handoff: Handoff<any, any>) {
+  return fixedTargets.get(handoff.onInvokeHandoff);
+}
+
+// Clones preserve the enabled function unless explicitly overridden. Retain
+// boolean configuration without evaluating a dynamic predicate during restore.
+const booleanHandoffOptions = new WeakMap<
+  HandoffEnabledFunction<any>,
+  { isEnabled?: HandoffEnabledOption<any> }
+>();
+
+/** @internal */
+export function getStaticHandoffEnablement(
+  handoff: Handoff<any, any>,
+): boolean | undefined {
+  const option = booleanHandoffOptions.get(handoff.isEnabled)?.isEnabled;
+  return typeof option === 'boolean' ? option : undefined;
+}
+
 type HandoffErrorFunction<TContext> = (
   context: RunContext<TContext>,
   error: unknown,
@@ -286,6 +313,9 @@ export class Handoff<
           }
         : this.onInvokeHandoff);
     const cloned = new Handoff(agent, onInvokeHandoff);
+    if (overrides.agent && !overrides.onInvokeHandoff) {
+      fixedTargets.set(onInvokeHandoff, agent);
+    }
 
     cloned.agentName =
       overrides.agentName ??
@@ -447,6 +477,7 @@ export function handoff<
   }
 
   const handoff = new Handoff(agent, onInvokeHandoff);
+  fixedTargets.set(onInvokeHandoff, agent);
 
   handoff.errorFunction = config.errorFunction;
 
@@ -458,6 +489,9 @@ export function handoff<
     };
   } else if (typeof config.isEnabled === 'boolean') {
     handoff.isEnabled = async () => config.isEnabled as boolean;
+    booleanHandoffOptions.set(handoff.isEnabled, config);
+  } else {
+    booleanHandoffOptions.set(handoff.isEnabled, { isEnabled: true });
   }
 
   if (hasInputType) {

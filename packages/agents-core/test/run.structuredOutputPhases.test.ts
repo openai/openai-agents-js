@@ -64,6 +64,36 @@ describe('Runner output phases', () => {
     expect(result.finalOutput).toEqual({ answer: 'done' });
   });
 
+  it.each([false, true])(
+    'keeps timing metadata out of split answers, stream=%s',
+    async (stream) => {
+      const reminder = {
+        type: 'current_time_reminder' as const,
+        id: 'time',
+        current_time: '2026-12-23T00:00:00Z',
+      };
+      const output = [
+        reminder,
+        assistantMessage('{"answer":'),
+        reasoning,
+        commentary,
+        assistantMessage('"done"}', { phase: 'final_answer' }),
+      ];
+      const agent = structuredAgent(output).clone({
+        modelSettings: {
+          reasoning: { experimental: { persistent: { deadline: '24h' } } },
+        },
+      });
+      const runner = new Runner();
+      const result = stream
+        ? await runner.run(agent, 'test', { stream: true })
+        : await runner.run(agent, 'test');
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toEqual({ answer: 'done' });
+      expect(result.history.slice(1)).toEqual(output);
+    },
+  );
+
   it('uses the last non-commentary message for an unsegmented structured response', async () => {
     const agent = structuredAgent([
       assistantMessage('Earlier text.'),

@@ -43,6 +43,38 @@ describe('model tracing parent', () => {
     setTraceProcessors([]);
   });
 
+  it('sends untraced requests without requiring or extending a trace', async () => {
+    const processor = new RecordingProcessor();
+    setTraceProcessors([processor]);
+    setTracingDisabled(false);
+    const chat = vi.fn().mockResolvedValue({
+      id: 'chat-response',
+      choices: [{ message: { content: 'done' } }],
+    });
+    const responses = vi.fn().mockResolvedValue({
+      id: 'response-id',
+      status: 'completed',
+      output: [],
+    });
+    const client = {
+      chat: { completions: { create: chat } },
+      responses: { create: responses },
+    } as unknown as OpenAI;
+    const request = { ...modelRequest(), tracing: false };
+
+    for (const model of [
+      new OpenAIChatCompletionsModel(client, 'gpt-test'),
+      new OpenAIResponsesModel(client, 'gpt-test'),
+    ]) {
+      await model.getResponse(request);
+      await withTrace('outer', () => model.getResponse(request));
+    }
+
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(responses).toHaveBeenCalledTimes(2);
+    expect(processor.spansEnded).toHaveLength(0);
+  });
+
   it('uses the explicit parent for Chat Completions generation spans', async () => {
     const processor = new RecordingProcessor();
     setTraceProcessors([processor]);

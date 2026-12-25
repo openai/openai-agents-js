@@ -1,3 +1,5 @@
+import type { SingleStepResult } from './steps';
+import { hasHistoryOverride } from './providerRecords';
 import { checkCancellation } from '../runner/cooperativeCancellation';
 import { getLocalCompactionPairKey } from './toolResultCorrelation';
 import {
@@ -23,6 +25,9 @@ import {
   capturePendingSessionWriteTerminalFinalization,
   clearPendingSessionWriteTerminalProducer,
   getPendingSessionWriteAppendItems,
+  isLocalSessionToolOutput,
+  ownsSessionInput,
+  validSessionWriteRange,
   pendingStreamInputs,
   type PendingStreamInput,
   RunState,
@@ -54,9 +59,9 @@ import {
 import {
   buildRunItemPersistencePlan as buildCanonicalRunItemPersistencePlan,
   getBlockedOutputSessionSnapshotRunItems,
-  hasBlockedOutputExecutionEffect,
   hasPendingApprovedToolInputCompaction,
   hasTerminalToolOutputSource,
+  shouldDeferInterruptedSessionItems,
   selectRunItemIndexesForBlockedOutput,
   type RunItemPersistencePlan,
 } from './blockedOutputPersistence';
@@ -92,6 +97,7 @@ export type ResumedSessionWritePreparation = {
   readonly sessionId: string;
   readonly reasoningItemIdPolicy: ReasoningItemIdPolicy;
   handoffInput?: PendingSessionWrite['handoffInput'];
+  unpublishedApprovals?: true;
 };
 
 const SESSION_LIMIT_UNSET = Symbol('sessionLimitUnset');
@@ -131,10 +137,15 @@ export function getSessionCompactionState(
   return binding;
 }
 
-export function bindSessionCompactionState(
+// Bind the local store before model work. An ID lookup can itself fail, so
+// publishing an accepted model checkpoint must not depend on another lookup.
+const checkpointSessionIds = new WeakMap<RunState<any, any>, string>();
+
+export function bindRunSessionState(
   state: RunState<any, any>,
   binding: SessionCompactionState | undefined,
 ): void {
+  checkpointSessionIds.delete(state);
   if (binding) {
     sessionCompactionStates.set(state, binding);
   }
@@ -165,11 +176,13 @@ export function prepareSessionCompactionExchange(
     return () => {};
   }
   binding.modelExchange = undefined;
+  const opaque = hasHistoryOverride(state._lastModelSettings);
   const snapshot = structuredClone(input);
   const reasoningItemIdPolicy = state._reasoningItemIdPolicy;
   return (output, responseId) => {
     binding.modelExchange = {
       items: [...snapshot, ...structuredClone(output)],
+      ...(opaque ? { opaque: true } : {}),
       responseId,
       reasoningItemIdPolicy,
       ...(replayedRetainedUsers ? { replayedRetainedUsers: true } : {}),
@@ -367,6 +380,55 @@ function getComparableSessionItems(
   );
 }
 
+// Only a new model turn can introduce an unpublished batch. Resolving a
+// partial decision must keep the previously published siblings visible.
+export function getMixedTurnSessionWrite(
+  preparation: ResumedSessionWritePreparation | undefined,
+  turn: SingleStepResult,
+  hasOutputGuardrail: boolean,
+): SessionPersistenceOptions | undefined {
+  if (
+    !preparation ||
+    turn.nextStep.type !== 'next_step_interruption' ||
+    !turn.newStepItems.some(isLocalSessionToolOutput) ||
+    shouldDeferInterruptedSessionItems(preparation.state, hasOutputGuardrail)
+  )
+    return undefined;
+
+  // Reuse the operation's identity, never the earlier handoff payload.
+  const { session, state, sessionId, reasoningItemIdPolicy } = preparation;
+  return {
+    compactionMode: 'input',
+    resumedSessionWritePreparation: {
+      session,
+      state,
+      sessionId,
+      reasoningItemIdPolicy,
+      unpublishedApprovals: true,
+    },
+  };
+}
+
+export async function bindCheckpointSession(
+  state: RunState<any, any>,
+  session: Session,
+  input: AgentInputItem[] | undefined,
+) {
+  // A replacement owns its own recovery evidence and never uses the append journal.
+  if (input && trimToLatestCompaction(input)[0]?.type === 'compaction') return;
+  if (!checkpointSessionIds.has(state)) {
+    checkCancellation(state._context);
+    const id =
+      state._currentTurnSessionHistoryTransactionSessionId ??
+      (await session.getSessionId());
+    if (!id)
+      throw new UserError(
+        'Cannot prepare a Session append without a session ID.',
+      );
+    checkpointSessionIds.set(state, id);
+  }
+}
+
 export async function prepareResumedSessionWrite(
   session: Session,
   state: RunState<any, any>,
@@ -381,14 +443,20 @@ export async function prepareResumedSessionWrite(
       'A resumed Session append requires exclusive ownership of its RunState.',
     );
   }
-  if (state._currentStep?.type !== 'next_step_interruption') {
+  if (
+    !state.checkpointReason &&
+    state._currentStep?.type !== 'next_step_interruption' &&
+    !state._sessionApprovalContinuation
+  ) {
     throw new UserError(
-      'Only interrupted tool work can prepare a resumed Session append.',
+      'Only interrupted tool work or a model checkpoint can prepare a resumed Session append.',
     );
   }
 
   checkCancellation(state._context);
-  const sessionId = await session.getSessionId();
+  const sessionId =
+    (state._isCheckpointWrite ? checkpointSessionIds.get(state) : undefined) ??
+    (await session.getSessionId());
   if (sessionId.length === 0) {
     throw new UserError(
       'Cannot prepare a Session append without a session ID.',
@@ -427,6 +495,7 @@ function checkpointPreparedResumedSessionWrite(options: {
   session: Session;
   state: RunState<any, any>;
   preparation: ResumedSessionWritePreparation;
+  checkpointInput?: AgentInputItem[];
   items: AgentInputItem[];
   alreadyPersistedCount: number;
   persistedItemCount: number;
@@ -453,8 +522,7 @@ function checkpointPreparedResumedSessionWrite(options: {
   }
   if (
     state._pendingSessionWrite !== undefined ||
-    state._generatedItems.length !== persistedItemCount ||
-    persistedItemCount <= alreadyPersistedCount ||
+    !validSessionWriteRange(options, state._generatedItems.length) ||
     items.length === 0 ||
     preparation.reasoningItemIdPolicy !== reasoningItemIdPolicy
   ) {
@@ -470,7 +538,13 @@ function checkpointPreparedResumedSessionWrite(options: {
     );
   }
   const pendingItems = {
+    ...(preparation.unpublishedApprovals && {
+      unpublishedApprovals: true as const,
+    }),
     sessionId: preparation.sessionId,
+    ...(options.checkpointInput?.length
+      ? { checkpointInput: options.checkpointInput }
+      : {}),
     alreadyPersistedCount,
     persistedItemCount,
     reasoningItemIdPolicy,
@@ -494,6 +568,8 @@ function checkpointPreparedResumedSessionWrite(options: {
     terminalToolFinalization:
       capturePendingSessionWriteTerminalFinalization(state),
   };
+  // A new append supersedes the compaction marker for the previous prefix.
+  state._currentTurnSessionWriteCompactedItemCount = undefined;
   state._pendingSessionWrite = structuredClone(pending);
   assertPendingSessionWriteOwnership(state, pending);
   return pending;
@@ -869,10 +945,10 @@ export async function reconcilePendingSessionWriteBeforeRun(
     serverManagesConversation: boolean;
     operationAlreadyOwned?: boolean;
   },
-): Promise<boolean> {
+): Promise<'publish_approvals' | undefined> {
   const pending = state._pendingSessionWrite;
   if (pending === undefined && !hasPendingStreamInput(state)) {
-    return false;
+    return;
   }
   if (
     options.operationAlreadyOwned === true &&
@@ -893,7 +969,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
         session,
         options.serverManagesConversation,
       );
-      return false;
+      return undefined;
     }
     assertPendingSessionWriteOwnership(state, pending);
     if (options.serverManagesConversation || session === undefined) {
@@ -901,13 +977,16 @@ export async function reconcilePendingSessionWriteBeforeRun(
         'A pending Session write requires the same ordinary local Session to resume safely.',
       );
     }
+    const recovered = pending.unpublishedApprovals
+      ? 'publish_approvals'
+      : undefined;
     if (pending.phase === 'compaction_pending') {
       await completePendingApprovedToolInputCompaction(
         session,
         state,
         restoredTerminalRange(state, pending),
       );
-      return true;
+      return recovered;
     }
     if (
       getEffectiveSessionReasoningItemIdPolicy(session, state) !==
@@ -993,7 +1072,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
     if (verifiedSelection && !readBack)
       verifiedCompactionSelections.set(compaction, verifiedSelection);
     await completePendingApprovedToolInputCompaction(session, state, readBack);
-    return true;
+    return recovered;
   } finally {
     releaseOperation?.();
   }
@@ -1103,13 +1182,11 @@ export function releaseUnusedSessionHistoryTransactionBinding(
   state: RunState<any, any>,
 ): void {
   if (
+    state._pendingSessionWrite !== undefined ||
     state._pendingSessionHistoryTransaction !== undefined ||
     state._currentTurnBlockedSessionStartIndex !== undefined ||
     state._currentTurnDeferredSessionItemIndexes.size > 0 ||
-    hasBlockedOutputExecutionEffect(
-      state._generatedItems,
-      state._currentTurnPersistedItemCount,
-    )
+    ownsSessionInput(state)
   ) {
     return;
   }
@@ -1374,30 +1451,38 @@ async function persistSessionRunItemPlan(options: {
     });
     return;
   }
-  await persistRunItemsToSession({
-    session,
-    state,
-    newRunItems: persistencePlan.runItemsToPersist,
-    runItemsToReplace: persistencePlan.runItemsToReplace,
-    processedRunItemCount: persistencePlan.processedRunItemCount,
-    deferredRunItemIndexes: persistencePlan.deferredRunItemIndexes,
-    useHistoryTransaction: persistencePlan.useHistoryTransaction,
-    transactionKind: persistencePlan.transactionKind,
-    extraInputItems: sessionInputItems,
-    lastResponseId: persistenceOptions.outputBlocked
-      ? undefined
-      : lastResponseId,
-    alreadyPersistedCount: persistencePlan.alreadyPersistedCount,
-    runCompaction:
-      persistenceOptions.outputBlocked === true
-        ? false
-        : (persistenceOptions.runCompaction ?? true),
-    compactionMode: persistenceOptions.compactionMode,
-    resumedSessionWritePreparation:
-      persistenceOptions.resumedSessionWritePreparation,
-    deferResumedSessionWrite:
-      persistenceOptions.deferResumedSessionWrite === true,
-  });
+  const release =
+    session && state._isCheckpointWrite && !state._resumedSessionWriteInProgress
+      ? acquireResumedSessionWriteOperation(state)
+      : undefined;
+  try {
+    await persistRunItemsToSession({
+      session,
+      state,
+      newRunItems: persistencePlan.runItemsToPersist,
+      runItemsToReplace: persistencePlan.runItemsToReplace,
+      processedRunItemCount: persistencePlan.processedRunItemCount,
+      deferredRunItemIndexes: persistencePlan.deferredRunItemIndexes,
+      useHistoryTransaction: persistencePlan.useHistoryTransaction,
+      transactionKind: persistencePlan.transactionKind,
+      extraInputItems: sessionInputItems,
+      lastResponseId: persistenceOptions.outputBlocked
+        ? undefined
+        : lastResponseId,
+      alreadyPersistedCount: persistencePlan.alreadyPersistedCount,
+      runCompaction:
+        persistenceOptions.outputBlocked === true
+          ? false
+          : (persistenceOptions.runCompaction ?? true),
+      compactionMode: persistenceOptions.compactionMode,
+      resumedSessionWritePreparation:
+        persistenceOptions.resumedSessionWritePreparation,
+      deferResumedSessionWrite:
+        persistenceOptions.deferResumedSessionWrite === true,
+    });
+  } finally {
+    release?.();
+  }
 }
 
 class SessionReconciliationRecoveryError extends Error {
@@ -2141,6 +2226,23 @@ export async function saveStreamInputToSession(
     }
     return;
   }
+  if (state?.checkpointReason) {
+    // A guarded pause owns its input, never the held output.
+    await persistSessionRunItemPlan({
+      session,
+      state,
+      persistencePlan: buildRunItemPersistencePlan(
+        state,
+        state._generatedItems.slice(0, state._currentTurnPersistedItemCount),
+        false,
+        false,
+      ),
+      sessionInputItems: sanitizedInput,
+      lastResponseId: undefined,
+      persistenceOptions: { runCompaction: false },
+    });
+    return;
+  }
   checkCancellation(runContext);
   if (!state) {
     await addSessionItems(session, sanitizedInput, runContext, compactionState);
@@ -2615,7 +2717,6 @@ async function persistRunItemsToSession(options: {
     alreadyPersistedCount,
     runCompaction,
     compactionMode,
-    resumedSessionWritePreparation,
     deferResumedSessionWrite = false,
   } = options;
 
@@ -2623,6 +2724,7 @@ async function persistRunItemsToSession(options: {
     return;
   }
 
+  let { resumedSessionWritePreparation } = options;
   if (
     state._pendingLegacyCompactionSessionItems !== undefined &&
     resumedSessionWritePreparation === undefined
@@ -2656,16 +2758,54 @@ async function persistRunItemsToSession(options: {
   ];
   const sanitizedItems = normalizeItemsForSessionPersistence(itemsToSave);
   const compactedItems = trimToLatestCompaction(sanitizedItems);
-  if (
-    resumedSessionWritePreparation &&
+  if (useHistoryTransaction || compactedItems[0]?.type === 'compaction') {
+    // Replacement and blocked output have their own recovery protocols.
+    resumedSessionWritePreparation = undefined;
+  }
+  const checkpointAppend =
+    !resumedSessionWritePreparation &&
+    state._isCheckpointWrite &&
     !useHistoryTransaction &&
-    compactedItems[0]?.type !== 'compaction'
-  ) {
+    compactedItems.length > 0 &&
+    compactedItems[0].type !== 'compaction' &&
+    validSessionWriteRange(
+      {
+        alreadyPersistedCount,
+        persistedItemCount: alreadyPersistedCount + processedRunItemCount,
+        checkpointInput: extraInputItems,
+      },
+      state._generatedItems.length,
+    );
+  if (checkpointAppend) {
+    state._currentTurnSessionWriteCompactedItemCount = undefined;
+    resumedSessionWritePreparation = await prepareResumedSessionWrite(
+      session,
+      state,
+    );
+    // Partial approval decisions already have their own preparation. This
+    // append belongs to the new approvals produced after a model pause.
+    if (state._currentStep?.type === 'next_step_interruption')
+      resumedSessionWritePreparation.unpublishedApprovals = true;
+  }
+  if (resumedSessionWritePreparation) {
+    // A filter can inject input on the resumed model turn. Bind this prefix
+    // to the ordinary append without granting history replacement authority.
+    if (
+      resumedSessionWritePreparation.unpublishedApprovals &&
+      state._currentTurnSessionHistoryTransactionSessionId === undefined
+    ) {
+      state._currentTurnSessionHistoryTransactionInputItems =
+        normalizeItemsForSessionPersistence(extraInputItems);
+    }
     checkpointPreparedResumedSessionWrite({
       session,
       state,
       preparation: resumedSessionWritePreparation,
       items: sanitizedItems,
+      checkpointInput:
+        checkpointAppend && state.checkpointReason
+          ? normalizeItemsForSessionPersistence(extraInputItems)
+          : undefined,
       alreadyPersistedCount,
       persistedItemCount: alreadyPersistedCount + processedRunItemCount,
       reasoningItemIdPolicy: frozenReasoningItemIdPolicy,

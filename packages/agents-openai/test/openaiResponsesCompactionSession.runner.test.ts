@@ -73,6 +73,51 @@ function startRun(
 }
 
 describe('Runner compaction ownership', () => {
+  it.each(['typed', 'legacy', 'reference', 'override'])(
+    'keeps manual compaction current when skipping %s history',
+    async (mode) => {
+      const { runner, session, compact, decision } = setup();
+      const model = new ScriptedModel([
+        [assistantMessage('A')],
+        [assistantMessage('B')],
+      ]);
+      const agent = new Agent({
+        name: 'Worker',
+        model,
+        modelSettings: { store: true },
+      });
+      decision.mockReturnValue(false);
+      await runner.run(agent, 'first', { session });
+      decision.mockClear();
+      decision.mockReturnValue(true);
+      const update = OpenAIResponsesModel.persistentReasoningUpdate();
+      const input: AgentInputItem[] =
+        mode === 'typed'
+          ? [update]
+          : mode === 'legacy'
+            ? [{ type: 'unknown', providerData: update }]
+            : mode === 'reference'
+              ? [{ type: 'unknown', id: 'ref', providerData: {} }]
+              : [user('again')];
+      agent.modelSettings.reasoning = {
+        experimental: { persistent: { deadline: '24h' } },
+      };
+      if (mode === 'override')
+        agent.modelSettings.providerData = { previous_response_id: 'external' };
+      if (mode === 'typed') agent.modelSettings.store = false;
+      await runner.run(agent, input, { session });
+      expect(decision).not.toHaveBeenCalled();
+      expect(compact).not.toHaveBeenCalled();
+      await session.runCompaction({ force: true });
+      expect(compact).toHaveBeenCalledOnce();
+      if (mode === 'typed')
+        expect(compact.mock.calls[0][0].input).toContainEqual(update);
+      else
+        expect(compact.mock.calls[0][0].previous_response_id).toBe(
+          'scripted-response-2',
+        );
+    },
+  );
   it('rejects an incompatible wrapper before retrying a failed streamed input write', async () => {
     const underlying = new MemorySession();
     const { session, runner } = setup(underlying);
@@ -335,6 +380,46 @@ describe('Runner compaction ownership', () => {
       expect(result.runContext.usage.totalTokens).toBe(10);
     },
   );
+
+  it('includes a terminal local tool result in manual compaction after a stored turn', async () => {
+    const { session, runner, compact, compacted, decision } = setup();
+    decision.mockReturnValue(false);
+    const agent = new Agent({
+      name: 'test',
+      model: new ScriptedModel([
+        [assistantMessage('first answer')],
+        [functionCall('lookup', '{}', { callId: 'lookup-1' })],
+      ]),
+      modelSettings: { store: true },
+      tools: [
+        tool({
+          name: 'lookup',
+          description: 'Look up a record.',
+          parameters: z.object({}),
+          execute: () => 'found',
+        }),
+      ],
+      toolUseBehavior: 'stop_on_first_tool',
+    });
+
+    await runner.run(agent, 'first', { session });
+    const result = await runner.run(agent, 'look it up', { session });
+    expect(result.finalOutput).toBe('found');
+    expect(compact).not.toHaveBeenCalled();
+
+    await session.runCompaction({ force: true });
+    expect(compact).toHaveBeenCalledTimes(1);
+    const request = compact.mock.calls[0][0];
+    expect(request).not.toHaveProperty('previous_response_id');
+    expect(request.input).toMatchObject([
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: [{ text: 'first answer' }] },
+      { role: 'user', content: 'look it up' },
+      { type: 'function_call', name: 'lookup', call_id: 'lookup-1' },
+      { type: 'function_call_output', call_id: 'lookup-1', output: 'found' },
+    ]);
+    expect(await session.getItems()).toEqual([compacted]);
+  });
 
   it.each([false, true])(
     'preserves terminal tool output absent from the model exchange (serialized=%s)',
@@ -1147,6 +1232,72 @@ describe('Runner compaction model visibility', () => {
       return super.addItems(kept);
     }
   }
+
+  it.each([1, 2])(
+    'uses the stored replacement for the next manual compaction (capacity=%i)',
+    async (capacity) => {
+      const { session, compact, decision } = setup(
+        new RollingSession(capacity),
+        'input',
+      );
+      const first = assistantMessage('first');
+      const last = assistantMessage('last');
+      compact.mockResolvedValueOnce({ output: [first, last] });
+      await session.addItems([user('hello')]);
+      await session.runCompaction({ force: true });
+
+      const expected = capacity === 1 ? [last] : [first, last];
+      expect(await session.getItems()).toEqual(expected);
+      await session.runCompaction();
+
+      expect(decision).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionItems: expected,
+          compactionCandidateItems: expected,
+        }),
+      );
+      expect(compact.mock.calls[1][0].input).toMatchObject(expected);
+    },
+  );
+
+  it('refuses forced compaction when a default read hides part of the replacement', async () => {
+    const { session, compact } = setup(new RollingSession(2, 1), 'input');
+    const output = [assistantMessage('first'), assistantMessage('last')];
+    compact.mockResolvedValueOnce({ output });
+    await session.addItems([user('hello')]);
+    await session.runCompaction({ force: true });
+
+    await expect(session.runCompaction({ force: true })).rejects.toThrow(
+      'Manual compaction input may be incomplete',
+    );
+    expect(compact).toHaveBeenCalledTimes(1);
+    expect(await session.getItems(2)).toEqual(output);
+  });
+
+  it('uses only the history retained by the store after an append', async () => {
+    const { session, compact, compacted, decision } = setup(
+      new RollingSession(2),
+    );
+    await session.addItems([user('expired'), user('retained')]);
+    decision.mockReturnValueOnce(false);
+    await session.runCompaction({ responseId: 'resp_old' });
+
+    await session.addItems([user('new')]);
+    await session.runCompaction();
+
+    expect(decision).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sessionItems: [user('retained'), user('new')],
+        compactionMode: 'input',
+        responseId: undefined,
+      }),
+    );
+    expect(compact.mock.calls[0][0].input).toMatchObject([
+      { role: 'user', content: 'retained' },
+      { role: 'user', content: 'new' },
+    ]);
+    expect(await session.getItems()).toEqual([compacted]);
+  });
 
   it.each([false, true])(
     'keeps the approval pair when a guardrail defers the first session write (stream=%s)',

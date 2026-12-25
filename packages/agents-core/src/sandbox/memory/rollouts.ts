@@ -229,9 +229,15 @@ function terminalMetadataForMemory<TContext>(
       has_final_output: true,
     };
   }
-  if (state._currentStep?.type === 'next_step_interruption') {
+  if (
+    (!exception && state.checkpointReason) ||
+    state._currentStep?.type === 'next_step_interruption'
+  ) {
+    // Keep local Session diagnostics out of the memory transcript.
     return {
-      terminal_state: 'interrupted',
+      terminal_state: state._pendingSessionWrite?.unpublishedApprovals
+        ? 'failed'
+        : 'interrupted',
       exception_type: null,
       exception_message: null,
       has_final_output: false,

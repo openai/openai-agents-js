@@ -2,10 +2,7 @@ import { UserError } from '@openai/agents-core';
 import OpenAI from 'openai';
 
 export type WebSocketMessageValue =
-  | string
-  | Blob
-  | ArrayBuffer
-  | ArrayBufferView;
+  string | Blob | ArrayBuffer | ArrayBufferView;
 
 export type ResponsesWebSocketKeepAliveOptions = {
   /**
@@ -260,8 +257,7 @@ export class ResponsesWebSocketConnection {
     keepAliveOptions: ResponsesWebSocketKeepAliveOptions = {},
   ): Promise<ResponsesWebSocketConnection> {
     const WebSocketCtor = (globalThis as any).WebSocket as
-      | (new (url: string, init?: unknown) => WebSocket)
-      | undefined;
+      (new (url: string, init?: unknown) => WebSocket) | undefined;
 
     if (!WebSocketCtor) {
       throw new UserError(
@@ -369,12 +365,13 @@ export class ResponsesWebSocketConnection {
     );
   }
 
-  async send(data: string): Promise<void> {
+  async send(data: string, onDispatch?: () => void): Promise<void> {
     if (this.#socket.readyState !== this.#socket.OPEN) {
       throw new ResponsesWebSocketInternalError('socket_not_open');
     }
 
     this.#socket.send(data);
+    onDispatch?.();
   }
 
   isReusable(): boolean {

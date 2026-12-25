@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   Agent,
   computerTool,
+  hostedMcpTool,
   MaxTurnsExceededError,
   MemorySession,
   Runner,
@@ -15,6 +16,7 @@ import {
   setTracingDisabled,
   tool,
   toolNamespace,
+  user,
   type AgentInputItem,
   type Session,
   type SessionHistoryTransactionArgs,
@@ -26,6 +28,8 @@ import { handoff, type HandoffInputData } from '../src/handoff';
 import { removeAllTools } from '../src/extensions/handoffFilters';
 import * as protocol from '../src/types/protocol';
 import { attachClientToolSearchExecutor } from '../src/tool';
+import { buildMemoryRolloutPayload } from '../src/sandbox/memory/rollouts';
+import { SandboxRuntimeManager } from '../src/sandbox/runtime';
 import { ScriptedModel, modelResponder } from '../src/testing';
 import {
   createApprovalRun,
@@ -191,18 +195,16 @@ function createApprovalRunWithToolSearch(
     toolSearchExecute,
   );
 
+  const searchCall = {
+    type: 'tool_search_call',
+    id: 'tool-search-item',
+    status: 'completed',
+    arguments: {},
+    providerData: { call_id: 'tool-search-call' },
+  } as protocol.ToolSearchCallItem;
   const model = new ScriptedModel([
     modelResponder(() => ({
-      output: [
-        {
-          type: 'tool_search_call',
-          id: 'tool-search-item',
-          status: 'completed',
-          arguments: {},
-          providerData: { call_id: 'tool-search-call' },
-        } as protocol.ToolSearchCallItem,
-        functionToolCall(),
-      ],
+      output: [searchCall, functionToolCall()],
       usage: new Usage(),
     })),
     modelResponder(() => ({
@@ -216,13 +218,554 @@ function createApprovalRunWithToolSearch(
     tools: [approvalTool, toolSearch],
     toolUseBehavior,
   });
-  return { agent, model, toolSearchExecute };
+  return { agent, model, toolSearchExecute, searchCall };
+}
+
+function childCall() {
+  return {
+    ...functionToolCall('nested-1'),
+    name: 'child',
+    arguments: '{"input":"go"}',
+  };
+}
+
+function chargeCall() {
+  return { ...functionToolCall('charge-1'), name: 'charge' };
+}
+
+function chargeTool(execute: () => Promise<string>) {
+  return tool({
+    name: 'charge',
+    description: 'Charge once.',
+    parameters: z.object({}),
+    execute,
+  });
+}
+
+function hostedApproval() {
+  return {
+    type: 'hosted_tool_call',
+    name: 'mcp_approval_request',
+    id: 'request-1',
+    status: 'completed',
+    providerData: {
+      type: 'mcp_approval_request',
+      id: 'request-1',
+      server_label: 'lookup',
+      name: 'lookup_record',
+      arguments: '{}',
+    },
+  } as const;
+}
+
+function lookupTool() {
+  return hostedMcpTool({
+    serverLabel: 'lookup',
+    serverUrl: 'https://example.test/mcp',
+    requireApproval: 'always',
+  });
 }
 
 describe('resumed Session write recovery', () => {
   beforeAll(() => {
     setTracingDisabled(true);
   });
+
+  it.each(['non_streamed', 'streamed'] as const)(
+    'keeps the published sibling visible on a failed partial decision (%s)',
+    async (mode) => {
+      const session = new UncertainAppendSession();
+      const { agent, execute } = createApprovalRun();
+      const model = new ScriptedModel([
+        [functionToolCall('one'), functionToolCall('two')],
+        [fakeModelMessage('done')],
+      ]);
+      const both = agent.clone({ model });
+      const first = await runOnce(mode, both, 'go', session);
+      first.state.approve(first.interruptions[0]!);
+      session.failNextAppend('before');
+      await expect(runOnce(mode, both, first.state, session)).rejects.toThrow(
+        /append/,
+      );
+      expect(first.interruptions.map((item) => item.rawItem)).toMatchObject([
+        { callId: 'two' },
+      ]);
+      const restored = await RunState.fromString(both, first.state.toString());
+      expect(
+        restored.getInterruptions().map((item) => item.rawItem),
+      ).toMatchObject([{ callId: 'two' }]);
+      restored.approve(restored.getInterruptions()[0]!);
+      expect((await runOnce(mode, both, restored, session)).finalOutput).toBe(
+        'done',
+      );
+      expect(execute).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('reconciles a client tool search alongside an approval after a lost reply', async () => {
+    const { agent, toolSearchExecute, searchCall } =
+      createApprovalRunWithToolSearch();
+    const session = new UncertainAppendSession();
+    const model = new ScriptedModel([
+      [functionToolCall('first')],
+      modelResponder(() => {
+        session.failNextAppend('after');
+        return {
+          output: [searchCall, functionToolCall('notify-1')],
+          usage: new Usage(),
+        };
+      }),
+    ]);
+    const searchable = agent.clone({ model });
+    const { state, interruptions } = await run(searchable, 'go', { session });
+    state.reject(interruptions[0]!);
+    const injected = user('search context');
+    await expect(
+      run(searchable, state, {
+        session,
+        callModelInputFilter: ({ modelData }) => ({
+          ...modelData,
+          input: [injected, ...modelData.input],
+        }),
+      }),
+    ).rejects.toThrow(/append/);
+    expect(state.getInterruptions()).toEqual([]);
+    const writes = session.addCalls;
+    const recovered = await run(searchable, state, { session });
+    expect(recovered.interruptions.map((item) => item.rawItem)).toMatchObject([
+      { callId: 'notify-1' },
+    ]);
+    expect(model.calls).toHaveLength(2);
+    expect(toolSearchExecute).toHaveBeenCalledOnce();
+    expect(session.addCalls).toBe(writes);
+    expect(
+      (await session.getItems()).filter(
+        (item) => item.type === 'message' && item.role === 'user',
+      ),
+    ).toMatchObject([{}, injected]);
+  });
+
+  it.each([
+    { nested: false, lostReply: false },
+    { nested: false, lostReply: true },
+    { nested: true, lostReply: false },
+    { nested: true, lostReply: true },
+  ])(
+    'publishes one hosted approval after confirmation ($nested, $lostReply)',
+    async ({ nested, lostReply }) => {
+      const session = new UncertainAppendSession();
+      const { agent } = createApprovalRun();
+      const child = new Agent({
+        name: 'Child',
+        model: new ScriptedModel([[hostedApproval()]]),
+        tools: [lookupTool()],
+      });
+      const model = new ScriptedModel([
+        [functionToolCall('first')],
+        [nested ? childCall() : hostedApproval(), chargeCall()],
+      ]);
+      const payment = agent.clone({
+        model,
+        tools: [
+          ...agent.tools,
+          lookupTool(),
+          child.asTool({
+            toolName: 'child',
+            toolDescription: 'Run the child.',
+          }),
+          chargeTool(async () => {
+            if (lostReply) session.failNextAppend('after');
+            return 'receipt';
+          }),
+        ],
+      });
+      const first = await run<typeof payment, unknown>(payment, 'go', {
+        session,
+      });
+      first.state.reject(first.interruptions[0]!);
+      const requests: unknown[] = [];
+      async function stream(state: typeof first.state) {
+        const result = await run(payment, state, { session, stream: true });
+        const consume = async () => {
+          for await (const event of result) {
+            if (
+              event.type === 'run_item_stream_event' &&
+              event.name === 'tool_approval_requested'
+            )
+              requests.push(event.item.rawItem);
+          }
+        };
+        await Promise.all([consume(), result.completed]);
+        return result;
+      }
+      if (lostReply) {
+        await expect(stream(first.state)).rejects.toThrow(/append/);
+        expect(requests).toEqual([]);
+        expect(first.state.getInterruptions()).toEqual([]);
+      }
+      const state = lostReply
+        ? await RunState.fromString(payment, first.state.toString())
+        : first.state;
+      const confirmed = await stream(state);
+      expect(confirmed.interruptions.map((item) => item.rawItem)).toMatchObject(
+        [{ id: 'request-1' }],
+      );
+      expect(requests).toMatchObject([{ id: 'request-1' }]);
+      expect(model.calls).toHaveLength(2);
+    },
+  );
+
+  it.each(['nested', 'turn limit', 'filtered input'] as const)(
+    'restores a mixed pause across a %s continuation',
+    async (scenario) => {
+      const session = new UncertainAppendSession();
+      const { agent } = createApprovalRun();
+      const child = new Agent({
+        name: 'Child',
+        model: new ScriptedModel([
+          [hostedApproval()],
+          [fakeModelMessage('done')],
+        ]),
+        tools: [lookupTool()],
+      });
+      const model = new ScriptedModel([
+        [scenario === 'nested' ? childCall() : functionToolCall('first')],
+        [chargeCall(), functionToolCall('notify-1')],
+      ]);
+      const charge = vi.fn(async () => {
+        session.failNextAppend('after');
+        return 'receipt';
+      });
+      const payment = agent.clone({
+        model,
+        tools: [
+          ...agent.tools,
+          child.asTool({
+            toolName: 'child',
+            toolDescription: 'Run the child.',
+          }),
+          chargeTool(charge),
+        ],
+      });
+      const first = await run<typeof payment, unknown>(payment, 'go', {
+        session,
+      });
+      first.state.approve(first.interruptions[0]!);
+      let state = first.state;
+      if (scenario !== 'filtered input') {
+        await expect(
+          run(payment, state, { session, maxTurns: 1 }),
+        ).rejects.toBeInstanceOf(MaxTurnsExceededError);
+        state = await RunState.fromString(payment, state.toString());
+      }
+      const injected = user('additional context');
+      const runner = new Runner({
+        callModelInputFilter: ({ modelData }) =>
+          scenario === 'filtered input'
+            ? { ...modelData, input: [injected, ...modelData.input] }
+            : modelData,
+      });
+      await expect(
+        runner.run(payment, state, {
+          session,
+          maxTurns: 2,
+          reasoningItemIdPolicy: 'omit',
+        }),
+      ).rejects.toThrow(/append acknowledgement lost/);
+      expect(state.getInterruptions()).toEqual([]);
+      const restored = await RunState.fromString(payment, state.toString());
+      const writes = session.addCalls;
+      const recovered = await run(payment, restored, { session, maxTurns: 2 });
+      expect(recovered.interruptions.map((item) => item.rawItem)).toMatchObject(
+        [{ callId: 'notify-1' }],
+      );
+      expect(session.addCalls).toBe(writes);
+      expect(model.calls).toHaveLength(2);
+      expect(charge).toHaveBeenCalledOnce();
+      if (scenario === 'filtered input')
+        expect(await session.getItems()).toContainEqual(injected);
+    },
+  );
+
+  it.each(['cancellation', 'model error'] as const)(
+    'keeps approval recovery after input admission and %s',
+    async (failure) => {
+      const controller = new AbortController();
+      class AdmissionSession extends UncertainAppendSession {
+        override async addItems(items: AgentInputItem[]) {
+          if (
+            failure === 'cancellation' &&
+            items.some(
+              (item) => item.type === 'message' && item.content === 'extra',
+            )
+          ) {
+            controller.abort(new Error('cancel admission'));
+          }
+          await super.addItems(items);
+        }
+      }
+      const session = new AdmissionSession();
+      const { agent, execute } = createApprovalRun();
+      const charge = vi.fn(async () => {
+        session.failNextAppend('after');
+        return 'receipt';
+      });
+      const model = new ScriptedModel([
+        [functionToolCall('first')],
+        ...(failure === 'model error'
+          ? [
+              modelResponder(() => {
+                throw new Error('model offline');
+              }),
+            ]
+          : []),
+        [chargeCall(), functionToolCall('notify-1')],
+        [fakeModelMessage('done')],
+      ]);
+      const payment = agent.clone({
+        model,
+        tools: [...agent.tools, chargeTool(charge)],
+      });
+      const first = await run<typeof payment, unknown>(payment, 'go', {
+        session,
+      });
+      first.state.addInput('extra');
+      first.state.approve(first.interruptions[0]!);
+      await expect(
+        run(payment, first.state, { session, signal: controller.signal }),
+      ).rejects.toThrow(/cancel admission|model offline/);
+      expect(first.state.pendingInput).toEqual([]);
+      const saved = first.state.toString();
+      const state = await RunState.fromString(payment, saved);
+      const failed = await run(payment, state, { session, stream: true });
+      await expect(failed.completed).rejects.toThrow(/acknowledgement lost/);
+      expect(failed.interruptions).toEqual([]);
+      const writes = session.addCalls;
+      const calls = model.calls.length;
+      const recovered = await run(payment, failed.state, { session });
+      expect(recovered.interruptions.map((item) => item.rawItem)).toMatchObject(
+        [{ callId: 'notify-1' }],
+      );
+      expect(session.addCalls).toBe(writes);
+      expect(model.calls).toHaveLength(calls);
+      recovered.state.approve(recovered.interruptions[0]!);
+      expect(
+        (await run(payment, recovered.state, { session })).finalOutput,
+      ).toBe('done');
+      expect(charge).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledTimes(2);
+      const history = await session.getItems();
+      expect(
+        history.filter(
+          (item) => item.type === 'message' && item.content === 'extra',
+        ),
+      ).toHaveLength(1);
+      expect(
+        history.filter(
+          (item) =>
+            item.type === 'function_call_result' && item.callId === 'charge-1',
+        ),
+      ).toHaveLength(1);
+    },
+  );
+
+  it('rejects an aborted mixed turn after saving the completed sibling', async () => {
+    const session = new UncertainAppendSession();
+    const { agent } = createApprovalRun();
+    const controller = new AbortController();
+    const reason = new Error('cancel payment');
+    const model = new ScriptedModel([
+      [functionToolCall('first')],
+      [functionToolCall('notify-1'), chargeCall()],
+    ]);
+    const payment = agent.clone({
+      model,
+      tools: [
+        ...agent.tools,
+        chargeTool(async () => {
+          controller.abort(reason);
+          return 'receipt';
+        }),
+      ],
+    });
+    const first = await run(payment, 'go', { session });
+    first.state.reject(first.interruptions[0]!);
+    await expect(
+      run(payment, first.state, { session, signal: controller.signal }),
+    ).rejects.toBe(reason);
+    expect(
+      first.state.getInterruptions().map((item) => item.rawItem),
+    ).toMatchObject([{ callId: 'notify-1' }]);
+    expect(
+      (await session.getItems()).filter(
+        (item) =>
+          item.type === 'function_call_result' && item.callId === 'charge-1',
+      ),
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    { mode: 'non_streamed', failure: 'before' },
+    { mode: 'non_streamed', failure: 'after' },
+    { mode: 'streamed', failure: 'before' },
+    { mode: 'streamed', failure: 'after' },
+  ] as const)(
+    'publishes the original mixed-turn approval after recovery ($mode, $failure)',
+    async ({ mode, failure }) => {
+      const session = new UncertainAppendSession();
+      const { agent, execute } = createApprovalRun();
+      let gate: ReturnType<UncertainAppendSession['blockNextRead']> | undefined;
+      const charge = vi.fn(async () => {
+        if (mode === 'streamed') gate = session.blockNextRead();
+        session.failNextAppend(failure);
+        return 'receipt';
+      });
+      const hostedFirst = failure === 'after';
+      const model = new ScriptedModel([
+        [hostedFirst ? hostedApproval() : functionToolCall('first')],
+        [chargeCall(), functionToolCall('notify-1')],
+        [fakeModelMessage('done')],
+      ]);
+      const payment = agent.clone({
+        model,
+        tools: [
+          ...agent.tools,
+          ...(hostedFirst ? [lookupTool()] : []),
+          chargeTool(charge),
+        ],
+      });
+      const first = await runOnce(mode, payment, 'go', session);
+      first.state.reject(first.interruptions[0]!);
+      let state = first.state;
+      if (hostedFirst && mode === 'streamed') {
+        await expect(
+          run(payment, state, { session, maxTurns: 1 }),
+        ).rejects.toBeInstanceOf(MaxTurnsExceededError);
+        state = await RunState.fromString(payment, state.toString());
+      }
+      // Capture the failure at enqueue time, before the live state can change again.
+      const rollouts: ReturnType<typeof buildMemoryRolloutPayload>[] = [];
+      const memory = vi
+        .spyOn(SandboxRuntimeManager.prototype, 'enqueueMemoryGeneration')
+        .mockImplementationOnce(async (current, args) => {
+          rollouts.push(
+            buildMemoryRolloutPayload(current, {
+              rolloutId: 'failure',
+              exception: args.exception,
+            }),
+          );
+        });
+      try {
+        if (mode === 'streamed') {
+          const failed = await run(payment, state, {
+            session,
+            stream: true,
+            maxTurns: 3,
+          });
+          const events: string[] = [];
+          const consume = async () => {
+            for await (const event of failed) {
+              if (event.type === 'run_item_stream_event')
+                events.push(event.name);
+            }
+          };
+          const finished = Promise.all([
+            expect(failed.completed).rejects.toThrow(/append/),
+            expect(consume()).rejects.toThrow(/append/),
+          ]);
+          await vi.waitFor(() => expect(gate).toBeDefined());
+          await Promise.race([gate!.started, finished]);
+          try {
+            expect(failed.interruptions).toEqual([]);
+            expect(
+              failed.newItems.some(
+                (item) => item.type === 'tool_approval_item',
+              ),
+            ).toBe(false);
+            expect(events).not.toContain('tool_approval_requested');
+          } finally {
+            gate!.release();
+          }
+          await finished;
+          expect(events).not.toContain('tool_approval_requested');
+          expect(
+            failed.newItems.some((item) => item.type === 'tool_approval_item'),
+          ).toBe(false);
+          expect(failed.interruptions).toEqual([]);
+          state = failed.state;
+        } else {
+          await expect(run(payment, state, { session })).rejects.toThrow(
+            /append/,
+          );
+        }
+      } finally {
+        memory.mockRestore();
+      }
+      expect(charge).toHaveBeenCalledOnce();
+      expect(state.getInterruptions()).toEqual([]);
+      expect(rollouts).toHaveLength(1);
+      expect(rollouts[0]).not.toHaveProperty('interruptions');
+      expect(rollouts[0].terminal_metadata).toMatchObject({
+        terminal_state: 'failed',
+        exception_type: null,
+        exception_message: null,
+      });
+      expect(JSON.stringify(rollouts[0])).not.toContain(
+        failure === 'before'
+          ? 'append rejected before commit'
+          : 'append acknowledgement lost after commit',
+      );
+      if (failure === 'after') {
+        const saved = JSON.stringify(state);
+        expect(JSON.parse(saved).$schemaVersion).toBe('1.29');
+        const downgraded = { ...JSON.parse(saved), $schemaVersion: '1.28' };
+        await expect(
+          RunState.fromString(payment, JSON.stringify(downgraded)),
+        ).rejects.toThrow(/1.29/);
+        state = await RunState.fromString(payment, saved);
+        expect(state.getInterruptions()).toEqual([]);
+      }
+      const writes = session.addCalls;
+      await expect(
+        run(payment, state, { session: new UncertainAppendSession('other') }),
+      ).rejects.toThrow(/different session/);
+      expect(state.getInterruptions()).toEqual([]);
+      const recovered = await runOnce(mode, payment, state, session);
+      expect(session.addCalls - writes).toBe(failure === 'before' ? 1 : 0);
+      if (Symbol.asyncIterator in recovered) {
+        const requests = [];
+        for await (const event of recovered) {
+          if (
+            event.type === 'run_item_stream_event' &&
+            event.name === 'tool_approval_requested'
+          )
+            requests.push(event.item.rawItem);
+        }
+        expect(requests).toMatchObject([{ callId: 'notify-1' }]);
+      }
+      expect(recovered.interruptions.map((item) => item.rawItem)).toMatchObject(
+        [{ callId: 'notify-1' }],
+      );
+      expect(model.calls).toHaveLength(2);
+      const typesFor = (items: AgentInputItem[], id: string) =>
+        items.flatMap((item) =>
+          'callId' in item && item.callId === id ? [item.type] : [],
+        );
+      const pair = ['function_call', 'function_call_result'];
+      expect(typesFor(await session.getItems(), 'charge-1')).toEqual(pair);
+      state.approve(recovered.interruptions[0]!);
+      const final = await runOnce(mode, payment, state, session);
+      expect(final.finalOutput).toBe('done');
+      expect(charge).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledOnce();
+      for (const id of ['charge-1', 'notify-1']) {
+        expect(typesFor(await session.getItems(), id)).toEqual(pair);
+        expect(
+          typesFor(model.calls[2]!.request.input as AgentInputItem[], id),
+        ).toEqual(pair);
+      }
+    },
+  );
 
   it.each<RunMode>(['non_streamed', 'streamed'])(
     'restores rejection-only checkpoints after a pause and a turn limit (%s)',

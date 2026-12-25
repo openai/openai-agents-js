@@ -1,3 +1,4 @@
+import { isProviderRecord } from '@openai/agents-core/utils/internal';
 import { protocol, UserError } from '@openai/agents-core';
 import type { ModelRequest } from '@openai/agents-core';
 import type OpenAI from 'openai';
@@ -1485,6 +1486,11 @@ function getInputItems(
       return compactionItem as OpenAI.Responses.ResponseInputItem;
     }
 
+    if (isProviderRecord(item)) {
+      const { providerData: _providerData, ...record } =
+        protocol.ProviderItem.parse(item);
+      return record as OpenAI.Responses.ResponseInputItem;
+    }
     if (item.type === 'unknown') {
       return {
         ...camelOrSnakeToSnakeCase(item.providerData), // place here to prioritize the below fields
@@ -1536,6 +1542,7 @@ function convertToOutputItem(
   items: ResponseOutputItemWithFunctionResult[],
 ): protocol.OutputModelItem[] {
   return items.map((item) => {
+    if (isProviderRecord(item)) return protocol.ProviderItem.parse(item);
     if (item.type === 'message') {
       const { id, type, role, content, status, phase, ...providerData } = item;
       return {
