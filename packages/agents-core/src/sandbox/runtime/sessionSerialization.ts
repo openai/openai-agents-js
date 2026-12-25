@@ -1,3 +1,4 @@
+import logger, { logModelAndToolActionWarning } from '../../logger';
 import type { SandboxClient, SandboxClientOptions } from '../client';
 import type { Manifest } from '../manifest';
 import {
@@ -11,6 +12,7 @@ import {
 } from '../session';
 import {
   clientPreparedManifestAuthoritiesMatch,
+  provisionalLiveCheckpoints,
   getPreviousSerializedSessionsByAgent,
   toSessionStateEnvelope,
   type SerializedSandboxSessionEntry,
@@ -29,9 +31,68 @@ type SessionSerializationPlan = {
   skipSerialization: boolean;
 };
 
+// Decide once per handle while holding the same inspection lock as the write.
+async function ownedSessionPersistence(
+  client: SandboxClient,
+  state: SandboxSessionState,
+  retry: boolean,
+): Promise<'save' | 'retain' | 'discard'> {
+  const local =
+    client.backendId === 'unix_local' || client.backendId === 'docker';
+  if (
+    retry &&
+    (!client.resume ||
+      client.serializedSessionStateRequiresFreshCreation ||
+      client.preservedOwnedSessionReuseRejectionRequiresFreshCreation ||
+      // Final cleanup deletes these paused resources and owned noop workspaces.
+      client.backendId === 'daytona' ||
+      client.backendId === 'e2b' ||
+      client.backendId === 'blaxel' ||
+      (local && state.workspaceRootOwned === true && state.snapshot === null))
+  ) {
+    return 'discard';
+  }
+  try {
+    if (
+      client.canPersistOwnedSessionState &&
+      !(await client.canPersistOwnedSessionState(state))
+    ) {
+      return 'discard';
+    }
+  } catch (error) {
+    if (!retry) throw error;
+    // A failed lookup neither authorizes a write nor revokes a prior save.
+    logModelAndToolActionWarning(
+      logger,
+      'Failed to check sandbox persistence during cleanup:',
+      error,
+    );
+    return 'retain';
+  }
+  return 'save';
+}
+
+export async function canRetainCheckpointAfterClose(
+  client: SandboxClient | undefined,
+  session: SandboxSessionLike,
+): Promise<boolean> {
+  if (!client) return false;
+  // Failed and unstarted handles cannot write. Unsafe manifest transitions
+  // reject inspection before the provider policy runs.
+  return await withExclusiveProvidedSessionManifestMutation(session.state, () =>
+    withExclusiveSandboxStateInspection(
+      session.state,
+      async () =>
+        (await ownedSessionPersistence(client, session.state, true)) !==
+        'discard',
+    ),
+  ).catch(() => false);
+}
+
 export async function serializeSandboxRuntimeState(args: {
   client: SandboxClient | undefined;
   sandboxState: SerializedSandboxState | undefined;
+  inactiveCheckpoints?: SerializedSandboxState['sessionsByAgent'];
   sessionsByAgentKey: ReadonlyMap<
     string,
     SandboxSessionLike<SandboxSessionState>
@@ -41,6 +102,9 @@ export async function serializeSandboxRuntimeState(args: {
   trustedManifestForAgentKey?: (agentKey: string) => Manifest | undefined;
   clientOptions?: SandboxClientOptions;
   includeOwnedSessions?: boolean;
+  unstartedSessions?: WeakSet<SandboxSessionLike>;
+  retryKeys?: ReadonlySet<string>;
+  releasedKeys?: ReadonlySet<string>;
   preferredCurrentAgentKey?: string;
   retainedPreservedOwnedSessionAgentKeys?: ReadonlySet<string>;
 }): Promise<SerializedSandboxState | undefined> {
@@ -53,6 +117,7 @@ export async function serializeSandboxRuntimeState(args: {
     trustedManifestForAgentKey,
     clientOptions,
     includeOwnedSessions,
+    unstartedSessions,
     preferredCurrentAgentKey,
     retainedPreservedOwnedSessionAgentKeys,
   } = args;
@@ -70,6 +135,8 @@ export async function serializeSandboxRuntimeState(args: {
     dropPreservedOwnedSessionEntries(
       sessionsByAgent,
       retainedPreservedOwnedSessionAgentKeys,
+      args.retryKeys,
+      args.releasedKeys,
     );
   }
   const plansBySession = new Map<
@@ -97,24 +164,36 @@ export async function serializeSandboxRuntimeState(args: {
     const plans = plansBySession.get(plan.session) ?? [];
     plans.push(plan);
     plansBySession.set(plan.session, plans);
-    delete sessionsByAgent[currentAgentKey];
+    if (!unstartedSessions?.has(session)) {
+      delete sessionsByAgent[currentAgentKey];
+    }
   }
 
   for (const plans of plansBySession.values()) {
     const session = plans[0]!.session;
+    const unstarted = unstartedSessions?.has(session);
+    if (unstarted && !includeOwnedSessions) {
+      continue;
+    }
     await withExclusiveProvidedSessionManifestMutation(
       session.state,
       async () =>
         await withExclusiveSandboxStateInspection(session.state, async () => {
           assertSandboxSessionStateUsable(session.state);
+          const previous = args.inactiveCheckpoints;
+          const persistence =
+            !includeOwnedSessions && plans.some((plan) => plan.isOwnedSession)
+              ? await ownedSessionPersistence(client, session.state, !!previous)
+              : 'save';
           for (const plan of plans) {
-            if (
-              plan.isOwnedSession &&
-              !includeOwnedSessions &&
-              client.canPersistOwnedSessionState &&
-              !(await client.canPersistOwnedSessionState(session.state))
-            ) {
+            if (plan.isOwnedSession && persistence !== 'save') {
               plan.skipSerialization = true;
+              const entry = previous?.[plan.currentAgentKey];
+              if (persistence === 'retain' && entry) {
+                provisionalLiveCheckpoints.add(entry.sessionState);
+                sessionsByAgent[plan.currentAgentKey] =
+                  detachedSessionCheckpoint(entry);
+              }
               continue;
             }
             if (plan.needsTrustedManifest) {
@@ -173,6 +252,20 @@ export async function serializeSandboxRuntimeState(args: {
               !plan.reuseLiveSession &&
               client.preservedOwnedSessionReuseRejectionRequiresFreshCreation ===
                 true;
+            // Live reuse is independent of whether this workspace is ready to save.
+            if (unstarted) {
+              const previous = sessionsByAgent[plan.currentAgentKey];
+              if (previous) {
+                sessionsByAgent[plan.currentAgentKey] = {
+                  ...previous,
+                  reuseLiveSession: plan.reuseLiveSession ? undefined : false,
+                  ...(requiresFreshCreation
+                    ? { requiresFreshCreation: true }
+                    : {}),
+                };
+              }
+              continue;
+            }
             const providerState = await serializeSessionState.call(
               client,
               session.state,
@@ -317,13 +410,34 @@ function dropLegacySessionEntries(
   }
 }
 
+// Keep the last checkpoint without claiming ownership of a closed handle.
+export function detachedSessionCheckpoint(
+  entry: SerializedSandboxSessionEntry,
+): SerializedSandboxSessionEntry {
+  return {
+    backendId: entry.backendId,
+    currentAgentKey: entry.currentAgentKey,
+    currentAgentName: entry.currentAgentName,
+    sessionState: entry.sessionState,
+  };
+}
+
 function dropPreservedOwnedSessionEntries(
   sessionsByAgent: Record<string, SerializedSandboxSessionEntry>,
   retainedAgentKeys: ReadonlySet<string> | undefined,
+  retryKeys: ReadonlySet<string> | undefined,
+  releasedKeys: ReadonlySet<string> | undefined,
 ): void {
   for (const [agentKey, entry] of Object.entries(sessionsByAgent)) {
     if (entry.preservedOwnedSession && !retainedAgentKeys?.has(agentKey)) {
-      delete sessionsByAgent[agentKey];
+      if (retryKeys?.has(agentKey) && !entry.requiresFreshCreation) {
+        sessionsByAgent[agentKey] = detachedSessionCheckpoint(entry);
+        continue;
+      }
+      // During a retryable turn, leave untouched serialized siblings intact.
+      if (!releasedKeys || releasedKeys.has(agentKey)) {
+        delete sessionsByAgent[agentKey];
+      }
     }
   }
 }

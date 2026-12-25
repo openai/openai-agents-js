@@ -21,6 +21,10 @@ export type SandboxMemoryPersistenceContext = {
   inputOverride?: () => string | AgentInputItem[] | undefined;
 };
 
+// A failed preparation may discard the last saved session while the interrupted
+// response still holds tools bound to the old workspace.
+const pendingToolRehydration = new WeakSet<object>();
+
 export async function prepareSandboxInterruptedTurnResume<
   TContext,
   TAgent extends Agent<TContext, AgentOutputType>,
@@ -58,9 +62,13 @@ export async function prepareSandboxInterruptedTurnResume<
 
   const resumedPreservedSessions =
     await sandboxRuntime.adoptPreservedOwnedSessions(tracingParent);
+  const response = state._lastProcessedResponse;
   const force =
-    resumedPreservedSessions || needsNativeWorkspacePreparation(state);
+    resumedPreservedSessions ||
+    pendingToolRehydration.has(response) ||
+    needsNativeWorkspacePreparation(state);
   if (force || requiresExecutionToolRehydration) {
+    pendingToolRehydration.add(response);
     await rehydrateInterruptedTurnExecutionTools({
       startingAgent,
       state,
@@ -70,6 +78,7 @@ export async function prepareSandboxInterruptedTurnResume<
       force,
       tracingParent,
     });
+    pendingToolRehydration.delete(response);
   }
 }
 
@@ -120,6 +129,7 @@ export async function finalizeSandboxRuntime<TContext>(args: {
   try {
     await sandboxRuntime.cleanup(state, {
       preserveOwnedSessions: preserveSessionsForInterruption,
+      runFailed: runError !== undefined,
       tracingParent,
     });
   } finally {

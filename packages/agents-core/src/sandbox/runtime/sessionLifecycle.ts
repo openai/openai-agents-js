@@ -91,15 +91,19 @@ export async function runSandboxSessionPreStop(
 export async function cleanupSandboxSession(
   session: SandboxSessionLike<SandboxSessionState>,
   options?: SandboxSessionLifecycleOptions,
+  onReleased?: () => void,
 ): Promise<void> {
   const lifecycleOptions = cleanupLifecycleOptions(options);
-  let cleanupError: unknown;
+  let firstFailure: { error: unknown } | undefined;
+  let released = true;
   let usedStandardLifecycle = false;
   const runCleanup = async (cleanup: () => Promise<void>) => {
     try {
       await cleanup();
+      released = true;
     } catch (error) {
-      cleanupError ??= error;
+      firstFailure ??= { error };
+      released = false;
     }
   };
   if (
@@ -129,14 +133,15 @@ export async function cleanupSandboxSession(
     });
     usedStandardLifecycle = true;
   }
-  if (!usedStandardLifecycle) {
+  if (!usedStandardLifecycle && session.close) {
     await runCleanup(async () => {
-      await session.close?.();
+      await session.close!();
     });
   }
-  if (cleanupError) {
-    throw cleanupError;
-  }
+  // The last applicable lifecycle step determines release. Report the first
+  // failure even when a later shutdown or delete succeeded.
+  if (released) onReleased?.();
+  if (firstFailure) throw firstFailure.error;
 }
 
 function cleanupLifecycleOptions(

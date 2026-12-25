@@ -77,7 +77,11 @@ import {
   applyManifestToProvidedSession,
   withExclusiveProvidedSessionManifestMutation,
 } from './providedSessionManifest';
-import { serializeSandboxRuntimeState } from './sessionSerialization';
+import {
+  canRetainCheckpointAfterClose,
+  detachedSessionCheckpoint,
+  serializeSandboxRuntimeState,
+} from './sessionSerialization';
 import {
   assertMountCredentialsRebound,
   assertHostPathGrantsRebound,
@@ -95,6 +99,8 @@ import {
   assertTrustedManifestForDockerRunState,
   clientPreparedManifestAuthoritiesMatch,
   deserializeSandboxSessionStateEntry,
+  provisionalLiveCheckpoints,
+  readSandboxCheckpoint,
   getPreviousSerializedSessionsByAgent,
   getSerializedSandboxState,
   getSerializedSessionEntryForAgent,
@@ -142,6 +148,10 @@ const sandboxAgentIdentitiesByRunState = new WeakMap<
   SandboxAgentIdentityRegistry
 >();
 
+// A live handle can survive several interruptions before its first use.
+// A saved entry cannot tell us whether this particular handle has started.
+const pendingAdoptedStarts = new WeakSet<SandboxSessionLike>();
+
 export class SandboxRuntimeManager<TContext> {
   private readonly sandboxConfig?: SandboxRunConfig;
   private readonly workspaceScope: SandboxWorkspaceScope;
@@ -174,6 +184,7 @@ export class SandboxRuntimeManager<TContext> {
   >();
   private readonly preparedManifestSignatures = new Map<number, string>();
   private readonly ownedSessionAgentKeys = new Set<string>();
+  private failedResumeStart?: SandboxSessionLike;
   private readonly sessionStartPromises = new WeakMap<
     SandboxSessionLike<SandboxSessionState>,
     Promise<void>
@@ -286,10 +297,15 @@ export class SandboxRuntimeManager<TContext> {
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
     options: {
       preserveOwnedSessions?: boolean;
+      runFailed?: boolean;
       tracingParent?: Span<any> | Trace;
     } = {},
   ): Promise<void> {
     const preserveOwnedSessions = options.preserveOwnedSessions ?? false;
+    // Cleanup can release the last rejected handle even when it reports an
+    // error. Remember the pending retry before changing that registry.
+    const failedRetry =
+      options.runFailed && hasRejectedLivePreservedOwnedSessions(state);
     const runCleanup = async (cleanupSpan?: Span<any> | Trace) => {
       let preserveCleanupHandles = false;
       try {
@@ -304,6 +320,9 @@ export class SandboxRuntimeManager<TContext> {
           },
           tracingParent: cleanupSpan,
         });
+      } catch (error) {
+        if (!this.failedResumeStart && !failedRetry) throw error;
+        this.warnAfterSandboxFailure(error);
       } finally {
         if (hasPreservedOwnedSessions(getSerializedSandboxState(state))) {
           sandboxAgentIdentitiesByRunState.set(state, {
@@ -323,6 +342,7 @@ export class SandboxRuntimeManager<TContext> {
         this.preparedAgents.clear();
         this.preparedSessions.clear();
         this.preparedManifestSignatures.clear();
+        this.failedResumeStart = undefined;
         this.activeMemory = undefined;
         this.currentAgentId = undefined;
       }
@@ -352,7 +372,7 @@ export class SandboxRuntimeManager<TContext> {
     },
     tracingParent?: Span<any> | Trace,
   ): Promise<SandboxCleanupPlan> {
-    if (this.sessionsByAgentKey.size > 0) {
+    if (this.sessionsByAgentKey.size > 0 || this.failedResumeStart) {
       return await this.planCleanupForActiveSessions(state, options);
     }
     return await this.planCleanupForSerializedStateOnly(
@@ -377,10 +397,18 @@ export class SandboxRuntimeManager<TContext> {
           },
         };
 
-    const { closeErrors: rejectedCloseErrors } =
-      await this.closeLivePreservedOwnedSessions(state, {
-        rejectedOnly: true,
-      });
+    // Snapshot ownership before rejected handles are detached. A pause may
+    // preserve active sessions, but cannot reclaim an inactive checkpoint.
+    const preservedOwnedKeys = options.preserveOwnedSessions
+      ? new Set(this.ownedSessionAgentKeys)
+      : undefined;
+    const {
+      closedAgentKeys,
+      closeErrors: rejectedCloseErrors,
+      retryKeys,
+    } = await this.closeLivePreservedOwnedSessions(state, options);
+    // A rejected handle can finish closing in a later run.
+    this.removeClosedFreshCreationSessions(state, closedAgentKeys);
     if (rejectedCloseErrors.length > 0) {
       cleanupPlan.deferredError = lifecycleErrorForCloseErrors(
         'Failed to close one or more rejected live sandbox sessions.',
@@ -391,7 +419,12 @@ export class SandboxRuntimeManager<TContext> {
     try {
       await this.runPreStopHooksBeforeRelease();
       const serializedState = await this.serializeState({
-        includeOwnedSessions: options.preserveOwnedSessions,
+        preservedOwnedKeys,
+        retryKeys,
+        releasedKeys:
+          state._currentStep?.type === 'next_step_run_again'
+            ? new Set([...closedAgentKeys, ...this.sessionsByAgentKey.keys()])
+            : undefined,
       });
       state._sandbox = serializedState;
 
@@ -403,6 +436,12 @@ export class SandboxRuntimeManager<TContext> {
         });
         const serializedOnlySessionAgentKeys =
           preservedOwnedSessionAgentKeysWithoutLiveReuse(serializedState);
+        // Legacy entries that cannot be carried forward still have an owned handle.
+        for (const key of this.ownedSessionAgentKeys) {
+          if (!serializedState.sessionsByAgent[key]) {
+            serializedOnlySessionAgentKeys.add(key);
+          }
+        }
         if (serializedOnlySessionAgentKeys.size > 0) {
           cleanupPlan.ownedSessionCloseTarget = serializedOnlySessionAgentKeys;
           cleanupPlan.afterOwnedSessionClose = {
@@ -456,18 +495,39 @@ export class SandboxRuntimeManager<TContext> {
           },
         };
     let sandboxState = getSerializedSandboxState(state);
+    // A continuation can fail before the runner even acquires a sandbox agent.
+    const keepCheckpoints =
+      options.preserveOwnedSessions ||
+      state._currentStep?.type === 'next_step_run_again';
 
     if (
       (hasPreservedOwnedSessions(sandboxState) ||
         hasRejectedLivePreservedOwnedSessions(state)) &&
       !options.preserveOwnedSessions
     ) {
-      const { closedAgentKeys, closeErrors } =
+      const { closedAgentKeys, closeErrors, retryKeys } =
         await this.closeLivePreservedOwnedSessions(state);
-      if (closedAgentKeys.size > 0) {
+      if (sandboxState) {
+        for (const key of retryKeys) {
+          const entry = sandboxState.sessionsByAgent[key];
+          if (entry && !entry.requiresFreshCreation) {
+            sandboxState.sessionsByAgent[key] =
+              detachedSessionCheckpoint(entry);
+          }
+        }
+      }
+      if (closedAgentKeys.size > 0 && sandboxState) {
+        if (keepCheckpoints) {
+          for (const key of closedAgentKeys) {
+            if (!sandboxState.sessionsByAgent[key]?.preservedOwnedSession) {
+              closedAgentKeys.delete(key);
+            }
+          }
+        }
         if (
-          sandboxState &&
-          !removeClosedPreservedOwnedSessions(sandboxState, closedAgentKeys)
+          !removeClosedSerializedSessions(sandboxState, closedAgentKeys, {
+            requirePreservedSession: !keepCheckpoints,
+          })
         ) {
           state._sandbox = undefined;
           sandboxState = undefined;
@@ -483,7 +543,9 @@ export class SandboxRuntimeManager<TContext> {
         );
       }
 
-      if (hasPreservedOwnedSessions(sandboxState)) {
+      // A pending continuation still owns unopened checkpoints. Reconnecting
+      // them solely to close them would discard the next retry's workspace.
+      if (!keepCheckpoints && hasPreservedOwnedSessions(sandboxState)) {
         if (this.sandboxConfig?.client) {
           try {
             await this.adoptPreservedOwnedSessions(tracingParent);
@@ -506,11 +568,11 @@ export class SandboxRuntimeManager<TContext> {
           cleanupPlan.ownedSessionCloseTarget = undefined;
           cleanupPlan.afterOwnedSessionClose = undefined;
         }
-      } else if (closedAgentKeys.size > 0) {
-        state._sandbox = undefined;
       }
     } else if (!hasPreservedOwnedSessions(sandboxState)) {
-      state._sandbox = undefined;
+      if (!keepCheckpoints) {
+        state._sandbox = undefined;
+      }
       forgetLivePreservedOwnedSessions(state);
     }
 
@@ -557,17 +619,7 @@ export class SandboxRuntimeManager<TContext> {
       if (
         plan.afterOwnedSessionClose?.removeFreshCreationSessionsFromSandboxState
       ) {
-        const sandboxState = getSerializedSandboxState(state);
-        const freshCreationAgentKeys = new Set(
-          [...closedSessionAgentKeys].filter(
-            (agentKey) =>
-              sandboxState?.sessionsByAgent[agentKey]?.requiresFreshCreation ===
-              true,
-          ),
-        );
-        if (freshCreationAgentKeys.size > 0) {
-          this.invalidateSerializedSessions(freshCreationAgentKeys);
-        }
+        this.removeClosedFreshCreationSessions(state, closedSessionAgentKeys);
       }
       if (plan.afterOwnedSessionClose?.removeClosedSessionsFromSandboxState) {
         const sandboxState = getSerializedSandboxState(state);
@@ -595,36 +647,97 @@ export class SandboxRuntimeManager<TContext> {
     }
   }
 
+  private removeClosedFreshCreationSessions(
+    state: RunState<TContext, Agent<TContext, AgentOutputType>>,
+    closedKeys: ReadonlySet<string>,
+  ): void {
+    const sandboxState = getSerializedSandboxState(state);
+    const freshKeys = new Set(
+      [...closedKeys].filter(
+        (key) => sandboxState?.sessionsByAgent[key]?.requiresFreshCreation,
+      ),
+    );
+    if (freshKeys.size > 0) this.invalidateSerializedSessions(freshKeys);
+  }
+
   private async closeLivePreservedOwnedSessions(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
-    options: { rejectedOnly?: boolean } = {},
+    options: { preserveOwnedSessions?: boolean } = {},
   ): Promise<{
     closedAgentKeys: Set<string>;
     closeErrors: unknown[];
+    retryKeys: ReadonlySet<string>;
   }> {
     const sessionAgentKeys = new Map<
       SandboxSessionLike<SandboxSessionState>,
-      string[]
+      Set<string>
     >();
+    // Approval eagerly adopts live siblings by key. On a retryable turn only
+    // handles acquired by an agent (including any alias) have been used.
+    const retryingTurn = state._currentStep?.type === 'next_step_run_again';
+    const active = new Set(
+      retryingTurn
+        ? this.sessionsByAgent.values()
+        : this.sessionsByAgentKey.values(),
+    );
+    const activeOwned = new Set(
+      [...this.ownedSessionAgentKeys].map((key) =>
+        this.sessionsByAgentKey.get(key),
+      ),
+    );
+    const rejected = new Set<SandboxSessionLike>();
     for (const entry of livePreservedOwnedSessionEntries(state)) {
-      if (options.rejectedOnly && !entry.reuseRejected) {
-        continue;
+      if (entry.reuseRejected) rejected.add(entry.session);
+      // A direct continuation registers only the current agent. Include all
+      // trusted aliases of its handle in the same serialization and close plan.
+      if (
+        activeOwned.has(entry.session) &&
+        !this.sessionsByAgentKey.has(entry.agentKey)
+      ) {
+        this.sessionsByAgentKey.set(entry.agentKey, entry.session);
+        this.sessionAgentNamesByKey.set(entry.agentKey, entry.currentAgentName);
+        this.ownedSessionAgentKeys.add(entry.agentKey);
       }
-      const agentKeys = sessionAgentKeys.get(entry.session) ?? [];
-      agentKeys.push(entry.agentKey);
+      const agentKeys =
+        sessionAgentKeys.get(entry.session) ?? new Set<string>();
+      agentKeys.add(entry.agentKey);
       sessionAgentKeys.set(entry.session, agentKeys);
     }
     const closedAgentKeys = new Set<string>();
     const closeErrors: unknown[] = [];
+    const retryKeys = new Set<string>();
     for (const [session, agentKeys] of sessionAgentKeys) {
+      // Active handles have their own close plan. A direct continuation can
+      // leave other live handles solely in the RunState registry.
+      const untouched = !rejected.has(session);
+      if (untouched && (options.preserveOwnedSessions || active.has(session)))
+        continue;
       rejectLivePreservedOwnedSessionHandle({ state, session });
-      this.detachSessionAliases(session);
-      try {
-        await cleanupSandboxSession(session);
-        forgetLivePreservedOwnedSessionHandle({ state, session });
-        for (const agentKey of agentKeys) {
-          closedAgentKeys.add(agentKey);
+      const failedStart = session === this.failedResumeStart;
+      if (
+        failedStart ||
+        (untouched &&
+          retryingTurn &&
+          getSerializedSandboxState(state)?.backendId ===
+            this.sandboxConfig?.client?.backendId)
+      ) {
+        const keepCheckpoint =
+          failedStart || pendingAdoptedStarts.has(session)
+            ? await canRetainCheckpointAfterClose(
+                this.sandboxConfig?.client,
+                session,
+              )
+            : await this.checkpointBeforeRelease(state, session, agentKeys);
+        if (keepCheckpoint) {
+          for (const key of agentKeys) retryKeys.add(key);
+        } else {
+          this.markSerializedSessionsRequireFreshCreation(agentKeys);
         }
+      }
+      try {
+        await this.closeRejectedSession(session, state, () => {
+          for (const agentKey of agentKeys) closedAgentKeys.add(agentKey);
+        });
       } catch (error) {
         closeErrors.push(error);
       }
@@ -635,7 +748,84 @@ export class SandboxRuntimeManager<TContext> {
     for (const agentKey of agentKeysWithLiveHandles) {
       closedAgentKeys.delete(agentKey);
     }
-    return { closedAgentKeys, closeErrors };
+    return { closedAgentKeys, closeErrors, retryKeys };
+  }
+
+  private recordFailedResumeStart(session: SandboxSessionLike): void {
+    this.failedResumeStart = session;
+    if (!this.runState || pendingAdoptedStarts.has(session)) return;
+    // Capture identity before registering a rejected replacement. A restored
+    // handle has already read its checkpoint and needs no special fallback.
+    const saved = getSerializedSandboxState(this.runState);
+    for (const entry of livePreservedOwnedSessionEntries(this.runState)) {
+      if (entry.session !== session || entry.reuseRejected) continue;
+      const checkpoint = saved?.sessionsByAgent[entry.agentKey];
+      if (checkpoint) provisionalLiveCheckpoints.add(checkpoint.sessionState);
+    }
+  }
+
+  // Live reuse can defer capture until the provider knows the session will close.
+  // Keep this handle separate from agents already prepared for the current turn.
+  private async checkpointBeforeRelease(
+    state: RunState<TContext, Agent<TContext, AgentOutputType>>,
+    session: SandboxSessionLike,
+    keys: ReadonlySet<string>,
+  ): Promise<boolean> {
+    const sandboxState = getSerializedSandboxState(state);
+    if (!sandboxState) return false;
+    // Local providers capture on pause. Recapturing would delete the archive
+    // referenced by the caller's saved RunState.
+    if (
+      sandboxState.backendId === 'unix_local' ||
+      sandboxState.backendId === 'docker'
+    ) {
+      return await canRetainCheckpointAfterClose(
+        this.sandboxConfig?.client,
+        session,
+      );
+    }
+    const agentKeys = [...keys];
+    try {
+      const saved = await serializeSandboxRuntimeState({
+        client: this.sandboxConfig?.client,
+        sandboxState: undefined,
+        inactiveCheckpoints: sandboxState.sessionsByAgent,
+        sessionsByAgentKey: new Map(agentKeys.map((key) => [key, session])),
+        sessionAgentNamesByKey: new Map(
+          agentKeys.map((key) => [
+            key,
+            sandboxState.sessionsByAgent[key]?.currentAgentName ?? key,
+          ]),
+        ),
+        ownedSessionAgentKeys: keys,
+        trustedManifestForAgentKey: (key) =>
+          resolveTrustedManifestForResume(
+            this.requireClient(),
+            this.resolveTrustedManifestForAgentKey(key),
+            this.sandboxConfig?.options,
+          ),
+      });
+      if (!saved || agentKeys.some((key) => !saved.sessionsByAgent[key]))
+        return false;
+      for (const key of keys) {
+        const entry = sandboxState.sessionsByAgent[key];
+        if (!entry) continue;
+        const checkpoint = saved.sessionsByAgent[key]!;
+        entry.sessionState = checkpoint.sessionState;
+        if (key === sandboxState.currentAgentKey) {
+          sandboxState.sessionState = checkpoint.sessionState;
+        }
+      }
+      return true;
+    } catch (error) {
+      // A live-only payload cannot stand in for a failed terminal capture.
+      logModelAndToolActionWarning(
+        logger,
+        'Failed to checkpoint a live sandbox before cleanup:',
+        error,
+      );
+      return false;
+    }
   }
 
   private async runPreStopHooksBeforeRelease(): Promise<void> {
@@ -663,6 +853,19 @@ export class SandboxRuntimeManager<TContext> {
       await runSandboxSessionPreStop(session);
     }
     for (const session of sessionsForHooks) {
+      // Adoption can reconnect a handoff sibling that this run never prepares.
+      // Without evidence of startup, keep its saved workspace until first use.
+      if (pendingAdoptedStarts.has(session)) {
+        try {
+          if (!(await session.running?.())) {
+            continue;
+          }
+        } catch {
+          // A failed readiness probe cannot authorize a snapshot write.
+          continue;
+        }
+        pendingAdoptedStarts.delete(session);
+      }
       if (!sessionsForPreStop.has(session)) {
         await runSandboxSessionPreStopHooks(session);
       }
@@ -795,7 +998,7 @@ export class SandboxRuntimeManager<TContext> {
       });
       if (entry.requiresFreshCreation === true) {
         if (liveDecision) {
-          await this.discardLiveSessionWithChangedMountAuthority(liveDecision);
+          await this.discardLiveSessionForFreshCreation(liveDecision);
           continue;
         }
         throw serializedOwnedSessionReplacementError(client);
@@ -810,7 +1013,7 @@ export class SandboxRuntimeManager<TContext> {
         continue;
       }
       if (liveDecision?.mountAuthorityChanged) {
-        await this.discardLiveSessionWithChangedMountAuthority(liveDecision);
+        await this.discardLiveSessionForFreshCreation(liveDecision);
         continue;
       }
       if (
@@ -821,7 +1024,7 @@ export class SandboxRuntimeManager<TContext> {
             manifestHasNonResumableMountAuthority(resumeTrustedManifest)))
       ) {
         if (liveDecision) {
-          await this.discardLiveSessionWithChangedMountAuthority(liveDecision);
+          await this.discardLiveSessionForFreshCreation(liveDecision);
         } else {
           this.invalidateSerializedSession(agentKey);
         }
@@ -843,6 +1046,9 @@ export class SandboxRuntimeManager<TContext> {
         { trustedManifestAlreadyResolved: clientPreparesEnvironment },
       );
       if (!serializedState) {
+        if (liveDecision)
+          await this.discardLiveSessionForFreshCreation(liveDecision);
+        else this.invalidateSerializedSession(agentKey);
         continue;
       }
       if (
@@ -859,7 +1065,7 @@ export class SandboxRuntimeManager<TContext> {
         )
       ) {
         if (liveDecision) {
-          await this.discardLiveSessionWithChangedMountAuthority(liveDecision);
+          await this.discardLiveSessionForFreshCreation(liveDecision);
         } else {
           throw serializedOwnedSessionReplacementError(client);
         }
@@ -867,27 +1073,38 @@ export class SandboxRuntimeManager<TContext> {
       }
       const rejectedLiveEntry =
         await this.prepareRejectedLiveSessionReplacement(client, liveDecision);
-      let session = await withSandboxSpan(
-        'sandbox.resume_session',
-        {
-          agent_name: entry.currentAgentName,
-          backend_id: client.backendId,
-        },
-        async () =>
-          await resumeSandboxSession(client, serializedState, {
-            archiveLimits: this.sandboxConfig?.archiveLimits,
-            clientOptions: this.sandboxConfig?.options,
-            ...(clientPreparesEnvironment
-              ? { trustedManifest: resumeTrustedManifest }
-              : {}),
-          }),
-        tracingParent,
+      let session = await readSandboxCheckpoint(entry, () =>
+        withSandboxSpan(
+          'sandbox.resume_session',
+          {
+            agent_name: entry.currentAgentName,
+            backend_id: client.backendId,
+          },
+          async () =>
+            await resumeSandboxSession(client, serializedState, {
+              archiveLimits: this.sandboxConfig?.archiveLimits,
+              clientOptions: this.sandboxConfig?.options,
+              ...(clientPreparesEnvironment
+                ? { trustedManifest: resumeTrustedManifest }
+                : {}),
+            }),
+          tracingParent,
+        ),
       );
+      if (!session) {
+        if (rejectedLiveEntry && liveDecision)
+          await this.discardLiveSessionForFreshCreation(liveDecision);
+        else this.invalidateSerializedSession(agentKey);
+        continue;
+      }
       session = await this.replaceRejectedLiveSession(
         rejectedLiveEntry,
         session,
       );
       this.applyArchiveLimits(session);
+      if (session.start) {
+        pendingAdoptedStarts.add(session);
+      }
       this.sessionsByAgentKey.set(agentKey, session);
       this.sessionAgentNamesByKey.set(agentKey, entry.currentAgentName);
       this.ownedSessionAgentKeys.add(agentKey);
@@ -921,10 +1138,26 @@ export class SandboxRuntimeManager<TContext> {
     if (existingByKey) {
       assertSandboxSessionStateUsable(existingByKey.state);
       this.applyArchiveLimits(existingByKey);
-      await this.ensureSessionStarted(existingByKey, agent, 'resume', {
-        oncePerSession: true,
-        tracingParent,
-      });
+      try {
+        await this.ensureSessionStarted(existingByKey, agent, 'resume', {
+          oncePerSession: true,
+          tracingParent,
+        });
+      } catch (error) {
+        // Keep ownership until cleanup handles the rejection. Detaching here
+        // would let terminal cleanup reconnect solely to close the session.
+        // Retry may encounter any alias first. Cleanup groups them by handle.
+        this.recordFailedResumeStart(existingByKey);
+        for (const [key, session] of this.sessionsByAgentKey) {
+          if (session !== existingByKey) continue;
+          this.rememberRejectedSession(
+            session,
+            key,
+            this.sessionAgentNamesByKey.get(key) ?? key,
+          );
+        }
+        throw error;
+      }
       this.currentAgentId = agentId;
       this.sessionsByAgent.set(agentId, existingByKey);
       this.sessionAgentNamesByKey.set(agentKey, agent.name);
@@ -972,6 +1205,8 @@ export class SandboxRuntimeManager<TContext> {
       configuredManifest.manifest,
       tracingParent,
     );
+    const resumedFromRunState =
+      !!resumed && this.sandboxConfig?.sessionState === undefined;
     let session = resumed;
     let createManifest: Manifest | undefined;
     const clientPreparesEnvironment =
@@ -1038,27 +1273,56 @@ export class SandboxRuntimeManager<TContext> {
         agent,
         resumed ? 'resume' : 'create',
         {
+          oncePerSession: resumedFromRunState,
           tracingParent,
         },
       );
     } catch (error) {
       // An unready session must not be serialized. Registered aliases already
       // belong to the run's cleanup path.
-      if (![...this.sessionsByAgentKey.values()].includes(session)) {
+      if ([...this.sessionsByAgentKey.values()].includes(session)) {
+        throw error;
+      }
+      if (resumedFromRunState) {
+        // A replacement restored from RunState also needs retryable cleanup.
+        this.recordFailedResumeStart(session);
+        this.rememberRejectedSession(session, agentKey, agent.name);
+      } else {
         try {
           await cleanupSandboxSession(session);
         } catch (cleanupError) {
-          logModelAndToolActionWarning(
-            logger,
-            'Failed to clean up sandbox after startup failure:',
-            cleanupError,
-          );
+          this.warnAfterSandboxFailure(cleanupError);
         }
       }
       throw error;
     }
     this.registerSessionForAgent(agent, session, { owned: true });
     return session;
+  }
+
+  private rememberRejectedSession(
+    session: SandboxSessionLike<SandboxSessionState>,
+    agentKey: string,
+    currentAgentName: string,
+  ): void {
+    rememberRejectedLivePreservedOwnedSessionHandle({
+      state: this.runState,
+      source: {
+        agentKey,
+        backendId: this.requireClient().backendId,
+        currentAgentName,
+        session,
+      },
+      session,
+    });
+  }
+
+  private warnAfterSandboxFailure(cleanupError: unknown): void {
+    logModelAndToolActionWarning(
+      logger,
+      'Failed to clean up sandbox after an earlier failure:',
+      cleanupError,
+    );
   }
 
   private applyArchiveLimits(
@@ -1114,6 +1378,7 @@ export class SandboxRuntimeManager<TContext> {
       }
     }
     if (session.running && (await session.running())) {
+      pendingAdoptedStarts.delete(session);
       if (options.oncePerSession) {
         this.sessionStartPromises.set(session, Promise.resolve());
       }
@@ -1135,6 +1400,7 @@ export class SandboxRuntimeManager<TContext> {
     }
     try {
       await startPromise;
+      pendingAdoptedStarts.delete(session);
     } catch (error) {
       if (options.oncePerSession) {
         this.sessionStartPromises.delete(session);
@@ -1219,6 +1485,18 @@ export class SandboxRuntimeManager<TContext> {
       agentKey,
     );
     const explicitSessionStateInput = this.sandboxConfig?.sessionState;
+    // A legacy checkpoint may be omitted while its close still needs a retry.
+    if (!serializedEntry && this.runState) {
+      for (const entry of livePreservedOwnedSessionEntries(this.runState)) {
+        if (
+          entry.reuseRejected &&
+          entry.agentKey === agentKey &&
+          entry.backendId === client.backendId
+        ) {
+          await this.closeRejectedSession(entry.session);
+        }
+      }
+    }
     const hasExplicitSessionState = explicitSessionStateInput !== undefined;
     if (!hasExplicitSessionState && serializedEntry) {
       assertSessionStateEnvelope(client, serializedEntry.sessionState);
@@ -1292,7 +1570,7 @@ export class SandboxRuntimeManager<TContext> {
       serializedEntry?.requiresFreshCreation === true
     ) {
       if (liveDecision) {
-        await this.discardLiveSessionWithChangedMountAuthority(liveDecision);
+        await this.discardLiveSessionForFreshCreation(liveDecision);
         return undefined;
       }
       throw serializedOwnedSessionReplacementError(client);
@@ -1301,7 +1579,7 @@ export class SandboxRuntimeManager<TContext> {
       return liveDecision.entry.session;
     }
     if (!hasExplicitSessionState && liveDecision?.mountAuthorityChanged) {
-      await this.discardLiveSessionWithChangedMountAuthority(liveDecision);
+      await this.discardLiveSessionForFreshCreation(liveDecision);
       return undefined;
     }
     if (
@@ -1312,7 +1590,7 @@ export class SandboxRuntimeManager<TContext> {
         serializedSessionEntryRequiresFreshMountAuthority(serializedEntry))
     ) {
       if (liveDecision) {
-        await this.discardLiveSessionWithChangedMountAuthority(liveDecision);
+        await this.discardLiveSessionForFreshCreation(liveDecision);
       } else {
         this.invalidateSerializedSession(agentKey);
       }
@@ -1363,7 +1641,10 @@ export class SandboxRuntimeManager<TContext> {
       },
       { trustedManifestAlreadyResolved: clientPreparesEnvironment },
     );
-    if (!serializedState) {
+    if (!serializedState || !serializedEntry) {
+      if (liveDecision)
+        await this.discardLiveSessionForFreshCreation(liveDecision);
+      else if (serializedEntry) this.invalidateSerializedSession(agentKey);
       return undefined;
     }
 
@@ -1381,7 +1662,7 @@ export class SandboxRuntimeManager<TContext> {
       )
     ) {
       if (liveDecision) {
-        await this.discardLiveSessionWithChangedMountAuthority(liveDecision);
+        await this.discardLiveSessionForFreshCreation(liveDecision);
       } else {
         throw serializedOwnedSessionReplacementError(client);
       }
@@ -1392,22 +1673,30 @@ export class SandboxRuntimeManager<TContext> {
       client,
       liveDecision,
     );
-    const session = await withSandboxSpan(
-      'sandbox.resume_session',
-      {
-        agent_name: agent.name,
-        backend_id: client.backendId,
-      },
-      async () =>
-        await resumeSandboxSession(client, serializedState, {
-          archiveLimits: this.sandboxConfig?.archiveLimits,
-          clientOptions: this.sandboxConfig?.options,
-          ...(clientPreparesEnvironment
-            ? { trustedManifest: resumeTrustedManifest }
-            : {}),
-        }),
-      tracingParent,
+    const session = await readSandboxCheckpoint(serializedEntry, () =>
+      withSandboxSpan(
+        'sandbox.resume_session',
+        {
+          agent_name: agent.name,
+          backend_id: client.backendId,
+        },
+        async () =>
+          await resumeSandboxSession(client, serializedState, {
+            archiveLimits: this.sandboxConfig?.archiveLimits,
+            clientOptions: this.sandboxConfig?.options,
+            ...(clientPreparesEnvironment
+              ? { trustedManifest: resumeTrustedManifest }
+              : {}),
+          }),
+        tracingParent,
+      ),
     );
+    if (!session) {
+      if (rejectedLiveEntry && liveDecision)
+        await this.discardLiveSessionForFreshCreation(liveDecision);
+      else this.invalidateSerializedSession(agentKey);
+      return undefined;
+    }
     return await this.replaceRejectedLiveSession(rejectedLiveEntry, session);
   }
 
@@ -1865,7 +2154,7 @@ export class SandboxRuntimeManager<TContext> {
     );
   }
 
-  private async discardLiveSessionWithChangedMountAuthority(
+  private async discardLiveSessionForFreshCreation(
     decision: LivePreservedOwnedSessionReuseDecision,
   ): Promise<void> {
     const session = decision.entry.session;
@@ -1885,12 +2174,9 @@ export class SandboxRuntimeManager<TContext> {
       this.sessionAgentNamesByKey.delete(agentKey);
       this.ownedSessionAgentKeys.delete(agentKey);
     }
-    await cleanupSandboxSession(decision.entry.session);
-    forgetLivePreservedOwnedSessionHandle({
-      state: this.runState,
-      session,
+    await this.releaseOwnedSession(session, this.runState, () => {
+      this.invalidateSerializedSessions(agentKeys);
     });
-    this.invalidateSerializedSessions(agentKeys);
   }
 
   private detachSessionAliases(
@@ -1988,13 +2274,28 @@ export class SandboxRuntimeManager<TContext> {
     if (client.backendId === 'docker') {
       return decision.entry;
     }
-    this.detachSessionAliases(decision.entry.session);
-    await cleanupSandboxSession(decision.entry.session);
-    forgetLivePreservedOwnedSessionHandle({
-      state: this.runState,
-      session: decision.entry.session,
-    });
+    await this.closeRejectedSession(decision.entry.session);
     return undefined;
+  }
+
+  private async closeRejectedSession(
+    session: SandboxSessionLike<SandboxSessionState>,
+    state = this.runState,
+    onReleased?: () => void,
+  ): Promise<void> {
+    this.detachSessionAliases(session);
+    await this.releaseOwnedSession(session, state, onReleased);
+  }
+
+  private async releaseOwnedSession(
+    session: SandboxSessionLike<SandboxSessionState>,
+    state = this.runState,
+    onReleased?: () => void,
+  ): Promise<void> {
+    await cleanupSandboxSession(session, undefined, () => {
+      forgetLivePreservedOwnedSessionHandle({ state, session });
+      onReleased?.();
+    });
   }
 
   private async replaceRejectedLiveSession(
@@ -2010,16 +2311,11 @@ export class SandboxRuntimeManager<TContext> {
       source: rejectedEntry,
       session: replacement,
     });
-    this.detachSessionAliases(rejectedEntry.session);
     try {
-      await cleanupSandboxSession(rejectedEntry.session);
+      await this.closeRejectedSession(rejectedEntry.session);
     } catch (rejectedCleanupError) {
       try {
-        await cleanupSandboxSession(replacement);
-        forgetLivePreservedOwnedSessionHandle({
-          state: this.runState,
-          session: replacement,
-        });
+        await this.releaseOwnedSession(replacement);
       } catch (replacementCleanupError) {
         throw new SandboxLifecycleError(
           'Failed to close the rejected live sandbox session and its replacement.',
@@ -2030,10 +2326,6 @@ export class SandboxRuntimeManager<TContext> {
       }
       throw rejectedCleanupError;
     }
-    forgetLivePreservedOwnedSessionHandle({
-      state: this.runState,
-      session: rejectedEntry.session,
-    });
     const siblingRejectedSessions = new Set(
       this.runState
         ? livePreservedOwnedSessionEntries(this.runState)
@@ -2048,24 +2340,15 @@ export class SandboxRuntimeManager<TContext> {
     );
     const siblingCleanupErrors: unknown[] = [];
     for (const siblingSession of siblingRejectedSessions) {
-      this.detachSessionAliases(siblingSession);
       try {
-        await cleanupSandboxSession(siblingSession);
-        forgetLivePreservedOwnedSessionHandle({
-          state: this.runState,
-          session: siblingSession,
-        });
+        await this.closeRejectedSession(siblingSession);
       } catch (error) {
         siblingCleanupErrors.push(error);
       }
     }
     if (siblingCleanupErrors.length > 0) {
       try {
-        await cleanupSandboxSession(replacement);
-        forgetLivePreservedOwnedSessionHandle({
-          state: this.runState,
-          session: replacement,
-        });
+        await this.releaseOwnedSession(replacement);
       } catch (replacementCleanupError) {
         siblingCleanupErrors.push(replacementCleanupError);
       }
@@ -2083,7 +2366,9 @@ export class SandboxRuntimeManager<TContext> {
 
   private async serializeState(
     args: {
-      includeOwnedSessions?: boolean;
+      preservedOwnedKeys?: ReadonlySet<string>;
+      retryKeys?: ReadonlySet<string>;
+      releasedKeys?: ReadonlySet<string>;
     } = {},
   ): Promise<SerializedSandboxState | undefined> {
     const currentAgent = this.currentAgentId
@@ -2093,10 +2378,41 @@ export class SandboxRuntimeManager<TContext> {
     const preferredCurrentAgentKey = currentAgent
       ? this.agentKey(currentAgent)
       : sandboxState?.currentAgentKey;
+    const retryKeys = new Set(args.retryKeys);
+    if (!args.preservedOwnedKeys) {
+      // An unopened handoff sibling also needs its last checkpoint on retry.
+      const retained = new Map<SandboxSessionLike, boolean>();
+      for (const [key, session] of this.sessionsByAgentKey) {
+        if (
+          !this.ownedSessionAgentKeys.has(key) ||
+          !pendingAdoptedStarts.has(session)
+        )
+          continue;
+        if (!retained.has(session)) {
+          retained.set(
+            session,
+            await canRetainCheckpointAfterClose(
+              this.sandboxConfig?.client,
+              session,
+            ),
+          );
+        }
+        if (retained.get(session)) retryKeys.add(key);
+      }
+    }
     const retainedRejectedAgentKeys = new Set(
       this.runState
         ? livePreservedOwnedSessionEntries(this.runState)
-            .filter((entry) => entry.reuseRejected)
+            // A failed close still needs live cleanup. Its durable checkpoint
+            // can already be detached, even if replacement also fails.
+            .filter(
+              (entry) =>
+                entry.reuseRejected &&
+                (args.preservedOwnedKeys?.has(entry.agentKey) ||
+                  (sandboxState?.sessionsByAgent[entry.agentKey]
+                    ?.preservedOwnedSession &&
+                    !retryKeys.has(entry.agentKey))),
+            )
             .map((entry) => entry.agentKey)
         : [],
     );
@@ -2118,7 +2434,10 @@ export class SandboxRuntimeManager<TContext> {
           this.sandboxConfig?.options,
         ),
       clientOptions: this.sandboxConfig?.options,
-      includeOwnedSessions: args.includeOwnedSessions,
+      includeOwnedSessions: args.preservedOwnedKeys !== undefined,
+      unstartedSessions: pendingAdoptedStarts,
+      retryKeys,
+      releasedKeys: args.releasedKeys,
       preferredCurrentAgentKey,
       retainedPreservedOwnedSessionAgentKeys: retainedRejectedAgentKeys,
     });
@@ -2234,6 +2553,7 @@ export class SandboxRuntimeManager<TContext> {
       {
         agentKeys: string[];
         agentName: string | undefined;
+        released: boolean;
       }
     >();
     for (const agentKey of keysToClose) {
@@ -2248,6 +2568,7 @@ export class SandboxRuntimeManager<TContext> {
         sessionsToClose.set(session, {
           agentKeys: [agentKey],
           agentName: this.sessionAgentNamesByKey.get(agentKey),
+          released: false,
         });
       }
     }
@@ -2265,21 +2586,19 @@ export class SandboxRuntimeManager<TContext> {
       async (cleanupSessionsSpan) => {
         const sessions = [...sessionsToClose];
         const results = await Promise.allSettled(
-          sessions.map(async ([session, { agentName }]) => {
+          sessions.map(async ([session, group]) => {
             await withSandboxSpan(
               'sandbox.shutdown',
               {
-                agent_name: agentName,
+                agent_name: group.agentName,
               },
               async () => {
                 rejectLivePreservedOwnedSessionHandle({
                   state: this.runState,
                   session,
                 });
-                await cleanupSandboxSession(session);
-                forgetLivePreservedOwnedSessionHandle({
-                  state: this.runState,
-                  session,
+                await this.releaseOwnedSession(session, this.runState, () => {
+                  group.released = true;
                 });
               },
               cleanupSessionsSpan,
@@ -2287,9 +2606,19 @@ export class SandboxRuntimeManager<TContext> {
           }),
         );
         for (const [index, result] of results.entries()) {
-          const [session, { agentKeys }] = sessions[index]!;
+          const [session, { agentKeys, released }] = sessions[index]!;
           if (result.status === 'rejected') {
             closeErrors.push(result.reason);
+          }
+          if (!released) {
+            // A saved checkpoint cannot release the handle that failed to close.
+            for (const key of agentKeys) {
+              this.rememberRejectedSession(
+                session,
+                key,
+                this.sessionAgentNamesByKey.get(key) ?? key,
+              );
+            }
             continue;
           }
           const closedKeys = new Set(agentKeys);
@@ -2531,15 +2860,6 @@ async function refreshLiveEnvironmentReferences(
     ...resolvedEnvironment,
   };
   state.manifest = manifest;
-}
-
-function removeClosedPreservedOwnedSessions(
-  sandboxState: SerializedSandboxState,
-  agentKeys: ReadonlySet<string>,
-): boolean {
-  return removeClosedSerializedSessions(sandboxState, agentKeys, {
-    requirePreservedSession: true,
-  });
 }
 
 async function serializedSessionStateRequiresFreshCreationForOptions(
