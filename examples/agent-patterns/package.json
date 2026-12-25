@@ -21,6 +21,7 @@
     "start:human-in-the-loop": "node human-in-the-loop.ts",
     "start:hosted-multi-agent": "tsx hosted-multi-agent-beta.ts",
     "start:input-guardrails": "node input-guardrails.ts",
+    "start:live-input": "node live-input.ts",
     "start:llm-as-a-judge": "node llm-as-a-judge.ts",
     "start:output-guardrails": "node output-guardrails.ts",
     "start:parallelization": "node parallelization.ts",

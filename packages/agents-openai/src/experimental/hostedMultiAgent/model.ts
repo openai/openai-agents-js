@@ -250,6 +250,10 @@ export class OpenAIHostedMultiAgentModel extends OpenAIResponsesModel {
   #webSocketConnectionURL?: string;
   #webSocketTransportOverridesKey?: string;
   #activeResponse?: ActiveHostedResponse;
+
+  getLiveInputMode(): 'queue' | 'defer' {
+    return this.#activeResponse ? 'defer' : 'queue';
+  }
   #normalizedResponses = new WeakMap<
     OpenAI.Responses.Response,
     OpenAI.Responses.Response

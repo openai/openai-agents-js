@@ -1536,14 +1536,14 @@ export async function resolveInterruptedTurn<TContext>(
     }
   }
   let removedApprovalCount = 0;
-  for (const item of originalPreStepItems) {
+  // Removing a deferred approval must not rewind an earlier saved input.
+  for (const [index, item] of originalPreStepItems.entries()) {
+    if (index >= state._currentTurnPersistedItemCount) break;
     if (item instanceof RunToolApprovalItem && !keptApprovalItems.has(item)) {
       removedApprovalCount++;
     }
   }
   if (removedApprovalCount > 0) {
-    // Persisting the approval request already advanced the counter once, so undo the increment
-    // to make sure we write the final tool output back to the session when the turn resumes.
     state.rewindTurnPersistence(removedApprovalCount);
   }
 

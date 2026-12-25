@@ -42,6 +42,10 @@ This directory contains small scripts that demonstrate different agent patterns.
   ```bash
   pnpm examples:input-guardrails
   ```
+- `live-input.ts` – Queue a follow-up during a streamed run and publish only the last answer. This example uses a scripted model with tracing disabled and needs no API key. A queue belongs to one active run. Unread messages stay in memory across approval pauses and turn limits. Pass the queue again on resume or drain it with `takePendingInput()` after the run stops.
+  ```bash
+  pnpm -F agent-patterns start:live-input
+  ```
 - `llm-as-a-judge.ts` – Write and grade a story outline for up to five rounds. Stop when the judge approves it. If no outline passes, show the last draft as unapproved.
   ```bash
   pnpm -F agent-patterns start:llm-as-a-judge
