@@ -38,11 +38,27 @@ export function toRequestUsageEntry(
   return new RequestUsage({
     inputTokens: usage?.input_tokens ?? 0,
     outputTokens: usage?.output_tokens ?? 0,
-    totalTokens: usage?.total_tokens ?? 0,
+    totalTokens: usage?.total_tokens,
     inputTokensDetails: protocol.TokenDetails.parse(
       usage?.input_tokens_details ?? {},
     ),
     outputTokensDetails: { ...usage?.output_tokens_details },
     endpoint,
   });
+}
+
+export function toResponseUsage(
+  usage: OpenAI.Responses.ResponseUsage | undefined,
+): protocol.UsageData {
+  const entry = toRequestUsageEntry(usage, 'responses.create');
+  return {
+    inputTokens: entry.inputTokens,
+    outputTokens: entry.outputTokens,
+    totalTokens: entry.totalTokens,
+    inputTokensDetails: protocol.TokenDetails.parse(
+      usage?.input_tokens_details ?? {},
+    ),
+    outputTokensDetails: { ...usage?.output_tokens_details },
+    requestUsageEntries: [entry],
+  };
 }

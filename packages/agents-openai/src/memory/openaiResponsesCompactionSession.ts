@@ -3,8 +3,6 @@ import OpenAI from 'openai';
 import {
   getLogger,
   MemorySession,
-  RequestUsage,
-  protocol,
   Usage,
   UserError,
 } from '@openai/agents-core';
@@ -27,6 +25,7 @@ import {
 } from '@openai/agents-core/utils/internal';
 import { DEFAULT_OPENAI_MODEL, getDefaultOpenAIClient } from '../defaults';
 import { getInputItems } from '../openaiResponsesModel';
+import { toRequestUsageEntry } from '../responsesUtils';
 import {
   OPENAI_SESSION_API,
   type OpenAISessionApiTagged,
@@ -436,7 +435,7 @@ export class OpenAIResponsesCompactionSession
         this.mutationGeneration = {};
       }
     } catch (error) {
-      const usage = toRequestUsage(compacted.usage);
+      const usage = toRequestUsageEntry(compacted.usage, 'responses.compact');
       attachModelFailureUsage(
         error,
         new Usage({ ...usage, requests: 1, requestUsageEntries: [usage] }),
@@ -453,7 +452,7 @@ export class OpenAIResponsesCompactionSession
     });
 
     return {
-      usage: toRequestUsage(compacted.usage),
+      usage: toRequestUsageEntry(compacted.usage, 'responses.compact'),
     };
   }
 
@@ -856,21 +855,6 @@ function isOpenAIModelName(model: string): boolean {
   }
 
   return false;
-}
-
-function toRequestUsage(
-  usage: OpenAI.Responses.ResponseUsage | undefined,
-): RequestUsage {
-  return new RequestUsage({
-    inputTokens: usage?.input_tokens ?? 0,
-    outputTokens: usage?.output_tokens ?? 0,
-    totalTokens: usage?.total_tokens ?? 0,
-    inputTokensDetails: protocol.TokenDetails.parse(
-      usage?.input_tokens_details ?? {},
-    ),
-    outputTokensDetails: { ...usage?.output_tokens_details },
-    endpoint: 'responses.compact',
-  });
 }
 
 type CompactionOutputItem =

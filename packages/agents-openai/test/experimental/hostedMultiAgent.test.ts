@@ -1366,7 +1366,13 @@ describe('OpenAIHostedMultiAgentModel', () => {
       const fakeWebSocket = new FakeResponsesWebSocket([
         { type: 'response.created', response: emptyResponse('resp_race') },
         { type: 'response.output_item.done', item: functionCall },
-        { type: 'response.completed', response: emptyResponse('resp_race') },
+        {
+          type: 'response.completed',
+          response: {
+            ...emptyResponse('resp_race'),
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        },
         {
           type: 'response.inject.failed',
           response_id: 'resp_race',
@@ -1381,6 +1387,7 @@ describe('OpenAIHostedMultiAgentModel', () => {
           type: 'response.completed',
           response: {
             ...emptyResponse('resp_fallback'),
+            usage: { input_tokens: 1, output_tokens: 1, total_tokens: 5 },
             output: [rootFinal],
           },
         },
@@ -1414,9 +1421,12 @@ describe('OpenAIHostedMultiAgentModel', () => {
         requests: 2,
         inputTokens: 2,
         outputTokens: 2,
-        totalTokens: 4,
+        totalTokens: 7,
       });
-      expect(second.usage.requestUsageEntries).toHaveLength(2);
+      expect(second.usage.requestUsageEntries).toMatchObject([
+        { totalTokens: 2 },
+        { totalTokens: 5 },
+      ]);
     },
   );
 

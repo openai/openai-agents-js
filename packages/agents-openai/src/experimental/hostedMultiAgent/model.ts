@@ -138,29 +138,20 @@ function createWebSocketClient(
 function mergeResponseUsages(
   usages: Array<OpenAI.Responses.ResponseUsage | undefined>,
 ): Usage {
+  const entries = usages.map((usage) =>
+    toRequestUsageEntry(usage, 'responses.create'),
+  );
   return new Usage({
-    requests: usages.length,
-    inputTokens: usages.reduce(
-      (total, usage) => total + (usage?.input_tokens ?? 0),
+    requests: entries.length,
+    inputTokens: entries.reduce((total, entry) => total + entry.inputTokens, 0),
+    outputTokens: entries.reduce(
+      (total, entry) => total + entry.outputTokens,
       0,
     ),
-    outputTokens: usages.reduce(
-      (total, usage) => total + (usage?.output_tokens ?? 0),
-      0,
-    ),
-    totalTokens: usages.reduce(
-      (total, usage) => total + (usage?.total_tokens ?? 0),
-      0,
-    ),
-    inputTokensDetails: usages.map((usage) =>
-      protocol.TokenDetails.parse(usage?.input_tokens_details ?? {}),
-    ),
-    outputTokensDetails: usages.map((usage) => ({
-      ...usage?.output_tokens_details,
-    })),
-    requestUsageEntries: usages.map((usage) =>
-      toRequestUsageEntry(usage, 'responses.create'),
-    ),
+    totalTokens: entries.reduce((total, entry) => total + entry.totalTokens, 0),
+    inputTokensDetails: entries.map((entry) => entry.inputTokensDetails),
+    outputTokensDetails: entries.map((entry) => entry.outputTokensDetails),
+    requestUsageEntries: entries,
   });
 }
 
