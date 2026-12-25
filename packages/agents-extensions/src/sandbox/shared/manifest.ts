@@ -199,6 +199,9 @@ function rebaseAbsolutePathWithinRoot(
 }
 
 export type ManifestMaterializationOptions = {
+  // Revalidate provider state synchronously after all effects and before publication.
+  // Only a failed check may defer completion while it rolls back provider effects.
+  beforeManifestCommit?: (materialized: Manifest) => void | Promise<never>;
   materializeMount?: (
     absolutePath: string,
     entry: Mount | TypedMount,
@@ -374,6 +377,8 @@ export async function applyMaterializedManifestEntryToState<
     materializeEntry,
     materializationOptions,
   );
+  const rollback = options.beforeManifestCommit?.(entryManifest);
+  if (rollback) return rollback;
   copyValidatedMountEffectivePaths(nextManifest, state.manifest, entryManifest);
   state.manifest = nextManifest;
   captureLiveMountCredentialAuthority(state.manifest);
@@ -417,6 +422,10 @@ export async function applyMaterializedManifestToState<
     materializeEntry,
     materializationOptions,
   );
+  const rollback = options.beforeManifestCommit?.(
+    transition.materializedManifest,
+  );
+  if (rollback) return rollback;
   copyValidatedMountEffectivePaths(
     transition.nextManifest,
     transition.previousManifest,
