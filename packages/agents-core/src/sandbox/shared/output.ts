@@ -165,10 +165,8 @@ function getPreservedLeadingNotice(output: string): string {
 }
 
 function countLines(output: string): number {
-  if (output.length === 0) {
-    return 0;
-  }
-  return output.split(/\r\n|\r|\n/).length;
+  const lines = output.split(/\r\n|\r|\n/);
+  return lines.at(-1) === '' ? lines.length - 1 : lines.length;
 }
 
 function byteLength(output: string): number {
