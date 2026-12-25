@@ -141,9 +141,16 @@ describe('OpenAIResponsesModel', () => {
     setTraceProcessors([]);
   });
 
-  it.each([false, true])(
-    'preserves JSON usage metadata through Runner and saved state (stream=%s)',
-    async (stream) => {
+  it.each([
+    { stream: false, total: 120, expected: 120 },
+    { stream: true, total: 120, expected: 120 },
+    { stream: false, total: undefined, expected: 120 },
+    { stream: true, total: undefined, expected: 120 },
+    { stream: false, total: 0, expected: 0 },
+    { stream: true, total: 125, expected: 125 },
+  ])(
+    'preserves usage metadata and derives only missing totals through Runner and saved state (stream=$stream, total=$total)',
+    async ({ stream, total, expected }) => {
       const inputDetails = {
         cached_tokens: 40,
         cache_write_tokens: 10,
@@ -174,7 +181,7 @@ describe('OpenAIResponsesModel', () => {
         usage: {
           input_tokens: 100,
           output_tokens: 20,
-          total_tokens: 120,
+          ...(total === undefined ? {} : { total_tokens: total }),
           input_tokens_details: inputDetails,
           output_tokens_details: outputDetails,
         },
@@ -198,6 +205,7 @@ describe('OpenAIResponsesModel', () => {
       });
       const agent = new Agent({
         name: 'Nested usage',
+        modelSettings: { preserveRawUsage: true },
         model: new OpenAIResponsesModel(client, 'gpt-test'),
       });
       const runner = new Runner({ tracingDisabled: true });
@@ -211,6 +219,7 @@ describe('OpenAIResponsesModel', () => {
         await result.completed;
       }
       expect(result.finalOutput).toBe('Done');
+      expect(result.rawResponses[0].rawUsage).toEqual(response.usage);
       expect(result.state.toJSON().$schemaVersion).toBe('1.24');
       const restored = await RunState.fromString(
         agent,
@@ -221,11 +230,12 @@ describe('OpenAIResponsesModel', () => {
           requests: 1,
           inputTokens: 100,
           outputTokens: 20,
-          totalTokens: 120,
+          totalTokens: expected,
         });
         expect(usage.inputTokensDetails).toEqual([inputDetails]);
         expect(usage.outputTokensDetails).toEqual([outputDetails]);
         expect(usage.requestUsageEntries?.[0]).toMatchObject({
+          totalTokens: expected,
           inputTokensDetails: inputDetails,
           outputTokensDetails: outputDetails,
           endpoint: 'responses.create',

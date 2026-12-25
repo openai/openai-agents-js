@@ -923,7 +923,6 @@ describe('OpenAIResponsesCompactionSession', () => {
       usage: {
         input_tokens: 7,
         output_tokens: 11,
-        total_tokens: 18,
       },
     });
     const underlyingSession = new MemorySession();

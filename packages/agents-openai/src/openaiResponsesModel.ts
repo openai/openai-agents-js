@@ -66,7 +66,7 @@ import { normalizePromptCacheRetention } from './utils/modelSettings';
 import {
   normalizeInstructions,
   searchParamsToAuthHeaderQuery,
-  toRequestUsageEntry,
+  toResponseUsage,
 } from './responsesUtils';
 import { ProviderData } from '@openai/agents-core/types';
 import {
@@ -1610,18 +1610,7 @@ export class OpenAIResponsesModel implements Model {
    * @internal
    */
   protected _getResponseUsage(response: OpenAI.Responses.Response): Usage {
-    return new Usage({
-      inputTokens: response.usage?.input_tokens ?? 0,
-      outputTokens: response.usage?.output_tokens ?? 0,
-      totalTokens: response.usage?.total_tokens ?? 0,
-      inputTokensDetails: protocol.TokenDetails.parse(
-        response.usage?.input_tokens_details ?? {},
-      ),
-      outputTokensDetails: { ...response.usage?.output_tokens_details },
-      requestUsageEntries: [
-        toRequestUsageEntry(response.usage, 'responses.create'),
-      ],
-    });
+    return new Usage(toResponseUsage(response.usage));
   }
 
   /**
@@ -1630,18 +1619,7 @@ export class OpenAIResponsesModel implements Model {
   protected _getStreamedResponseUsage(
     response: OpenAI.Responses.Response,
   ): protocol.UsageData {
-    return {
-      inputTokens: response.usage?.input_tokens ?? 0,
-      outputTokens: response.usage?.output_tokens ?? 0,
-      totalTokens: response.usage?.total_tokens ?? 0,
-      inputTokensDetails: protocol.TokenDetails.parse(
-        response.usage?.input_tokens_details ?? {},
-      ),
-      outputTokensDetails: { ...response.usage?.output_tokens_details },
-      requestUsageEntries: [
-        toRequestUsageEntry(response.usage, 'responses.create'),
-      ],
-    };
+    return toResponseUsage(response.usage);
   }
 
   /**
