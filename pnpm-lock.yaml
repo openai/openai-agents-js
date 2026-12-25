@@ -525,10 +525,10 @@ importers:
         version: link:../../packages/agents
       openai:
         specifier: ^7.79.0
-        version: 7.79.0(@aws-sdk/credential-provider-node@3.972.33)(@smithy/signature-v4@5.7.5)(undici@8.10.2)(ws@8.23.3)(zod@4.6.7)
+        version: 7.79.0(@aws-sdk/credential-provider-node@3.972.33)(@smithy/signature-v4@5.7.5)(undici@8.10.2)(ws@8.23.4)(zod@4.6.7)
       ws:
-        specifier: ^8.23.3
-        version: 8.23.3
+        specifier: ^8.23.4
+        version: 8.23.4
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -801,8 +801,8 @@ importers:
         specifier: ^6.4.0
         version: 6.4.0(debug@4.4.3(supports-color@10.2.2))(supports-color@10.2.2)
       ws:
-        specifier: ^8.23.3
-        version: 8.23.3
+        specifier: ^8.23.4
+        version: 8.23.4
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -951,8 +951,8 @@ importers:
         specifier: ^8.18.2
         version: 8.18.2
       ws:
-        specifier: ^8.23.3
-        version: 8.23.3
+        specifier: ^8.23.4
+        version: 8.23.4
     devDependencies:
       '@a2a-js/sdk':
         specifier: ^1.3.0
@@ -1017,10 +1017,10 @@ importers:
         version: 8.18.2
       openai:
         specifier: ^7.79.0
-        version: 7.79.0(@aws-sdk/credential-provider-node@3.972.33)(@smithy/signature-v4@5.7.5)(undici@8.10.2)(ws@8.23.3)(zod@4.6.7)
+        version: 7.79.0(@aws-sdk/credential-provider-node@3.972.33)(@smithy/signature-v4@5.7.5)(undici@8.10.2)(ws@8.23.4)(zod@4.6.7)
       ws:
-        specifier: ^8.23.3
-        version: 8.23.3
+        specifier: ^8.23.4
+        version: 8.23.4
     devDependencies:
       vite:
         specifier: ^8.4.0
@@ -9799,8 +9799,8 @@ packages:
       utf-8-validate:
         optional: true
 
-  ws@8.23.3:
-    resolution: {integrity: sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -10907,7 +10907,7 @@ snapshots:
       jwt-decode: 4.0.0
       smol-toml: 1.9.1
       uuid: 11.1.1
-      ws: 8.23.3
+      ws: 8.23.4
       yaml: 2.9.1
       zod: 4.6.7
     transitivePeerDependencies:
@@ -11436,7 +11436,7 @@ snapshots:
       '@expo/router-server': 58.0.27(expo-constants@58.0.16(expo@58.1.3)(react-native@0.88.1(@babel/core@7.29.7(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.1)(supports-color@10.2.2))(supports-color@10.2.2)(typescript@6.0.3))(expo-font@58.0.12(expo@58.1.3)(react-native@0.88.1(@babel/core@7.29.7(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.1)(supports-color@10.2.2))(react@19.3.1))(expo-server@58.1.1)(expo@58.1.3)(react-dom@19.3.0(react@19.3.1))(react@19.3.1)(supports-color@10.2.2)
       '@expo/schema-utils': 58.0.3
       '@expo/spawn-async': 1.8.0
-      '@expo/ws-tunnel': 2.1.2(typescript@6.0.3)(ws@8.23.3)
+      '@expo/ws-tunnel': 2.1.2(typescript@6.0.3)(ws@8.23.4)
       '@expo/xcpretty': 4.4.7
       '@react-native/asset-utils': 0.88.2
       '@react-native/dev-middleware': 0.88.2(supports-color@10.2.2)
@@ -11474,7 +11474,7 @@ snapshots:
       tinyglobby: 0.2.17
       toqr: 0.1.1
       wrap-ansi: 7.0.0
-      ws: 8.23.3
+      ws: 8.23.4
     optionalDependencies:
       react-native: 0.88.1(@babel/core@7.29.7(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.1)(supports-color@10.2.2)
     transitivePeerDependencies:
@@ -11765,11 +11765,11 @@ snapshots:
 
   '@expo/sudo-prompt@9.3.2': {}
 
-  '@expo/ws-tunnel@2.1.2(typescript@6.0.3)(ws@8.23.3)':
+  '@expo/ws-tunnel@2.1.2(typescript@6.0.3)(ws@8.23.4)':
     dependencies:
       2g: 1.0.1(typescript@6.0.3)
       fetch-nodeshim: 0.4.12
-      ws: 8.23.3
+      ws: 8.23.4
     transitivePeerDependencies:
       - typescript
 
@@ -11836,7 +11836,7 @@ snapshots:
     dependencies:
       duplexify: 4.1.3
       fastify-plugin: 6.0.0
-      ws: 8.23.3
+      ws: 8.23.4
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -18099,12 +18099,12 @@ snapshots:
       ws: 8.21.3
       zod: 4.6.7
 
-  openai@7.79.0(@aws-sdk/credential-provider-node@3.972.33)(@smithy/signature-v4@5.7.5)(undici@8.10.2)(ws@8.23.3)(zod@4.6.7):
+  openai@7.79.0(@aws-sdk/credential-provider-node@3.972.33)(@smithy/signature-v4@5.7.5)(undici@8.10.2)(ws@8.23.4)(zod@4.6.7):
     optionalDependencies:
       '@aws-sdk/credential-provider-node': 3.972.33
       '@smithy/signature-v4': 5.7.5
       undici: 8.10.2
-      ws: 8.23.3
+      ws: 8.23.4
       zod: 4.6.7
 
   openapi-fetch@0.17.0:
@@ -20171,7 +20171,7 @@ snapshots:
 
   ws@8.23.0: {}
 
-  ws@8.23.3: {}
+  ws@8.23.4: {}
 
   wsl-utils@0.3.1:
     dependencies:

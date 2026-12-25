@@ -85,7 +85,7 @@
   "dependencies": {
     "@openai/agents-core": "workspace:*",
     "@types/ws": "^8.18.2",
-    "ws": "^8.23.3",
+    "ws": "^8.23.4",
     "openai": "^7.79.0"
   },
   "keywords": [
