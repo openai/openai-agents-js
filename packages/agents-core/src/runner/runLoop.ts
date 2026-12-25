@@ -194,7 +194,7 @@ export async function resumeAcceptedModelResponse<
     )
   ) {
     throw new UserError(
-      'An accepted model response has unfinished local tool work and cannot be resumed safely; start a new run instead',
+      'An accepted model response has unfinished local tool work and cannot be resumed safely. A tool may have already run. Check which actions took effect before starting a new run.',
       state,
     );
   }
