@@ -177,6 +177,8 @@ import {
   startRunnerInvocationSpans,
   startTurnSpan,
   recordRunnerSpanUsage,
+  notifyAgentRunStart,
+  trackModelCall,
   type RunnerSpanLifecycle,
 } from './runner/tracing';
 import {
@@ -602,15 +604,6 @@ function rollbackUnstartedTurn(
   state._currentTurn = snapshot.currentTurn;
   state._currentTurnInProgress = snapshot.currentTurnInProgress;
   return true;
-}
-
-function recordModelFailureUsage(
-  usage: Usage,
-  state: RunState<any, any>,
-  recordUsage: (usage: Usage) => void,
-): void {
-  state.usage.add(usage);
-  recordUsage(usage);
 }
 
 function assertPendingInputServerOwnership(
@@ -1175,8 +1168,19 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         preparedInput._trace = applied.trace;
         preparedInput._currentAgentSpan = applied.currentSpan;
         return await withTrace(preparedInput._trace, async () => {
-          if (preparedInput._currentAgentSpan && !useTaskAndTurnSpans) {
-            setCurrentSpan(preparedInput._currentAgentSpan);
+          // Interrupted turns restore their span immediately before approved work.
+          // Other retries can carry a finished span from the failed invocation.
+          if (
+            !useTaskAndTurnSpans &&
+            applied.currentSpan &&
+            preparedInput._currentStep?.type !== 'next_step_interruption'
+          ) {
+            if (applied.currentSpan.endedAt === null) {
+              setCurrentSpan(applied.currentSpan);
+              notifyAgentRunStart(applied.currentSpan);
+            } else {
+              preparedInput.setCurrentAgentSpan(undefined);
+            }
           }
           return executeRun();
         });
@@ -2108,7 +2112,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ),
               signal: options.signal,
             };
-            turnPendingModelRequest = undefined;
             let serverInputMarked = false;
             const markServerInputAccepted = (responseAvailable = true) => {
               if (serverInputMarked || !serverConversationTracker) {
@@ -2154,53 +2157,65 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               preparedCall.modelInput.input,
               replayedRetainedUsers,
             );
-            const pendingModelResponse = getResponseWithRetry(
-              preparedCall.model,
-              modelRequest,
-              {
-                onModelFailureUsage: (usage) =>
-                  recordModelFailureUsage(usage, state, recordUsage),
-                canRetry: guardrailTracker.canRetry,
-                ...(serverConversationTracker
-                  ? {
-                      onPossiblyAcceptedRequestFailure: () =>
-                        markServerInputAccepted(false),
-                    }
-                  : {}),
-              },
+            const modelCall = trackModelCall(
+              state._currentAgentSpan,
+              state.usage,
+              recordUsage,
             );
-            if (deferLocalPendingInputAdmission) {
-              const modelResponseOutcome = pendingModelResponse.then(
-                (response) => ({ status: 'fulfilled' as const, response }),
-                (error: unknown) => ({ status: 'rejected' as const, error }),
+            checkCancellation(state._context);
+            if (!modelCall.start(options.signal)) {
+              options.signal?.throwIfAborted();
+            }
+            turnPendingModelRequest = undefined;
+            try {
+              const pendingModelResponse = getResponseWithRetry(
+                preparedCall.model,
+                modelRequest,
+                {
+                  onModelFailureUsage: modelCall.record,
+                  canRetry: guardrailTracker.canRetry,
+                  ...(serverConversationTracker
+                    ? {
+                        onPossiblyAcceptedRequestFailure: () =>
+                          markServerInputAccepted(false),
+                      }
+                    : {}),
+                },
               );
-              try {
-                await guardrailTracker.awaitCompletion();
-                await commitLocalPendingInput();
-              } catch (error) {
-                // The request already started in parallel, so drain it before
-                // surfacing a guardrail or persistence failure.
-                await modelResponseOutcome;
-                throw error;
+              if (deferLocalPendingInputAdmission) {
+                const modelResponseOutcome = pendingModelResponse.then(
+                  (response) => ({ status: 'fulfilled' as const, response }),
+                  (error: unknown) => ({ status: 'rejected' as const, error }),
+                );
+                try {
+                  await guardrailTracker.awaitCompletion();
+                  await commitLocalPendingInput();
+                } catch (error) {
+                  // The request already started in parallel, so drain it before
+                  // surfacing a guardrail or persistence failure.
+                  await modelResponseOutcome;
+                  throw error;
+                }
+                const outcome = await modelResponseOutcome;
+                if (outcome.status === 'rejected') {
+                  throw outcome.error;
+                }
+                state._lastTurnResponse = outcome.response;
+              } else {
+                state._lastTurnResponse = await pendingModelResponse;
               }
-              const outcome = await modelResponseOutcome;
-              if (outcome.status === 'rejected') {
-                throw outcome.error;
+              if (serverConversationTracker) {
+                markServerInputAccepted();
               }
-              state._lastTurnResponse = outcome.response;
-            } else {
-              state._lastTurnResponse = await pendingModelResponse;
+              completeCompactionExchange(
+                state._lastTurnResponse.output,
+                state._lastTurnResponse.responseId,
+              );
+              state._modelResponses.push(state._lastTurnResponse);
+              modelCall.record(state._lastTurnResponse.usage);
+            } finally {
+              modelCall.finish();
             }
-            if (serverConversationTracker) {
-              markServerInputAccepted();
-            }
-            completeCompactionExchange(
-              state._lastTurnResponse.output,
-              state._lastTurnResponse.responseId,
-            );
-            state._modelResponses.push(state._lastTurnResponse);
-            state._context.usage.add(state._lastTurnResponse.usage);
-            recordUsage(state._lastTurnResponse.usage);
             state._noActiveAgentRun = false;
 
             // After each turn record the items echoed by the server so future requests only
@@ -3231,6 +3246,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               responseAcceptedCheckpointed = true;
             }
           };
+          const modelCall = trackModelCall(
+            result.state._currentAgentSpan,
+            result.state.usage,
+            recordUsage,
+          );
           const reconcileStreamAbortIfNeeded = async () => {
             if (
               !serverConversationTracker ||
@@ -3239,48 +3259,52 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               return;
             }
 
+            modelCall.finish();
+            const reconciliation = trackModelCall(
+              result.state._currentAgentSpan,
+              result.state.usage,
+              recordUsage,
+            );
             const reconciliationInput = buildAbortReconciliationInput(
               abortReconciliationState,
             );
             try {
+              const request: ModelRequest = {
+                systemInstructions: preparedCall.modelInput.instructions,
+                prompt: preparedCall.prompt,
+                ...(preparedCall.explicitlyModelSet
+                  ? { overridePromptModel: true }
+                  : {}),
+                input: reconciliationInput,
+                previousResponseId: getAbortReconciliationPreviousResponseId(
+                  abortReconciliationState,
+                  preparedCall,
+                ),
+                conversationId: preparedCall.conversationId,
+                modelSettings: preparedCall.modelSettings,
+                _internal: preparedCall.modelRequestInternal,
+                tools: preparedCall.serializedTools,
+                toolsExplicitlyProvided: preparedCall.toolsExplicitlyProvided,
+                handoffs: preparedCall.serializedHandoffs,
+                outputType: convertAgentOutputTypeToSerializable(
+                  currentAgent.outputType,
+                ),
+                tracing: getTracing(
+                  this.config.tracingDisabled,
+                  this.config.traceIncludeSensitiveData,
+                ),
+              };
+              reconciliation.start();
               const reconciliationResponse = await getResponseWithRetry(
                 preparedCall.model,
-                {
-                  systemInstructions: preparedCall.modelInput.instructions,
-                  prompt: preparedCall.prompt,
-                  ...(preparedCall.explicitlyModelSet
-                    ? { overridePromptModel: true }
-                    : {}),
-                  input: reconciliationInput,
-                  previousResponseId: getAbortReconciliationPreviousResponseId(
-                    abortReconciliationState,
-                    preparedCall,
-                  ),
-                  conversationId: preparedCall.conversationId,
-                  modelSettings: preparedCall.modelSettings,
-                  _internal: preparedCall.modelRequestInternal,
-                  tools: preparedCall.serializedTools,
-                  toolsExplicitlyProvided: preparedCall.toolsExplicitlyProvided,
-                  handoffs: preparedCall.serializedHandoffs,
-                  outputType: convertAgentOutputTypeToSerializable(
-                    currentAgent.outputType,
-                  ),
-                  tracing: getTracing(
-                    this.config.tracingDisabled,
-                    this.config.traceIncludeSensitiveData,
-                  ),
-                },
-                {
-                  onModelFailureUsage: (usage) =>
-                    recordModelFailureUsage(usage, result.state, recordUsage),
-                },
+                request,
+                { onModelFailureUsage: reconciliation.record },
               );
               markAbortReconciliationComplete(
                 abortReconciliationState,
                 reconciliationResponse,
               );
-              result.state._context.usage.add(reconciliationResponse.usage);
-              recordUsage(reconciliationResponse.usage);
+              reconciliation.record(reconciliationResponse.usage);
               serverConversationTracker.trackServerItems(
                 reconciliationResponse,
               );
@@ -3294,6 +3318,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 'Failed to reconcile streamed tool calls after abort.',
                 error,
               );
+            } finally {
+              reconciliation.finish();
             }
           };
 
@@ -3322,6 +3348,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             signal: options.signal,
           };
 
+          if (!modelCall.start(options.signal)) {
+            rollbackUnstartedTurn(result.state, turnPendingModelRequest);
+            turnPendingModelRequest = undefined;
+            return;
+          }
+
           // Publish the turn only after the complete request is constructed,
           // immediately before the model request starts.
           turnPendingModelRequest = undefined;
@@ -3338,8 +3370,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               preparedCall.model,
               modelRequest,
               {
-                onModelFailureUsage: (usage) =>
-                  recordModelFailureUsage(usage, result.state, recordUsage),
+                onModelFailureUsage: modelCall.record,
                 onStreamFailure: (error) =>
                   result._recordFailure(error, 'model'),
                 canRetry: guardrailTracker.canRetry,
@@ -3399,8 +3430,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   ...(rawUsage !== undefined ? { rawUsage } : {}),
                 };
                 result.state._lastTurnResponse = finalResponse;
-                result.state._context.usage.add(finalResponse.usage);
-                recordUsage(finalResponse.usage);
+                modelCall.record(finalResponse.usage);
               }
               if (result.cancelled) {
                 // When the user's code exits a loop to consume the stream, we need to break
@@ -3431,6 +3461,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               await reconcileStreamAbortIfNeeded();
             }
             throw error;
+          } finally {
+            modelCall.finish();
           }
 
           if (finalResponse) {

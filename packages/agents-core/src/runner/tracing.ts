@@ -13,7 +13,8 @@ import {
   type TurnUsageData,
 } from '../tracing/spans';
 import { Trace } from '../tracing/traces';
-import type { Usage } from '../usage';
+import { type RequestUsage, Usage } from '../usage';
+import type { TokenDetails } from '../types/protocol';
 
 export type TraceOverrideConfig = {
   traceId?: string;
@@ -125,6 +126,108 @@ export function startTaskSpan(
   return trackRunnerSpanUsage(span);
 }
 
+// Token details accept arbitrary provider JSON. Only copy SDK token counters.
+function tokenCounters(details: TokenDetails, keys: string[]) {
+  const counters: TokenDetails = {};
+  for (const key of keys) {
+    const value = details[key];
+    if (typeof value === 'number') counters[key] = value;
+  }
+  return counters;
+}
+
+function inputCounters(details: TokenDetails) {
+  return tokenCounters(details, [
+    'cached_tokens',
+    'cached_input_tokens',
+    'cache_write_tokens',
+  ]);
+}
+
+function outputCounters(details: TokenDetails) {
+  return tokenCounters(details, ['reasoning_tokens']);
+}
+
+// Provider JSON can carry nonnumeric totals even when the run records usage.
+// Use the same missing-total fallback as Usage and RequestUsage.
+function tokenTotals(usage: Usage | RequestUsage) {
+  const inputTokens =
+    typeof usage.inputTokens === 'number' ? usage.inputTokens : 0;
+  const outputTokens =
+    typeof usage.outputTokens === 'number' ? usage.outputTokens : 0;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens:
+      typeof usage.totalTokens === 'number'
+        ? usage.totalTokens
+        : inputTokens + outputTokens,
+  };
+}
+
+function processorUsage(increments: Usage[]): Usage {
+  const snapshot = new Usage();
+  for (const usage of increments) {
+    snapshot.add(
+      new Usage({
+        requests: typeof usage.requests === 'number' ? usage.requests : 0,
+        ...tokenTotals(usage),
+        inputTokensDetails: usage.inputTokensDetails.map(inputCounters),
+        outputTokensDetails: usage.outputTokensDetails.map(outputCounters),
+        requestUsageEntries: usage.requestUsageEntries?.map((entry) => ({
+          ...tokenTotals(entry),
+          inputTokensDetails: inputCounters(entry.inputTokensDetails),
+          outputTokensDetails: outputCounters(entry.outputTokensDetails),
+        })),
+      }),
+    );
+  }
+  return snapshot;
+}
+
+// Failed usage is admitted immediately, even if a guardrail later discards
+// the final response. Keep this call separate from child and session usage.
+export function trackModelCall(
+  span: ReturnType<typeof createAgentSpan> | undefined,
+  runUsage: Usage,
+  recordUsage: (usage: Usage) => void,
+) {
+  const increments: Usage[] = [];
+  function record(usage: Usage) {
+    runUsage.add(usage);
+    increments.push(usage);
+    recordUsage(usage);
+  }
+  return {
+    // Only a new cancellation during notification prevents dispatch. The
+    // runner retains its existing policy for an already aborted first request.
+    start(signal?: AbortSignal): boolean {
+      const alreadyAborted = signal?.aborted;
+      getGlobalTraceProvider()._notifyAgentActivity?.(
+        span,
+        (processor, agent) => processor.onModelCallStart?.(agent),
+      );
+      return alreadyAborted || !signal?.aborted;
+    },
+    record,
+    finish() {
+      if (!increments.length) return;
+      getGlobalTraceProvider()._notifyAgentActivity?.(
+        span,
+        (processor, agent) =>
+          processor.onModelCallEnd?.(agent, processorUsage(increments)),
+      );
+      increments.length = 0;
+    },
+  };
+}
+
+export function notifyAgentRunStart(span: ReturnType<typeof createAgentSpan>) {
+  getGlobalTraceProvider()._notifyAgentActivity?.(span, (processor, agent) =>
+    processor.onAgentRunStart?.(agent),
+  );
+}
+
 function startAgentSpanForInterruptedResume<TContext>(
   agent: Agent<TContext, any>,
   restoredSpan?: ReturnType<typeof createAgentSpan>,
@@ -144,6 +247,7 @@ function startAgentSpanForInterruptedResume<TContext>(
   );
   span.start();
   setCurrentSpan(span);
+  notifyAgentRunStart(span);
   return span;
 }
 
@@ -154,6 +258,7 @@ export function ensureActiveAgentSpanForInterruptedResume<TContext>(options: {
 }): ReturnType<typeof createAgentSpan> {
   if (options.restoredAgentSpan?.endedAt === null) {
     setCurrentSpan(options.restoredAgentSpan);
+    notifyAgentRunStart(options.restoredAgentSpan);
     return options.restoredAgentSpan;
   }
   return startAgentSpanForInterruptedResume(
@@ -364,5 +469,6 @@ export function ensureAgentSpan<TContext>(
   );
   span.start();
   setCurrentSpan(span);
+  notifyAgentRunStart(span);
   return span;
 }
