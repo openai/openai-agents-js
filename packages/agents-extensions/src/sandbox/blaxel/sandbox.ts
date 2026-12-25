@@ -290,7 +290,7 @@ async function reserveDriveTarget(key: string) {
 function drivePathForMountTable(drivePath?: string): string {
   // MountDrive and ListMounts each strip one trailing slash from the source.
   const normalized = (drivePath || '/').replace(/\/{1,2}$/, '') || '/';
-  const encoded = mountTablePath(normalized);
+  const encoded = mountTablePath(normalized, 'source');
   // Blaxel splits fields on whitespace and takes the source after the last colon.
   // Reject ambiguous sources before attaching a drive we could not identify for cleanup.
   if (/[:\p{White_Space}]/u.test(encoded)) {
@@ -303,10 +303,10 @@ function drivePathForMountTable(drivePath?: string): string {
   return encoded;
 }
 
-// Linux escapes both the source and target fields of /proc/mounts.
-function mountTablePath(path: string): string {
+// Linux escapes '#' only in the source field of /proc/mounts.
+function mountTablePath(path: string, field: 'source' | 'target'): string {
   return path.replace(
-    /[ \t\n\\#]/g,
+    field === 'source' ? /[ \t\n\\#]/g : /[ \t\n\\]/g,
     (char) => '\\' + char.charCodeAt(0).toString(8).padStart(3, '0'),
   );
 }
@@ -315,7 +315,7 @@ function listedDrive(
   rows: DriveRows,
   expected: BlaxelDriveMountConfig,
 ): DriveStatus {
-  const matches = rows.get(mountTablePath(expected.mountPath));
+  const matches = rows.get(mountTablePath(expected.mountPath, 'target'));
   if (!matches) return rows.has('') ? 'unknown' : 'absent';
   if (matches.length !== 1) return 'conflict';
   const { driveName, drivePath, readOnly } = matches[0];
@@ -1220,7 +1220,7 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     if (!(await this.verifyMountInstance())) return;
     if (this.sandbox.drives?.list) {
       const rows = await this.observeDrives();
-      const target = mountTablePath(mountPath);
+      const target = mountTablePath(mountPath, 'target');
       for (const path of rows.keys()) {
         if (inSubtree(path, target)) throw unverifiableDrives();
       }

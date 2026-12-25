@@ -3166,6 +3166,7 @@ describe('BlaxelSandboxClient', () => {
 
   test.each([
     { drivePath: '/project files', listedPath: '/project\\040files' },
+    { drivePath: '/project#1', listedPath: '/project\\0431' },
     { drivePath: '/project files//', listedPath: '/project\\040files' },
     // A space in a replacement path must not match the original literal backslash and digits.
     {
@@ -4166,14 +4167,14 @@ describe('BlaxelSandboxClient', () => {
         bucket: {
           type: 's3_mount',
           bucket: 'public',
-          mountPath: 'shared files',
+          mountPath: 'shared files#1',
           mountStrategy: new BlaxelCloudBucketMountStrategy(),
         },
         ...(withChild
           ? {
               child: new BlaxelDriveMount({
                 driveName: 'child',
-                mountPath: 'shared files/data',
+                mountPath: 'shared files#1/data',
               }),
             }
           : {}),
@@ -4190,7 +4191,7 @@ describe('BlaxelSandboxClient', () => {
       const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
         publicBucketManifest(),
       );
-      const mountPath = '/workspace/shared\\040files' + suffix;
+      const mountPath = '/workspace/shared\\040files#1' + suffix;
       active.set(mountPath, { ...existingDrive, mountPath });
       processExecMock.mockClear();
       await expect(session.close()).rejects.toThrow(
@@ -4199,7 +4200,7 @@ describe('BlaxelSandboxClient', () => {
       expect(processExecMock).not.toHaveBeenCalled();
       expect(await list()).toHaveLength(1);
       active.delete(mountPath);
-      const sibling = '/workspace/shared\\040files-other';
+      const sibling = '/workspace/shared\\040files#1-other';
       active.set(sibling, { ...existingDrive, mountPath: sibling });
       await session.close();
       expect(processExecMock).toHaveBeenCalledOnce();
@@ -4289,7 +4290,7 @@ describe('BlaxelSandboxClient', () => {
     driveMountMock.mockImplementationOnce(async (request) => {
       active.set(request.mountPath, {
         ...request,
-        mountPath: '/workspace/shared\\040files/data',
+        mountPath: '/workspace/shared\\040files#1/data',
       });
       return { success: true };
     });
@@ -4303,6 +4304,9 @@ describe('BlaxelSandboxClient', () => {
     await session.close();
     expect(processExecMock).toHaveBeenCalledOnce();
     expect(driveUnmountMock).toHaveBeenCalledTimes(2);
+    expect(driveUnmountMock).toHaveBeenLastCalledWith(
+      '/workspace/shared files#1/data',
+    );
     expect(await list()).toEqual([]);
   });
 
