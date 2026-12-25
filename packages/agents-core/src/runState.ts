@@ -26,6 +26,7 @@ import {
   markUnstableApprovalIds,
 } from './runStateIdentity';
 import { getToolSearchAgentName } from './runner/toolSearchAttribution';
+import { isProviderRecord } from './runner/providerRecords';
 import { rehydrateLegacyCompactionRunItems } from './runStateLegacyCompaction';
 export { buildAgentIdentityMap } from './runStateIdentity';
 import {
@@ -40,6 +41,7 @@ import {
   RunToolSearchCallItem,
   RunToolSearchOutputItem,
   RunReasoningItem,
+  RunProviderItem,
   RunCompactionItem,
   RunHandoffCallItem,
   RunHandoffOutputItem,
@@ -244,7 +246,7 @@ import {
  * - 1.26: Preserves exact approval decisions independently of tool defaults.
  * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
  * - 1.28: Binds durable local MCP tool approvals to the reviewed arguments.
- * - 1.29: Preserves local approval continuations and approvals awaiting a Session write.
+ * - 1.29: Preserves provider records, turn decisions, local approval continuations and unpublished Session approvals.
  */
 export const CURRENT_SCHEMA_VERSION = '1.29' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
@@ -376,9 +378,11 @@ type PendingSessionHistoryTransaction = z.infer<
 
 const pendingSessionWriteBaseSchema = {
   unpublishedApprovals: z.literal(true).optional(),
+  // An append may include filtered input outside the generated item range.
+  checkpointInput: z.array(protocol.ModelItem).min(1).optional(),
   sessionId: z.string().min(1),
   alreadyPersistedCount: z.number().int().min(0),
-  persistedItemCount: z.number().int().min(1),
+  persistedItemCount: z.number().int().min(0),
   reasoningItemIdPolicy: z.enum(['preserve', 'omit']),
   // Kept separately from canonical append items until the source turn is durable.
   handoffInput: z.lazy(() => handoffInputSnapshotSchema).optional(),
@@ -425,11 +429,31 @@ export type PendingSessionWrite = z.infer<typeof pendingSessionWriteSchema>;
 type PendingSessionWriteItemOwnership = Pick<
   PendingSessionWrite,
   | 'unpublishedApprovals'
+  | 'checkpointInput'
   | 'sessionId'
   | 'alreadyPersistedCount'
   | 'persistedItemCount'
   | 'reasoningItemIdPolicy'
 >;
+
+// A paused model may emit nothing or have its entire output held for guardrails.
+// Only a checked input prefix can own a write without advancing generated items.
+export function validSessionWriteRange(
+  pending: Pick<
+    PendingSessionWrite,
+    'alreadyPersistedCount' | 'persistedItemCount' | 'checkpointInput'
+  >,
+  generatedCount: number,
+) {
+  const { alreadyPersistedCount, persistedItemCount, checkpointInput } =
+    pending;
+  if (persistedItemCount === alreadyPersistedCount)
+    return !!checkpointInput?.length && persistedItemCount <= generatedCount;
+  return (
+    persistedItemCount > alreadyPersistedCount &&
+    persistedItemCount === generatedCount
+  );
+}
 
 export function getPendingSessionWriteAppendItems(
   state: RunState<any, any>,
@@ -444,16 +468,20 @@ export function getPendingSessionWriteAppendItems(
       pending.reasoningItemIdPolicy,
     ),
   );
-  if (ownedItems.length === 0) {
+  if (ownedItems.length === 0 && !pending.checkpointInput?.length) {
     throw new UserError(
       'RunState pending Session write does not own a persistable generated item.',
     );
   }
-  const inputPrefix =
-    state._currentTurnSessionHistoryTransactionInputItems ?? [];
+  // A staged renewal can be saved before the filtered model input. Its
+  // append must never borrow the input snapshot of the later write.
+  const inputPrefix = state.checkpointReason
+    ? (pending.checkpointInput ?? [])
+    : (state._currentTurnSessionHistoryTransactionInputItems ?? []);
   if (
     (inputPrefix.length > 0 &&
       !pending.unpublishedApprovals &&
+      !pending.checkpointInput &&
       state._currentTurnSessionHistoryTransactionSessionId === undefined) ||
     (state._currentTurnSessionHistoryTransactionSessionId !== undefined &&
       state._currentTurnSessionHistoryTransactionSessionId !==
@@ -1568,6 +1596,9 @@ function usageSupportsV123(usage: z.infer<typeof usageSchema>): boolean {
 }
 
 const modelResponseSchema = z.object({
+  _updatedEffort: z.string().min(1).optional(),
+  endTurn: z.boolean().optional(),
+  checkpointReason: z.string().min(1).optional(),
   usage: usageSchema,
   output: z.array(protocol.OutputModelItem),
   responseId: z.string().optional(),
@@ -1780,6 +1811,11 @@ const itemSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('reasoning_item'),
     rawItem: protocol.ReasoningItem,
+    agent: serializedAgentSchema,
+  }),
+  z.object({
+    type: z.literal('provider_item'),
+    rawItem: protocol.ProviderItem,
     agent: serializedAgentSchema,
   }),
   z.object({
@@ -2330,6 +2366,46 @@ function readChildSnapshot(serialized: string) {
   } catch {
     // Preserve the existing opaque nested state boundary.
   }
+}
+
+/** @internal Project only existing parent interruptions from the deferred invocation. */
+export function deferredAgentToolApprovals(
+  state: RunState<any, any>,
+  run: ToolRunFunction<any>,
+  approvals: RunToolApprovalItem[],
+): RunToolApprovalItem[] {
+  const { tool, toolCall, availableFunctionTools } = run;
+  const source = getAgentToolSourceAgent(tool);
+  if (!source) return [];
+  const saved = getFunctionToolStateKeys(tool, availableFunctionTools ?? [tool])
+    .map((key) => state.getPendingAgentToolRun(key, toolCall.callId))
+    .find(Boolean);
+  if (!saved) return [];
+  const snapshot = SerializedRunState.safeParse(readChildSnapshot(saved)).data;
+  if (!snapshot) return [];
+  // A saved ordinal can refer to a different agent after handoff reordering.
+  // Use the same route and parent request evidence as child restoration.
+  const identities = buildAgentIdentityMap(source);
+  if (
+    !matchNestedRoute(
+      source,
+      snapshot,
+      identities,
+      indexPendingOwners(approvals),
+      state._context,
+      true,
+    )
+  )
+    return [];
+  return pendingRequests(snapshot).flatMap(({ id, key }) => {
+    const owner = identities.byIdentity.get(id);
+    const approval = approvals.find(
+      (candidate) =>
+        candidate.agent === owner &&
+        stableStringify([candidate.agent.name, candidate.rawItem]) === key,
+    );
+    return approval ? [approval] : [];
+  });
 }
 
 // Local MCP approvals share this version. Only descend into a pending run
@@ -3587,6 +3663,34 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     );
   }
 
+  /** The active pause, independent of earlier responses and tool approvals. */
+  get checkpointReason(): string | undefined {
+    return this._currentStep?.type === 'next_step_run_again'
+      ? this._currentStep.checkpointReason
+      : undefined;
+  }
+
+  /** @internal The run has crossed a model checkpoint. */
+  get _hasModelCheckpoint(): boolean {
+    return this._modelResponses.some(
+      (response) => response.checkpointReason !== undefined,
+    );
+  }
+
+  /** @internal A post-pause approval must settle its write before publication. */
+  get _isCheckpointWrite(): boolean {
+    return (
+      this.checkpointReason !== undefined ||
+      (this._currentStep?.type === 'next_step_interruption' &&
+        this._hasModelCheckpoint)
+    );
+  }
+
+  /** Whether another model call fits in the original turn budget. */
+  get hasRemainingTurns(): boolean {
+    return this._maxTurns === null || this._currentTurn < this._maxTurns;
+  }
+
   /**
    * Returns a copy of input staged for the next resumed model call.
    */
@@ -3610,11 +3714,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     ) {
       throw new UserError('Cannot add input to a terminal RunState', this);
     }
-    if (
-      this._maxTurns !== null &&
-      this._currentTurn >= this._maxTurns &&
-      !this._currentTurnInProgress
-    ) {
+    if (!this.hasRemainingTurns && !this._currentTurnInProgress) {
       throw new UserError(
         'Cannot add input to a RunState with no remaining model turns',
         this,
@@ -3676,7 +3776,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   }
 
   /**
-   * Returns pending approvals ready for review. New approvals in a resumed mixed turn wait for their Session write.
+   * Returns pending approvals ready for review. New approvals after a model pause or in a resumed mixed turn wait for their Session write.
    */
   getInterruptions(): RunToolApprovalItem[] {
     if (this._pendingSessionWrite?.unpublishedApprovals) return [];
@@ -3872,7 +3972,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
-   * or JSON.stringify(state) for local MCP approvals, handoff input guardrails or resumed Session approvals.
+   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails or resumed Session approvals.
    * An unconfirmed streamed input write prevents saving until live reconciliation succeeds.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
@@ -4080,6 +4180,9 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
                 }
               : {}),
           },
+          _updatedEffort: response._updatedEffort,
+          endTurn: response.endTurn,
+          checkpointReason: response.checkpointReason,
           output: response.output as any,
           responseId: response.responseId,
           requestId: response.requestId,
@@ -4216,6 +4319,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       ),
     );
     if (
+      requiresProviderReader(state) ||
       state.sessionApprovalContinuation ||
       state.pendingSessionWrite?.unpublishedApprovals ||
       nestedVersions.has(CURRENT_SCHEMA_VERSION)
@@ -4389,6 +4493,22 @@ export async function buildRunStateFromString<
     );
   }
   const stateJson = SerializedRunState.parse(jsonResult);
+  if (
+    currentSchemaVersion !== CURRENT_SCHEMA_VERSION &&
+    requiresProviderReader(stateJson)
+  )
+    throw new UserError(
+      'Provider records and turn decisions require RunState schema 1.29.',
+    );
+  if (
+    stateJson.currentStep?.type === 'next_step_run_again' &&
+    stateJson.currentStep.checkpointReason &&
+    (stateJson.currentStep.checkpointReason !==
+      stateJson.lastModelResponse?.checkpointReason ||
+      stateJson.currentStep.checkpointReason !==
+        stateJson.modelResponses.at(-1)?.checkpointReason)
+  )
+    throw new UserError('Inconsistent model checkpoint.');
   if (
     currentSchemaVersion !== '1.25' &&
     currentSchemaVersion !== '1.26' &&
@@ -4806,6 +4926,13 @@ function assertSchemaVersionSupportsPendingSessionWrite(
     return;
   }
   const alreadyPersistedCount = persistedItemCount;
+  if (
+    pending.checkpointInput &&
+    (schemaVersion !== CURRENT_SCHEMA_VERSION ||
+      stateJson.currentStep?.type !== 'next_step_run_again' ||
+      !stateJson.currentStep.checkpointReason)
+  )
+    throw new UserError('Only a model checkpoint can own session input.');
   const terminalFinalization = pending.terminalToolFinalization;
   const terminalStep = stateJson.currentStep?.type === 'next_step_final_output';
   const terminalFinalizationShapeIsInvalid = terminalFinalization
@@ -4826,8 +4953,7 @@ function assertSchemaVersionSupportsPendingSessionWrite(
     terminalStep !== (terminalFinalization !== undefined) ||
     terminalFinalizationShapeIsInvalid ||
     expectedPersistedItemCount !== alreadyPersistedCount ||
-    pending.persistedItemCount <= pending.alreadyPersistedCount ||
-    pending.persistedItemCount !== stateJson.generatedItems.length ||
+    !validSessionWriteRange(pending, stateJson.generatedItems.length) ||
     stateJson.pendingSessionHistoryTransaction !== undefined ||
     stateJson.pendingLegacyCompactionSessionItems !== undefined ||
     (stateJson.currentTurnDeferredSessionItemIndexes?.length ?? 0) > 0 ||
@@ -4877,12 +5003,13 @@ export function assertPendingSessionWriteOwnership(
     pending.unpublishedApprovals &&
     (state._currentStep?.type !== 'next_step_interruption' ||
       !state._currentStep.data.interruptions?.length ||
-      !state._generatedItems
-        .slice(pending.alreadyPersistedCount)
-        .some(isLocalSessionToolOutput))
+      (!state._hasModelCheckpoint &&
+        !state._generatedItems
+          .slice(pending.alreadyPersistedCount)
+          .some(isLocalSessionToolOutput)))
   ) {
     throw new UserError(
-      'RunState pending Session write has no mixed approval turn.',
+      'RunState pending Session write has no unpublished approval turn.',
     );
   }
   const pendingCompaction = pending.phase === 'compaction_pending';
@@ -4897,8 +5024,8 @@ export function assertPendingSessionWriteOwnership(
       (pendingCompaction
         ? pending.persistedItemCount
         : pending.alreadyPersistedCount) ||
-    pending.persistedItemCount <= pending.alreadyPersistedCount ||
-    pending.persistedItemCount !== state._generatedItems.length ||
+    (pending.checkpointInput && !state.checkpointReason) ||
+    !validSessionWriteRange(pending, state._generatedItems.length) ||
     state._currentTurnSessionWriteCompactedItemCount !== undefined ||
     state._pendingSessionHistoryTransaction !== undefined ||
     state._pendingLegacyCompactionSessionItems !== undefined ||
@@ -5347,6 +5474,32 @@ function validateOutputGuardrailSessionPersistenceState(
       'Run state contains execution provenance for an unsupported tool output type.',
     );
   }
+}
+
+function requiresProviderReader(
+  state: z.infer<typeof SerializedRunState>,
+): boolean {
+  const provider = isProviderRecord;
+  const response = (value: z.infer<typeof modelResponseSchema>) =>
+    value._updatedEffort !== undefined ||
+    value.endTurn !== undefined ||
+    value.checkpointReason !== undefined ||
+    value.output.some(provider);
+  return Boolean(
+    (state.currentStep?.type === 'next_step_run_again' &&
+      state.currentStep.checkpointReason) ||
+    state.modelResponses.some(response) ||
+    (state.lastModelResponse && response(state.lastModelResponse)) ||
+    (Array.isArray(state.originalInput) &&
+      state.originalInput.some(provider)) ||
+    state.pendingInput?.some(provider) ||
+    state.generatedItems.some(
+      (x) => x.type === 'provider_item' || provider(x.rawItem),
+    ) ||
+    state.lastProcessedResponse?.newItems.some(
+      (x) => x.type === 'provider_item',
+    ),
+  );
 }
 
 function containsSerializedCompactionRunItems(
@@ -7743,9 +7896,9 @@ function restoreRunContext<TContext>(
         readChildSnapshot(child)?.$schemaVersion === CURRENT_SCHEMA_VERSION,
     );
   if (schemaVersion === CURRENT_SCHEMA_VERSION) {
-    if (!requiresNewReader)
+    if (!requiresNewReader && !requiresProviderReader(stateJson))
       throw new UserError(
-        'RunState schema 1.29 requires resumed Session approvals in this run or a child.',
+        'RunState schema 1.29 requires provider records, turn decisions or resumed Session approvals in this run or a child.',
       );
   } else if (requiresNewReader) {
     throw new UserError(
@@ -8091,6 +8244,7 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   state._currentStep = stateJson.currentStep;
   state._sessionApprovalContinuation =
     state._currentStep?.type === 'next_step_run_again' &&
+    !state.checkpointReason &&
     (stateJson.sessionApprovalContinuation === true ||
       stateJson.pendingSessionWrite !== undefined ||
       stateJson.currentTurnSessionWriteCompactedItemCount !== undefined);
@@ -8829,6 +8983,15 @@ export function deserializeModelResponse(
     output: serializedModelResponse.output.map((item) =>
       protocol.OutputModelItem.parse(item),
     ),
+    ...(serializedModelResponse._updatedEffort && {
+      _updatedEffort: serializedModelResponse._updatedEffort,
+    }),
+    ...(serializedModelResponse.endTurn !== undefined && {
+      endTurn: serializedModelResponse.endTurn,
+    }),
+    ...(serializedModelResponse.checkpointReason && {
+      checkpointReason: serializedModelResponse.checkpointReason,
+    }),
     responseId: serializedModelResponse.responseId,
     requestId: serializedModelResponse.requestId,
     providerData: serializedModelResponse.providerData,
@@ -8895,6 +9058,11 @@ export function deserializeItem(
     }
     case 'reasoning_item':
       return new RunReasoningItem(
+        serializedItem.rawItem,
+        resolveSerializedAgent(serializedItem.agent, agentMap),
+      );
+    case 'provider_item':
+      return new RunProviderItem(
         serializedItem.rawItem,
         resolveSerializedAgent(serializedItem.agent, agentMap),
       );

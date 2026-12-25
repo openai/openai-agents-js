@@ -1,6 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { setDefaultModelProvider, setTracingDisabled } from '@openai/agents';
+import {
+  setDefaultModelProvider,
+  setTracingDisabled,
+  Usage,
+} from '@openai/agents';
 import {
   assistantMessage,
   functionCall,
@@ -9,6 +13,7 @@ import {
 import { DemoServices, runBooking } from './background-booking';
 import { main as runWeather } from './forcing-tool-use';
 import { generateOutline } from './llm-as-a-judge';
+import { analyze } from './persistent-reasoning';
 import { ask, main as runCitations } from './runnable-citations';
 
 const getModel = vi.fn();
@@ -367,4 +372,37 @@ it('rejects a tool argument error before any booking executes', async () => {
   );
   expect(services.events.size).toBe(0);
   expect(services.jobs).toHaveLength(0);
+});
+
+it('renews the analysis on the second worker without resetting the turn budget', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const first = new ScriptedModel([
+    {
+      output: [
+        assistantMessage('Checking the total.', { phase: 'commentary' }),
+      ],
+      usage: new Usage({ requests: 1 }),
+      endTurn: false,
+    },
+    {
+      output: [],
+      usage: new Usage({ requests: 1 }),
+      checkpointReason: 'reasoning_deadline_exceeded',
+    },
+  ]);
+  const second = new ScriptedModel([[assistantMessage('25%')]]);
+
+  const result = await analyze(first, second);
+
+  first.assertComplete();
+  second.assertComplete();
+  expect(log).toHaveBeenCalledWith('Progress:', 'Checking the total.');
+  expect(result.finalOutput).toBe('25%');
+  expect(result.state.hasRemainingTurns).toBe(false);
+  const reasoning = { experimental: { persistent: { deadline: '24h' } } };
+  expect(second.calls[0].request.modelSettings.reasoning).toEqual(reasoning);
+  expect(second.calls[0].request.input.at(-1)).toEqual({
+    type: 'configuration_update',
+    reasoning,
+  });
 });

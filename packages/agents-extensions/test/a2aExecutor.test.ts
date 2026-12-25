@@ -2,6 +2,8 @@ import { z } from 'zod';
 import {
   Agent,
   MemorySession,
+  Usage,
+  computerTool,
   RunContext,
   RunState,
   tool,
@@ -99,6 +101,36 @@ function setup(options?: A2AExecutorOptions) {
 }
 
 describe('A2AExecutor', () => {
+  it('disposes the computer when a model checkpoint terminates the task', async () => {
+    const computer = {
+      screenshot: () => 'image',
+      click: vi.fn(),
+      doubleClick: vi.fn(),
+      scroll: vi.fn(),
+      type: vi.fn(),
+      wait: vi.fn(),
+      move: vi.fn(),
+      keypress: vi.fn(),
+      drag: vi.fn(),
+    };
+    const dispose = vi.fn();
+    const model = new ScriptedModel([
+      { output: [], usage: new Usage(), checkpointReason: 'yield' },
+    ]);
+    const agent = new Agent({
+      name: 'Stock',
+      model,
+      tools: [computerTool({ computer: { create: () => computer, dispose } })],
+    });
+    const task = await server(agent).sendMessage(request(), context);
+    expect(task).toMatchObject({
+      status: { state: TaskState.TASK_STATE_FAILED },
+    });
+    expect(model.calls).toHaveLength(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledWith(expect.objectContaining({ computer }));
+  });
+
   it('runs a local agent and exposes one typed artifact', async () => {
     const { handler, model } = setup();
     const task = await handler.sendMessage(

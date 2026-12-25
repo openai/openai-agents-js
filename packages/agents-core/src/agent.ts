@@ -1,4 +1,9 @@
 import {
+  nestedRunners,
+  ChildCheckpointError,
+  requestsDeadline,
+} from './runner/providerRecords';
+import {
   checkCancellation,
   cooperativeSignal,
 } from './runner/cooperativeCancellation';
@@ -614,7 +619,7 @@ export class Agent<
   outputType: TOutput = 'text' as TOutput;
   toolUseBehavior: ToolUseBehavior;
   resetToolChoice: boolean;
-  private readonly _toolsExplicitlyConfigured: boolean;
+  private _toolsExplicitlyConfigured: boolean;
   private readonly _modelSettingsExplicitlyConfigured: boolean;
 
   constructor(config: AgentOptions<TContext, TOutput>) {
@@ -785,6 +790,10 @@ export class Agent<
       ...config,
       modelSettings,
     });
+    if (!('tools' in config)) {
+      // Sharing the default array must not turn inherited prompt tools into an explicit override.
+      cloned._toolsExplicitlyConfigured = this.hasExplicitToolConfig();
+    }
     if (
       !('modelSettings' in config) &&
       !this.hasExplicitModelSettings() &&
@@ -1012,6 +1021,7 @@ export class Agent<
           runConfig,
         );
         const runner = new Runner(nestedRunConfig);
+        nestedRunners.add(runner);
         setRunnerParentUsageRecorder(runner, getToolUsageRecorder(details));
         setRunnerInvocationSpanParent(
           runner,
@@ -1117,6 +1127,8 @@ export class Agent<
             TContext,
             TAgent
           >;
+          if (completedResult.checkpointReason)
+            throw new ChildCheckpointError();
           if (completedResult.state instanceof RunState) {
             completedResult.state._agentToolInvocation = agentToolInvocation;
           }
@@ -1208,6 +1220,13 @@ export class Agent<
       },
     };
     registerAgentToolSourceAgent(agentTool, this, {
+      checkDeadline: () => {
+        if (
+          requestsDeadline(this.modelSettings) ||
+          requestsDeadline(runConfig?.modelSettings ?? {})
+        )
+          throw new ChildCheckpointError();
+      },
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,

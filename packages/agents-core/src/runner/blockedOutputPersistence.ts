@@ -330,10 +330,11 @@ export function shouldDeferInterruptedSessionItems(
   hasOutputGuardrail: boolean,
 ): boolean {
   return (
-    state._currentStep?.type === 'next_step_interruption' &&
     hasOutputGuardrail &&
     state._currentAgent.toolUseBehavior !== 'run_llm_again' &&
-    hasOutputBearingApprovalCheckpoint(state)
+    (!!state.checkpointReason ||
+      (state._currentStep?.type === 'next_step_interruption' &&
+        hasOutputBearingApprovalCheckpoint(state)))
   );
 }
 
@@ -354,6 +355,8 @@ export function assertResumedSessionOutputGuardrailSafety(
       'Cannot resume this serialized terminal output because terminal tool output provenance could not be verified after the tool behavior changed. Continue the live RunState or start a new run from safe input.',
     );
   }
+  // Only approvals carry a current tool selection to prove on restoration.
+  if (state.checkpointReason) return;
   const shouldDefer = shouldDeferInterruptedSessionItems(
     state,
     hasOutputGuardrail,

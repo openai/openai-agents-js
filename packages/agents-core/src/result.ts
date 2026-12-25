@@ -261,6 +261,11 @@ class RunResultBase<
     return this.state._toolOutputGuardrailResults;
   }
 
+  /** A provider pause with no final output or approvals. Drain streamed results first. */
+  get checkpointReason(): string | undefined {
+    return this.state.checkpointReason;
+  }
+
   /**
    * Any interruptions that occurred during the agent run for example for tool approvals.
    */
@@ -288,7 +293,8 @@ class RunResultBase<
       );
     }
 
-    logger.warn('Accessed finalOutput before agent run is completed.');
+    if (!this.checkpointReason)
+      logger.warn('Accessed finalOutput before agent run is completed.');
     return undefined;
   }
 }
@@ -318,6 +324,14 @@ export class StreamedRunResult<
   implements AsyncIterable<RunStreamEvent>
 {
   #finalOutputHidden = false;
+
+  override get checkpointReason() {
+    return this.cancelled ||
+      this.#hasError ||
+      this.#streamTerminal?.type !== 'done'
+      ? undefined
+      : super.checkpointReason;
+  }
 
   override get finalOutput():
     ResolvedAgentOutput<TAgent['outputType']> | undefined {
@@ -380,6 +394,7 @@ export class StreamedRunResult<
   #readableStream: _ReadableStream<RunStreamEvent>;
   #queuedStreamEvents: (RunStreamEvent | undefined)[] = [];
   #queuedStreamEventIndex = 0;
+  #deferredApprovals?: RunStreamEvent[];
   #agentToolStreamBuffer?: AgentToolStreamBuffer;
   #streamReadPending = false;
   #streamTerminal:
@@ -480,6 +495,15 @@ export class StreamedRunResult<
    */
   _addItem(item: RunStreamEvent) {
     if (!this.cancelled && !this.#streamTerminal) {
+      // After a model pause an approval can precede an unconfirmed Session append.
+      if (
+        item.type === 'run_item_stream_event' &&
+        item.name === 'tool_approval_requested' &&
+        this.state._hasModelCheckpoint
+      ) {
+        (this.#deferredApprovals ??= []).push(item);
+        return;
+      }
       if (
         this.#agentToolStreamBuffer &&
         this.#queuedStreamEvents.length - this.#queuedStreamEventIndex >=
@@ -513,6 +537,10 @@ export class StreamedRunResult<
     this.#failure = undefined;
     if (!this.cancelled) {
       if (!this.#streamTerminal) {
+        if (this.#deferredApprovals) {
+          this.#queuedStreamEvents.push(...this.#deferredApprovals);
+          this.#deferredApprovals = undefined;
+        }
         this.#streamTerminal = { type: 'done' };
       }
       this.#drainStreamQueue();
@@ -537,6 +565,7 @@ export class StreamedRunResult<
     },
   ) {
     if (!this.cancelled) {
+      this.#deferredApprovals = undefined;
       const existingPreservedError =
         this.#streamTerminal?.type === 'error' &&
         this.#streamTerminal.preserveQueuedItems

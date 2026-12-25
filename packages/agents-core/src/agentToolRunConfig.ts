@@ -109,6 +109,11 @@ function getSafeInheritedAgentToolModelSettings(
     ...safeModelSettings
   } = modelSettings;
 
+  if (safeModelSettings.reasoning?.experimental?.persistent) {
+    const { experimental: _experimental, ...reasoning } =
+      safeModelSettings.reasoning;
+    safeModelSettings.reasoning = reasoning;
+  }
   // An explicit Model owns its client. Parent transport overrides must be
   // supplied explicitly again when crossing that boundary.
   if (typeof explicitModel === 'object' && safeModelSettings.providerData) {

@@ -1,3 +1,4 @@
+import { isProviderRecord } from '@openai/agents-core/utils/internal';
 import type {
   ChatCompletionAssistantMessageParam,
   ChatCompletionContentPart,
@@ -587,6 +588,8 @@ export function itemsToMessages(
       result.push({
         ...item.providerData,
       } as any);
+    } else if (isProviderRecord(item)) {
+      throw new UserError('Provider records require the Responses API.');
     } else if (item.type === 'compaction') {
       throw new UserError(
         'Compaction items are not supported for chat completions. Please use the Responses API when working with compaction.',

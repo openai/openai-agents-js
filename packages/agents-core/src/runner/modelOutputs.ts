@@ -1,8 +1,10 @@
+import { isProviderRecord, validateModelDecision } from './providerRecords';
 import { bindNativeAction, selectNativeTool } from './nativeToolBinding';
 import { Agent } from '../agent';
 import { ModelBehaviorError } from '../errors';
 import { Handoff } from '../handoff';
 import {
+  RunProviderItem,
   RunCompactionItem,
   RunHandoffCallItem,
   RunInputItem,
@@ -42,11 +44,10 @@ import {
   resolveFunctionToolCall,
 } from '../toolIdentity';
 import {
-  getToolSearchMatchKey,
   getToolSearchExecution,
   getToolSearchOutputReplacementKey,
-  getToolSearchProviderCallId,
 } from '../utils';
+import { getUnresolvedClientToolSearchCalls } from '../tooling';
 import type {
   ProcessedResponse,
   ToolRunApplyPatch,
@@ -474,62 +475,13 @@ type GeneratedClientToolSearchOutput<TContext> = {
   callbackRuntimeTools: Tool<TContext>[];
 };
 
-function getUnresolvedClientToolSearchCalls(
-  modelResponse: ModelResponse,
-  hasClientToolSearchTool: boolean,
-): protocol.ToolSearchCallItem[] {
-  const clientToolSearchCalls: protocol.ToolSearchCallItem[] = [];
-  const pendingCalls: protocol.ToolSearchCallItem[] = [];
-  const latestCallByMatchKey = new Map<string, protocol.ToolSearchCallItem>();
-  const resolvedCalls = new Set<protocol.ToolSearchCallItem>();
-
-  for (const output of modelResponse.output) {
-    if (output.type === 'tool_search_call') {
-      const execution = getToolSearchExecution(output);
-      if (
-        execution === 'client' ||
-        (typeof execution === 'undefined' && hasClientToolSearchTool)
-      ) {
-        clientToolSearchCalls.push(output);
-        pendingCalls.push(output);
-        const matchKey = getToolSearchMatchKey(output);
-        if (matchKey) {
-          latestCallByMatchKey.set(matchKey, output);
-        }
-      }
-      continue;
-    }
-    if (
-      output.type !== 'tool_search_output' ||
-      getToolSearchExecution(output) === 'server'
-    ) {
-      continue;
-    }
-
-    const explicitCallId = getToolSearchProviderCallId(output);
-    const matchedCall = explicitCallId
-      ? latestCallByMatchKey.get(explicitCallId)
-      : pendingCalls.shift();
-    if (!matchedCall) {
-      continue;
-    }
-    resolvedCalls.add(matchedCall);
-    const pendingIndex = pendingCalls.indexOf(matchedCall);
-    if (pendingIndex >= 0) {
-      pendingCalls.splice(pendingIndex, 1);
-    }
-  }
-
-  return clientToolSearchCalls.filter((call) => !resolvedCalls.has(call));
-}
-
 function buildGeneratedClientToolSearchOutputMap<TContext>(
   modelResponse: ModelResponse,
   tools: Tool<TContext>[],
   hasClientToolSearchTool: boolean,
 ): Map<protocol.ToolSearchCallItem, protocol.ToolSearchOutputItem> {
   const clientToolSearchCalls = getUnresolvedClientToolSearchCalls(
-    modelResponse,
+    modelResponse.output,
     hasClientToolSearchTool,
   );
 
@@ -585,7 +537,7 @@ async function buildGeneratedClientToolSearchOutputMapAsync<TContext>(args: {
     replaceableRuntimeToolKeys,
   );
   const clientToolSearchCalls = getUnresolvedClientToolSearchCalls(
-    modelResponse,
+    modelResponse.output,
     hasClientToolSearchTool,
   );
 
@@ -714,6 +666,7 @@ export function processModelResponse<TContext>(
   toolNotFoundBehavior: ToolNotFoundBehavior = 'raise_error',
   processingOptions: ModelResponseProcessingOptions = {},
 ): ProcessedResponse<TContext> {
+  validateModelDecision(modelResponse);
   assertValidCompactionItems(modelResponse.output);
   const items: RunItem[] = [];
   const runHandoffs: ToolRunHandoff[] = [];
@@ -875,6 +828,9 @@ export function processModelResponse<TContext>(
       }
     } else if (output.type === 'reasoning') {
       items.push(new RunReasoningItem(output, agent));
+    } else if (isProviderRecord(output)) {
+      items.push(new RunProviderItem(output, agent));
+      if (output.type === 'clock_call_output') toolsUsed.push('clock');
     } else if (output.type === 'compaction') {
       items.push(new RunCompactionItem(output, agent));
     } else if (output.type === 'computer_call') {
@@ -1080,6 +1036,7 @@ export async function processModelResponseAsync<TContext>(
   toolNotFoundBehavior: ToolNotFoundBehavior = 'raise_error',
   processingOptions: ModelResponseProcessingOptions = {},
 ): Promise<ProcessedResponse<TContext>> {
+  validateModelDecision(modelResponse);
   assertValidCompactionItems(modelResponse.output);
   processingOptions = {
     ...processingOptions,
@@ -1293,6 +1250,9 @@ export async function processModelResponseAsync<TContext>(
       }
     } else if (output.type === 'reasoning') {
       items.push(new RunReasoningItem(output, agent));
+    } else if (isProviderRecord(output)) {
+      items.push(new RunProviderItem(output, agent));
+      if (output.type === 'clock_call_output') toolsUsed.push('clock');
     } else if (output.type === 'compaction') {
       items.push(new RunCompactionItem(output, agent));
     } else if (output.type === 'computer_call') {

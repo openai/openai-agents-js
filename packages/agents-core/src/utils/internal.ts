@@ -53,4 +53,15 @@ export {
 } from '../toolInvocation';
 export { getAgentToolParentRunConfigFromDetails } from '../agentToolRunConfig';
 export { isTracingDisabledByEnvironment } from '../config';
+export { getUnresolvedClientToolSearchCalls } from '../tooling';
 export { trySnapshotAgentItems } from '../memory/memorySession';
+export {
+  sessionApi,
+  disableModelCheckpoints,
+  rejectPersistentReasoning,
+  requestsDeadline,
+  validatePersistentEffort,
+  isProviderRecord,
+  isTimingInput,
+  skipsAutomaticCompaction,
+} from '../runner/providerRecords';

@@ -24,6 +24,7 @@ import {
   type UnknownContext,
   type TextOutput,
 } from '@openai/agents-core';
+import { disableModelCheckpoints } from '@openai/agents-core/utils/internal';
 
 type MaybePromise<T> = T | Promise<T>;
 type Input = string | AgentInputItem[];
@@ -333,6 +334,7 @@ export class A2AExecutor<
           throw new Error('Empty input.');
       }
       const runner = new Runner(runConfig);
+      disableModelCheckpoints(runner);
       let context: C | undefined;
       let session: Session | undefined;
       try {

@@ -73,6 +73,51 @@ function startRun(
 }
 
 describe('Runner compaction ownership', () => {
+  it.each(['typed', 'legacy', 'reference', 'override'])(
+    'keeps manual compaction current when skipping %s history',
+    async (mode) => {
+      const { runner, session, compact, decision } = setup();
+      const model = new ScriptedModel([
+        [assistantMessage('A')],
+        [assistantMessage('B')],
+      ]);
+      const agent = new Agent({
+        name: 'Worker',
+        model,
+        modelSettings: { store: true },
+      });
+      decision.mockReturnValue(false);
+      await runner.run(agent, 'first', { session });
+      decision.mockClear();
+      decision.mockReturnValue(true);
+      const update = OpenAIResponsesModel.persistentReasoningUpdate();
+      const input: AgentInputItem[] =
+        mode === 'typed'
+          ? [update]
+          : mode === 'legacy'
+            ? [{ type: 'unknown', providerData: update }]
+            : mode === 'reference'
+              ? [{ type: 'unknown', id: 'ref', providerData: {} }]
+              : [user('again')];
+      agent.modelSettings.reasoning = {
+        experimental: { persistent: { deadline: '24h' } },
+      };
+      if (mode === 'override')
+        agent.modelSettings.providerData = { previous_response_id: 'external' };
+      if (mode === 'typed') agent.modelSettings.store = false;
+      await runner.run(agent, input, { session });
+      expect(decision).not.toHaveBeenCalled();
+      expect(compact).not.toHaveBeenCalled();
+      await session.runCompaction({ force: true });
+      expect(compact).toHaveBeenCalledOnce();
+      if (mode === 'typed')
+        expect(compact.mock.calls[0][0].input).toContainEqual(update);
+      else
+        expect(compact.mock.calls[0][0].previous_response_id).toBe(
+          'scripted-response-2',
+        );
+    },
+  );
   it('rejects an incompatible wrapper before retrying a failed streamed input write', async () => {
     const underlying = new MemorySession();
     const { session, runner } = setup(underlying);

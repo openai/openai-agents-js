@@ -5,7 +5,8 @@
  * compatible with each other (e.g., using a Conversations-based session where a Responses-only
  * feature is required).
  */
-export const OPENAI_SESSION_API: unique symbol = Symbol('OPENAI_SESSION_API');
+export { sessionApi as OPENAI_SESSION_API } from '@openai/agents-core/utils/internal';
+import { sessionApi as OPENAI_SESSION_API } from '@openai/agents-core/utils/internal';
 
 export type OpenAISessionAPI = 'responses' | 'conversations';
 
