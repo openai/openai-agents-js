@@ -3232,6 +3232,109 @@ describe('BlaxelSandboxClient', () => {
     },
   );
 
+  test('rolls back only the surviving acquisition after a sibling disappears during verification', async () => {
+    const list = reuseSandboxWithDrives([]);
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      new Manifest(),
+    );
+    const read = list.getMockImplementation()!;
+    driveMountMock
+      .mockResolvedValueOnce({ success: true })
+      .mockImplementationOnce(async () => {
+        // An external client takes the original source again after this observation.
+        list.mockImplementationOnce(async () => (await read()).slice(1));
+        return { success: true };
+      });
+    await expect(session.applyManifest(twoDriveManifest())).rejects.toThrow();
+    await session.close();
+    expect(session.state.manifest.entries).not.toHaveProperty('second');
+    expect(await list()).toEqual([existingDrive]);
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/second',
+    );
+  });
+
+  test.each(['absent', 'replaced', 'duplicate'])(
+    'retains observed loss (%s) across sibling cleanup',
+    async (kind) => {
+      const list = reuseSandboxWithDrives([]);
+      const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+        twoDriveManifest(),
+      );
+      const [, second] = await list();
+      const other = { ...existingDrive, driveName: 'peer' };
+      const rows =
+        kind === 'absent'
+          ? []
+          : kind === 'duplicate'
+            ? [existingDrive, other]
+            : [other];
+      list.mockResolvedValueOnce([...rows, second]);
+      await session.close();
+      expect(await list()).toEqual([existingDrive]);
+      expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+        '/workspace/second',
+      );
+    },
+  );
+
+  test('retries an uncertain drive without reviving a replaced sibling', async () => {
+    const list = reuseSandboxWithDrives([]);
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      twoDriveManifest(),
+    );
+    const [first, second] = (await list()) as (typeof existingDrive)[];
+    const unknown = { ...second, readOnly: undefined };
+    list.mockResolvedValueOnce([unknown, { ...first, driveName: 'peer' }]);
+    await expect(session.close()).rejects.toThrow('failed to unmount');
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    await session.close();
+    expect(await list()).toEqual([existingDrive]);
+    expect(driveUnmountMock).toHaveBeenCalledExactlyOnceWith(
+      '/workspace/second',
+    );
+  });
+
+  test('an unaddressable row cannot hide explicit replacement or prove absence', async () => {
+    const list = reuseSandboxWithDrives([]);
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      twoDriveManifest(),
+    );
+    list.mockResolvedValueOnce([{}, { ...existingDrive, driveName: 'peer' }]);
+    await expect(session.close()).rejects.toThrow('failed to unmount');
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    await session.close();
+    expect(await list()).toEqual([existingDrive]);
+  });
+
+  test('a delayed sibling listing cannot retire a newer client acquisition', async () => {
+    const list = reuseSandboxWithDrives([]);
+    createSandboxMock.mockRejectedValue(sandboxAlreadyExistsError());
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const first = await client.create(driveManifest(false));
+    const other = await client.create(new Manifest());
+    let finish!: () => void;
+    list.mockClear().mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve([]);
+      }),
+    );
+    const applying = other.applyManifest(
+      new Manifest({
+        entries: { first: new BlaxelDriveMount({ driveName: 'first' }) },
+      }),
+    );
+    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+    await first.close();
+    const newer = await client.create(driveManifest(false));
+    finish();
+    await applying;
+    await other.close();
+    expect(await list()).toHaveLength(1);
+    await newer.close();
+    expect(await list()).toEqual([]);
+  });
+
   test('preserves a peer replacement before the first rollback', async () => {
     const { sandbox, list, active } = sandboxWithDrives([]);
     createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
@@ -3263,6 +3366,15 @@ describe('BlaxelSandboxClient', () => {
       const first = await new BlaxelSandboxClient({ name: 'shared' }).create(
         new Manifest(),
       );
+      // The same provider can omit optional ownership metadata for a peer.
+      const peer = {
+        ...sandbox,
+        metadata: {
+          name: sandbox.metadata.name,
+          createdAt: sandbox.metadata.createdAt,
+        },
+      };
+      getMock.mockResolvedValueOnce(peer);
       const second = await new BlaxelSandboxClient({ name: 'shared' }).create(
         new Manifest(),
       );
@@ -3288,6 +3400,7 @@ describe('BlaxelSandboxClient', () => {
       expect(driveUnmountMock).not.toHaveBeenCalledWith(
         existingDrive.mountPath,
       );
+      getMock.mockResolvedValueOnce(peer);
       await second.close();
       expect(await list()).toEqual([]);
       expect(driveUnmountMock).toHaveBeenLastCalledWith(
@@ -3852,6 +3965,345 @@ describe('BlaxelSandboxClient', () => {
       '/workspace/drive',
     );
     expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test.each([true, false])(
+    'retire cleanup after an instance replacement (owned=%s)',
+    async (owned) => {
+      const { sandbox, list } = sandboxWithDrives([]);
+      if (owned) createSandboxMock.mockResolvedValueOnce(sandbox);
+      else createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+      getMock.mockResolvedValue(sandbox);
+      const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+        driveManifest(false),
+      );
+      const replacement = makeSandbox({
+        metadata: {
+          name: sandbox.metadata.name,
+          createdAt: '2026-05-01T00:00:00.000Z',
+        },
+      });
+      getMock.mockResolvedValueOnce(replacement);
+      await expect(session.close()).rejects.toThrow();
+      await expect(session.delete()).rejects.toThrow('has been replaced');
+      expect(await list()).toHaveLength(1);
+      expect(driveUnmountMock).not.toHaveBeenCalled();
+      expect(deleteMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test('forced cleanup cannot delete a replacement after rollback fails', async () => {
+    const { sandbox } = sandboxWithDrives([]);
+    createSandboxMock.mockResolvedValueOnce(sandbox);
+    getMock.mockResolvedValue(sandbox);
+    const session = await new BlaxelSandboxClient().create(new Manifest());
+    driveMountMock
+      .mockResolvedValueOnce({ success: true })
+      .mockResolvedValueOnce({ success: false });
+    driveUnmountMock.mockImplementationOnce(async () => {
+      getMock.mockResolvedValue(
+        makeSandbox({
+          metadata: {
+            ...sandbox.metadata,
+            createdAt: '2026-05-01T00:00:00.000Z',
+          },
+        }),
+      );
+      return { success: false };
+    });
+    await expect(session.applyManifest(twoDriveManifest())).rejects.toThrow(
+      'Drive cleanup failed',
+    );
+    await expect(session.close()).rejects.toThrow('has been replaced');
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('does not acquire shared storage without an original identity', async () => {
+    const { sandbox } = sandboxWithDrives([]);
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    getMock.mockResolvedValue({ ...sandbox, metadata: { name: 'shared' } });
+    await expect(
+      new BlaxelSandboxClient({ name: 'shared' }).create(driveManifest(false)),
+    ).rejects.toThrow('Cannot verify the original');
+    expect(driveMountMock).not.toHaveBeenCalled();
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test('checks the original instance again before owner deletion', async () => {
+    const { sandbox } = sandboxWithDrives([]);
+    createSandboxMock.mockResolvedValueOnce(sandbox);
+    getMock.mockResolvedValue(sandbox);
+    const session = await new BlaxelSandboxClient().create(
+      driveManifest(false),
+    );
+    driveUnmountMock.mockImplementationOnce(async () => {
+      getMock.mockResolvedValue(
+        makeSandbox({
+          metadata: {
+            ...sandbox.metadata,
+            createdAt: '2026-05-01T00:00:00.000Z',
+          },
+        }),
+      );
+    });
+    await expect(session.close()).rejects.toThrow();
+    expect(driveUnmountMock).toHaveBeenCalledOnce();
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test.each([false, true])(
+    'a preserved owner cannot adopt a new instance during creation (retry=%s)',
+    async (retry) => {
+      if (retry) getMock.mockRejectedValueOnce(new Error('transient'));
+      getMock.mockResolvedValue(
+        makeSandbox({
+          metadata: {
+            ...makeSandbox().metadata,
+            createdAt: '2026-05-01T00:00:00.000Z',
+          },
+        }),
+      );
+      await expect(
+        new BlaxelSandboxClient({ name: 'shared', pauseOnExit: true }).create(
+          driveManifest(false),
+        ),
+      ).rejects.toThrow();
+      expect(driveMountMock).not.toHaveBeenCalled();
+      expect(deleteMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test('failed initial verification can still clean up a fractional create timestamp', async () => {
+    createSandboxMock.mockResolvedValueOnce(
+      makeSandbox({
+        metadata: {
+          ...makeSandbox().metadata,
+          createdAt: '2026-04-28T00:00:00.123Z',
+        },
+      }),
+    );
+    getMock.mockRejectedValueOnce(new Error('transient'));
+    await expect(
+      new BlaxelSandboxClient().create(driveManifest(false)),
+    ).rejects.toThrow('Cannot verify the original');
+    expect(driveMountMock).not.toHaveBeenCalled();
+    expect(deleteMock).toHaveBeenCalledOnce();
+  });
+
+  test('pins the canonical timestamp before an ordinary owner adds storage', async () => {
+    const { sandbox, list } = sandboxWithDrives([]);
+    createSandboxMock.mockResolvedValueOnce({
+      ...sandbox,
+      metadata: { ...sandbox.metadata, createdAt: '2026-04-28T00:00:00.123Z' },
+    });
+    getMock.mockResolvedValue(sandbox);
+    const session = await new BlaxelSandboxClient().create(new Manifest());
+    await session.applyManifest(driveManifest(false));
+    await session.close();
+    expect(await list()).toEqual([]);
+    expect(driveUnmountMock).toHaveBeenCalledOnce();
+    expect(deleteMock).toHaveBeenCalledOnce();
+  });
+
+  test('a late first mount cannot adopt a different instance', async () => {
+    const { sandbox } = sandboxWithDrives([]);
+    createSandboxMock.mockResolvedValueOnce(sandbox);
+    const session = await new BlaxelSandboxClient().create(new Manifest());
+    getMock.mockResolvedValueOnce(
+      makeSandbox({
+        metadata: {
+          ...sandbox.metadata,
+          createdAt: '2026-05-01T00:00:00.000Z',
+        },
+      }),
+    );
+    await expect(session.applyManifest(driveManifest(false))).rejects.toThrow(
+      'has been replaced',
+    );
+    await expect(session.close()).rejects.toThrow('has been replaced');
+    expect(driveMountMock).not.toHaveBeenCalled();
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  test.each(['TERMINATED', '404'])(
+    'a missing instance cannot regain cleanup rights (%s)',
+    async (status) => {
+      const { sandbox } = sandboxWithDrives([]);
+      createSandboxMock.mockResolvedValueOnce(sandbox);
+      getMock.mockResolvedValue(sandbox);
+      const session = await new BlaxelSandboxClient().create(
+        driveManifest(false),
+      );
+      if (status === '404') getMock.mockRejectedValueOnce({ code: '404' });
+      else getMock.mockResolvedValueOnce({ ...sandbox, status });
+      await session.close();
+      await session.delete();
+      expect(driveUnmountMock).not.toHaveBeenCalled();
+      expect(deleteMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test('retries cleanup only after identity evidence recovers', async () => {
+    reuseSandboxWithDrives([]);
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      driveManifest(false),
+    );
+    getMock
+      .mockRejectedValueOnce(new Error('private-lookup-detail'))
+      .mockResolvedValueOnce(
+        makeSandbox({ metadata: { name: 'blaxel-test' } }),
+      );
+    await expect(session.close()).rejects.toThrow('failed to unmount');
+    await expect(session.close()).rejects.toThrow('failed to unmount');
+    expect(driveUnmountMock).not.toHaveBeenCalled();
+    await session.close();
+    expect(driveUnmountMock).toHaveBeenCalledOnce();
+  });
+
+  function publicBucketManifest(withChild = false) {
+    return new Manifest({
+      entries: {
+        bucket: {
+          type: 's3_mount',
+          bucket: 'public',
+          mountPath: 'shared files',
+          mountStrategy: new BlaxelCloudBucketMountStrategy(),
+        },
+        ...(withChild
+          ? {
+              child: new BlaxelDriveMount({
+                driveName: 'child',
+                mountPath: 'shared files/data',
+              }),
+            }
+          : {}),
+      },
+    });
+  }
+
+  test.each(['', '/data'])(
+    'protects a late peer at a bucket target or descendant (%s)',
+    async (suffix) => {
+      const { sandbox, active, list } = sandboxWithDrives([]);
+      createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+      getMock.mockResolvedValue(sandbox);
+      const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+        publicBucketManifest(),
+      );
+      const mountPath = '/workspace/shared\\040files' + suffix;
+      active.set(mountPath, { ...existingDrive, mountPath });
+      processExecMock.mockClear();
+      await expect(session.close()).rejects.toThrow(
+        'failed to unmount an active FUSE mount',
+      );
+      expect(processExecMock).not.toHaveBeenCalled();
+      expect(await list()).toHaveLength(1);
+      active.delete(mountPath);
+      const sibling = '/workspace/shared\\040files-other';
+      active.set(sibling, { ...existingDrive, mountPath: sibling });
+      await session.close();
+      expect(processExecMock).toHaveBeenCalledOnce();
+      expect(await list()).toEqual([{ ...existingDrive, mountPath: sibling }]);
+      expect(deleteMock).not.toHaveBeenCalled();
+    },
+  );
+
+  function localBucketAndDrive() {
+    const list = reuseSandboxWithDrives([]);
+    createSandboxMock.mockRejectedValue(sandboxAlreadyExistsError());
+    const client = new BlaxelSandboxClient({ name: 'shared' });
+    const bucket = new Manifest({
+      entries: {
+        data: {
+          type: 's3_mount',
+          bucket: 'public',
+          mountPath: 'mounted',
+          mountStrategy: new BlaxelCloudBucketMountStrategy(),
+        },
+      },
+    });
+    const child = new Manifest({
+      entries: {
+        child: new BlaxelDriveMount({
+          driveName: 'child',
+          mountPath: 'mounted/data',
+        }),
+      },
+    });
+    return { list, client, bucket, child };
+  }
+
+  test('a new local attachment survives a delayed bucket cleanup listing', async () => {
+    const { list, client, bucket, child } = localBucketAndDrive();
+    const session = await client.create(bucket);
+    let finish!: () => void;
+    list.mockClear().mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve([]);
+      }),
+    );
+    const closing = expect(session.close()).rejects.toThrow(
+      'failed to unmount',
+    );
+    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+    const peer = await client.create(child);
+    processExecMock.mockClear();
+    finish();
+    await closing;
+    expect(processExecMock).not.toHaveBeenCalled();
+    expect(await list()).toHaveLength(1);
+    await peer.close();
+    await session.close();
+    expect(processExecMock).toHaveBeenCalledOnce();
+  });
+
+  test('a pending bucket unmount blocks local Drive acquisitions until it settles', async () => {
+    const { list, client, bucket, child } = localBucketAndDrive();
+    const session = await client.create(bucket);
+    let finish!: () => void;
+    processExecMock.mockClear().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ exitCode: 0, stdout: '', stderr: '' });
+        }),
+    );
+    const closing = session.close();
+    try {
+      await vi.waitFor(() => expect(processExecMock).toHaveBeenCalledOnce());
+      await expect(client.create(child)).rejects.toThrow('bucket cleanup');
+      expect(driveMountMock).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await closing;
+    }
+    const peer = await client.create(child);
+    expect(await list()).toHaveLength(1);
+    await peer.close();
+    expect(await list()).toEqual([]);
+  });
+
+  test('releases its own child Drive before the parent bucket', async () => {
+    const { sandbox, active, list } = sandboxWithDrives([]);
+    createSandboxMock.mockRejectedValueOnce(sandboxAlreadyExistsError());
+    getMock.mockResolvedValue(sandbox);
+    driveMountMock.mockImplementationOnce(async (request) => {
+      active.set(request.mountPath, {
+        ...request,
+        mountPath: '/workspace/shared\\040files/data',
+      });
+      return { success: true };
+    });
+    const session = await new BlaxelSandboxClient({ name: 'shared' }).create(
+      publicBucketManifest(true),
+    );
+    processExecMock.mockClear();
+    driveUnmountMock.mockRejectedValueOnce(new Error('busy'));
+    await expect(session.close()).rejects.toThrow('failed to unmount');
+    expect(processExecMock).not.toHaveBeenCalled();
+    await session.close();
+    expect(processExecMock).toHaveBeenCalledOnce();
+    expect(driveUnmountMock).toHaveBeenCalledTimes(2);
+    expect(await list()).toEqual([]);
   });
 
   test('does not transfer drive cleanup to a replacement sandbox with the same name', async () => {
