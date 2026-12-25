@@ -185,6 +185,16 @@ describe('sandbox shared helpers', () => {
     ).toBeLessThanOrEqual(128);
   });
 
+  it.each(['\n', '\r\n', '\r'])(
+    'counts a final blank line once when lines end in %j',
+    (newline) => {
+      const output = `row${newline}`.repeat(99) + newline;
+      const result = truncateOutput(output, 20);
+
+      expect(result.text).toMatch(/^Total output lines: 100\n\n/u);
+    },
+  );
+
   it('keeps multibyte output valid and within the byte budget', () => {
     const result = truncateOutput('🙂漢字'.repeat(20), 32);
 
