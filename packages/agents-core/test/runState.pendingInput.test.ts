@@ -2604,6 +2604,9 @@ describe('RunState pending input', () => {
     expect(state._currentStep).toEqual(beforeStep);
   });
 
+  const unfinishedToolWorkMessage =
+    'An accepted model response has unfinished local tool work and cannot be resumed safely. A tool may have already run. Check which actions took effect before starting a new run.';
+
   it('fails closed after accepted response validation fails', async () => {
     const execute = vi.fn(async () => 'should not run');
     const strictTool = tool({
@@ -2648,7 +2651,7 @@ describe('RunState pending input', () => {
       runner.run(agent, state, {
         conversationId: 'accepted-validation-conversation',
       }),
-    ).rejects.toThrow(/unfinished local tool work/);
+    ).rejects.toThrow(unfinishedToolWorkMessage);
     expect(model.requests).toHaveLength(1);
     expect(execute).toHaveBeenCalledTimes(0);
   });
@@ -2733,12 +2736,12 @@ describe('RunState pending input', () => {
           stream: true,
         });
         await expect(retried.completed).rejects.toThrow(
-          /unfinished local tool work/,
+          unfinishedToolWorkMessage,
         );
       } else {
         await expect(
           new Runner().run(agent, restored, options),
-        ).rejects.toThrow(/unfinished local tool work/);
+        ).rejects.toThrow(unfinishedToolWorkMessage);
       }
       expect(model.requests).toHaveLength(1);
       expect(execute).toHaveBeenCalledTimes(0);
@@ -3407,6 +3410,40 @@ describe('RunState pending input', () => {
     ).toHaveLength(1);
   });
 
+  it('warns about possible side effects without repeating a charge after a tool fails', async () => {
+    const charges: string[] = [];
+    const charge = tool({
+      name: 'charge',
+      description: 'Charge for a ticket.',
+      parameters: z.object({}).strict(),
+      errorFunction: null,
+      execute: () => {
+        charges.push('ticket');
+        throw new Error('Receipt unavailable');
+      },
+    });
+    const model = new ScriptedModel([
+      [functionCall(charge.name, {}, { callId: 'charge-ticket' })],
+    ]);
+    const agent = new Agent({ name: 'billing', tools: [charge], model });
+    const state = createResumableState(agent);
+    state.setConversationContext('billing-conversation');
+    state.addInput('Buy a ticket');
+    const runner = new Runner();
+
+    await expect(runner.run(agent, state)).rejects.toThrow(
+      'Receipt unavailable',
+    );
+    expect(charges).toEqual(['ticket']);
+
+    const restored = await RunState.fromString(agent, state.toString());
+    const resumed = runner.run(agent, restored);
+    await expect(resumed).rejects.toBeInstanceOf(UserError);
+    await expect(resumed).rejects.toThrow(unfinishedToolWorkMessage);
+    expect(charges).toEqual(['ticket']);
+    expect(model.calls).toHaveLength(1);
+  });
+
   it.each([
     { stream: false, phase: 'end', defer: false },
     { stream: true, phase: 'end', defer: true },
@@ -3489,7 +3526,7 @@ describe('RunState pending input', () => {
       );
       if (phase === 'start') {
         await expect(runner.run(agent, restored)).rejects.toThrow(
-          /unfinished local tool work/,
+          unfinishedToolWorkMessage,
         );
         expect(execute).not.toHaveBeenCalled();
         expect(model.requests).toHaveLength(1);
