@@ -105,6 +105,7 @@ import {
 } from '../shared/output';
 import {
   canReuseLocalSnapshotWorkspace,
+  isRemoteSnapshotSpec,
   localSnapshotIsRestorable,
   persistLocalSnapshot,
   restoreLocalSnapshotToWorkspace,
@@ -1271,9 +1272,14 @@ export class UnixLocalSandboxClient implements SandboxClient<
       options.archiveLimits === undefined
         ? this.options.archiveLimits
         : options.archiveLimits;
-    const currentOptions = (getRunStateSessionTrustedConfig(state)
-      ?.clientOptions ?? options.clientOptions) as
-      UnixLocalSandboxClientOptions | undefined;
+    const trustedConfig = getRunStateSessionTrustedConfig(state);
+    const currentOptions = (trustedConfig?.clientOptions ??
+      options.clientOptions) as UnixLocalSandboxClientOptions | undefined;
+    // The checkpoint stores the archive ID but omits the live store.
+    if (trustedConfig && state.snapshot?.type === 'remote') {
+      const snapshot = trustedConfig.snapshot ?? currentOptions?.snapshot;
+      if (isRemoteSnapshotSpec(snapshot)) state.snapshotSpec = snapshot;
+    }
     const files = new UnixLocalFiles(
       currentOptions?.fileIOProtection ?? this.options.fileIOProtection,
     );

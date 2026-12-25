@@ -28,13 +28,22 @@ export function rememberLivePreservedOwnedSessions<TContext>(args: {
     SandboxSessionLike<SandboxSessionState>
   >;
 }): void {
-  const rejectedEntries = livePreservedOwnedSessionEntries(args.state).filter(
-    (entry) => entry.reuseRejected,
-  );
+  const previous = livePreservedOwnedSessionEntries(args.state);
   const rejectedSessions = new Set(
-    rejectedEntries.map((entry) => entry.session),
+    previous
+      .filter((entry) => entry.reuseRejected)
+      .map((entry) => entry.session),
   );
-  const liveSessions = new Set<LivePreservedOwnedSessionEntry>(rejectedEntries);
+  // A cancelled stream can continue with only one of several preserved agents.
+  const liveSessions = new Set(
+    previous.filter(
+      (entry) =>
+        entry.reuseRejected ||
+        (!args.sessionsByAgentKey.has(entry.agentKey) &&
+          args.serializedState.sessionsByAgent[entry.agentKey]
+            ?.preservedOwnedSession),
+    ),
+  );
   for (const [agentKey, entry] of Object.entries(
     args.serializedState.sessionsByAgent ?? {},
   )) {
@@ -135,7 +144,8 @@ export function rememberRejectedLivePreservedOwnedSessionHandle<
   const liveSessions =
     livePreservedOwnedSessionsByRunState.get(args.state) ?? new Set();
   const existing = [...liveSessions].find(
-    (entry) => entry.session === args.session,
+    (entry) =>
+      entry.agentKey === args.source.agentKey && entry.session === args.session,
   );
   if (existing) {
     existing.reuseRejected = true;
@@ -194,14 +204,16 @@ export function livePreservedOwnedSession<TContext>(args: {
   agentKey: string;
   serializedEntry: SerializedSandboxSessionEntry | undefined;
 }): LivePreservedOwnedSessionEntry | undefined {
-  if (!args.serializedEntry?.preservedOwnedSession || !args.runState) {
+  if (!args.serializedEntry || !args.runState) {
     return undefined;
   }
   const liveSessions = livePreservedOwnedSessionsByRunState.get(args.runState);
   const matchingEntries = [...(liveSessions ?? [])].filter(
     (entry) =>
       entry.agentKey === args.agentKey &&
-      entry.backendId === args.client.backendId,
+      entry.backendId === args.client.backendId &&
+      // A rejected handle must be closed before restoring a detached checkpoint.
+      (args.serializedEntry?.preservedOwnedSession || entry.reuseRejected),
   );
   const rejectedSessions = new Set(
     [...(liveSessions ?? [])]

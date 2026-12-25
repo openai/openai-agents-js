@@ -1,5 +1,5 @@
 import { UserError } from '../../errors';
-import { SandboxMountError } from '../errors';
+import { SandboxError, SandboxMountError } from '../errors';
 import type { RunState } from '../../runState';
 import type { Agent, AgentOutputType } from '../../agent';
 import type { SandboxClient, SandboxClientOptions } from '../client';
@@ -342,6 +342,30 @@ export function assertSessionStateEnvelope(
   }
 }
 
+// A same-process live save can outlast its handle without a terminal capture.
+// Never infer that provenance from a serialized field.
+export const provisionalLiveCheckpoints =
+  new WeakSet<SandboxSessionStateEnvelope>();
+
+export async function readSandboxCheckpoint<T>(
+  entry: SerializedSandboxSessionEntry,
+  read: () => Promise<T>,
+): Promise<T | undefined> {
+  try {
+    return await read();
+  } catch (error) {
+    if (
+      provisionalLiveCheckpoints.has(entry.sessionState) &&
+      error instanceof SandboxError &&
+      error.code === 'snapshot_not_restorable' &&
+      error.retryable === false
+    ) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
 export async function deserializeSandboxSessionStateEntry(
   client: SandboxClient,
   serializedEntry: SerializedSandboxSessionEntry | undefined,
@@ -419,13 +443,15 @@ export async function deserializeSandboxSessionStateEntry(
       ? resolvedTrustedManifest
       : await resolveAndValidateMountEnvironment(resolvedTrustedManifest)
     : undefined;
-  const state = await client.deserializeSessionState(
-    providerStateWithSdkEnvelopeFields(
-      envelope,
-      prevalidatedPersistedState.manifest,
-      materializedTrustedManifest,
-    ),
+  const providerState = providerStateWithSdkEnvelopeFields(
+    envelope,
+    prevalidatedPersistedState.manifest,
+    materializedTrustedManifest,
   );
+  const state = await readSandboxCheckpoint(serializedEntry, () =>
+    client.deserializeSessionState!(providerState),
+  );
+  if (!state) return undefined;
   // Docker resolves ordinary values once when restoring its resources.
   if (
     !clientPreparesEnvironment &&
