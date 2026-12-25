@@ -213,45 +213,66 @@ describe('nested approval restoration', () => {
     },
   );
 
-  it('keeps identical parallel requests on their saved fixed calls after reordering', async () => {
-    const runner = new Runner({ tracingDisabled: true });
-    const live = fixedPair(false);
-    // Request order differs from registration order. Both children reuse the same local ID.
-    live.model.enqueue(
-      ['west', 'east'].map((name) =>
-        functionCall(name, { input: 'Start' }, { callId: name }),
-      ),
-    );
-    for (const child of [live.east, live.west])
-      child.model.enqueue([call('book', 'inner')]);
-    const paused = await runner.run(live.manager, 'Start');
-    const [west, east] = paused.interruptions;
-    expect(west.agent).toBe(live.west.agent);
-    expect(east.agent).toBe(live.east.agent);
-    paused.state.approve(east);
-    const fresh = fixedPair(true);
-    const restored = await RunState.fromString(
-      fresh.manager,
-      paused.state.toString(),
-    );
-    const requests = restored.getInterruptions();
-    expect(requests[0].agent).toBe(fresh.west.agent);
-    expect(requests[1].agent).toBe(fresh.east.agent);
-    fresh.east.model.enqueue([message('Booked')]);
-    const partial = await runner.run(fresh.manager, restored);
-    expect(fresh.east.execute).toHaveBeenCalledOnce();
-    expect(fresh.west.execute).not.toHaveBeenCalled();
-    expect(partial.interruptions).toHaveLength(1);
-    expect(partial.interruptions[0].agent).toBe(fresh.west.agent);
-    partial.state.reject(partial.interruptions[0]);
-    fresh.west.model.enqueue([message('Declined')]);
-    fresh.model.enqueue([message('Done')]);
-    expect((await runner.run(fresh.manager, partial.state)).finalOutput).toBe(
-      'Done',
-    );
-    expect(fresh.east.execute).toHaveBeenCalledOnce();
-    expect(fresh.west.execute).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    'keeps identical parallel requests on their saved fixed calls after reordering (deferred=%s)',
+    async (defer) => {
+      const runner = new Runner({
+        tracingDisabled: true,
+        toolExecution: { maxFunctionToolConcurrency: defer ? 1 : undefined },
+      });
+      const live = fixedPair(false);
+      // Request order differs from registration order. Both children reuse the same local ID.
+      live.model.enqueue(
+        ['west', 'east'].map((name) =>
+          functionCall(name, { input: 'Start' }, { callId: name }),
+        ),
+      );
+      for (const child of [live.east, live.west])
+        child.model.enqueue([call('book', 'inner')]);
+      const paused = await runner.run(live.manager, 'Start');
+      const [west, east] = paused.interruptions;
+      expect(west.agent).toBe(live.west.agent);
+      expect(east.agent).toBe(live.east.agent);
+      paused.state.approve(east);
+      if (defer) {
+        // West asks again before the approved east call fails worker validation.
+        const settings = live.east.agent.modelSettings;
+        runner.once('agent_tool_end', () => {
+          live.east.agent.modelSettings = {
+            reasoning: { experimental: { persistent: { deadline: '24h' } } },
+          };
+        });
+        await expect(runner.run(live.manager, paused.state)).rejects.toThrow(
+          'top-level',
+        );
+        live.east.agent.modelSettings = settings;
+        expect(live.east.execute).not.toHaveBeenCalled();
+        expect(live.west.execute).not.toHaveBeenCalled();
+      }
+      const fresh = fixedPair(true);
+      const restored = await RunState.fromString(
+        fresh.manager,
+        paused.state.toString(),
+      );
+      const requests = restored.getInterruptions();
+      expect(requests[0].agent).toBe(fresh.west.agent);
+      expect(requests[1].agent).toBe(fresh.east.agent);
+      fresh.east.model.enqueue([message('Booked')]);
+      const partial = await runner.run(fresh.manager, restored);
+      expect(fresh.east.execute).toHaveBeenCalledOnce();
+      expect(fresh.west.execute).not.toHaveBeenCalled();
+      expect(partial.interruptions).toHaveLength(1);
+      expect(partial.interruptions[0].agent).toBe(fresh.west.agent);
+      partial.state.reject(partial.interruptions[0]);
+      fresh.west.model.enqueue([message('Declined')]);
+      fresh.model.enqueue([message('Done')]);
+      expect((await runner.run(fresh.manager, partial.state)).finalOutput).toBe(
+        'Done',
+      );
+      expect(fresh.east.execute).toHaveBeenCalledOnce();
+      expect(fresh.west.execute).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     'requires independent proof for a completed sibling (rotated=%s)',
@@ -1538,88 +1559,110 @@ describe('nested approval restoration', () => {
     expect(fresh.other.execute).not.toHaveBeenCalled();
   });
 
-  it('restores a wrapper approval through a plain router tool after handoff reordering', async () => {
-    function graph() {
-      const first = createGraph();
-      const second = createGraph();
-      const routerModel = new ScriptedModel();
-      const router = new Agent({
-        name: 'Router',
-        model: routerModel,
-        handoffs: [
-          handoff(first.manager, { toolNameOverride: 'first' }),
-          handoff(second.manager, { toolNameOverride: 'second' }),
-        ],
-      });
-      first.manager.handoffs = [router];
-      second.manager.handoffs = [router];
-      const rootModel = new ScriptedModel();
-      const root = new Agent({
-        name: 'Outer',
-        model: rootModel,
-        tools: [router.asTool({ toolName: 'route', toolDescription: 'Route' })],
-      });
-      return { root, rootModel, router, routerModel, first, second };
-    }
-    const runner = new Runner({ tracingDisabled: true });
-    const live = graph();
-    live.rootModel.enqueue([
-      functionCall('route', { input: 'book' }, { callId: 'route' }),
-    ]);
-    live.routerModel.enqueue([call('first', 'go')]);
-    live.first.model.enqueue([bookingCall('lunch')]);
-    const paused = await runner.run(live.root, 'Start');
-    expect(paused.interruptions[0].agent).toBe(live.first.manager);
-    const fresh = graph();
-    fresh.router.handoffs.reverse();
-    const restored = await RunState.fromString(
-      fresh.root,
-      paused.state.toString(),
-    );
-    const [request] = restored.getInterruptions();
-    expect(request.agent).toBe(fresh.first.manager);
-    restored.approve(request, { alwaysApprove: true });
-    fresh.first.lunch.model.enqueue([message('Booked')]);
-    fresh.first.model.enqueue([call('transfer_to_Router', 'back')]);
-    fresh.routerModel.enqueue([call('second', 'next')]);
-    fresh.second.model.enqueue([
-      functionCall(
-        'booking',
-        { input: 'again' },
-        { namespace: 'lunch', callId: 'another' },
-      ),
-    ]);
-    const next = await runner.run(fresh.root, restored);
-    expect(fresh.first.lunch.model.calls).toHaveLength(1);
-    expect(next.interruptions[0].agent).toBe(fresh.second.manager);
-    expect(fresh.second.lunch.model.lastCall).toBeUndefined();
-    const again = graph();
-    const secondPause = await RunState.fromString(
-      again.root,
-      next.state.toString(),
-    );
-    const [other] = secondPause.getInterruptions();
-    expect(other.agent).toBe(again.second.manager);
-    secondPause.reject(other);
-    again.second.model.enqueue([call('transfer_to_Router', 'return')]);
-    again.routerModel.enqueue([call('first', 'revisit')]);
-    again.first.model.enqueue(
-      [
+  it.each([false, true])(
+    'rebinds a reordered route (defer=%s)',
+    async (defer) => {
+      function graph() {
+        const first = createGraph();
+        const second = createGraph();
+        const routerModel = new ScriptedModel();
+        const router = new Agent({
+          name: 'Router',
+          model: routerModel,
+          handoffs: [
+            handoff(first.manager, { toolNameOverride: 'first' }),
+            handoff(second.manager, { toolNameOverride: 'second' }),
+          ],
+        });
+        first.manager.handoffs = [router];
+        second.manager.handoffs = [router];
+        const rootModel = new ScriptedModel();
+        const root = new Agent({
+          name: 'Outer',
+          model: rootModel,
+          tools: [
+            router.asTool({ toolName: 'route', toolDescription: 'Route' }),
+          ],
+        });
+        return { root, rootModel, router, routerModel, first, second };
+      }
+      const runner = new Runner({ tracingDisabled: true });
+      const live = graph();
+      live.rootModel.enqueue([
+        functionCall('route', { input: 'book' }, { callId: 'route' }),
+      ]);
+      live.routerModel.enqueue([call('first', 'go')]);
+      live.first.model.enqueue([bookingCall('lunch')]);
+      const paused = await runner.run(live.root, 'Start');
+      expect(paused.interruptions[0].agent).toBe(live.first.manager);
+      const fresh = graph();
+      fresh.router.handoffs.reverse();
+      let restored = await RunState.fromString(
+        fresh.root,
+        paused.state.toString(),
+      );
+      const [request] = restored.getInterruptions();
+      expect(request.agent).toBe(fresh.first.manager);
+      restored.approve(request, { alwaysApprove: true });
+      if (defer) {
+        const settings = fresh.router.modelSettings;
+        runner.once('agent_tool_start', () => {
+          fresh.router.modelSettings = {
+            reasoning: { experimental: { persistent: { deadline: '24h' } } },
+          };
+        });
+        await expect(runner.run(fresh.root, restored)).rejects.toThrow(
+          'top-level',
+        );
+        fresh.router.modelSettings = settings;
+        expect(restored.getInterruptions()).toHaveLength(1);
+        expect(restored.getInterruptions()[0].agent).toBe(fresh.first.manager);
+        restored = await RunState.fromString(fresh.root, restored.toString());
+        expect(restored.getInterruptions()[0].agent).toBe(fresh.first.manager);
+        expect(fresh.first.lunch.model.calls).toHaveLength(0);
+      }
+      fresh.first.lunch.model.enqueue([message('Booked')]);
+      fresh.first.model.enqueue([call('transfer_to_Router', 'back')]);
+      fresh.routerModel.enqueue([call('second', 'next')]);
+      fresh.second.model.enqueue([
         functionCall(
           'booking',
-          { input: 'repeat' },
-          { namespace: 'lunch', callId: 'repeat' },
+          { input: 'again' },
+          { namespace: 'lunch', callId: 'another' },
         ),
-      ],
-      [message('Booked')],
-    );
-    again.first.lunch.model.enqueue([message('Booked')]);
-    again.rootModel.enqueue([message('Done')]);
-    const done = await runner.run(again.root, secondPause, { maxTurns: 20 });
-    expect(done.finalOutput).toBe('Done');
-    expect(again.first.lunch.model.calls).toHaveLength(1);
-    expect(again.second.lunch.model.lastCall).toBeUndefined();
-  });
+      ]);
+      const next = await runner.run(fresh.root, restored);
+      expect(fresh.first.lunch.model.calls).toHaveLength(1);
+      expect(next.interruptions[0].agent).toBe(fresh.second.manager);
+      expect(fresh.second.lunch.model.lastCall).toBeUndefined();
+      const again = graph();
+      const secondPause = await RunState.fromString(
+        again.root,
+        next.state.toString(),
+      );
+      const [other] = secondPause.getInterruptions();
+      expect(other.agent).toBe(again.second.manager);
+      secondPause.reject(other);
+      again.second.model.enqueue([call('transfer_to_Router', 'return')]);
+      again.routerModel.enqueue([call('first', 'revisit')]);
+      again.first.model.enqueue(
+        [
+          functionCall(
+            'booking',
+            { input: 'repeat' },
+            { namespace: 'lunch', callId: 'repeat' },
+          ),
+        ],
+        [message('Booked')],
+      );
+      again.first.lunch.model.enqueue([message('Booked')]);
+      again.rootModel.enqueue([message('Done')]);
+      const done = await runner.run(again.root, secondPause, { maxTurns: 20 });
+      expect(done.finalOutput).toBe('Done');
+      expect(again.first.lunch.model.calls).toHaveLength(1);
+      expect(again.second.lunch.model.lastCall).toBeUndefined();
+    },
+  );
 
   it.each([
     'distinct parents',

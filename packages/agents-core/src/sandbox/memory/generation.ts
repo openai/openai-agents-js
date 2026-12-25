@@ -59,7 +59,7 @@ export type SandboxMemoryAgentRunner = (
     };
     maxTurns?: number;
   },
-) => Promise<{ finalOutput: unknown }>;
+) => Promise<{ finalOutput: unknown; checkpointReason?: string }>;
 
 const managersBySession = new WeakMap<
   SandboxSessionLike<SandboxSessionState>,
@@ -348,6 +348,8 @@ export class SandboxMemoryGenerationManager {
       },
     );
 
+    if (result.checkpointReason)
+      throw new UserError('Sandbox memory cannot resume a model checkpoint.');
     return RolloutExtractionArtifactsSchema.parse(result.finalOutput);
   }
 
@@ -422,7 +424,7 @@ export class SandboxMemoryGenerationManager {
       defaultManifest: this.currentManifest(),
       runAs: this.runAs,
     });
-    await this.runAgent(
+    const result = await this.runAgent(
       phaseTwoAgent,
       renderMemoryConsolidationPrompt({
         memoryRoot: this.memory.layout.memoriesDir,
@@ -437,6 +439,8 @@ export class SandboxMemoryGenerationManager {
         maxTurns: generate.phaseTwoMaxTurns ?? 500,
       },
     );
+    if (result.checkpointReason)
+      throw new UserError('Sandbox memory cannot resume a model checkpoint.');
     await this.storage.writePhaseTwoSelection({
       memoriesDir: this.memory.layout.memoriesDir,
       selectedItems: selection.selected,

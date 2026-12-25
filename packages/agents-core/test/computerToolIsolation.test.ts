@@ -324,6 +324,52 @@ describe('computer initializer isolation through Runner', () => {
     expect(computer.initRun).toHaveBeenCalledTimes(1);
   });
 
+  it('balances hooks when an approved computer action loses its worker before execution', async () => {
+    const computer = new FakeComputer();
+    const type = vi.spyOn(computer, 'type').mockResolvedValue(undefined);
+    const model = new ScriptedModel([
+      actionResponse('act'),
+      [fakeModelMessage('done')],
+    ]);
+    const agent = new Agent({
+      name: 'Computer',
+      tools: [computerTool({ computer, needsApproval: true })],
+      model,
+      modelSettings: {
+        reasoning: { experimental: { persistent: { deadline: '24h' } } },
+      },
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const paused = await runner.run(agent, 'act');
+    paused.state.approve(paused.interruptions[0]);
+    const start = vi.fn();
+    const end = vi.fn();
+    const agentEnd = vi.fn();
+    runner.on('agent_tool_start', start);
+    runner.on('agent_tool_end', end);
+    agent.on('agent_tool_end', agentEnd);
+    runner.once('agent_tool_start', () => {
+      agent.model = 'other';
+    });
+    await expect(runner.run(agent, paused.state)).rejects.toThrow(
+      'model selection changed',
+    );
+    expect(type).not.toHaveBeenCalled();
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(agentEnd).toHaveBeenCalledTimes(1);
+    expect(end.mock.calls[0][3]).toBe(
+      'Tool execution failed. Error details are redacted.',
+    );
+    expect(agentEnd.mock.calls[0][2]).toBe(end.mock.calls[0][3]);
+    agent.model = model;
+    expect((await runner.run(agent, paused.state)).finalOutput).toBe('done');
+    expect(type).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(end).toHaveBeenCalledTimes(2);
+    expect(agentEnd).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['create', 'initRun'] as const)(
     'retries an approved action after restored computer %s fails',
     async (stage) => {

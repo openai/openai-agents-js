@@ -1,3 +1,4 @@
+import { rejectPersistentReasoning } from '@openai/agents-core/utils/internal';
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
@@ -175,6 +176,8 @@ export type OpenAIChatCompletionsModelOptions = {
 };
 
 export class OpenAIChatCompletionsModel implements Model {
+  /** @internal */
+  readonly persistentReasoningMode = 'unsupported' as const;
   #client: OpenAI;
   #model: string;
   #strictFeatureValidation: boolean;
@@ -200,6 +203,7 @@ export class OpenAIChatCompletionsModel implements Model {
   }
 
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
+    rejectPersistentReasoning(request.modelSettings, request.input);
     this.#handleUnsupportedServerManagedConversationState(request);
     this.#handleUnsupportedPrompt(request);
     this.#handleUnsupportedReasoningSettings(request);
@@ -462,6 +466,7 @@ export class OpenAIChatCompletionsModel implements Model {
   async *getStreamedResponse(
     request: ModelRequest,
   ): AsyncIterable<ResponseStreamEvent> {
+    rejectPersistentReasoning(request.modelSettings, request.input);
     this.#handleUnsupportedServerManagedConversationState(request);
     this.#handleUnsupportedPrompt(request);
     this.#handleUnsupportedReasoningSettings(request);

@@ -1,3 +1,4 @@
+import { rejectPersistentReasoning } from '@openai/agents-core/utils/internal';
 import {
   Usage,
   UserError,
@@ -249,6 +250,8 @@ function getFunctionCallOutputs(
  * injected into the active response. Call {@link close} when the model is no longer needed.
  */
 export class OpenAIHostedMultiAgentModel extends OpenAIResponsesModel {
+  /** @internal */
+  override readonly persistentReasoningMode = 'unsupported' as const;
   public readonly config: HostedMultiAgentConfig;
   #webSocket?: ResponsesWebSocketLike;
   #webSocketIterator?: AsyncIterator<Record<string, any>>;
@@ -425,6 +428,7 @@ export class OpenAIHostedMultiAgentModel extends OpenAIResponsesModel {
     | AsyncIterable<OpenAI.Responses.ResponseStreamEvent>
     | OpenAI.Responses.Response
   > {
+    rejectPersistentReasoning(request.modelSettings, request.input);
     const events = this.#runWebSocketTurn(request, endpointMetadata);
     if (stream) {
       return events as AsyncIterable<OpenAI.Responses.ResponseStreamEvent>;

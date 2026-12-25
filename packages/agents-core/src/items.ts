@@ -229,6 +229,25 @@ export class RunCompactionItem extends RunItemBase {
   }
 }
 
+/** A replayable provider record with no local action. */
+export class RunProviderItem extends RunItemBase {
+  public readonly type = 'provider_item' as const;
+
+  constructor(
+    public rawItem: protocol.ProviderItem,
+    public agent: Agent,
+  ) {
+    super();
+  }
+
+  toJSON() {
+    return {
+      ...super.toJSON(),
+      agent: this.agent.toJSON(),
+    };
+  }
+}
+
 export class RunHandoffCallItem extends RunItemBase {
   public readonly type = 'handoff_call_item' as const;
 
@@ -470,6 +489,7 @@ export type RunItem =
   | RunToolSearchCallItem
   | RunToolSearchOutputItem
   | RunReasoningItem
+  | RunProviderItem
   | RunCompactionItem
   | RunHandoffCallItem
   | RunToolCallOutputItem

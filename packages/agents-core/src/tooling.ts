@@ -117,6 +117,60 @@ export function getToolSearchExecution(
     : undefined;
 }
 
+export function getUnresolvedClientToolSearchCalls<
+  T extends MaybeToolSearchItem & { type?: string },
+>(
+  outputItems: T[],
+  hasClientToolSearchTool: boolean,
+): Extract<T, { type: 'tool_search_call' }>[] {
+  const clientToolSearchCalls: T[] = [];
+  const pendingCalls: T[] = [];
+  const latestCallByMatchKey = new Map<string, T>();
+  const resolvedCalls = new Set<T>();
+
+  for (const output of outputItems) {
+    if (output.type === 'tool_search_call') {
+      const execution = getToolSearchExecution(output);
+      if (
+        execution === 'client' ||
+        (typeof execution === 'undefined' && hasClientToolSearchTool)
+      ) {
+        clientToolSearchCalls.push(output);
+        pendingCalls.push(output);
+        const matchKey = getToolSearchMatchKey(output);
+        if (matchKey) {
+          latestCallByMatchKey.set(matchKey, output);
+        }
+      }
+      continue;
+    }
+    if (
+      output.type !== 'tool_search_output' ||
+      getToolSearchExecution(output) === 'server'
+    ) {
+      continue;
+    }
+
+    const explicitCallId = getToolSearchProviderCallId(output);
+    const matchedCall = explicitCallId
+      ? latestCallByMatchKey.get(explicitCallId)
+      : pendingCalls.shift();
+    if (!matchedCall) {
+      continue;
+    }
+    resolvedCalls.add(matchedCall);
+    const pendingIndex = pendingCalls.indexOf(matchedCall);
+    if (pendingIndex >= 0) {
+      pendingCalls.splice(pendingIndex, 1);
+    }
+  }
+
+  return clientToolSearchCalls.filter(
+    (call): call is Extract<T, { type: 'tool_search_call' }> =>
+      !resolvedCalls.has(call),
+  );
+}
+
 export function isClientToolSearchCall(value: MaybeToolSearchItem): boolean {
   return getToolSearchExecution(value) === 'client';
 }

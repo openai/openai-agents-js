@@ -1,3 +1,4 @@
+import { isProviderRecord } from '../runner/providerRecords';
 import { ResponseOutputItem } from '../types';
 import { ModelResponse } from '../model';
 import type { AssistantMessageItem } from '../types/protocol';
@@ -97,11 +98,12 @@ export function getOutputText(
   response: ModelResponse,
   options?: { excludeCommentary?: boolean },
 ) {
-  const items = options?.excludeCommentary
-    ? response.output.filter(
-        (item) => getAssistantMessage(item)?.phase !== 'commentary',
-      )
-    : response.output;
+  const items = response.output.filter(
+    (item) =>
+      !isProviderRecord(item) &&
+      (!options?.excludeCommentary ||
+        getAssistantMessage(item)?.phase !== 'commentary'),
+  );
   if (items.length === 0) {
     return '';
   }

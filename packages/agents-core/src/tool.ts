@@ -1,3 +1,4 @@
+import { ChildCheckpointError } from './runner/providerRecords';
 import {
   checkCancellation,
   cooperativeSignal,
@@ -2651,6 +2652,7 @@ export function tool<
         invalidOutputFailure,
       );
     }
+    if (ChildCheckpointError.is(error)) throw error;
     if (!toolErrorFunction) {
       if (
         invalidOutputFailure &&

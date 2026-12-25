@@ -14,6 +14,7 @@ import {
   ApplyPatchCallItem,
   ApplyPatchCallResultItem,
   ReasoningItem,
+  ProviderItem,
   CompactionItem,
   UnknownItem,
   ProgramCallItem,
@@ -51,6 +52,7 @@ export type AgentOutputItem =
   | ShellCallResultItem
   | ApplyPatchCallResultItem
   | ReasoningItem
+  | ProviderItem
   | CompactionItem
   | UnknownItem;
 
@@ -75,5 +77,6 @@ export type AgentInputItem =
   | ShellCallResultItem
   | ApplyPatchCallResultItem
   | ReasoningItem
+  | ProviderItem
   | CompactionItem
   | UnknownItem;

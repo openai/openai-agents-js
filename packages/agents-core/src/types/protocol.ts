@@ -881,6 +881,42 @@ export type UnknownItem = z.infer<typeof UnknownItem>;
 // Joined item types
 // ----------------------------
 
+// Provider records are replayed verbatim and never dispatched as local actions.
+const timedRecord = ItemBase.extend({ id: z.string().min(1) });
+export const ProviderItem = z.discriminatedUnion('type', [
+  timedRecord.extend({
+    type: z.literal('reasoning_deadline'),
+    deadline: z.string(),
+    reason: z.enum(['activated', 'turn_start', 'updated']),
+  }),
+  timedRecord.extend({
+    type: z.literal('current_time_reminder'),
+    current_time: z.string(),
+  }),
+  timedRecord.extend({
+    type: z.literal('clock_call'),
+    call_id: z.string().min(1),
+  }),
+  timedRecord.extend({
+    type: z.literal('clock_call_output'),
+    call_id: z.string().min(1),
+    output: z.string(),
+  }),
+  ItemBase.extend({
+    type: z.literal('configuration_update'),
+    reasoning: z
+      .object({
+        effort: z.string().nullable().optional(),
+        experimental: z
+          .object({ persistent: z.object({ deadline: z.literal('24h') }) })
+          .nullish(),
+      })
+      .nullish(),
+    text: z.record(z.string(), z.unknown()).nullish(),
+  }),
+]);
+export type ProviderItem = z.infer<typeof ProviderItem>;
+
 export const OutputModelItem = z.discriminatedUnion('type', [
   AssistantMessageItem,
   ToolSearchCallItem,
@@ -897,6 +933,7 @@ export const OutputModelItem = z.discriminatedUnion('type', [
   ApplyPatchCallResultItem,
   ReasoningItem,
   CompactionItem,
+  ...ProviderItem.options,
   UnknownItem,
 ]);
 
@@ -921,6 +958,7 @@ export const ModelItem = z.union([
   ApplyPatchCallResultItem,
   ReasoningItem,
   CompactionItem,
+  ...ProviderItem.options,
   UnknownItem,
 ]);
 
@@ -1051,6 +1089,9 @@ export const StreamEventResponseCompleted = SharedBase.extend({
    * The response from the model.
    */
   response: SharedBase.extend({
+    /** Explicit adapter decisions. Raw provider metadata is never authoritative. */
+    endTurn: z.boolean().optional(),
+    checkpointReason: z.string().min(1).optional(),
     /**
      * The ID of the response.
      */

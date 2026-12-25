@@ -290,7 +290,8 @@ export function applyTurnResult<
   }
   if (
     resetTurnPersistence &&
-    turnResult.nextStep.type === 'next_step_run_again'
+    turnResult.nextStep.type === 'next_step_run_again' &&
+    !turnResult.nextStep.checkpointReason
   ) {
     state.resetTurnPersistence();
   }

@@ -54,6 +54,11 @@ This directory contains small scripts that demonstrate different agent patterns.
   ```bash
   pnpm examples:parallelization
   ```
+- `persistent-reasoning.ts` – Watch an analysis continue after a progress message, pause at a simulated reasoning deadline, and finish on a second worker. The scripted models run immediately without an API key.
+  ```bash
+  pnpm -F agent-patterns start:persistent-reasoning
+  ```
+  Both workers configure a 24-hour deadline. The application saves the paused `RunState`, restores it from trusted storage, and explicitly stages one renewal with `state.addInput([OpenAIResponsesModel.persistentReasoningUpdate()])`. Keep the update in the filtered model input. A renewal preserves the original turn limit.
 - `runnable-citations.ts` – Preview answer text from a search tool and keep the citations returned by that tool. The scripted model and local search run without an API key.
   ```bash
   pnpm -F agent-patterns start:runnable-citations
@@ -74,4 +79,4 @@ This directory contains small scripts that demonstrate different agent patterns.
 
 ## Runtime requirements
 
-Use Node.js 22.18 or later within the 22.x line, Node.js 24.x, or Node.js 26 or later. The following commands execute TypeScript directly with Node.js: `start:agents-as-tools`, `start:agents-as-tools-conditional`, `start:agents-as-tools-structured`, `start:agents-as-tools-streaming`, `start:background-booking`, `start:deterministic`, `start:forcing-tool-use`, `start:human-in-the-loop-stream`, `start:human-in-the-loop`, `start:input-guardrails`, `start:llm-as-a-judge`, `start:output-guardrails`, `start:parallelization`, `start:runnable-citations`, `start:routing`, `start:streamed`, `start:streaming-guardrails`.
+Use Node.js 22.18 or later within the 22.x line, Node.js 24.x, or Node.js 26 or later. The following commands execute TypeScript directly with Node.js: `start:agents-as-tools`, `start:agents-as-tools-conditional`, `start:agents-as-tools-structured`, `start:agents-as-tools-streaming`, `start:background-booking`, `start:deterministic`, `start:forcing-tool-use`, `start:human-in-the-loop-stream`, `start:human-in-the-loop`, `start:input-guardrails`, `start:llm-as-a-judge`, `start:output-guardrails`, `start:parallelization`, `start:persistent-reasoning`, `start:runnable-citations`, `start:routing`, `start:streamed`, `start:streaming-guardrails`.

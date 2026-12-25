@@ -1,3 +1,4 @@
+import { skipsAutomaticCompaction } from '@openai/agents-core/utils/internal';
 import OpenAI from 'openai';
 import {
   getLogger,
@@ -244,6 +245,15 @@ export class OpenAIResponsesCompactionSession
       let completeApprovalGroups = true;
       if (ownership !== undefined) {
         if (!modelExchange) return null;
+        // The latest owned exchange remains available to an explicit force request.
+        if (
+          modelExchange.opaque ||
+          modelExchange.items.some(skipsAutomaticCompaction)
+        ) {
+          this.responseId = modelExchange.responseId;
+          this.lastStore = args.store;
+          return null;
+        }
         if (
           (args.compactionMode ?? this.compactionMode) ===
             'previous_response_id' &&
@@ -389,6 +399,12 @@ export class OpenAIResponsesCompactionSession
     const compacted = await this.client.responses.compact(compactRequest);
 
     const outputItems = normalizeCompactionOutputItems(compacted.output ?? []);
+    if (
+      outputItems.some(
+        (item) => item.type === 'configuration_update' && item.reasoning,
+      )
+    )
+      throw new UserError('Compaction cannot change reasoning settings.');
     const outputCompactionCandidateItems =
       selectCompactionCandidateItems(outputItems);
     const marker = this.replayRetainedUserMessages

@@ -1,3 +1,4 @@
+import { isTimingInput } from '@openai/agents-core/utils/internal';
 import OpenAI from 'openai';
 import type { AgentInputItem, Session } from '@openai/agents-core';
 import { getDefaultOpenAIClient, getDefaultOpenAIKey } from '../defaults';
@@ -288,6 +289,10 @@ export class OpenAIConversationsSession
     items: AgentInputItem[],
     operation: 'append' | 'replace',
   ): Promise<void> {
+    if (items.some(isTimingInput))
+      throw new UserError(
+        'Conversations cannot store persistent reasoning history.',
+      );
     if (!items.length) {
       return;
     }

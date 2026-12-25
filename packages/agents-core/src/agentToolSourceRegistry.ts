@@ -12,6 +12,7 @@ import type { ToolRunFunction } from './runner/types';
 
 type ChildState = RunState<any, any>;
 type AgentToolHandoffConfig = {
+  checkDeadline: () => void;
   checksHandoffs: () => boolean;
   resumeContext: (
     context: RunContext<any>,
