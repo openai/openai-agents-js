@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { FakeComputer } from './stubs';
 import {
   computerTool,
+  handoff,
   toolNamespace,
   user,
   RunContext,
@@ -10,6 +11,7 @@ import {
   shellTool,
   hostedMcpTool,
 } from '../src';
+import { removeAllTools } from '../src/extensions';
 import { expect, it } from 'vitest';
 import { Agent, run, RunState, Usage, MemorySession } from '../src';
 import {
@@ -28,6 +30,100 @@ const step = (
     usage: new Usage({ requests: 1 }),
     ...decision,
   });
+it.each([
+  { filtered: true, stream: false, expired: false },
+  { filtered: true, stream: true, expired: true },
+  { filtered: false, stream: false, expired: true },
+])(
+  'hands off input admitted after a checkpoint (filtered=$filtered, stream=$stream, expired=$expired)',
+  async ({ filtered, stream, expired }) => {
+    const reasoning = {
+      experimental: { persistent: { deadline: '24h' as const } },
+    };
+    const receiver = new ScriptedModel([step('Done')]);
+    const target = new Agent({
+      name: 'Receiver',
+      model: receiver,
+      modelSettings: { reasoning },
+    });
+    const transfer = handoff(target, {
+      inputFilter: filtered ? removeAllTools : undefined,
+    });
+    const progress = expired ? [] : [assistantMessage('Transferring')];
+    const source = new ScriptedModel([
+      modelResponse({
+        output: [],
+        usage: new Usage(),
+        checkpointReason: expired ? 'reasoning_deadline_exceeded' : 'yield',
+      }),
+      [
+        ...progress,
+        functionCall(transfer.toolName, {}, { callId: 'transfer' }),
+      ],
+    ]);
+    const agent = new Agent({
+      name: 'Source',
+      model: source,
+      modelSettings: { reasoning },
+      handoffs: [transfer],
+    });
+    const session = new MemorySession();
+    const initial = user('Check');
+    const paused = await run(agent, [initial], { session });
+    const time = '2026-12-22T12:00:00Z';
+    const reminder = {
+      type: 'current_time_reminder',
+      id: 't',
+      current_time: time,
+    } as const;
+    const timing = expired
+      ? ([
+          {
+            type: 'reasoning_deadline',
+            id: 'd',
+            reason: 'activated',
+            deadline: '2026-12-23T12:00:00Z',
+          },
+          reminder,
+          { type: 'clock_call', id: 'c', call_id: 'clock' },
+          {
+            type: 'clock_call_output',
+            id: 'o',
+            call_id: 'clock',
+            output: time,
+          },
+        ] as const)
+      : [reminder];
+    const renewal = expired
+      ? [{ type: 'configuration_update' as const, reasoning }]
+      : [];
+    const message = user('Continue');
+    const staged = [...timing, ...renewal, message];
+    paused.state.addInput(staged);
+    const state = await RunState.fromString(agent, paused.state.toString());
+    const result = stream
+      ? await run(agent, state, { session, stream: true })
+      : await run(agent, state, { session });
+    if ('completed' in result) await result.completed;
+    expect(result.finalOutput).toBe('Done');
+    expect(source.calls[1].request.input).toEqual([initial, ...staged]);
+    const received = receiver.calls[0].request.input;
+    if (filtered) {
+      expect(received).toEqual([initial, ...renewal, message, ...progress]);
+      expect(await session.getItems()).toEqual([
+        initial,
+        ...staged,
+        ...progress,
+        assistantMessage('Done'),
+      ]);
+    } else {
+      expect(
+        Array.isArray(received) && received.slice(0, staged.length + 1),
+      ).toEqual([initial, ...staged]);
+    }
+  },
+);
+
 it.each([true, false])(
   'restores progress and a manual pause, stream=%s',
   async (stream) => {
