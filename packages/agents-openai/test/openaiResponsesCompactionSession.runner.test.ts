@@ -1733,6 +1733,14 @@ describe('Runner compaction model visibility', () => {
     expect(paused.interruptions).toHaveLength(1);
     expect(compact).not.toHaveBeenCalled();
     expect(await session.getItems()).toContainEqual(request);
+    await expect(
+      session.runCompaction({ force: true, compactionMode: 'input' }),
+    ).resolves.toBeNull();
+    await expect(
+      session.runCompaction({ compactionMode: 'previous_response_id' }),
+    ).resolves.toBeNull();
+    expect(compact).not.toHaveBeenCalled();
+    expect(await session.getItems()).toContainEqual(request);
     paused.state.reject(paused.interruptions[0]);
     await runner.run(agent, paused.state, { session });
     expect(model.calls[1].request.input).toContainEqual(
@@ -1752,7 +1760,7 @@ describe('Runner compaction model visibility', () => {
   });
 
   it.each([false, true])(
-    'keeps the latest paused exchange available for manual compaction (store=%s)',
+    'defers forced compaction until the paused exchange is resolved (store=%s)',
     async (store) => {
       const { session, runner, compact, decision } = setup();
       decision.mockReturnValue(false);
@@ -1761,6 +1769,7 @@ describe('Runner compaction model visibility', () => {
         model: new ScriptedModel([
           [assistantMessage('first')],
           [functionCall('lookup', '{}', { callId: 'lookup-1' })],
+          [assistantMessage('resolved')],
         ]),
         tools: [
           tool({
@@ -1775,27 +1784,46 @@ describe('Runner compaction model visibility', () => {
       });
       await runner.run(agent, 'first', { session });
       decision.mockClear();
-      const paused = await runner.run(
-        agent.clone({ modelSettings: { store } }),
+      const current = agent.clone({ modelSettings: { store } });
+      const paused = await runner.run<typeof current, unknown>(
+        current,
         'again',
         { session },
       );
       expect(paused.interruptions).toHaveLength(1);
       expect(decision).not.toHaveBeenCalled();
       expect(compact).not.toHaveBeenCalled();
+      const pending = await session.getItems();
+      await expect(session.runCompaction({ force: true })).resolves.toBeNull();
+      expect(decision).not.toHaveBeenCalled();
+      expect(compact).not.toHaveBeenCalled();
+      expect(await session.getItems()).toEqual(pending);
+
+      const state = store
+        ? paused.state
+        : await RunState.fromString(current, paused.state.toString());
+      if (store) state.approve(state.getInterruptions()[0]);
+      else state.reject(state.getInterruptions()[0]);
+      await runner.run(current, state, { session });
       await session.runCompaction({ force: true });
       expect(compact).toHaveBeenCalledTimes(1);
       if (store) {
         expect(compact.mock.calls[0][0]).toHaveProperty(
           'previous_response_id',
-          'scripted-response-2',
+          'scripted-response-3',
         );
       } else {
-        expect(compact.mock.calls[0][0].input).toContainEqual(
-          expect.objectContaining({
-            type: 'function_call',
-            call_id: 'lookup-1',
-          }),
+        expect(compact.mock.calls[0][0].input).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: 'function_call',
+              call_id: 'lookup-1',
+            }),
+            expect.objectContaining({
+              type: 'function_call_output',
+              call_id: 'lookup-1',
+            }),
+          ]),
         );
       }
     },
