@@ -137,8 +137,15 @@ export function diffRealtimeHistory(
   const oldPositions = new Map(
     oldHistory.map((item, index) => [item.itemId, index]),
   );
+  const seenIds = new Set<string>();
   let lastPosition = -1;
   for (const item of newHistory) {
+    if (seenIds.has(item.itemId)) {
+      throw new UserError(
+        'updateHistory() requires unique item IDs. Keep one version of each item or use different IDs for separate messages.',
+      );
+    }
+    seenIds.add(item.itemId);
     const position = oldPositions.get(item.itemId);
     if (position === undefined) continue;
     if (position < lastPosition) {

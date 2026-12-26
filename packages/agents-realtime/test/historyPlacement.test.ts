@@ -177,6 +177,28 @@ describe('Realtime history placement with delayed acknowledgements', () => {
     },
   );
 
+  it.each(['pickup', 'new'])(
+    'rejects duplicate IDs for %s before changing history and allows a correction',
+    async (id) => {
+      const original = [message('pickup', '2 pm')];
+      const { transport, session, errors } = await setup(original);
+
+      expect(() =>
+        session.updateHistory(() => [message(id, '3 pm'), message(id, '5 pm')]),
+      ).toThrow('unique item IDs');
+      expect(transport.sent).toEqual([]);
+      expect(session.history).toMatchObject(original);
+
+      const corrected = [message(id, '5 pm')];
+      session.updateHistory(corrected);
+      transport.flush();
+      expect(errors).toEqual([]);
+      expect(transport.history).toMatchObject(corrected);
+      expect(session.history).toMatchObject(corrected);
+      session.close();
+    },
+  );
+
   it('rejects a pair swap even with updated predecessors before sending changes', async () => {
     const { session, transport } = await setup(
       ['a', 'b', 'c', 'd'].map((id) => message(id)),
