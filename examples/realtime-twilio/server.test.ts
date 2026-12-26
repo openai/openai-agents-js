@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import type { WebSocket } from 'ws';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RealtimeSession } from '@openai/agents/realtime';
 import { TwilioRealtimeTransportLayer } from '@openai/agents-extensions';
@@ -158,6 +159,7 @@ describe('authenticated Twilio example', () => {
     });
     expect(response.statusCode).toBe(200);
     expect(response.body).toContain('wss://voice.example.test/media-stream');
+    expect(response.body).toContain('Please speak after the beep.');
     noProviderWork();
   });
 
@@ -268,6 +270,100 @@ describe('authenticated Twilio example', () => {
         }),
       ).rejects.toThrow('403');
       noProviderWork();
+    },
+  );
+
+  it.each(['caller first', 'settings first', 'caller hung up'])(
+    'signals when the caller can start speaking (%s)',
+    async (order) => {
+      // Replace only the provider socket to control when the audio settings arrive.
+      const realtime = await vi.importActual<
+        typeof import('@openai/agents/realtime')
+      >('@openai/agents/realtime');
+      const extensions = await vi.importActual<
+        typeof import('@openai/agents-extensions')
+      >('@openai/agents-extensions');
+      const upstream = Object.assign(new EventTarget(), {
+        send: vi.fn(),
+        close: vi.fn(),
+      });
+      vi.mocked(RealtimeSession).mockImplementationOnce(function (...args) {
+        return new realtime.RealtimeSession(...args);
+      });
+      vi.mocked(TwilioRealtimeTransportLayer).mockImplementationOnce(
+        function (options) {
+          return new extensions.TwilioRealtimeTransportLayer({
+            ...options,
+            createWebSocket: async () => upstream as unknown as WebSocket,
+            skipOpenEventListeners: true,
+          });
+        },
+      );
+      const app = await server();
+      const caller = await app.injectWS('/media-stream', {
+        headers: {
+          'x-twilio-signature': sign('wss://voice.example.test/media-stream'),
+        },
+      });
+      sockets.push(caller);
+      const received: string[] = [];
+      caller.on('message', (data) => received.push(data.toString()));
+      await vi.waitFor(() => expect(upstream.send).toHaveBeenCalled());
+      const update = JSON.parse(upstream.send.mock.calls[0][0]);
+      expect(update.type).toBe('session.update');
+      const acknowledge = () =>
+        upstream.dispatchEvent(
+          new MessageEvent('message', {
+            data: JSON.stringify({
+              type: 'session.updated',
+              session: update.session,
+            }),
+          }),
+        );
+
+      const transport = vi.mocked(TwilioRealtimeTransportLayer).mock.results[0]
+        .value;
+      async function deliver(message: object) {
+        const seen = new Promise<void>((resolve) =>
+          transport.once('*', () => resolve()),
+        );
+        caller.send(JSON.stringify(message));
+        await seen;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const streamSid = 'MZtest';
+      if (order !== 'settings first') {
+        await deliver({ event: 'start', start: { streamSid } });
+        if (order === 'caller hung up')
+          await deliver({ event: 'stop', streamSid });
+        expect(received).toEqual([]);
+      }
+      acknowledge();
+      if (order === 'settings first') {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(received).toEqual([]);
+        await deliver({ event: 'start', start: { streamSid } });
+      }
+      acknowledge();
+      if (order === 'caller hung up') {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(received).toEqual([]);
+        return;
+      }
+      await vi.waitFor(() => expect(received).toHaveLength(1));
+      const cue = JSON.parse(received[0]);
+      expect(cue).toMatchObject({ event: 'media', streamSid });
+      const samples = Buffer.from(cue.media.payload, 'base64');
+      expect(samples.length).toBe(1200);
+      expect(new Set(samples).size).toBeGreaterThan(1);
+      const audio = Buffer.alloc(160, 0xb5).toString('base64');
+      await deliver({ event: 'media', media: { payload: audio } });
+      expect(JSON.parse(upstream.send.mock.lastCall![0])).toEqual({
+        type: 'input_audio_buffer.append',
+        audio,
+      });
+      expect(received).toHaveLength(1);
+      expect(upstream.send).toHaveBeenCalledTimes(2);
     },
   );
 
