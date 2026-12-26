@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { lstat, mkdir, readdir, realpath, rmdir } from 'node:fs/promises';
+import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { UserError } from '../../../errors';
 import {
@@ -12,7 +12,7 @@ import { isHostPathStrictlyWithinRoot } from '../../shared/hostPath';
 import { isRecord } from '../../shared/typeGuards';
 import {
   clearDirectory,
-  shouldSkipSnapshotPath,
+  snapshotEntryKey,
   readStableSnapshotDirectoryEntries,
   readStableSnapshotFile,
   writeStableSnapshotFile,
@@ -55,13 +55,14 @@ export async function createWorkspaceArchive(
 async function appendWorkspaceArchiveEntries(
   archive: WorkspaceArchiveV1,
   sourceRoot: string,
-  excludedLogicalPaths: Set<string>,
+  excludedLogicalPaths: Set<string> | undefined,
   currentRelativePath: string = '',
   expectedSourceStats?: Stats,
 ): Promise<void> {
   const entries = await readStableSnapshotDirectoryEntries(
     sourceRoot,
     expectedSourceStats,
+    excludedLogicalPaths,
   );
   for (const entry of entries.sort((left, right) =>
     left.name.localeCompare(right.name),
@@ -69,9 +70,6 @@ async function appendWorkspaceArchiveEntries(
     const relativePath = currentRelativePath
       ? `${currentRelativePath}/${entry.name}`
       : entry.name;
-    if (shouldSkipSnapshotPath(relativePath, excludedLogicalPaths)) {
-      continue;
-    }
 
     const sourcePath = join(sourceRoot, entry.name);
     const sourceStats = await lstat(sourcePath);
@@ -80,7 +78,7 @@ async function appendWorkspaceArchiveEntries(
       await appendWorkspaceArchiveEntries(
         archive,
         sourcePath,
-        excludedLogicalPaths,
+        entry.exclusions,
         relativePath,
         sourceStats,
       );
@@ -102,14 +100,27 @@ async function appendWorkspaceArchiveEntries(
 export async function restoreWorkspaceArchive(
   data: WorkspaceArchiveData,
   destinationRoot: string,
-  options: { archiveLimits?: SandboxArchiveLimits | null } = {},
+  options: {
+    archiveLimits?: SandboxArchiveLimits | null;
+    protectedPaths?: Set<string>;
+    mounts?: Set<string>;
+    recreateMounts?: boolean;
+    beforeClear?: () => Promise<void>;
+  } = {},
 ): Promise<void> {
   const archive = await prepareWorkspaceArchive(
     data,
     destinationRoot,
     options.archiveLimits,
+    options.protectedPaths,
+    options.mounts,
   );
-  await clearDirectory(archive.root);
+  if (options.mounts?.has('')) return;
+  await options.beforeClear?.();
+  await clearDirectory(
+    archive.root,
+    options.recreateMounts ? undefined : options.mounts,
+  );
   for (const directory of archive.directories) {
     await writeSafeArchiveDirectory(archive.root, directory);
   }
@@ -122,6 +133,8 @@ async function prepareWorkspaceArchive(
   data: WorkspaceArchiveData,
   destinationRoot: string,
   limits?: SandboxArchiveLimits | null,
+  protectedPaths = new Set<string>(),
+  mounts = new Set<string>(),
 ): Promise<PreparedWorkspaceArchive> {
   const bytes =
     typeof data === 'string'
@@ -136,8 +149,19 @@ async function prepareWorkspaceArchive(
     archiveLimits,
   );
 
-  await mkdir(destinationRoot, { recursive: true });
-  await validateWorkspaceArchiveTree(destinationRoot, archive);
+  if (protectedPaths.has('')) {
+    if (archive.files.length || archive.directories.length) {
+      throw new UserError('Archive overlaps a protected workspace root.');
+    }
+  } else {
+    await mkdir(destinationRoot, { recursive: true });
+    await validateWorkspaceArchiveTree(
+      destinationRoot,
+      archive,
+      protectedPaths,
+      mounts,
+    );
+  }
   return { root: destinationRoot, ...archive };
 }
 
@@ -225,15 +249,23 @@ function parseWorkspaceArchive(
   return { directories, files };
 }
 
-type ArchiveMember = { path: string; offset: number; file: boolean };
+type ArchiveMember = {
+  path: string;
+  offset: number;
+  file: boolean;
+  protected?: 'mount' | 'ephemeral';
+};
 type ProbedEntry = { name: string; children?: ArchiveMember[] };
 
-async function validateWorkspaceArchiveTree(
+export async function validateWorkspaceArchiveTree(
   destinationRoot: string,
-  archive: ArchiveDestinations,
+  archive: { directories: string[]; files: Array<{ destination: string }> },
+  protectedPaths: Set<string>,
+  mounts: Set<string>,
 ): Promise<void> {
   if (!archive.files.length && !archive.directories.length) return;
-  const members = [
+  // Probe reserved names alongside members so native case and Unicode aliases match.
+  const members: ArchiveMember[] = [
     ...archive.directories.map((path) => ({
       path: relative(destinationRoot, path),
       offset: 0,
@@ -251,6 +283,14 @@ async function validateWorkspaceArchiveTree(
     (length, member) => Math.max(length, nativePathLength(member.path)),
     0,
   );
+  for (const path of protectedPaths) {
+    members.push({
+      path: path.split('/').join(sep),
+      offset: 0,
+      file: true,
+      protected: mounts.has(path) ? 'mount' : 'ephemeral',
+    });
+  }
   const scratch = await createArchiveProbeDirectory(destinationRoot, longest);
   try {
     if (scratch)
@@ -309,7 +349,7 @@ async function probeSiblingNames(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
-    const key = await archiveEntryKey(path);
+    const key = await snapshotEntryKey(path);
     const existing = aliases.get(key);
     if (existing) return existing;
     const entry = { name: storedName, children: directory ? [] : undefined };
@@ -323,6 +363,25 @@ async function probeSiblingNames(
       const name = member.path.slice(member.offset, end < 0 ? undefined : end);
       const directory = !member.file || end >= 0;
       let entry = names.get(name);
+      if (member.protected) {
+        // Reserved paths follow all actual members. Only descend into matching parents.
+        if (!entry) {
+          try {
+            entry = aliases.get(await snapshotEntryKey(join(root, name)));
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+        }
+        if (!entry) continue;
+        // A regular file can replace a former parent of ephemeral scratch data.
+        if (end >= 0 && !entry.children && member.protected === 'ephemeral')
+          continue;
+        if (end < 0 || !entry.children) {
+          throw new UserError('Archive overlaps a protected workspace path.');
+        }
+        entry.children.push({ ...member, offset: end + 1 });
+        continue;
+      }
       if (!entry) {
         entry = await probe(name, directory);
         names.set(name, entry);
@@ -337,23 +396,6 @@ async function probeSiblingNames(
   } finally {
     for (const path of created) await rmdir(path);
   }
-}
-
-async function archiveEntryKey(path: string): Promise<string> {
-  const info = await lstat(path, { bigint: true });
-  // Existing hard links have separate names when the workspace is replaced.
-  const id = `${info.dev}:${info.ino}`;
-  if (info.isDirectory() || info.nlink === 1n) return id;
-  const entries = await readdir(dirname(path));
-  const name = basename(path);
-  if (entries.includes(name)) return `${id}/${name}`;
-  if (info.isFile()) {
-    const canonical = basename(await realpath(path));
-    if (entries.includes(canonical)) return `${id}/${canonical}`;
-  }
-  throw new UserError(
-    `Cannot distinguish hard-linked workspace archive paths: ${name}`,
-  );
 }
 
 function nativePathLength(path: string): number {

@@ -7,6 +7,10 @@ import {
   type SandboxArchiveLimits,
   type WorkspaceArchiveData,
 } from '@openai/agents-core/sandbox';
+import {
+  workspaceMountPaths,
+  workspaceProtectedPaths,
+} from '@openai/agents-core/sandbox/internal';
 import { shellQuote, validateRemoteSandboxPathForManifest } from './paths';
 import type { RemoteManifestWriter } from './types';
 
@@ -15,6 +19,8 @@ const TAR_BLOCK_SIZE = 512;
 const MAX_TAR_END_BYTES = 1024 * 1024;
 // BusyBox tar skips larger PAX headers and uses the fallback name.
 const MAX_PAX_OVERRIDE_HEADER_BYTES = 0xfffff;
+// libarchive skips larger GNU long names and falls back to the member header.
+const MAX_GNU_LONG_NAME_BYTES = 1024 * 1024;
 
 export type RemoteWorkspaceTarCommandResult = {
   status: number;
@@ -23,6 +29,8 @@ export type RemoteWorkspaceTarCommandResult = {
 };
 
 export type RemoteWorkspaceTarIo = RemoteManifestWriter & {
+  // Other handles can attach storage even with an empty local manifest.
+  sharedMounts?: boolean;
   runCommand(command: string): Promise<RemoteWorkspaceTarCommandResult>;
   readFile(path: string): Promise<Uint8Array>;
 };
@@ -64,25 +72,32 @@ export async function persistRemoteWorkspaceTar(args: {
   manifest: Manifest;
   io: RemoteWorkspaceTarIo;
   archivePath?: string;
+  additionalMountPaths?: ReadonlySet<string>;
+  allowInternalSymlinks?: boolean;
 }): Promise<Uint8Array> {
   const root = args.manifest.root;
   const archivePath = args.archivePath ?? remoteArchivePath(args.providerName);
   assertRemoteWorkspaceTarRoot(args.providerName, root, archivePath, 'persist');
 
-  const protectedPaths = workspaceTarProtectedPaths(args.manifest);
+  const protectedPaths = workspaceTarProtectedPaths(
+    args.manifest,
+    args.additionalMountPaths,
+  );
   if (protectedPaths.includes('')) {
     return createEmptyWorkspaceTarArchive();
   }
 
-  await validateRemoteSandboxPathForManifest({
-    manifest: args.manifest,
-    path: root,
-    options: { forWrite: true },
-    runCommand: args.io.runCommand,
-  });
+  const layout = await prepareArchiveLayout(
+    args,
+    workspaceMountPaths(args.manifest, args.additionalMountPaths),
+  );
 
-  const excludeArgs = workspaceTarExcludeArgs(args.manifest);
+  const excludeArgs = workspaceTarExcludeArgs(
+    args.manifest,
+    args.additionalMountPaths,
+  );
   const tarCommand = [
+    ...layout,
     `mkdir -p -- ${shellQuote(root)}`,
     [
       'tar',
@@ -111,7 +126,12 @@ export async function persistRemoteWorkspaceTar(args: {
     }
 
     const archive = await args.io.readFile(archivePath);
-    validateWorkspaceTarArchive(archive);
+    validateWorkspaceTarArchive(archive, {
+      rejectRelPaths: protectedPaths,
+      allowExternalSymlinkTargets: args.allowInternalSymlinks
+        ? false
+        : undefined,
+    });
     return archive;
   } catch (error) {
     if (error instanceof SandboxArchiveError) {
@@ -139,30 +159,35 @@ export async function hydrateRemoteWorkspaceTar(args: {
   io: RemoteWorkspaceTarIo;
   data: WorkspaceArchiveData;
   archivePath?: string;
+  additionalMountPaths?: ReadonlySet<string>;
+  allowInternalSymlinks?: boolean;
   archiveLimits?: SandboxArchiveLimits | null;
 }): Promise<void> {
   const root = args.manifest.root;
   const archive = prepareWorkspaceTarForHydration(args.data, {
-    allowSymlinks: false,
-    rejectRelPaths: workspaceTarProtectedPaths(args.manifest),
+    allowSymlinks: args.allowInternalSymlinks ?? false,
+    allowExternalSymlinkTargets: false,
+    rejectRelPaths: workspaceTarProtectedPaths(
+      args.manifest,
+      args.additionalMountPaths,
+    ),
     archiveLimits: args.archiveLimits,
   });
 
   const archivePath = args.archivePath ?? remoteArchivePath(args.providerName);
   assertRemoteWorkspaceTarRoot(args.providerName, root, archivePath, 'hydrate');
-  await validateRemoteSandboxPathForManifest({
-    manifest: args.manifest,
-    path: root,
-    options: { forWrite: true },
-    runCommand: args.io.runCommand,
-  });
+  const mounts = workspaceMountPaths(args.manifest, args.additionalMountPaths);
+  if (mounts.has('')) return;
+  const layout = await prepareArchiveLayout(args, mounts);
 
   try {
     await args.io.writeFile(archivePath, archive);
     const result = await args.io.runCommand(
       [
+        // Check at extraction time, after the potentially long upload.
+        ...layout,
         `mkdir -p -- ${shellQuote(root)}`,
-        `find ${shellQuote(root)} -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`,
+        workspaceClearCommand(root, mounts),
         `tar -C ${shellQuote(root)} -xf ${shellQuote(archivePath)}`,
       ].join(' && '),
     );
@@ -196,6 +221,97 @@ export async function hydrateRemoteWorkspaceTar(args: {
       .runCommand(`rm -f -- ${shellQuote(archivePath)}`)
       .catch(() => {});
   }
+}
+
+async function prepareArchiveLayout(
+  args: {
+    manifest: Manifest;
+    io: RemoteWorkspaceTarIo;
+    additionalMountPaths?: ReadonlySet<string>;
+  },
+  mounts: Set<string>,
+): Promise<string[]> {
+  const root = args.manifest.root;
+  const resolvedRoot = await validateRemoteSandboxPathForManifest({
+    manifest: args.manifest,
+    path: root,
+    options: { forWrite: true },
+    runCommand: args.io.runCommand,
+  });
+  if (
+    !args.io.sharedMounts &&
+    !args.additionalMountPaths?.size &&
+    !args.manifest.mountTargets().length
+  )
+    return [];
+  if (root !== resolvedRoot) {
+    throw new SandboxArchiveError(
+      'Cannot verify mount layout for a redirected workspace root.',
+    );
+  }
+
+  // A renamed parent moves its child mounts. Check the current Linux mount table
+  // on the provider without returning its contents or relying on a directory name.
+  const literal = (path: string) =>
+    shellQuote(
+      path.replace(
+        /[\\ \t\n]/gu,
+        (c) => `\\${c.charCodeAt(0).toString(8).padStart(3, '0')}`,
+      ),
+    );
+  const command = [
+    '(',
+    // Compare the exact physical path, including any trailing whitespace.
+    `cd -P ${shellQuote(root)} && test "$PWD" = ${shellQuote(root)} || exit 1`,
+    'seen=0',
+    'while IFS=" " read -r id parent device source target rest; do',
+    '  seen=1',
+    // A second handle can choose a workspace at or below an existing attachment.
+    ...(args.io.sharedMounts
+      ? [`  case ${literal(root)}/ in "$target"/*) exit 1 ;; esac`]
+      : []),
+    '  case "$target" in',
+    ...[...mounts].map((path) => {
+      const target = literal(`${root}/${path}`);
+      return `    ${target}|${target}/*) ;;`;
+    }),
+    `    ${literal(root)}/*) exit 1 ;;`,
+    '  esac',
+    'done < /proc/self/mountinfo',
+    'test "$seen" = 1',
+    ')',
+  ].join('\n');
+  return [command];
+}
+
+function workspaceClearCommand(root: string, mounts: Set<string>): string {
+  if (!mounts.size) {
+    return `find ${shellQuote(root)} -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`;
+  }
+  // Only descend into real parent directories. Prune each attachment before removal.
+  const parents = new Set<string>();
+  for (const mount of mounts) {
+    let parent = '';
+    for (const part of mount.split('/').slice(0, -1)) {
+      parent = parent ? `${parent}/${part}` : part;
+      if (mounts.has(parent)) break;
+      parents.add(parent);
+    }
+  }
+  const pattern = (path: string) =>
+    shellQuote(`${root}/${path}`.replace(/([*?[\]\\])/gu, '\\$1'));
+  const checks = [...parents].map(
+    (path) => `test ! -L ${shellQuote(`${root}/${path}`)}`,
+  );
+  return [
+    ...checks,
+    [
+      `find ${shellQuote(root)} -mindepth 1`,
+      ...[...mounts].map((path) => `-path ${pattern(path)} -prune -o`),
+      ...[...parents].map((path) => `! -path ${pattern(path)}`),
+      '-prune -exec rm -rf -- {} +',
+    ].join(' '),
+  ].join(' && ');
 }
 
 function assertRemoteWorkspaceTarRoot(
@@ -244,13 +360,17 @@ function processWorkspaceTarArchive(
     normalizeTarRelPath,
   );
   checkArchiveInputBytes(input.byteLength, archiveLimits);
+  const composedRejectedPaths = rejectedPaths.map((path) =>
+    path.normalize('NFC'),
+  );
+  const composedRoot = options.rootName?.normalize('NFC');
   // Only ArrayBuffer inputs still share caller storage after conversion.
   const bytes =
     operation === 'hydrate' && data instanceof ArrayBuffer
       ? input.slice()
       : input;
   const root: TarPathNode = {};
-  const members: TarMember[] = [];
+  const members: TarMember[][] = [];
   let extractedBytes = 0;
   let pending: TarPathOverrides = {};
 
@@ -273,18 +393,23 @@ function processWorkspaceTarArchive(
         }
         break;
       }
+      // Old GNU headers store timestamps where POSIX stores the name prefix.
+      const magic = String.fromCharCode(...header.subarray(257, 265));
+      const isPosix = magic.startsWith('ustar\0') && magic.endsWith('00');
+      if (!isPosix && magic !== 'ustar  \0') {
+        throw tarError('<tar>', 'invalid tar magic');
+      }
       if (offset === 0) {
         assertUncompressedTarHeader(header);
       }
       offset += TAR_BLOCK_SIZE;
 
       const rawType = header[156] === 0 ? '' : String.fromCharCode(header[156]);
-      const name =
-        pending.path ??
-        joinTarName(
-          readTarString(header, 0, 100),
-          readTarString(header, 345, 155),
-        );
+      const headerName = joinTarName(
+        readTarString(header, 0, 100),
+        isPosix ? readTarString(header, 345, 155) : '',
+      );
+      const name = pending.path ?? headerName;
       if (
         operation === 'hydrate' &&
         parseTarOctal(header, 148, 8, 'checksum') !== tarHeaderChecksum(header)
@@ -292,7 +417,21 @@ function processWorkspaceTarArchive(
         throw tarError(name, 'invalid tar header checksum');
       }
 
+      if (rejectedPaths.length) {
+        if (pending.path === '') {
+          throw tarError('<tar>', 'empty tar path override');
+        }
+        if (operation === 'hydrate' && !isPosix) {
+          // Clear both the ambiguous POSIX prefix and old GNU sparse metadata.
+          // Extractors may read sparse fields even when the timestamp is empty.
+          header.fill(0, 345, 500);
+          writeTarChecksum(header);
+        }
+      }
       const size = parseTarOctal(header, 124, 12);
+      if (rawType === 'L' && size > MAX_GNU_LONG_NAME_BYTES) {
+        throw tarError(name, 'GNU long name exceeds supported header size');
+      }
       // GNU tar treats slash-terminated regular names as directories.
       const isDirectory =
         rawType === '5' ||
@@ -309,10 +448,9 @@ function processWorkspaceTarArchive(
       offset += Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
 
       if (rawType === 'x' || rawType === 'g') {
-        const headerName = readTarString(header, 0, 100);
         parsePaxPayload(
           payload,
-          headerName,
+          readTarString(header, 0, 100),
           rawType === 'x' ? pending : undefined,
         );
         continue;
@@ -334,9 +472,16 @@ function processWorkspaceTarArchive(
         continue;
       }
 
-      const checkTrimmedLongName =
-        rejectedPaths.length > 0 && pending.gnuLongName && name.endsWith('\n');
-      const linkName = pending.linkpath ?? readTarString(header, 157, 100);
+      // Extractors may ignore a PAX path or trim a final LF from a GNU long name.
+      let alternateName: string | undefined;
+      const paxPath = pending.gnuLongName ? undefined : pending.path;
+      if (pending.gnuLongName && name.endsWith('\n')) {
+        alternateName = name.slice(0, -1);
+      } else if (!pending.gnuLongName && name !== headerName) {
+        alternateName = headerName;
+      }
+      const headerLink = readTarString(header, 157, 100);
+      const linkName = pending.linkpath ?? headerLink;
       pending = {};
 
       if (
@@ -351,32 +496,76 @@ function processWorkspaceTarArchive(
         rejectedPaths.length > 0 && rawType === '5'
           ? parseTarOctal(header, 100, 8, 'mode')
           : undefined;
-      if (rawType === '5' && safeTarMemberRelPath(name) === null) {
-        assertTarMemberDoesNotOverlapRejectedPath(
-          { rawName: name, path: '', type: 'directory' },
-          rejectedPaths,
-          options.rootName,
-          mode,
-        );
-      }
       const member = validateTarMember(name, rawType, options, linkName);
-      if (!member) {
-        continue;
+      const destinations = [member];
+      let composedMember: TarMember | undefined;
+      let paxFallback: TarMember | undefined;
+      if (rejectedPaths.length) {
+        // libarchive's COLLECT_CPS can compose across combining class 228
+        // and produce a destination outside the path's NFC equivalence class.
+        if (
+          paxPath !== undefined &&
+          /[\u05AE\u18A9\u1DF7\u1DF8\u302B]/u.test(paxPath)
+        ) {
+          throw tarError('<pax>', 'ambiguous PAX path composition');
+        }
+        // libarchive can compose a UTF-8 PAX path on Linux. Index it as a
+        // real destination before considering the raw header fallback.
+        const composed = paxPath?.normalize('NFC');
+        if (composed !== undefined) {
+          composedMember =
+            composed === name
+              ? member
+              : validateTarMember(composed, rawType, options, linkName);
+          if (composedMember !== member) destinations.push(composedMember);
+        }
+        if (alternateName !== undefined && alternateName !== composed) {
+          const alternate = validateTarMember(
+            alternateName,
+            rawType,
+            options,
+            linkName,
+          );
+          destinations.push(alternate);
+          if (paxPath !== undefined) paxFallback = alternate;
+        }
       }
-      assertTarMemberDoesNotOverlapRejectedPath(
-        member,
-        rejectedPaths,
-        options.rootName,
-        mode,
-      );
-      // Retain the legacy GNU long-name protection without trimming path identity.
-      if (checkTrimmedLongName) {
+      for (const destination of destinations) {
+        // A PAX linkpath can be ignored independently of the member path.
+        if (
+          rejectedPaths.length &&
+          destination.type === 'symlink' &&
+          headerLink !== linkName
+        ) {
+          validateSymlinkTarget(
+            destination.rawName,
+            destination.path,
+            headerLink,
+            options,
+          );
+        }
         assertTarMemberDoesNotOverlapRejectedPath(
-          { ...member, path: normalizeTarRelPath(name.slice(0, -1)) },
+          destination,
           rejectedPaths,
           options.rootName,
           mode,
         );
+      }
+      if (composedMember) {
+        // Extractors can compose only part of a PAX path. Compare both sides
+        // in NFC as well as checking each literal destination above.
+        assertTarMemberDoesNotOverlapRejectedPath(
+          composedMember,
+          composedRejectedPaths,
+          composedRoot,
+          mode,
+        );
+      }
+      const paths = destinations.filter(
+        (destination) => destination.path !== '',
+      );
+      if (!paths.length) {
+        continue;
       }
       checkArchiveMemberCount(members.length + 1, name, archiveLimits);
       if (member.type === 'file') {
@@ -388,41 +577,71 @@ function processWorkspaceTarArchive(
       }
 
       // Index one component at a time so deep names never require hashing every prefix.
-      let node: TarPathNode = root;
-      for (const part of member.path.split('/')) {
-        node.children ??= new Map();
-        let child = node.children.get(part);
-        if (!child) {
-          child = {};
-          node.children.set(part, child);
+      // Names from one header are alternatives, so only other headers can conflict.
+      for (const destination of paths) {
+        let node: TarPathNode = root;
+        for (const part of destination.path.split('/')) {
+          node.children ??= new Map();
+          let child = node.children.get(part);
+          if (!child) {
+            child = {};
+            node.children.set(part, child);
+          }
+          node = child;
         }
-        node = child;
-      }
 
-      const previous = node.member;
-      if (
-        previous &&
-        !(previous.type === 'directory' && member.type === 'directory')
-      ) {
-        throw tarError(name, `duplicate archive path: ${member.path}`);
+        const previous = node.member;
+        if (previous && paths.includes(previous)) continue;
+        const fallback = destination === paxFallback;
+        if (!previous) {
+          node.member = destination;
+          if (fallback) node.paxFallback = 'single';
+        } else if (
+          node.paxFallback &&
+          fallback &&
+          (previous.type === 'symlink') === (destination.type === 'symlink')
+        ) {
+          // Only another symlink may share a symlink fallback. Keep non-directories
+          // in the tree so no other member can descend through the shared name.
+          if (destination.type !== 'directory') {
+            if (previous.type !== 'directory') node.paxFallback = 'shared';
+            node.member = destination;
+          }
+        } else if (
+          previous.type === 'directory' &&
+          destination.type === 'directory'
+        ) {
+          // A real directory cannot be replaced by a later file fallback.
+          node.paxFallback = undefined;
+        } else {
+          throw tarError(
+            destination.rawName,
+            `duplicate archive path: ${destination.path}`,
+          );
+        }
       }
-      node.member = member;
-      members.push(member);
+      members.push(paths);
     }
 
     // A file or symlink can follow its descendants. Check the completed tree
     // in archive order before handing the bytes to a remote extractor.
-    for (const member of members) {
-      let node = root;
-      for (const part of member.path.split('/')) {
-        const parent = node.member;
-        if (parent && parent.type !== 'directory') {
-          throw tarError(
-            member.rawName,
-            `archive path descends through non-directory: ${parent.path}`,
-          );
+    for (const paths of members) {
+      for (const member of paths) {
+        let node = root;
+        for (const part of member.path.split('/')) {
+          const parent = node.member;
+          if (
+            parent &&
+            parent.type !== 'directory' &&
+            (node.paxFallback === 'shared' || !paths.includes(parent))
+          ) {
+            throw tarError(
+              member.rawName,
+              `archive path descends through non-directory: ${parent.path}`,
+            );
+          }
+          node = node.children!.get(part)!;
         }
-        node = node.children!.get(part)!;
       }
     }
   } catch (error) {
@@ -437,13 +656,7 @@ function processWorkspaceTarArchive(
 }
 
 function assertUncompressedTarHeader(header: Uint8Array): void {
-  // Require the POSIX or old GNU magic and version for format detection.
   const prefix = String.fromCharCode(...header);
-  const magic = prefix.slice(257, 265);
-  const isPosix = magic.startsWith('ustar\0') && magic.endsWith('00');
-  if (!isPosix && magic !== 'ustar  \0') {
-    throw tarError('<tar>', 'invalid tar magic');
-  }
 
   // libarchive accepts bytes through DEL in leading UU and Base64 lines.
   // The NUL in the TAR magic bounds this search to the first header.
@@ -539,8 +752,12 @@ function normalizeTarRegularHeader(
     }
     header.set(encoder.encode(`${permissions}\0`), 100);
   }
+  writeTarChecksum(header);
+}
+
+function writeTarChecksum(header: Uint8Array): void {
   header.set(
-    encoder.encode(
+    new TextEncoder().encode(
       `${tarHeaderChecksum(header).toString(8).padStart(6, '0')}\0 `,
     ),
     148,
@@ -559,8 +776,11 @@ export function toWorkspaceArchiveBytes(
   return Uint8Array.from(data);
 }
 
-export function workspaceTarExcludeArgs(manifest: Manifest): string[] {
-  return workspaceTarProtectedPaths(manifest)
+export function workspaceTarExcludeArgs(
+  manifest: Manifest,
+  additionalMountPaths?: ReadonlySet<string>,
+): string[] {
+  return workspaceTarProtectedPaths(manifest, additionalMountPaths)
     .filter((path) => path.length > 0)
     .map(
       (path) =>
@@ -568,9 +788,12 @@ export function workspaceTarExcludeArgs(manifest: Manifest): string[] {
     );
 }
 
-export function workspaceTarProtectedPaths(manifest: Manifest): string[] {
-  return [...manifest.ephemeralPersistencePaths()].sort((left, right) =>
-    left.localeCompare(right),
+export function workspaceTarProtectedPaths(
+  manifest: Manifest,
+  additionalMountPaths?: ReadonlySet<string>,
+): string[] {
+  return [...workspaceProtectedPaths(manifest, additionalMountPaths)].sort(
+    (left, right) => left.localeCompare(right),
   );
 }
 
@@ -581,6 +804,7 @@ export function createEmptyWorkspaceTarArchive(): Uint8Array {
 type TarPathNode = {
   children?: Map<string, TarPathNode>;
   member?: TarMember;
+  paxFallback?: 'single' | 'shared';
 };
 
 type TarMember = {
@@ -594,11 +818,11 @@ function validateTarMember(
   typeFlag: string,
   options: WorkspaceTarValidationOptions,
   linkName: string,
-): TarMember | null {
+): TarMember {
   const relPath = safeTarMemberRelPath(name);
   if (relPath === null) {
     if (typeFlag === '5') {
-      return null;
+      return { rawName: name, path: '', type: 'directory' };
     }
     if (typeFlag === '2') {
       throw tarError(name, 'archive root symlink');

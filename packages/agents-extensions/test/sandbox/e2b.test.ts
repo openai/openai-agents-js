@@ -28,6 +28,7 @@ import {
 } from '../../src/sandbox/e2b';
 import {
   decodeNativeSnapshotRef,
+  encodeNativeSnapshotRef,
   markRemoteSandboxSessionStateUnsafe,
 } from '../../src/sandbox/shared';
 import {
@@ -1444,6 +1445,34 @@ describe('E2BSandboxClient', () => {
 
     await expect(session.persistWorkspace()).resolves.toEqual(archive);
     expect(createSnapshotMock).not.toHaveBeenCalled();
+  });
+
+  test('keeps non-ephemeral cloud mounts out of native snapshot replacement', async () => {
+    const session = await new E2BSandboxClient({
+      workspacePersistence: 'snapshot',
+    }).create(
+      new Manifest({
+        entries: {
+          alias: {
+            type: 's3_mount',
+            bucket: 'logs',
+            mountPath: 'mounted/logs',
+            ephemeral: false,
+            mountStrategy: new E2BCloudBucketMountStrategy(),
+          },
+        },
+      }),
+    );
+    await expect(
+      session.hydrateWorkspace(
+        encodeNativeSnapshotRef({ provider: 'e2b', snapshotId: 'snap_test' }),
+      ),
+    ).rejects.toThrow(/mounted sandbox/);
+    expect(killMock).not.toHaveBeenCalled();
+    await expect(
+      session.hydrateWorkspace(makeTarArchive([{ name: 'mounted/logs/log' }])),
+    ).rejects.toThrow(/overlaps protected/);
+    await session.close();
   });
 
   test('persists an empty tar when the workspace root is ephemeral', async () => {

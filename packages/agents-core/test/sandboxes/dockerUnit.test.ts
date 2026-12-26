@@ -1,4 +1,5 @@
 import {
+  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -14,7 +15,7 @@ import {
 } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SandboxProcessResult } from '../../src/sandbox/sandboxes/shared/runProcess';
@@ -78,7 +79,7 @@ const success = (stdout = ''): SandboxProcessResult => ({
   timedOut: false,
 });
 
-const runningContainer = () => success('true\nfalse\nnull\n');
+const runningContainer = () => success('true\nfalse\nfalse\nnull\n');
 
 const failure = (stderr: string): SandboxProcessResult => ({
   status: 1,
@@ -872,11 +873,21 @@ describe('DockerSandboxClient unit behavior', () => {
           arg.includes('readonly'),
       ),
     ).toBe(true);
-    expect(processMocks.runSandboxProcess).toHaveBeenCalledWith(
-      'docker',
-      ['volume', 'rm', '-f', expect.stringContaining('logs')],
-      { timeoutMs: 10_000 },
-    );
+    const expectVolumeCleanup = () =>
+      expect(processMocks.runSandboxProcess).toHaveBeenCalledWith(
+        'docker',
+        ['volume', 'rm', '-f', expect.stringContaining('logs')],
+        { timeoutMs: 10_000 },
+      );
+    expectVolumeCleanup();
+    processMocks.runSandboxProcess.mockClear();
+    await session.close();
+    expectVolumeCleanup();
+    expect(
+      processMocks.runSandboxProcess.mock.calls.some(
+        ([, args]) => args[0] === 'rm',
+      ),
+    ).toBe(false);
   });
 
   it('rejects custom in-container command mounts before Docker effects', async () => {
@@ -1250,6 +1261,120 @@ describe('DockerSandboxClient unit behavior', () => {
     expect(childProcessMocks.spawn).not.toHaveBeenCalled();
   });
 
+  it('requires its own Docker pause before replacing a live workspace', async () => {
+    const workspace = await mkdtemp(join(rootDir, 'workspace-'));
+    const session = new DockerSandboxSession({
+      state: {
+        manifest: new Manifest(),
+        workspaceRootPath: workspace,
+        workspaceRootOwned: false,
+        environment: {},
+        containerId: 'container',
+        image: 'test:image',
+      },
+    });
+    const archive = JSON.stringify({ version: 1, directories: [], files: [] });
+    const original = join(workspace, 'original');
+    await writeFile(original, 'keep');
+    processMocks.runSandboxProcess.mockResolvedValueOnce(
+      failure('already paused'),
+    );
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(/pause/);
+    expect(processMocks.runSandboxProcess).toHaveBeenCalledTimes(1);
+    expect(await readFile(original, 'utf8')).toBe('keep');
+
+    processMocks.runSandboxProcess
+      .mockResolvedValueOnce(success())
+      .mockResolvedValueOnce(failure('unpause failed'));
+    await expect(session.hydrateWorkspace('{')).rejects.toMatchObject({
+      code: 'lifecycle_error',
+      details: {
+        errors: [
+          expect.any(SyntaxError),
+          expect.objectContaining({
+            message: expect.stringMatching(/unpause/),
+          }),
+        ],
+      },
+    });
+    expect(await readFile(original, 'utf8')).toBe('keep');
+    processMocks.runSandboxProcess.mockResolvedValueOnce(success());
+    await session.close();
+    expect(await readdir(rootDir)).toEqual([basename(workspace)]);
+  });
+
+  it('preserves the separate Docker workspace under a parent mount and protects its nested binds', async () => {
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) =>
+        success(args[0] === 'run' ? 'container-123\n' : ''),
+    );
+    const client = new DockerSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: { type: 'local', baseDir: rootDir },
+    });
+    const hostPath = await mkdtemp(join(rootDir, 'source-'));
+    const parent = await mkdtemp(join(rootDir, 'parent-'));
+    await mkdir(join(parent, 'work'));
+    const root = '/mnt/work';
+    const session = await client.create(
+      new Manifest({
+        root,
+        entries: {
+          parent: {
+            type: 'mount',
+            source: parent,
+            mountPath: '/mnt',
+            ephemeral: false,
+          },
+        },
+        extraPathGrants: [{ path: `${root}/nested/inputs`, hostPath }],
+      }),
+    );
+    // Only grants supplied at container creation become Docker bind mounts.
+    await session.applyManifest(
+      new Manifest({
+        root,
+        extraPathGrants: [{ path: `${root}/nested/ordinary` }],
+      }),
+    );
+    const nested = join(session.state.workspaceRootPath, 'nested');
+    const hidden = join(nested, 'inputs', 'data');
+    const ordinary = join(nested, 'ordinary');
+    await mkdir(join(nested, 'inputs'), { recursive: true });
+    await writeFile(hidden, 'hidden');
+    await writeFile(ordinary, 'saved');
+    const archive = await session.persistWorkspace();
+    expect(JSON.parse(new TextDecoder().decode(archive)).files).toEqual([
+      {
+        path: 'nested/ordinary',
+        data: Buffer.from('saved').toString('base64'),
+      },
+    ]);
+    const saved = await client.serializeSessionState(session.state);
+    const snapshot = (saved.snapshot as { path: string }).path;
+    expect(await readdir(join(snapshot, 'nested'))).toEqual(['ordinary']);
+    await writeFile(hidden, 'changed');
+    const next = await client.serializeSessionState(session.state);
+    expect(next.snapshotFingerprint).toBe(saved.snapshotFingerprint);
+    await writeFile(ordinary, 'current');
+    const changed = await client.serializeSessionState(session.state);
+    expect(changed.snapshotFingerprint).not.toBe(saved.snapshotFingerprint);
+    await expect(
+      session.hydrateWorkspace(
+        JSON.stringify({
+          version: 1,
+          directories: ['nested/inputs/subdir'],
+          files: [],
+        }),
+      ),
+    ).rejects.toThrow(/protected/);
+    expect(await readFile(ordinary, 'utf8')).toBe('current');
+    await session.hydrateWorkspace(archive);
+    expect(await readFile(ordinary, 'utf8')).toBe('saved');
+    expect(await readFile(hidden, 'utf8')).toBe('changed');
+    await session.close();
+  });
+
   it('hydrates workspace archives with Docker volume mount entries', async () => {
     processMocks.runSandboxProcess.mockImplementation(
       async (_command: string, args: string[]) => {
@@ -1270,17 +1395,20 @@ describe('DockerSandboxClient unit behavior', () => {
     );
     const client = new DockerSandboxClient({
       workspaceBaseDir: rootDir,
+      snapshot: { type: 'local', baseDir: rootDir },
     });
 
     const session = await client.create(
       new Manifest({
         entries: {
-          'keep.txt': {
+          'Nested/keep.txt': {
             type: 'file',
             content: 'keep\n',
           },
           logs: {
             type: 's3_mount',
+            ephemeral: false,
+            mountPath: 'nested/logs',
             bucket: 'agent-logs',
             prefix: 'runs',
             mountStrategy: dockerVolumeMountStrategy({
@@ -1290,9 +1418,38 @@ describe('DockerSandboxClient unit behavior', () => {
         },
       }),
     );
+    const placeholder = join(session.state.workspaceRootPath, 'nested/logs');
+    const nestedStale = join(session.state.workspaceRootPath, 'nested/stale');
+    await writeFile(join(placeholder, 'data'), 'excluded');
+    const saved = await client.serializeSessionState(session.state);
+    const snapshot = (saved.snapshot as { path: string }).path;
+    expect(await readFile(join(snapshot, 'Nested/keep.txt'), 'utf8')).toBe(
+      'keep\n',
+    );
+    await expect(lstat(join(snapshot, 'nested/logs'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
     const archive = await session.persistWorkspace();
+    expect(JSON.parse(new TextDecoder().decode(archive)).files).toEqual([
+      {
+        path: 'Nested/keep.txt',
+        data: Buffer.from('keep\n').toString('base64'),
+      },
+    ]);
+    // Both commands can exit successfully before the timer fires but close later.
+    const lateSuccess = { ...success(), timedOut: true };
+    processMocks.runSandboxProcess
+      .mockClear()
+      .mockResolvedValueOnce(lateSuccess)
+      .mockResolvedValueOnce(lateSuccess);
+    await expect(
+      session.hydrateWorkspace(
+        JSON.stringify({ version: 1, directories: ['nested/logs'], files: [] }),
+      ),
+    ).rejects.toThrow(/protected/);
+    expect(await readFile(join(placeholder, 'data'), 'utf8')).toBe('excluded');
     await writeFile(
-      join(session.state.workspaceRootPath, 'keep.txt'),
+      join(session.state.workspaceRootPath, 'Nested/keep.txt'),
       'mutated\n',
     );
     await writeFile(
@@ -1300,15 +1457,52 @@ describe('DockerSandboxClient unit behavior', () => {
       'stale\n',
     );
 
-    await session.hydrateWorkspace(archive);
+    const commands = () =>
+      processMocks.runSandboxProcess.mock.calls.map(([, args]) => args);
+    expect(commands()).toEqual([
+      ['pause', '--', 'container-123'],
+      ['unpause', '--', 'container-123'],
+    ]);
+
+    // Hold each Docker acknowledgement while inspecting the host workspace.
+    let acknowledgePause!: (result: SandboxProcessResult) => void;
+    let acknowledgeUnpause!: (result: SandboxProcessResult) => void;
+    const paused = new Promise<SandboxProcessResult>((resolve) => {
+      acknowledgePause = resolve;
+    });
+    const resumed = new Promise<SandboxProcessResult>((resolve) => {
+      acknowledgeUnpause = resolve;
+    });
+    processMocks.runSandboxProcess
+      .mockClear()
+      .mockReturnValueOnce(paused)
+      .mockReturnValueOnce(resumed);
+    await mkdir(nestedStale);
+    await writeFile(join(nestedStale, 'old'), 'stale');
+    const restore = session.hydrateWorkspace(archive);
+    await vi.waitFor(() =>
+      expect(commands()).toEqual([['pause', '--', 'container-123']]),
+    );
+    expect(await readFile(join(nestedStale, 'old'), 'utf8')).toBe('stale');
+    acknowledgePause(success());
+    await vi.waitFor(() =>
+      expect(commands()[1]).toEqual(['unpause', '--', 'container-123']),
+    );
+    await expect(lstat(nestedStale)).rejects.toMatchObject({ code: 'ENOENT' });
 
     await expect(
-      readFile(join(session.state.workspaceRootPath, 'keep.txt'), 'utf8'),
+      readFile(
+        join(session.state.workspaceRootPath, 'Nested/keep.txt'),
+        'utf8',
+      ),
     ).resolves.toBe('keep\n');
     await expect(
       stat(join(session.state.workspaceRootPath, 'stale.txt')),
     ).rejects.toThrow();
 
+    expect(await readFile(join(placeholder, 'data'), 'utf8')).toBe('excluded');
+    acknowledgeUnpause(success());
+    await restore;
     await session.close();
   });
 
@@ -2201,7 +2395,7 @@ describe('DockerSandboxClient unit behavior', () => {
           }
           if (args[0] === 'inspect') {
             if (args[4]?.includes('.State.Running')) {
-              return success(`true\n${config}\n`);
+              return success(`true\nfalse\n${config}\n`);
             }
             return (
               dockerInspectionResult(inspections, args) ??
@@ -3011,7 +3205,7 @@ describe('DockerSandboxClient unit behavior', () => {
           if (inspection) {
             return inspection;
           }
-          return success('true\nfalse\n[]\n');
+          return success('true\nfalse\nfalse\n[]\n');
         }
         if (args[0] === 'rm') {
           return success();
@@ -3875,67 +4069,538 @@ describe('DockerSandboxClient unit behavior', () => {
     );
   });
 
-  it('requires resume before using newly added path grants in the container', async () => {
-    let runCount = 0;
-    const inspections = new Map<string, DockerContainerInspection>();
+  it.each([false, true])(
+    'requires resume before using newly added path grants in the container (interrupted hydration: %s)',
+    async (interrupted) => {
+      let paused = false;
+      let releases = 0;
+      let runCount = 0;
+      const inspections = new Map<string, DockerContainerInspection>();
+      processMocks.runSandboxProcess.mockImplementation(
+        async (_command: string, args: string[]) => {
+          if (args[0] === 'version') {
+            return success('Docker version test');
+          }
+          if (args[0] === 'run') {
+            runCount += 1;
+            const containerId = `container-${runCount}`;
+            inspections.set(containerId, dockerRunInspection(args));
+            return success(`${containerId}\n`);
+          }
+          if (args[0] === 'inspect') {
+            const inspection = dockerInspectionResult(inspections, args);
+            if (inspection) {
+              return inspection;
+            }
+            return paused
+              ? success('true\ntrue\nfalse\nnull\n')
+              : runningContainer();
+          }
+          if (args[0] === 'pause') {
+            paused = true;
+            return success();
+          }
+          if (args[0] === 'unpause') {
+            releases++;
+            return failure('unpause failed');
+          }
+          if (args[0] === 'rm') {
+            return success();
+          }
+          return failure('unexpected docker command');
+        },
+      );
+      const client = new DockerSandboxClient({
+        workspaceBaseDir: rootDir,
+      });
+      const session = await client.create(new Manifest());
+
+      await session.applyManifest(
+        new Manifest({
+          extraPathGrants: [{ path: rootDir }],
+        }),
+      );
+
+      await expect(session.pathExists(rootDir)).rejects.toThrow(/not mounted/);
+      await expect(
+        session.execCommand({
+          cmd: 'pwd',
+          workdir: rootDir,
+        }),
+      ).rejects.toThrow();
+      expect(childProcessMocks.spawn).not.toHaveBeenCalled();
+
+      if (interrupted) {
+        const archive = JSON.stringify({
+          version: 1,
+          directories: [],
+          files: [
+            { path: 'note', data: Buffer.from('restored').toString('base64') },
+          ],
+        });
+        await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+          /unpause/,
+        );
+      }
+      const resumed = await client.resume(session.state);
+      if (interrupted) {
+        expect(releases).toBe(1);
+        expect(
+          await readFile(join(resumed.state.workspaceRootPath, 'note'), 'utf8'),
+        ).toBe('restored');
+        expect(await readdir(rootDir)).toEqual([
+          basename(resumed.state.workspaceRootPath),
+        ]);
+      }
+
+      expect(resumed.state.containerId).toBe('container-2');
+      expect(runCount).toBe(2);
+      const secondRunCall = processMocks.runSandboxProcess.mock.calls.filter(
+        ([, args]) => args[0] === 'run',
+      )[1];
+      const resolvedRootDir = await realpath(rootDir);
+      expect(secondRunCall?.[1]).toEqual(
+        expect.arrayContaining([
+          '--mount',
+          `type=bind,source=${resolvedRootDir},target=${rootDir}`,
+        ]),
+      );
+    },
+  );
+
+  it('isolates repeated Docker resumes and keeps a stale close away from the new workspace', async () => {
+    let starts = 0;
+    let finishStart!: (result: SandboxProcessResult) => void;
+    const restarting = new Promise<SandboxProcessResult>((resolve) => {
+      finishStart = resolve;
+    });
     processMocks.runSandboxProcess.mockImplementation(
       async (_command: string, args: string[]) => {
-        if (args[0] === 'version') {
-          return success('Docker version test');
-        }
         if (args[0] === 'run') {
-          runCount += 1;
-          const containerId = `container-${runCount}`;
-          inspections.set(containerId, dockerRunInspection(args));
-          return success(`${containerId}\n`);
+          starts++;
+          return starts === 2 ? restarting : success(`container-${starts}\n`);
         }
-        if (args[0] === 'inspect') {
-          const inspection = dockerInspectionResult(inspections, args);
-          if (inspection) {
-            return inspection;
-          }
-          return runningContainer();
-        }
-        if (args[0] === 'rm') {
-          return success();
-        }
-        return failure('unexpected docker command');
+        if (args[0] === 'inspect') return success('false\n');
+        return success();
       },
     );
     const client = new DockerSandboxClient({
       workspaceBaseDir: rootDir,
+      snapshot: new NoopSnapshotSpec(),
     });
-    const session = await client.create(new Manifest());
-
-    await session.applyManifest(
+    const original = await client.create(
       new Manifest({
-        extraPathGrants: [{ path: rootDir }],
+        entries: { 'note.txt': { type: 'file', content: 'retained' } },
       }),
     );
-
-    await expect(session.pathExists(rootDir)).rejects.toThrow(/not mounted/);
-    await expect(
-      session.execCommand({
-        cmd: 'pwd',
-        workdir: rootDir,
-      }),
-    ).rejects.toThrow();
-    expect(childProcessMocks.spawn).not.toHaveBeenCalled();
-
-    const resumed = await client.resume(session.state);
-
-    expect(resumed.state.containerId).toBe('container-2');
-    expect(runCount).toBe(2);
-    const secondRunCall = processMocks.runSandboxProcess.mock.calls.filter(
+    const originalRoot = original.state.workspaceRootPath;
+    if (process.platform === 'darwin') {
+      let parent = await realpath(originalRoot);
+      while (Buffer.byteLength(parent) < 800)
+        parent = join(parent, 'd'.repeat(100));
+      await mkdir(parent, { recursive: true });
+      await writeFile(
+        join(parent, 'f'.repeat(1022 - Buffer.byteLength(parent))),
+        'deep',
+      );
+    }
+    const saved = await client.serializeSessionState(original.state);
+    const other = new DockerSandboxClient({ workspaceBaseDir: rootDir });
+    const resume = async (owner: DockerSandboxClient) =>
+      owner.resume(await owner.deserializeSessionState(saved));
+    const pending = resume(client);
+    await vi.waitFor(() => expect(starts).toBe(2));
+    // Neither the new bind source nor its lock can require longer host paths.
+    const siblings = await readdir(rootDir);
+    const lock = siblings.find((name) => name.startsWith('.lock-'));
+    try {
+      expect(lock).toBeDefined();
+      for (const marker of await readdir(join(rootDir, lock!))) {
+        expect(
+          Buffer.byteLength(join(rootDir, lock!, marker)),
+        ).toBeLessThanOrEqual(Buffer.byteLength(originalRoot));
+      }
+      await expect(resume(other)).rejects.toThrow(/workspace|snapshot/);
+    } finally {
+      finishStart(success('container-2\n'));
+    }
+    const current = await pending;
+    expect(current.state.workspaceRootPath).not.toBe(
+      original.state.workspaceRootPath,
+    );
+    const runs = processMocks.runSandboxProcess.mock.calls.filter(
       ([, args]) => args[0] === 'run',
-    )[1];
-    const resolvedRootDir = await realpath(rootDir);
-    expect(secondRunCall?.[1]).toEqual(
-      expect.arrayContaining([
-        '--mount',
-        `type=bind,source=${resolvedRootDir},target=${rootDir}`,
-      ]),
     );
+    expect(runs[1]?.[1]).toContain(
+      `${await realpath(current.state.workspaceRootPath)}:/workspace`,
+    );
+    await expect(resume(other)).rejects.toThrow(/workspace|snapshot/);
+    expect(starts).toBe(2);
+    await original.close();
+    const note = join(current.state.workspaceRootPath, 'note.txt');
+    expect(await readFile(note, 'utf8')).toBe('retained');
+    const data = await current.persistWorkspace();
+    for (const sibling of siblings) {
+      expect(Buffer.byteLength(join(rootDir, sibling))).toBeLessThanOrEqual(
+        Buffer.byteLength(originalRoot),
+      );
+    }
+    await writeFile(note, 'changed');
+    let release!: (result: SandboxProcessResult) => void;
+    const unpause = new Promise<SandboxProcessResult>((resolve) => {
+      release = resolve;
+    });
+    processMocks.runSandboxProcess
+      .mockResolvedValueOnce(success())
+      .mockReturnValueOnce(unpause);
+    const restoring = current.hydrateWorkspace(data);
+    await vi.waitFor(() =>
+      expect(processMocks.runSandboxProcess).toHaveBeenCalledWith(
+        'docker',
+        ['unpause', '--', 'container-2'],
+        expect.anything(),
+      ),
+    );
+    try {
+      await expect(other.resume({ ...current.state })).rejects.toThrow(
+        /workspace is busy/,
+      );
+      await expect(current.close()).rejects.toThrow(/workspace is busy/);
+      expect(starts).toBe(2);
+    } finally {
+      release(success());
+      await restoring;
+    }
+    expect(await readFile(note, 'utf8')).toBe('retained');
+    await current.close();
+  });
+
+  it('keeps a replacement isolated when the Docker start reply is lost', async () => {
+    let starts = 0;
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) => {
+        if (args[0] === 'inspect') return success('false\n');
+        if (args[0] === 'run') {
+          starts++;
+          if (starts === 2) return failure('connection closed');
+          return success(`container-${starts}\n`);
+        }
+        return success();
+      },
+    );
+    const client = new DockerSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: new NoopSnapshotSpec(),
+    });
+    const original = await client.create(new Manifest());
+    const saved = await client.serializeSessionState(original.state);
+    await writeFile(join(original.state.workspaceRootPath, 'note'), 'retained');
+    const resume = async () =>
+      client.resume(await client.deserializeSessionState(saved));
+    const error = await resume().catch((error) => error);
+    expect(error).toMatchObject({
+      details: { recoveryDirectory: expect.any(String) },
+    });
+    await expect(resume()).rejects.toThrow(/snapshot/);
+    await original.close();
+    expect(starts).toBe(2);
+    expect(
+      await readFile(
+        join(rootDir, error.details.recoveryDirectory, 'note'),
+        'utf8',
+      ),
+    ).toBe('retained');
+  });
+
+  it('does not let a delayed close remove a workspace returned after confirmed cleanup', async () => {
+    let starts = 0;
+    let failProvision!: (result: SandboxProcessResult) => void;
+    let finishClose!: (result: SandboxProcessResult) => void;
+    const provisioning = new Promise<SandboxProcessResult>((resolve) => {
+      failProvision = resolve;
+    });
+    const closing = new Promise<SandboxProcessResult>((resolve) => {
+      finishClose = resolve;
+    });
+    let closingOld = false;
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) => {
+        if (args[0] === 'inspect') return success('false\n');
+        if (args[0] === 'run') return success(`container-${++starts}\n`);
+        if (args[0] === 'exec' && args[3] === 'container-2')
+          return provisioning;
+        if (args[0] === 'rm') {
+          if (args[2] === 'container-1' && starts === 2) {
+            closingOld = true;
+            return closing;
+          }
+          return success(`${args[2]}\n`);
+        }
+        return success();
+      },
+    );
+    const client = new DockerSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: new NoopSnapshotSpec(),
+    });
+    const original = await client.create(
+      new Manifest({ users: [{ name: 'test-user' }] }),
+    );
+    const file = join(original.state.workspaceRootPath, 'note');
+    await writeFile(file, 'retained');
+    const saved = await client.serializeSessionState(original.state);
+    const resume = async () =>
+      client.resume(await client.deserializeSessionState(saved));
+    const pending = resume();
+    await vi.waitFor(() => expect(starts).toBe(2));
+    const close = original.close();
+    await vi.waitFor(() => expect(closingOld).toBe(true));
+    failProvision(failure('failed to provision'));
+    await expect(pending).rejects.toThrow(/provision/);
+    finishClose(success());
+    await close;
+    expect(await readFile(file, 'utf8')).toBe('retained');
+    const restored = await resume();
+    expect(
+      await readFile(join(restored.state.workspaceRootPath, 'note'), 'utf8'),
+    ).toBe('retained');
+    await restored.close();
+    expect(await readdir(rootDir)).toEqual([]);
+  });
+
+  it('requires a single confirmed predecessor removal to reuse a borrowed workspace', async () => {
+    let removed = false;
+    let starts = 0;
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) => {
+        if (args[0] === 'inspect') return success('false\n');
+        if (args[0] === 'rm' && args[2] === 'old') {
+          // Docker rm -f also exits zero for an already missing container.
+          if (removed) return success();
+          removed = true;
+          return success('old\n');
+        }
+        if (args[0] === 'run') return success(`container-${++starts}\n`);
+        return success();
+      },
+    );
+    const state = {
+      manifest: new Manifest(),
+      workspaceRootPath: await mkdtemp(join(rootDir, 'borrowed-')),
+      workspaceRootOwned: false,
+      environment: {},
+      snapshotSpec: null,
+      snapshot: null,
+      image: 'test:image',
+      containerId: 'old',
+    };
+    const store = {
+      save: vi.fn(),
+      load: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('checkpoint unavailable'))
+        .mockResolvedValueOnce({
+          data: Buffer.from(
+            JSON.stringify({ version: 1, directories: [], files: [] }),
+          ),
+        }),
+    };
+    const resume = () =>
+      new DockerSandboxClient().resume({
+        ...state,
+        snapshotSpec: { type: 'remote', store },
+        snapshot: { type: 'remote', id: 'checkpoint' },
+      });
+    await expect(resume()).rejects.toThrow('checkpoint unavailable');
+    expect(removed).toBe(false);
+    const current = await resume();
+    expect(current.state.workspaceRootPath).toBe(state.workspaceRootPath);
+    const file = join(state.workspaceRootPath, 'current.txt');
+    await writeFile(file, 'retained');
+    const other = new DockerSandboxClient({ workspaceBaseDir: rootDir });
+    await expect(other.resume({ ...state })).rejects.toThrow(
+      /workspace|snapshot/,
+    );
+    expect(starts).toBe(1);
+    const snapshot = await mkdtemp(join(rootDir, 'saved-'));
+    await writeFile(join(snapshot, 'saved.txt'), 'independent');
+    const fresh = await other.resume({
+      ...state,
+      snapshot: { type: 'local', id: 'copy', path: snapshot },
+    });
+    expect(fresh.state.workspaceRootPath).not.toBe(state.workspaceRootPath);
+    expect(
+      await readFile(join(fresh.state.workspaceRootPath, 'saved.txt'), 'utf8'),
+    ).toBe('independent');
+    await fresh.close();
+    expect(await readFile(file, 'utf8')).toBe('retained');
+    await current.close();
+  });
+
+  it('recovers only confirmed Docker hydration pauses under the workspace lock', async () => {
+    const inspections = new Map<string, DockerContainerInspection>();
+    let paused = false;
+    let failRelease = false;
+    let releases = 0;
+    const saved = join(rootDir, 'interrupted');
+    let capture = false;
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) => {
+        if (args[0] === 'run') {
+          inspections.set('active', dockerRunInspection(args));
+          return success('active');
+        }
+        if (args[0] === 'inspect') {
+          return (
+            dockerInspectionResult(inspections, args) ??
+            (paused && args[4]?.includes('.State.Paused')
+              ? success('true\ntrue\nfalse\nnull\n')
+              : runningContainer())
+          );
+        }
+        if (args[0] === 'pause') {
+          if (paused) return failure('already paused');
+          paused = true;
+        }
+        if (args[0] === 'unpause') {
+          releases++;
+          if (capture) {
+            // Save the on-disk state immediately before a worker could exit.
+            for (const name of await readdir(rootDir)) {
+              if (name.startsWith('.')) {
+                await cp(join(rootDir, name), join(saved, name), {
+                  recursive: true,
+                });
+              }
+            }
+          }
+          if (failRelease) return failure('unpause failed');
+          paused = false;
+        }
+        return success();
+      },
+    );
+    const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
+    const session = await client.create();
+    const resume = () =>
+      new DockerSandboxClient({ workspaceBaseDir: rootDir }).resume({
+        ...session.state,
+      });
+    const archive = JSON.stringify({ version: 1, directories: [], files: [] });
+    paused = true;
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(/pause/);
+    await expect(
+      client.canReusePreservedOwnedSession(session.state),
+    ).resolves.toBe(false);
+    await expect(resume()).rejects.toThrow(/paused/);
+    expect(releases).toBe(0);
+
+    paused = false;
+    failRelease = true;
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(/unpause/);
+    const inspection = inspections.get('active')!;
+    const mounts = inspection.mounts;
+    inspection.mounts = [];
+    await expect(resume()).rejects.toThrow(/identity/);
+    expect(releases).toBe(1);
+    inspection.mounts = mounts;
+    await expect(resume()).rejects.toThrow(/unpause/);
+    expect(releases).toBe(2);
+    failRelease = false;
+    const resumed = await resume();
+    expect(paused).toBe(false);
+    expect(resumed.state.containerId).toBe('active');
+    capture = true;
+    await resumed.hydrateWorkspace(archive);
+    capture = false;
+    expect(releases).toBe(4);
+
+    paused = true;
+    for (const name of await readdir(saved)) {
+      await cp(join(saved, name), join(rootDir, name), { recursive: true });
+    }
+    await expect(resume()).rejects.toThrow(/workspace is busy/);
+    expect(releases).toBe(4);
+    const signal = vi.spyOn(process, 'kill').mockImplementationOnce(() => {
+      throw Object.assign(new Error('worker exited'), { code: 'ESRCH' });
+    });
+    const recovered = await resume();
+    signal.mockRestore();
+    expect(paused).toBe(false);
+    expect(releases).toBe(5);
+    expect(recovered.state.containerId).toBe('active');
+    paused = true;
+    await expect(resume()).rejects.toThrow(/paused/);
+    expect(releases).toBe(5);
+    await recovered.close();
+    expect(await readdir(rootDir)).toEqual(['interrupted']);
+  });
+
+  it('recovers a dead worker lock for explicit resume and close only after confirming exit', async () => {
+    const workspaceRootPath = await mkdtemp(join(rootDir, 'workspace-'));
+    const note = join(workspaceRootPath, 'note.txt');
+    await writeFile(note, 'retained');
+    const saved = join(rootDir, 'saved-lock');
+    let lock!: string;
+    let starts = 0;
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) => {
+        if (args[0] === 'inspect') {
+          if (!lock) {
+            // Replay a published lock as if the worker exited without cleanup.
+            const sibling = (await readdir(rootDir)).find(
+              (name) => join(rootDir, name) !== workspaceRootPath,
+            );
+            lock = join(rootDir, sibling!);
+            await cp(lock, saved, { recursive: true });
+          }
+          return success('false\n');
+        }
+        if (args[0] === 'rm') return success(`${args[2]}\n`);
+        if (args[0] === 'run') return success(`container-${++starts}\n`);
+        return success();
+      },
+    );
+    const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
+    const first = await client.resume({
+      manifest: new Manifest(),
+      workspaceRootPath,
+      workspaceRootOwned: false,
+      environment: {},
+      snapshotSpec: null,
+      snapshot: null,
+      image: 'test:image',
+      containerId: 'old',
+    });
+    const resume = () => client.resume({ ...first.state });
+    await cp(saved, lock, { recursive: true });
+    const signal = vi.spyOn(process, 'kill');
+    const ownerError = (code: string) => {
+      signal.mockImplementationOnce(() => {
+        throw Object.assign(new Error(code), { code });
+      });
+    };
+    try {
+      ownerError('EPERM');
+      await expect(resume()).rejects.toThrow(/workspace is busy/);
+      expect(starts).toBe(1);
+      ownerError('ESRCH');
+      const next = await resume();
+      expect(starts).toBe(2);
+      expect(next.state.workspaceRootPath).toBe(workspaceRootPath);
+      await cp(saved, lock, { recursive: true });
+      ownerError('ESRCH');
+      await next.close();
+      expect(signal.mock.calls).toEqual(Array(3).fill([process.pid, 0]));
+      expect((await readdir(rootDir)).sort()).toEqual([
+        'saved-lock',
+        basename(workspaceRootPath),
+      ]);
+      await expect(stat(lock)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(note, 'utf8')).toBe('retained');
+    } finally {
+      signal.mockRestore();
+    }
   });
 
   it('starts a new container when resumed container state is stopped', async () => {
@@ -3952,7 +4617,7 @@ describe('DockerSandboxClient unit behavior', () => {
           return success('container-restarted\n');
         }
         if (args[0] === 'rm') {
-          return success();
+          return success('container-stopped\n');
         }
         return failure('unexpected docker command');
       },
@@ -3996,7 +4661,7 @@ describe('DockerSandboxClient unit behavior', () => {
         '--type',
         'container',
         '--format',
-        '{{.State.Running}}{{if .State.Running}}\n{{json .HostConfig.Privileged}}\n{{json .HostConfig.CapAdd}}{{end}}',
+        '{{.State.Running}}{{if .State.Running}}\n{{.State.Paused}}\n{{json .HostConfig.Privileged}}\n{{json .HostConfig.CapAdd}}{{end}}',
         'container-stopped',
       ],
       { timeoutMs: 10_000 },
@@ -4547,20 +5212,24 @@ describe('DockerSandboxClient unit behavior', () => {
     ).resolves.toBe('snapshot\n');
   });
 
-  it('removes a fresh RunState workspace when container restore fails', async () => {
-    let failRun = false;
+  it('removes a fresh RunState workspace after confirmed teardown and isolates an unknown start', async () => {
+    let failurePhase: 'run' | 'exec' | undefined;
     processMocks.runSandboxProcess.mockImplementation(
       async (_command: string, args: string[]) => {
         if (args[0] === 'version') {
           return success('Docker version test');
         }
         if (args[0] === 'run') {
-          return failRun
+          if (failurePhase === 'run') return failure('connection lost');
+          return success(failurePhase ? 'container-2\n' : 'container-1\n');
+        }
+        if (args[0] === 'exec') {
+          return failurePhase === 'exec'
             ? failure('container restore failed')
-            : success('container-1\n');
+            : success();
         }
         if (args[0] === 'rm') {
-          return success();
+          return success(`${args[2]}\n`);
         }
         return failure('unexpected docker command');
       },
@@ -4572,7 +5241,9 @@ describe('DockerSandboxClient unit behavior', () => {
         baseDir: rootDir,
       },
     });
-    const session = await client.create(new Manifest());
+    const session = await client.create(
+      new Manifest({ users: [{ name: 'test-user' }] }),
+    );
     const serialized = await client.serializeSessionState(session.state);
     const persistedState = (await deserializeSandboxSessionStateEntry(
       client,
@@ -4589,14 +5260,23 @@ describe('DockerSandboxClient unit behavior', () => {
       session.state.manifest,
     )) as DockerSandboxSessionState;
     const entriesBeforeRestore = (await readdir(rootDir)).sort();
-    failRun = true;
+    failurePhase = 'exec';
 
     await expect(client.resume(persistedState)).rejects.toThrow(
       'container restore failed',
     );
 
     expect((await readdir(rootDir)).sort()).toEqual(entriesBeforeRestore);
-    failRun = false;
+    failurePhase = 'run';
+    const failureResult = await client
+      .resume(persistedState)
+      .catch((error) => error);
+    expect(failureResult).toMatchObject({
+      details: { recoveryDirectory: expect.any(String) },
+    });
+    expect(await readdir(rootDir)).toContain(
+      failureResult.details.recoveryDirectory,
+    );
     await session.close();
   });
 
@@ -4735,7 +5415,7 @@ describe('DockerSandboxClient unit behavior', () => {
     expect(secondRunIndex).toBeGreaterThan(volumeRemoveIndex);
   });
 
-  it('removes a running container before restoring a missing workspace', async () => {
+  it('removes a running container only after validating a replacement workspace', async () => {
     let runCount = 0;
     const inspections = new Map<string, DockerContainerInspection>();
     processMocks.runSandboxProcess.mockImplementation(
@@ -4756,7 +5436,7 @@ describe('DockerSandboxClient unit behavior', () => {
           }
           return runningContainer();
         }
-        if (args[0] === 'rm') {
+        if (args[0] === 'rm' || args[0] === 'volume') {
           return success();
         }
         return failure('unexpected docker command');
@@ -4772,6 +5452,13 @@ describe('DockerSandboxClient unit behavior', () => {
     const session = await client.create(
       new Manifest({
         entries: {
+          logs: {
+            type: 's3_mount',
+            bucket: 'agent-logs',
+            ephemeral: false,
+            mountPath: 'scratch',
+            mountStrategy: dockerVolumeMountStrategy({ driver: 'rclone' }),
+          },
           'notes.txt': {
             type: 'file',
             content: 'snapshot\n',
@@ -4784,9 +5471,28 @@ describe('DockerSandboxClient unit behavior', () => {
 
     await rm(previousWorkspaceRootPath, { recursive: true, force: true });
 
-    const restored = await client.resume(
-      await client.deserializeSessionState(serialized),
+    const restore = async () =>
+      client.resume(
+        rebindPersistedMountCredentials(
+          await client.deserializeSessionState(serialized),
+          session.state.manifest,
+        ),
+      );
+    const conflict = join(
+      (serialized.snapshot as { path: string }).path,
+      'scratch',
     );
+    await mkdir(conflict);
+    await expect(restore()).rejects.toThrow(/protected/);
+    expect(
+      processMocks.runSandboxProcess.mock.calls.some(
+        ([, args]) =>
+          args[0] === 'rm' || (args[0] === 'volume' && args[1] === 'rm'),
+      ),
+    ).toBe(false);
+    await rm(conflict, { recursive: true });
+
+    const restored = await restore();
 
     expect(restored.state.containerId).toBe('container-2');
     expect(restored.state.workspaceRootPath).not.toBe(

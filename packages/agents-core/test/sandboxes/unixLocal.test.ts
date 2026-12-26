@@ -1,11 +1,13 @@
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
@@ -14,7 +16,8 @@ import {
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as workspaceArchive from '../../src/sandbox/sandboxes/shared/workspaceArchive';
 import {
   EnvValueReference,
   inContainerMountStrategy,
@@ -793,6 +796,361 @@ describe('UnixLocalSandboxClient', () => {
     await resumed.close();
   });
 
+  it('protects retained local binds and checks older snapshots before clearing siblings', async () => {
+    const source = join(rootDir, 'source');
+    await mkdir(source);
+    await writeFile(join(source, 'data'), 'external');
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const session = await client.create(
+      new Manifest({
+        entries: {
+          alias: {
+            type: 'mount',
+            source,
+            readOnly: false,
+            ephemeral: false,
+            mountPath: 'nested/store',
+          },
+          'nested/store-other': { type: 'file', content: 'sibling' },
+        },
+      }),
+      { snapshot: { type: 'local', baseDir: rootDir } },
+    );
+    const root = session.state.workspaceRootPath;
+    const target = join(root, 'nested/store');
+    const saved = await client.serializeSessionState(session.state);
+    const snapshot = saved.snapshot as { path: string };
+    expect(await readdir(join(snapshot.path, 'nested'))).toEqual([
+      'store-other',
+    ]);
+    await client.resume(session.state);
+    await rm(target);
+    const resumed = await client.resume(session.state);
+    expect(await realpath(target)).toBe(await realpath(source));
+    const archive = await resumed.persistWorkspace();
+    const sibling = join(root, 'nested/store-other');
+    await writeFile(sibling, 'live');
+    for (const path of ['nested/store/file', 'nested', 'nested/./store']) {
+      await expect(
+        resumed.hydrateWorkspace(
+          JSON.stringify({
+            version: 1,
+            directories: [],
+            files: [{ path, data: '' }],
+          }),
+        ),
+      ).rejects.toThrow(/protected/);
+      expect(await readFile(sibling, 'utf8')).toBe('live');
+    }
+    const ignoresCase = await pathExists(join(root, 'Nested/STORE'));
+    const conflict = join(
+      snapshot.path,
+      ignoresCase ? 'nested/STORE' : 'nested/store',
+    );
+    await mkdir(conflict);
+    await expect(client.resume(resumed.state)).rejects.toThrow(/protected/);
+    expect(await readFile(sibling, 'utf8')).toBe('live');
+    await resumed.hydrateWorkspace(archive);
+    expect(await readFile(sibling, 'utf8')).toBe('sibling');
+    await resumed.close();
+    const before = await readdir(rootDir);
+    await expect(client.resume(resumed.state)).rejects.toThrow(/protected/);
+    expect(await readdir(rootDir)).toEqual(before);
+    expect(await readFile(join(source, 'data'), 'utf8')).toBe('external');
+  });
+
+  it('rechecks retained binds after loading a remote snapshot before clearing siblings', async () => {
+    const source = join(rootDir, 'source');
+    const other = join(rootDir, 'other');
+    await mkdir(source);
+    await mkdir(other);
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: { type: 'remote', store },
+    });
+    const session = await client.create(
+      new Manifest({
+        entries: {
+          data: { type: 'mount', source, readOnly: false },
+          note: { type: 'file', content: 'snapshot' },
+        },
+      }),
+    );
+    const root = session.state.workspaceRootPath;
+    const target = join(root, 'data');
+    const sibling = join(root, 'note');
+    await client.serializeSessionState(session.state);
+    await writeFile(sibling, 'live');
+    const load = store.load.bind(store);
+    store.load = async (args) => {
+      await rm(target);
+      await symlink(other, target, 'dir');
+      return load(args);
+    };
+    await expect(client.resume(session.state)).rejects.toThrow(
+      /bind target changed/,
+    );
+    expect(await realpath(target)).toBe(await realpath(other));
+    expect(await readFile(sibling, 'utf8')).toBe('live');
+    store.load = load;
+    await rm(target);
+    const resumed = await client.resume(session.state);
+    expect(await realpath(target)).toBe(await realpath(source));
+    expect(await readFile(sibling, 'utf8')).toBe('snapshot');
+    await resumed.close();
+  });
+
+  it('repairs a missing bind when a drifted checkpoint expires during resume', async () => {
+    const source = join(rootDir, 'source');
+    await mkdir(source);
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: { type: 'remote', store },
+    });
+    const session = await client.create(
+      new Manifest({
+        entries: { data: { type: 'mount', source, readOnly: false } },
+      }),
+    );
+    const root = session.state.workspaceRootPath;
+    await client.serializeSessionState(session.state);
+    await rm(join(root, 'data'));
+    await writeFile(join(root, 'note'), 'live');
+    const exists = store.exists.bind(store);
+    store.exists = async (args) => {
+      const available = await exists(args);
+      await store.delete(args);
+      return available;
+    };
+    const resumed = await client.resume(session.state);
+    expect(await realpath(join(root, 'data'))).toBe(await realpath(source));
+    expect(await readFile(join(root, 'note'), 'utf8')).toBe('live');
+    await resumed.close();
+  });
+
+  it('keeps live siblings when a bind changes during direct hydration', async () => {
+    const source = join(rootDir, 'source');
+    const other = join(rootDir, 'other');
+    await mkdir(source);
+    await mkdir(other);
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const session = await client.create(
+      new Manifest({
+        entries: {
+          data: { type: 'mount', source, readOnly: false },
+          note: { type: 'file', content: 'snapshot' },
+        },
+      }),
+    );
+    const root = session.state.workspaceRootPath;
+    const archive = await session.persistWorkspace();
+    await writeFile(join(root, 'note'), 'live');
+    // Schedule a real link change at the archive preparation boundary without a timing race.
+    const restore = workspaceArchive.restoreWorkspaceArchive;
+    const preparing = vi
+      .spyOn(workspaceArchive, 'restoreWorkspaceArchive')
+      .mockImplementationOnce(async (...args) => {
+        await rm(join(root, 'data'));
+        await symlink(other, join(root, 'data'), 'dir');
+        return restore(...args);
+      });
+    try {
+      await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+        /bind target changed/,
+      );
+      expect(await readFile(join(root, 'note'), 'utf8')).toBe('live');
+      expect(await realpath(join(root, 'data'))).toBe(await realpath(other));
+    } finally {
+      preparing.mockRestore();
+      await session.close();
+    }
+  });
+
+  it('refuses a redirected workspace base before bind reuse, restore or cleanup', async () => {
+    const base = join(rootDir, 'base');
+    const other = join(rootDir, 'other');
+    const linked = join(rootDir, 'linked');
+    const source = join(rootDir, 'source');
+    await mkdir(base);
+    await mkdir(other);
+    await mkdir(source);
+    await symlink(base, linked, 'dir');
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: linked,
+      snapshot: new NoopSnapshotSpec(),
+    });
+    const session = await client.create(
+      new Manifest({
+        entries: { data: { type: 'mount', source, readOnly: false } },
+      }),
+    );
+    const archive = await session.persistWorkspace();
+    const serialized = await client.serializeSessionState(session.state);
+    await client.resume(session.state);
+    const root = session.state.workspaceRootPath;
+    await rm(linked);
+    await symlink(other, linked, 'dir');
+    await mkdir(root);
+    await writeFile(join(root, 'keep'), 'external');
+    await expect(client.resume(session.state)).rejects.toThrow(
+      /workspace root/,
+    );
+    await expect(
+      client.resume(
+        rebindPersistedMountCredentials(
+          await client.deserializeSessionState(serialized),
+          session.state.manifest,
+        ),
+      ),
+    ).rejects.toThrow(/workspace root/);
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+      /workspace root/,
+    );
+    await expect(session.persistWorkspace()).rejects.toThrow(/workspace root/);
+    await expect(session.close()).rejects.toThrow(/workspace root/);
+    expect(await readdir(root)).toEqual(['keep']);
+    expect(await readFile(join(root, 'keep'), 'utf8')).toBe('external');
+  });
+
+  it('keeps the captured checkpoint and releases fresh roots when the base moves during store calls', async () => {
+    const base = join(rootDir, 'base');
+    const other = join(rootDir, 'other');
+    const linked = join(rootDir, 'linked');
+    await mkdir(base);
+    await mkdir(other);
+    await symlink(base, linked, 'dir');
+    const redirect = async (path: string) => {
+      await rm(linked);
+      await symlink(path, linked, 'dir');
+    };
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: linked,
+      snapshot: { type: 'remote', store },
+    });
+    const session = await client.create(new Manifest());
+    const first = await client.serializeSessionState(session.state);
+    await writeFile(join(session.state.workspaceRootPath, 'data'), 'saved');
+    const save = store.save.bind(store);
+    store.save = async (args) => {
+      await redirect(other);
+      return save(args);
+    };
+    const next = await client.serializeSessionState(session.state);
+    expect(next.snapshot).not.toEqual(first.snapshot);
+    await redirect(base);
+    await session.close();
+    const load = store.load.bind(store);
+    store.load = async (args) => {
+      await redirect(other);
+      return load(args);
+    };
+    await expect(
+      client.resume(await client.deserializeSessionState(next)),
+    ).rejects.toThrow(/workspace root/);
+    expect(await readdir(base)).toEqual([]);
+    expect(await readdir(other)).toEqual([]);
+    await redirect(base);
+    store.load = load;
+    const recovered = await client.resume(
+      await client.deserializeSessionState(next),
+    );
+    expect(
+      await readFile(join(recovered.state.workspaceRootPath, 'data'), 'utf8'),
+    ).toBe('saved');
+    await recovered.close();
+  });
+
+  it('validates the retained root and every existing bind before changing files', async () => {
+    const source = join(rootDir, 'source');
+    const other = join(rootDir, 'other');
+    await mkdir(source);
+    await mkdir(other);
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const bind = { type: 'mount' as const, source, readOnly: false };
+    const session = await client.create(
+      new Manifest({ entries: { first: bind, second: bind } }),
+    );
+    const root = session.state.workspaceRootPath;
+    const archive = await session.persistWorkspace();
+    await writeFile(join(root, 'keep'), 'live');
+    await rm(join(root, 'first'));
+    await rm(join(root, 'second'));
+    await symlink(other, join(root, 'second'), 'dir');
+    await expect(client.resume(session.state)).rejects.toThrow(
+      /bind target changed/,
+    );
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+      /bind target changed/,
+    );
+    expect((await readdir(root)).sort()).toEqual(['keep', 'second']);
+    expect(await readFile(join(root, 'keep'), 'utf8')).toBe('live');
+    await rm(root, { recursive: true });
+    await symlink(other, root, 'dir');
+    await expect(client.resume(session.state)).rejects.toThrow(
+      /snapshot|workspace/i,
+    );
+    expect(await readdir(other)).toEqual([]);
+  });
+
+  it('keeps a distinct hard link when the ephemeral name changes case on a case-insensitive host', async () => {
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const session = await client.create(
+      new Manifest({
+        entries: {
+          scratch: { type: 'file', content: 'retained', ephemeral: true },
+        },
+      }),
+      { snapshot: { type: 'local', baseDir: rootDir } },
+    );
+    const root = session.state.workspaceRootPath;
+    const scratch = join(root, 'scratch');
+    const ordinary = join(root, 'Archive');
+    await link(scratch, ordinary);
+    // On case-sensitive hosts exercise the exact-name control.
+    const alias = join(root, 'Scratch');
+    if (await pathExists(alias)) await rename(scratch, alias);
+    const archive = await session.persistWorkspace();
+    await client.serializeSessionState(session.state);
+    await session.hydrateWorkspace(archive);
+    expect(await readdir(root)).toEqual(['Archive']);
+    expect(await readFile(ordinary, 'utf8')).toBe('retained');
+    await writeFile(ordinary, 'drifted');
+    const resumed = await client.resume(session.state);
+    expect(await readFile(ordinary, 'utf8')).toBe('retained');
+    await resumed.close();
+  });
+
+  it('round-trips a file replacing a directory with only ephemeral children', async () => {
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const session = await client.create(
+      new Manifest({
+        entries: {
+          'cache/scratch': {
+            type: 'file',
+            content: 'discard',
+            ephemeral: true,
+          },
+        },
+      }),
+      { snapshot: { type: 'local', baseDir: rootDir } },
+    );
+    const path = join(session.state.workspaceRootPath, 'cache');
+    await rm(path, { recursive: true });
+    await writeFile(path, 'ordinary');
+    const archive = await session.persistWorkspace();
+    await client.serializeSessionState(session.state);
+    await writeFile(path, 'stale');
+    await session.hydrateWorkspace(archive);
+    expect(await readFile(path, 'utf8')).toBe('ordinary');
+    await writeFile(path, 'drifted');
+    const resumed = await client.resume(session.state);
+    expect(await readFile(path, 'utf8')).toBe('ordinary');
+    await resumed.close();
+  });
+
   it('persists and hydrates local workspace archives', async () => {
     const sourceDir = join(rootDir, 'bind-source');
     await mkdir(sourceDir);
@@ -807,6 +1165,8 @@ describe('UnixLocalSandboxClient', () => {
             type: 'file',
             content: 'keep\n',
           },
+          // An empty directory can be removed without permission to list it.
+          privateScratch: { type: 'dir', ephemeral: true, permissions: 0o300 },
           scratch: {
             type: 'dir',
             ephemeral: true,
@@ -857,6 +1217,9 @@ describe('UnixLocalSandboxClient', () => {
     await expect(
       stat(join(session.state.workspaceRootPath, 'scratch')),
     ).rejects.toThrow();
+    await expect(
+      lstat(join(session.state.workspaceRootPath, 'privateScratch')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await session.pathExists('mounted/external/input.txt')).toBe(true);
 
     await session.close();

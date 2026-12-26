@@ -16,12 +16,12 @@ import { lstat, mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
+import { workspaceMountPaths } from '../../mountSecurity';
 import type { Manifest } from '../../manifest';
 import { stableJsonStringify } from '../../shared/stableJson';
 import { isRecord } from '../../shared/typeGuards';
 import {
   clearDirectory,
-  shouldSkipSnapshotPath,
   readStableSnapshotDirectoryEntries,
   readStableSnapshotFile,
   writeStableSnapshotFile,
@@ -30,6 +30,7 @@ import {
 import {
   createWorkspaceArchive,
   restoreWorkspaceArchive,
+  validateWorkspaceArchiveTree,
 } from './workspaceArchive';
 import { defaultLocalSnapshotBaseDir } from './localSnapshotPaths';
 import { serializeManifest } from './manifestPersistence';
@@ -40,7 +41,11 @@ export type LocalSnapshotFingerprint = {
   version: typeof LOCAL_SNAPSHOT_FINGERPRINT_VERSION;
 };
 
-type LocalSnapshotState = {
+// Runtime-only bind destinations survive state copies but never enter serialized state.
+export const localSnapshotMountTargets = Symbol('localSnapshotMountTargets');
+
+export type LocalSnapshotState = {
+  [localSnapshotMountTargets]?: readonly string[];
   workspaceRootPath: string;
   manifest: Manifest;
   snapshotExcludedPaths?: Iterable<string>;
@@ -71,8 +76,9 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
   providerName: string,
   state: TState,
   spec: SnapshotSpec | null,
-  capture: <T>(operation: () => Promise<T>) => Promise<T> = (operation) =>
-    operation(),
+  capture: <T>(
+    operation: (source: LocalSnapshotState) => Promise<T>,
+  ) => Promise<T> = (operation) => operation(state),
 ): Promise<LocalSandboxSnapshot | null> {
   if (isNoopSnapshotSpec(spec)) {
     await replaceLocalSnapshot(state, null);
@@ -80,11 +86,11 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
     return null;
   }
   if (isRemoteSnapshotSpec(spec)) {
-    const { fingerprint, data } = await capture(async () => ({
-      fingerprint: await computeLocalSnapshotFingerprint(state),
+    const { fingerprint, data } = await capture(async (source) => ({
+      fingerprint: await computeLocalSnapshotFingerprint(source),
       data: await createWorkspaceArchive(
-        state.workspaceRootPath,
-        localSnapshotExcludedPaths(state),
+        source.workspaceRootPath,
+        localSnapshotExcludedPaths(source),
       ),
     }));
     const saved = await spec.store.save({
@@ -107,10 +113,10 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
     );
   }
 
-  const { fingerprint, snapshot } = await capture(async () => ({
-    fingerprint: await computeLocalSnapshotFingerprint(state),
+  const { fingerprint, snapshot } = await capture(async (source) => ({
+    fingerprint: await computeLocalSnapshotFingerprint(source),
     snapshot: await createLocalSnapshot(
-      state,
+      source,
       (spec as LocalSnapshotSpec | null) ?? undefined,
     ),
   }));
@@ -237,21 +243,38 @@ export async function restoreLocalSnapshotToWorkspace<
 >(
   state: TState,
   workspaceRootPath: string,
-  options: { archiveLimits?: SandboxArchiveLimits | null } = {},
+  options: {
+    archiveLimits?: SandboxArchiveLimits | null;
+    beforeClear?: () => Promise<void>;
+  } = {},
 ): Promise<TState> {
   if (!(await localSnapshotIsRestorable(state))) {
     throw new UserError('No local snapshot is available to restore.');
   }
 
+  const protectedPaths = localSnapshotExcludedPaths(state);
+  const mounts = localSnapshotMountPaths(state);
   if (state.snapshot?.type === 'remote') {
     const store = remoteSnapshotStoreFromSpec(state);
     if (!store) {
       throw new UserError('No remote snapshot store is available to restore.');
     }
     const restored = await store.load({ id: state.snapshot.id });
-    await restoreWorkspaceArchive(restored.data, workspaceRootPath, options);
+    await restoreWorkspaceArchive(restored.data, workspaceRootPath, {
+      ...options,
+      protectedPaths,
+      // Resume recreates links and container mounts after sticky permissions are restored.
+      mounts,
+      recreateMounts: true,
+    });
   } else {
-    await replaceDirectoryContents(state.snapshot!.path, workspaceRootPath);
+    await replaceDirectoryContents(
+      state.snapshot!.path,
+      workspaceRootPath,
+      protectedPaths,
+      mounts,
+      options.beforeClear,
+    );
   }
   state.workspaceRootPath = workspaceRootPath;
 
@@ -288,53 +311,69 @@ export async function computeLocalSnapshotFingerprint(
   };
 }
 
-function localSnapshotExcludedPaths(state: LocalSnapshotState): Set<string> {
-  const paths = state.manifest.ephemeralPersistencePaths();
-  for (const path of state.snapshotExcludedPaths ?? []) {
-    paths.add(path);
-  }
-  return paths;
+export function localSnapshotMountPaths(
+  state: LocalSnapshotState,
+): Set<string> {
+  // Docker binds this host directory independently of any container mount
+  // above it. Only targets at or below the root occupy the host workspace.
+  return workspaceMountPaths(
+    state.manifest,
+    state[localSnapshotMountTargets],
+    'independent',
+  );
+}
+
+export function localSnapshotExcludedPaths(
+  state: LocalSnapshotState,
+): Set<string> {
+  return new Set([
+    ...state.manifest.ephemeralPersistencePaths(),
+    ...localSnapshotMountPaths(state),
+    ...(state.snapshotExcludedPaths ?? []),
+  ]);
 }
 
 export async function copyDirectory(
   sourceRoot: string,
   destinationRoot: string,
-  excludedLogicalPaths: Set<string> = new Set(),
-  currentRelativePath: string = '',
-  expectedSourceStats?: Stats,
-  destinationRootPath = destinationRoot,
+  excludedLogicalPaths?: Set<string>,
+  options: {
+    expectedSourceStats?: Stats;
+    destinationRootPath?: string;
+    validatedMembers?: Map<string, 'file' | 'directory'>;
+  } = {},
 ): Promise<void> {
+  const {
+    expectedSourceStats,
+    destinationRootPath = destinationRoot,
+    validatedMembers,
+  } = options;
   const entries = await readStableSnapshotDirectoryEntries(
     sourceRoot,
     expectedSourceStats,
+    excludedLogicalPaths,
   );
   await assertSafeSnapshotDestinationPath(destinationRootPath, destinationRoot);
   await mkdir(destinationRoot, { recursive: true });
   await assertSafeSnapshotDestinationPath(destinationRootPath, destinationRoot);
   for (const entry of entries) {
-    const relativePath = currentRelativePath
-      ? `${currentRelativePath}/${entry.name}`
-      : entry.name;
-    if (shouldSkipSnapshotPath(relativePath, excludedLogicalPaths)) {
-      continue;
-    }
-
     const sourcePath = join(sourceRoot, entry.name);
     const destinationPath = join(destinationRoot, entry.name);
     const sourceStats = await lstat(sourcePath);
-    if (sourceStats.isDirectory()) {
-      await copyDirectory(
-        sourcePath,
-        destinationPath,
-        excludedLogicalPaths,
-        relativePath,
-        sourceStats,
-        destinationRootPath,
-      );
-      continue;
+    if (!sourceStats.isDirectory() && !sourceStats.isFile()) continue;
+    if (
+      validatedMembers &&
+      validatedMembers.get(destinationPath) !==
+        (sourceStats.isDirectory() ? 'directory' : 'file')
+    ) {
+      throw new UserError('Snapshot changed after workspace validation.');
     }
-
-    if (!sourceStats.isFile()) {
+    if (sourceStats.isDirectory()) {
+      await copyDirectory(sourcePath, destinationPath, entry.exclusions, {
+        expectedSourceStats: sourceStats,
+        destinationRootPath,
+        validatedMembers,
+      });
       continue;
     }
 
@@ -363,12 +402,55 @@ export async function copyDirectory(
 async function replaceDirectoryContents(
   sourceRoot: string,
   destinationRoot: string,
+  protectedPaths: Set<string>,
+  mounts: Set<string>,
+  beforeClear?: () => Promise<void>,
 ): Promise<void> {
-  await assertSafeSnapshotDestinationPath(destinationRoot, destinationRoot);
-  await mkdir(destinationRoot, { recursive: true });
-  await assertSafeSnapshotDestinationPath(destinationRoot, destinationRoot);
+  let validatedMembers: Map<string, 'file' | 'directory'> | undefined;
+  if (protectedPaths.has('')) {
+    if ((await readStableSnapshotDirectoryEntries(sourceRoot)).length) {
+      throw new UserError('Snapshot overlaps a protected workspace root.');
+    }
+    if (mounts.has('')) return;
+  } else if (protectedPaths.size) {
+    // The store and workspace can have different case and Unicode naming rules.
+    const directories: string[] = [];
+    const files: Array<{ destination: string }> = [];
+    async function collect(source: string, target: string, expected?: Stats) {
+      for (const { name } of await readStableSnapshotDirectoryEntries(
+        source,
+        expected,
+      )) {
+        const path = join(source, name);
+        const destination = join(target, name);
+        const stats = await lstat(path);
+        if (stats.isDirectory()) {
+          directories.push(destination);
+          await collect(path, destination, stats);
+        } else if (stats.isFile()) {
+          files.push({ destination });
+        }
+      }
+    }
+    await collect(sourceRoot, destinationRoot);
+    await validateWorkspaceArchiveTree(
+      destinationRoot,
+      { directories, files },
+      protectedPaths,
+      mounts,
+    );
+    validatedMembers = new Map();
+    for (const directory of directories)
+      validatedMembers.set(directory, 'directory');
+    for (const { destination } of files)
+      validatedMembers.set(destination, 'file');
+  }
+  await beforeClear?.();
   await clearDirectory(destinationRoot);
-  await copyDirectory(sourceRoot, destinationRoot);
+  if (protectedPaths.has('')) return;
+  await copyDirectory(sourceRoot, destinationRoot, undefined, {
+    validatedMembers,
+  });
 }
 
 function replaceLocalSnapshotFingerprint(
@@ -415,13 +497,14 @@ async function pathExists(path: string): Promise<boolean> {
 async function hashDirectory(
   hash: ReturnType<typeof createHash>,
   rootPath: string,
-  excludedLogicalPaths: Set<string>,
+  excludedLogicalPaths: Set<string> | undefined,
   currentRelativePath: string = '',
   expectedSourceStats?: Stats,
 ): Promise<void> {
   const entries = await readStableSnapshotDirectoryEntries(
     rootPath,
     expectedSourceStats,
+    excludedLogicalPaths,
   );
   for (const entry of entries.sort((left, right) =>
     left.name.localeCompare(right.name),
@@ -429,9 +512,6 @@ async function hashDirectory(
     const relativePath = currentRelativePath
       ? `${currentRelativePath}/${entry.name}`
       : entry.name;
-    if (shouldSkipSnapshotPath(relativePath, excludedLogicalPaths)) {
-      continue;
-    }
 
     const entryPath = join(rootPath, entry.name);
     const entryStats = await lstat(entryPath);
@@ -440,7 +520,7 @@ async function hashDirectory(
       await hashDirectory(
         hash,
         entryPath,
-        excludedLogicalPaths,
+        entry.exclusions,
         relativePath,
         entryStats,
       );
