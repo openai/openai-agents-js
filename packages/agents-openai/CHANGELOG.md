@@ -1,5 +1,56 @@
 # @openai/agents-openai
 
+## 0.26.0
+
+### Minor Changes
+
+- db033d9: fix(session): Defer manual Responses compaction even with force when function results or hosted MCP approval responses are pending (openai/openai-agents-python#7023).
+
+### Patch Changes
+
+- e464c38: fix(agents-core): Reconcile failed streamed compaction input replacements on live resume and block unsafe RunState saves (#3054, #3082).
+- c446137: fix(openai): derive missing token totals in Responses usage (#3149)
+- 44eb3cc: fix(agents-openai): preserve developer messages in OpenAI Conversations sessions (#3034)
+- e2b81d4: fix(agents-openai): reload retained session history before repeating manual compaction (openai/openai-agents-python#6984)
+- 0977e4c: fix(openai): fill missing token totals in non-streaming Chat Completions failure traces (openai/openai-agents-python#6952)
+- 5e1ac42: fix(openai): record the provider-reported model in streamed Chat Completions trace output (openai/openai-agents-python#6986)
+- 0913649: fix(openai): derive missing token totals from prompt and completion counts in Chat Completions streams (#3103)
+- c555e6a: feat: Support persistent reasoning progress, deadline checkpoints, and explicit resume
+- db3be77: fix: preserve compaction rollback history when a session clears its items in place
+- a734003: fix(openai): Preserve Chat Completions trace output and usage when a consumer stops at `response_done` (#3098).
+- cb4735f: fix(agents-openai): Allow direct non-streaming Chat Completions and Responses calls with tracing disabled outside a trace (#3137).
+- 61d9844: fix(agents-openai): invalidate cached compaction response IDs after nonempty session appends so manual compaction includes new history
+- Updated dependencies [fbf4a5c]
+- Updated dependencies [c751043]
+- Updated dependencies [1461aab]
+- Updated dependencies [db033d9]
+- Updated dependencies [e464c38]
+- Updated dependencies [8a02f70]
+- Updated dependencies [441e7e5]
+- Updated dependencies [8f58b19]
+- Updated dependencies [9484f7f]
+- Updated dependencies [f8bcc2d]
+- Updated dependencies [d89d268]
+- Updated dependencies [5b2b8cb]
+- Updated dependencies [803f99f]
+- Updated dependencies [7f24b17]
+- Updated dependencies [7116f66]
+- Updated dependencies [c555e6a]
+- Updated dependencies [9150021]
+- Updated dependencies [95ed28f]
+- Updated dependencies [039041f]
+- Updated dependencies [efde39f]
+- Updated dependencies [d069ae2]
+- Updated dependencies [9379eb8]
+- Updated dependencies [7c3cc63]
+- Updated dependencies [9dfa15c]
+- Updated dependencies [8ec19a2]
+- Updated dependencies [8c4487f]
+- Updated dependencies [56a1f49]
+- Updated dependencies [40732e9]
+- Updated dependencies [7035010]
+  - @openai/agents-core@0.26.0
+
 ## 0.25.0
 
 ### Patch Changes

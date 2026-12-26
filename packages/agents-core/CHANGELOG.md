@@ -1,5 +1,42 @@
 # @openai/agents-core
 
+## 0.26.0
+
+### Minor Changes
+
+- db033d9: fix(session): Defer manual Responses compaction even with force when function results or hosted MCP approval responses are pending (openai/openai-agents-python#7023).
+
+### Patch Changes
+
+- fbf4a5c: fix(core): reduce memory use when `applyDiff` edits files with many unchanged lines
+- c751043: fix(agents-core): Prevent saving RunState while a failed streamed input write still needs reconciliation with the same Session (#3054, openai/openai-agents-python#6894).
+- 1461aab: fix(core): Keep all items from the handoff turn in newItems when a run resumes after tool approval (openai/openai-agents-python#6883).
+- e464c38: fix(agents-core): Reconcile failed streamed compaction input replacements on live resume and block unsafe RunState saves (#3054, #3082).
+- 8a02f70: feat(core): add `Runner` option `inputGuardrailInputFormat` to pass strings as user message arrays to initial input guardrails (openai/openai-agents-python#6951)
+- 441e7e5: fix(deps): bump tar from 8.1.1 to 8.1.2
+- 8f58b19: fix(sandbox): skip non-UTF-8 SKILL.md files during lazy local skill discovery (openai/openai-agents-python#7000)
+- 9484f7f: feat(core): report per-agent model calls, usage and local tool starts to tracing processors (openai/openai-agents-python#6993)
+- f8bcc2d: fix(core): Recover new approvals after a resumed Session append fails without repeating tool calls (openai/openai-agents-python#6976). Checkpoints with a new approval continuation or unpublished approvals require a RunState 1.29 reader.
+- d89d268: fix(tracing): Record input and output guardrail decisions under function tool spans (openai/openai-agents-python#6880).
+- 5b2b8cb: fix(core): allow RunState.addInput before function tool approval when a handoff takes precedence over tool finalization
+- 803f99f: fix(core): allow tools to append deferred input and avoid replaying completed calls on resume (openai/openai-agents-python#6752)
+- 7f24b17: fix(core): preserve replaced lines' original line endings in mixed LF and CRLF files with `applyDiff` (openai/openai-agents-python#6889).
+- 7116f66: fix(sandbox): Correct the line count in truncated output ending with a newline (#3150).
+- c555e6a: feat: Support persistent reasoning progress, deadline checkpoints, and explicit resume
+- 9150021: perf(core): Index tool calls and outputs by agent and call ID to speed up RunState checkpoints and tool completion tracking (#3065, #3069).
+- 95ed28f: fix: update tar to 8.1.4 for Docker sandbox archives.
+- 039041f: fix: update tar to 8.1.3 for PAX record parsing fixes.
+- efde39f: fix(core): preserve nested approval decisions for namespaced agent tools across RunState restoration (#3075)
+- d069ae2: fix(core): Filter resumed timing records from handoffs without duplicating session history
+- 9379eb8: fix(sandbox): verify Blaxel Drive mounts, reject paths Blaxel cannot list, and preserve cleanup across live Runner resumes (openai/openai-agents-python#6686)
+- 7c3cc63: fix: keep local PTY output flowing and preserve input order during large writes
+- 9dfa15c: fix(core): Ask callers to check for tool side effects before starting a new run when unfinished tool work blocks recovery (openai/openai-agents-python#7010).
+- 8ec19a2: test(core): cover stream cancellation during computer disposal (openai/openai-agents-python#6923)
+- 8c4487f: fix(sandbox): show effective mount paths in manifest descriptions and agent instructions
+- 56a1f49: fix(deps): update tar to 8.1.5
+- 40732e9: fix: update tar to 8.1.6 for strict checksum parsing and signed-checksum compatibility.
+- 7035010: fix(core): preserve sandbox snapshots when resumed sessions fail to start
+
 ## 0.25.0
 
 ### Minor Changes
