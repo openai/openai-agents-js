@@ -9,6 +9,12 @@ import { hostedMcpTool } from '@openai/agents';
 import { z } from 'zod';
 import process from 'node:process';
 
+// One 1 kHz cycle in 8 kHz mu-law, repeated for a 150 ms phone cue.
+const readyTone = Buffer.alloc(
+  1200,
+  Buffer.from([0xff, 0xbd, 0xb5, 0xbd, 0xff, 0x3d, 0x35, 0x3d]),
+).toString('base64');
+
 export type TwilioServerConfig = {
   openAiApiKey: string;
   twilioAuthToken: string;
@@ -157,7 +163,7 @@ export function buildServer(config: TwilioServerConfig): FastifyInstance {
     },
     handler: async (_request, reply) => {
       const response = new twilio.twiml.VoiceResponse();
-      response.say('O.K. you can start talking!');
+      response.say('Please speak after the beep.');
       response.connect().stream({ url: streamUrl });
       return reply.type('text/xml').send(response.toString());
     },
@@ -199,6 +205,43 @@ export function buildServer(config: TwilioServerConfig): FastifyInstance {
         try {
           twilioTransportLayer = new TwilioRealtimeTransportLayer({
             twilioWebSocket: connection,
+          });
+
+          // Twilio can start before the Realtime session is ready, or vice versa.
+          const transport = twilioTransportLayer;
+          let streamSid: string | undefined;
+          let phoneAudioReady = false;
+          let waitingForCue = true;
+          transport.on('*', (event) => {
+            if (!waitingForCue) return;
+            if (event.type === 'twilio_message') {
+              if (event.message?.event === 'stop') waitingForCue = false;
+              if (event.message?.event !== 'start') return;
+              streamSid = event.message.start?.streamSid;
+            } else if (event.type === 'session.updated') {
+              const audio = event.session?.audio;
+              phoneAudioReady =
+                audio?.input?.format?.type === 'audio/pcmu' &&
+                audio?.output?.format?.type === 'audio/pcmu';
+            } else {
+              return;
+            }
+
+            if (
+              streamSid &&
+              phoneAudioReady &&
+              transport.status === 'connected' &&
+              connection.readyState === connection.OPEN
+            ) {
+              waitingForCue = false;
+              connection.send(
+                JSON.stringify({
+                  event: 'media',
+                  streamSid,
+                  media: { payload: readyTone },
+                }),
+              );
+            }
           });
 
           session = new RealtimeSession(agent, {

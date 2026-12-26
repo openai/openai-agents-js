@@ -4,7 +4,7 @@ This example demonstrates how to connect the OpenAI Realtime API to a phone call
 
 The demo uses a friendly voice assistant with a hosted DeepWiki MCP integration and local sample tools for weather lookups and a secret number helper. Ask the agent to "look that up in DeepWiki" to try the hosted MCP tool.
 
-When a call connects, start speaking after the prompt. To try an interruption, ask the agent for a longer answer and speak while it is responding.
+Wait for the beep before speaking. The example plays it once Twilio starts the stream and Realtime confirms the phone audio settings. Words spoken during setup can still be lost. To try an interruption, ask the agent for a longer answer and speak while it is responding.
 
 To try it out you must have a Twilio phone number. Set these server-side environment variables before starting the example:
 
