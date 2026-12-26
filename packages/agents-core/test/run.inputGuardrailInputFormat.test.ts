@@ -101,6 +101,45 @@ describe.each([false, true])(
   },
 );
 
+it('isolates converted messages across blocking guardrails', async () => {
+  const model = new ScriptedModel([[assistantMessage('done')]]);
+  const runner = new Runner({
+    inputGuardrailInputFormat: 'input_items',
+    inputGuardrails: [
+      {
+        name: 'redact for local inspection',
+        runInParallel: false,
+        execute: async ({ input }) => {
+          const item = Array.isArray(input) ? input[0] : undefined;
+          if (item?.type === 'message' && item.role === 'user') {
+            item.content = 'redacted';
+          }
+          return { tripwireTriggered: false, outputInfo: null };
+        },
+      },
+    ],
+  });
+  const agent = new Agent({
+    name: 'Agent',
+    model,
+    inputGuardrails: [
+      {
+        name: 'reject restricted content',
+        runInParallel: false,
+        execute: async ({ input }) => ({
+          tripwireTriggered: JSON.stringify(input).includes('restricted'),
+          outputInfo: null,
+        }),
+      },
+    ],
+  });
+
+  await expect(runner.run(agent, 'restricted')).rejects.toBeInstanceOf(
+    InputGuardrailTripwireTriggered,
+  );
+  expect(model.calls).toHaveLength(0);
+});
+
 it('preserves explicit input items and prepared session history', async () => {
   const agent = new Agent({
     name: 'Agent',

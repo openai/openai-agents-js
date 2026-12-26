@@ -418,7 +418,20 @@ async function runInputGuardrailsForTurn<
     return;
   }
 
-  const guardrailDefs = buildInputGuardrailDefinitions(state, runnerGuardrails);
+  let guardrailDefs = buildInputGuardrailDefinitions(state, runnerGuardrails);
+  const initialInput = state._originalInput;
+  if (
+    guardrailInput === undefined &&
+    inputGuardrailInputFormat === 'input_items' &&
+    typeof initialInput === 'string'
+  ) {
+    // Convert per check so a local edit cannot change a sibling's input.
+    guardrailDefs = guardrailDefs.map<InputGuardrailDefinition>((check) => ({
+      ...check,
+      run: (args) =>
+        check.run({ ...args, input: toAgentInputList(initialInput) }),
+    }));
+  }
   const guardrails = splitInputGuardrails(guardrailDefs);
   if (guardrailInput === undefined) {
     state._initialInputGuardrailsCompleted = false;
@@ -442,12 +455,7 @@ async function runInputGuardrailsForTurn<
       : undefined;
   const runGroup = (group: InputGuardrailDefinition[], parallel = false) => {
     const options = {
-      input:
-        input ??
-        (inputGuardrailInputFormat === 'input_items' &&
-        typeof state._originalInput === 'string'
-          ? toAgentInputList(state._originalInput)
-          : undefined),
+      input,
       onErrorObserved: parallel
         ? handlers.onParallelError
         : handlers.onBlockingError,
