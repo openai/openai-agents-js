@@ -75,6 +75,7 @@ import {
   captureSandboxStateGeneration,
   configuredMountCredentialFields,
   getLiveSandboxSessionKey,
+  normalizePosixPath,
   validateMountCredentialBoundaries,
 } from '@openai/agents-core/sandbox/internal';
 import {
@@ -86,6 +87,7 @@ import {
   unmountBlaxelDrive,
   unmountBlaxelFuseMount,
   type BlaxelDriveApi,
+  type BlaxelDriveMountConfig,
   type BlaxelFuseMountHandle,
 } from './mounts';
 import type { RemoteMountCommand } from '../shared/inContainerMounts';
@@ -111,6 +113,8 @@ type BlaxelSandboxClass = {
 };
 
 type BlaxelSandboxLike = {
+  // Only an adapter result from create can need timestamp canonicalization.
+  fromCreate?: boolean;
   name?: string;
   metadata?: {
     name?: string;
@@ -201,18 +205,20 @@ export interface BlaxelSandboxSessionState extends SandboxSessionState {
   environment: Record<string, string>;
 }
 
-type DriveStatus = 'absent' | 'conflict' | 'matching';
+type DriveStatus = 'absent' | 'conflict' | 'matching' | 'unknown';
+type DriveRows = Map<string, Partial<BlaxelDriveMountConfig>[]>;
 
 // Rollback and shutdown share any detach already in progress for an acquired path.
 type DriveState = {
   checkingReadOnly?: boolean;
   deletePromise?: Promise<void>;
+  mounts?: 'checking' | 'active';
+  retired?: 'gone' | 'replaced';
   active: Map<
     string,
     {
       pending?: Promise<boolean>;
       claim: DriveClaim;
-      expected: Mount | TypedMount;
     }
   >;
   cleanups: number;
@@ -226,9 +232,18 @@ const liveSandboxDrives = new WeakMap<
 // Blaxel returns the same success for a new and an already matching mount.
 // Coordinate live clients by sandbox name and validated target, never by persisted ownership.
 const driveAcquisitions = new Map<string, Promise<void>>();
+const pendingBucketUnmounts = new Set<string>();
+
+function inSubtree(key: string, target: string): boolean {
+  return key === target || key.startsWith(target + '/');
+}
+
 // A local client that observes absence supersedes any earlier acquisition, even
 // if it remounts the identical drive. Keep no session or credentials in this map.
-type DriveClaim = { detaching: boolean };
+type DriveClaim = {
+  detaching: boolean;
+  expected: BlaxelDriveMountConfig;
+};
 const driveClaims = new Map<string, WeakRef<DriveClaim>>();
 // Preserved sandboxes may be deleted elsewhere. Never keep an owner or observer
 // alive through the index, and never let a late finalizer retire a new claim.
@@ -239,8 +254,7 @@ const retiredDriveClaims = new FinalizationRegistry<{
   if (driveClaims.get(key) === ref) driveClaims.delete(key);
 });
 
-function observeDrive(key: string): DriveClaim {
-  const claim = { detaching: false };
+function observeDrive(key: string, claim: DriveClaim): DriveClaim {
   const ref = new WeakRef(claim);
   driveClaims.set(key, ref);
   retiredDriveClaims.register(claim, { key, ref }, claim);
@@ -256,7 +270,7 @@ function retireDriveClaim(key: string, claim: DriveClaim): void {
 type DriveUpdate = {
   generation: number;
   observed: Map<string, DriveClaim>;
-  acquired: string[];
+  acquired: DriveClaim[];
 };
 
 async function reserveDriveTarget(key: string) {
@@ -276,11 +290,7 @@ async function reserveDriveTarget(key: string) {
 function drivePathForMountTable(drivePath?: string): string {
   // MountDrive and ListMounts each strip one trailing slash from the source.
   const normalized = (drivePath || '/').replace(/\/{1,2}$/, '') || '/';
-  // Linux escapes these characters in the source field of /proc/mounts.
-  const encoded = normalized.replace(
-    /[ \t\n\\#]/g,
-    (char) => '\\' + char.charCodeAt(0).toString(8).padStart(3, '0'),
-  );
+  const encoded = mountTablePath(normalized, 'source');
   // Blaxel splits fields on whitespace and takes the source after the last colon.
   // Reject ambiguous sources before attaching a drive we could not identify for cleanup.
   if (/[:\p{White_Space}]/u.test(encoded)) {
@@ -293,6 +303,43 @@ function drivePathForMountTable(drivePath?: string): string {
   return encoded;
 }
 
+// Linux escapes '#' only in the source field of /proc/mounts.
+function mountTablePath(path: string, field: 'source' | 'target'): string {
+  return path.replace(
+    field === 'source' ? /[ \t\n\\#]/g : /[ \t\n\\]/g,
+    (char) => '\\' + char.charCodeAt(0).toString(8).padStart(3, '0'),
+  );
+}
+
+function listedDrive(
+  rows: DriveRows,
+  expected: BlaxelDriveMountConfig,
+): DriveStatus {
+  const matches = rows.get(mountTablePath(expected.mountPath, 'target'));
+  if (!matches) return rows.has('') ? 'unknown' : 'absent';
+  if (matches.length !== 1) return 'conflict';
+  const { driveName, drivePath, readOnly } = matches[0];
+  if (
+    (typeof driveName === 'string' && driveName !== expected.driveName) ||
+    (typeof drivePath === 'string' && drivePath !== expected.drivePath) ||
+    (typeof readOnly === 'boolean' && readOnly !== expected.readOnly)
+  )
+    return 'conflict';
+  return typeof driveName === 'string' &&
+    typeof drivePath === 'string' &&
+    typeof readOnly === 'boolean'
+    ? 'matching'
+    : 'unknown';
+}
+
+function unverifiableDrives() {
+  return new SandboxMountError(
+    'Cannot verify existing Blaxel drives in this sandbox.',
+    { provider: 'blaxel', operation: 'list drives' },
+    'mount_failed',
+  );
+}
+
 function hasBlaxelDrive(manifest: Manifest): boolean {
   return manifest
     .mountTargets()
@@ -301,13 +348,14 @@ function hasBlaxelDrive(manifest: Manifest): boolean {
 
 export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandboxSessionState> {
   private readonly sandbox: BlaxelSandboxLike;
+  private readonly sandboxName: string;
   private readonly apiKey?: string;
   private ownsSandbox: boolean;
   private closeDisposition?: 'preserved' | 'disposed' | 'retry';
   private readonly ptyProcesses = new PtyProcessRegistry();
   private readonly activeFuseMountPaths = new Map<
     string,
-    BlaxelFuseMountHandle
+    BlaxelFuseMountHandle & { pending?: Promise<void> }
   >();
   private readonly driveState: DriveState = {
     active: new Map(),
@@ -337,9 +385,8 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     this.ownsSandbox = args.ownsSandbox ?? true;
     // Sandbox ownership does not imply ownership of every drive mounted in it.
     // The client records the canonical identity on create and verifies it on owned resume.
-    const identity = this.ownsSandbox
-      ? this.state.sandboxIdentity
-      : extractBlaxelSandboxIdentity(this.sandbox);
+    const identity = extractBlaxelSandboxIdentity(this.sandbox);
+    this.sandboxName = this.state.sandboxName;
     if (identity) {
       const key = getLiveSandboxSessionKey(this.state);
       const live = liveSandboxDrives.get(key);
@@ -357,6 +404,11 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
 
   protected override assertSessionUsable(): void {
     super.assertSessionUsable();
+    if (this.driveState.retired)
+      throw new SandboxMountError(
+        'The original Blaxel sandbox is no longer available.',
+        { provider: 'blaxel' },
+      );
     if (this.driveState.checkingReadOnly) {
       throw new SandboxMountError(
         'Sandbox session is unavailable while verifying a read-only Blaxel drive.',
@@ -641,9 +693,36 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     await this.dispose();
   }
 
+  private async verifyMountInstance(): Promise<boolean> {
+    if (!this.driveState.retired) {
+      const current = await lookupBlaxelInstance(
+        await loadBlaxelSandboxClass(),
+        this.sandboxName,
+        this.sandbox,
+      );
+      if (typeof current !== 'string' && !this.driveState.retired) return true;
+      if (typeof current === 'string') this.driveState.retired ??= current;
+      for (const [path, drive] of this.driveState.active) {
+        retireDriveClaim(this.driveTargetKey(path), drive.claim);
+      }
+    }
+    if (this.driveState.retired === 'replaced') {
+      throw new SandboxMountError(
+        'The original Blaxel sandbox has been replaced.',
+        { provider: 'blaxel' },
+      );
+    }
+    return false;
+  }
+
+  private async deleteOriginalSandbox(): Promise<void> {
+    if (this.driveState.mounts && !(await this.verifyMountInstance())) return;
+    await this.sandbox.delete();
+  }
+
   private deleteOwnedSandbox(): Promise<void> {
     // Directly resumed owners and forced cleanup share the same deletion result.
-    this.driveState.deletePromise ??= this.sandbox.delete().then(
+    this.driveState.deletePromise ??= this.deleteOriginalSandbox().then(
       () => {
         for (const [path, drive] of this.driveState.active) {
           const key = this.driveTargetKey(path);
@@ -670,6 +749,8 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
   }
 
   async rehydrateActiveMountPathsFromManifest(): Promise<void> {
+    if (this.state.manifest.mountTargets().length)
+      this.driveState.mounts = 'active';
     for (const {
       logicalPath,
       entry,
@@ -759,45 +840,47 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     void _runAs;
   }
 
+  private async observeDrives(update?: DriveUpdate): Promise<DriveRows> {
+    // A delayed listing may retire only claims that already existed when it began.
+    const observed = new Map<string, DriveClaim>();
+    const scope = this.driveScope;
+    for (const [key, ref] of driveClaims) {
+      if (!key.startsWith(scope)) continue;
+      const claim = ref.deref();
+      if (claim) observed.set(key, claim);
+    }
+    const mounts = await this.sandbox.drives?.list?.();
+    if (!Array.isArray(mounts)) throw unverifiableDrives();
+    const rows: DriveRows = new Map();
+    for (const mount of mounts) {
+      // Keep unaddressable rows until we have processed every explicit replacement.
+      const path =
+        typeof mount?.mountPath === 'string' && mount.mountPath.startsWith('/')
+          ? normalizePosixPath(mount.mountPath)
+          : '';
+      const group = rows.get(path);
+      if (group) group.push(mount);
+      else rows.set(path, [mount]);
+    }
+    let uncertain = rows.has('');
+    for (const [key, claim] of observed) {
+      const status = listedDrive(rows, claim.expected);
+      if (status === 'absent' || status === 'conflict')
+        retireDriveClaim(key, claim);
+      if (status === 'unknown' && update?.observed.get(key) === claim)
+        uncertain = true;
+    }
+    if (uncertain) throw unverifiableDrives();
+    return rows;
+  }
+
   private async driveStatus(
-    mountPath: string,
-    entry: Mount | TypedMount,
+    expected: BlaxelDriveMountConfig,
+    update?: DriveUpdate,
   ): Promise<DriveStatus> {
-    const drives = this.sandbox.drives;
-    if (!isBlaxelDriveMountEntry(entry) || !drives) {
-      return 'absent';
-    }
-    // Only the legacy positional API lacks list(). Both supported SDKs expose it.
-    if (this.ownsSandbox && !drives.list) {
-      return 'absent';
-    }
-    const drivePath = drivePathForMountTable(entry.drivePath);
-    // Blaxel echoes the requested mode even for a peer's existing mount.
-    const mounts = await drives.list?.();
-    if (
-      !Array.isArray(mounts) ||
-      mounts.some(
-        (mount) => typeof mount?.mountPath !== 'string' || !mount.mountPath,
-      )
-    ) {
-      throw new SandboxMountError(
-        'Cannot verify existing Blaxel drives in this sandbox.',
-        { provider: 'blaxel', operation: 'list drives' },
-        'mount_failed',
-      );
-    }
-    const existing = mounts.find((mount) => mount.mountPath === mountPath);
-    if (!existing) {
-      return 'absent';
-    }
-    if (
-      existing.driveName !== entry.driveName ||
-      existing.drivePath !== drivePath ||
-      existing.readOnly !== (entry.driveReadOnly ?? entry.readOnly ?? false)
-    ) {
-      return 'conflict';
-    }
-    return 'matching';
+    const status = listedDrive(await this.observeDrives(update), expected);
+    if (status === 'unknown') throw unverifiableDrives();
+    return status;
   }
 
   private matchesDrive(status: DriveStatus): boolean {
@@ -817,6 +900,7 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
         ([key, claim]) =>
           claim.detaching || driveClaims.get(key)?.deref() !== claim,
       ) ||
+      this.driveState.retired ||
       this.closeDisposition ||
       this.driveState.deletePromise ||
       this.driveState.cleanups ||
@@ -840,6 +924,26 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     context: ManifestMountMaterializationContext,
   ): Promise<void> {
     const mountPath = absolutePath;
+    if (
+      isBlaxelCloudBucketMountEntry(entry) ||
+      (isBlaxelDriveMountEntry(entry) && this.sandbox.drives)
+    ) {
+      if (this.driveState.mounts !== 'active' && this.ownsSandbox) {
+        this.driveState.mounts = 'checking';
+        await this.verifyMountInstance();
+        this.assertDriveUpdateCurrent(update);
+      }
+      if (
+        !extractBlaxelSandboxIdentity(this.sandbox) ||
+        this.driveState.retired
+      ) {
+        throw new SandboxMountError(
+          'Cannot verify the original Blaxel sandbox.',
+          { provider: 'blaxel' },
+        );
+      }
+      this.driveState.mounts = 'active';
+    }
     if (entry.mountStrategy?.type === 'blaxel_cloud_bucket') {
       if (
         !this.ownsSandbox &&
@@ -862,32 +966,54 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
       this.activeFuseMountPaths.set(mountPath, handle);
       return;
     }
-    if (entry.mountStrategy?.type === 'blaxel_drive') {
+    if (isBlaxelDriveMountEntry(entry)) {
       const key = this.driveTargetKey(mountPath);
       const release = await reserveDriveTarget(key);
       try {
         this.assertDriveUpdateCurrent(update);
-        // Snapshot before list: a detach may finish before the listing returns.
-        const claim = driveClaims.get(key)?.deref();
-        const existing = this.matchesDrive(
-          await this.driveStatus(mountPath, entry),
-        );
-        // Observe external mounts too. Only recordDrive grants cleanup authority.
-        if (existing) update.observed.set(key, claim ?? observeDrive(key));
-        this.assertDriveUpdateCurrent(update);
-        if (existing) {
-          return;
+        for (const target of pendingBucketUnmounts) {
+          if (inSubtree(key, target))
+            throw new SandboxMountError(
+              'Blaxel drive mount conflicts with bucket cleanup. Retry after cleanup completes.',
+              { provider: 'blaxel', operation: 'mount drive' },
+              'mount_failed',
+            );
         }
         const drives = this.sandbox.drives;
-        if (drives?.list) {
-          // An absent target can no longer belong to an earlier acquisition.
+        const candidate: DriveClaim = {
+          expected: {
+            mountPath,
+            driveName: entry.driveName,
+            drivePath: drives?.list
+              ? drivePathForMountTable(entry.drivePath)
+              : (entry.drivePath ?? '/'),
+            readOnly: entry.driveReadOnly ?? entry.readOnly ?? false,
+          },
+          detaching: false,
+        };
+        if (drives && (drives.list || !this.ownsSandbox)) {
+          // Snapshot before list: a detach may finish before the listing returns.
+          const claim = driveClaims.get(key)?.deref();
+          const existing = this.matchesDrive(
+            await this.driveStatus(candidate.expected, update),
+          );
+          if (existing) {
+            // A matching replacement may be borrowed, but never inherits the old claim.
+            const same =
+              claim &&
+              claim.expected.driveName === candidate.expected.driveName &&
+              claim.expected.drivePath === candidate.expected.drivePath &&
+              claim.expected.readOnly === candidate.expected.readOnly;
+            update.observed.set(
+              key,
+              same ? claim : observeDrive(key, candidate),
+            );
+          }
+          this.assertDriveUpdateCurrent(update);
+          if (existing) return;
           this.driveState.active.delete(mountPath);
-          if (claim) retireDriveClaim(key, claim);
         }
-        if (
-          isBlaxelDriveMountEntry(entry) &&
-          (entry.driveReadOnly ?? entry.readOnly)
-        ) {
+        if (candidate.expected.readOnly) {
           this.driveState.checkingReadOnly = true;
         }
         await mountBlaxelDrive({
@@ -895,34 +1021,41 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
           mountPath,
           drives: drives && {
             mount: drives.mount.bind(drives),
-            unmount: (target) =>
-              this.detachDrive(target, {
-                ...entry,
-                readOnly: false,
-                driveReadOnly: false,
-              }),
+            unmount: async () => {
+              candidate.expected.readOnly = false;
+              // Immediate rollback belongs to this in-flight request. Publish it
+              // to shutdown only if the provider cannot finish the rollback.
+              if (drives.list) observeDrive(key, candidate);
+              try {
+                await this.detachDrive(mountPath, candidate);
+                retireDriveClaim(key, candidate);
+              } catch (error) {
+                if (
+                  !drives.list ||
+                  driveClaims.get(key)?.deref() === candidate
+                ) {
+                  this.driveState.active.set(mountPath, { claim: candidate });
+                }
+                throw error;
+              }
+            },
           },
         });
         await this.unlessSandboxDeleted(async () => {
-          // A peer can win after the first list. Blaxel still echoes our requested mode.
-          if (drives?.list) {
-            const status = await this.driveStatus(mountPath, entry).catch(
-              (error) => {
-                // An unavailable listing is inconclusive. Recheck before any rollback.
-                this.recordDrive(update, mountPath, entry);
-                throw error;
-              },
+          // Track a successful request before listing. A failure is inconclusive,
+          // but observed absence or replacement permanently retires this claim.
+          this.recordDrive(update, candidate);
+          if (
+            drives?.list &&
+            !this.matchesDrive(
+              await this.driveStatus(candidate.expected, update),
+            )
+          ) {
+            throw new SandboxMountError(
+              'Cannot verify the mounted Blaxel drive at this target.',
+              { provider: 'blaxel', operation: 'list drives' },
+              'mount_failed',
             );
-            if (!this.matchesDrive(status)) {
-              throw new SandboxMountError(
-                'Cannot verify the mounted Blaxel drive at this target.',
-                { provider: 'blaxel', operation: 'list drives' },
-                'mount_failed',
-              );
-            }
-          }
-          if (!this.driveState.active.has(mountPath)) {
-            this.recordDrive(update, mountPath, entry);
           }
         });
         // A late successful mount must participate in rollback before we reject it.
@@ -931,14 +1064,6 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
         const cleanupFailed =
           error instanceof SandboxMountError &&
           error.details?.cleanupFailed === true;
-        if (cleanupFailed) {
-          // The helper already tried to undo a reported writable mount.
-          this.recordDrive(update, mountPath, {
-            ...entry,
-            readOnly: false,
-            driveReadOnly: false,
-          });
-        }
         await this.rollbackDriveUpdate(update, error, cleanupFailed);
       } finally {
         // A failed detach has already invalidated the session permanently.
@@ -966,8 +1091,8 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
   ): Promise<never> {
     if (!rollbackFailed) {
       // Stop at the first failure so invalidation precedes further cleanup.
-      for (const path of update.acquired.reverse()) {
-        if (!(await this.tryUnmountDrive(path))) {
+      for (const claim of update.acquired.reverse()) {
+        if (!(await this.tryUnmountDrive(claim))) {
           rollbackFailed = true;
           break;
         }
@@ -1000,43 +1125,39 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     throw error;
   }
 
+  private get driveScope(): string {
+    // Use only required fields for local coordination. Optional ownership
+    // metadata can be omitted on a peer's lookup of the same instance.
+    return (
+      JSON.stringify([this.sandboxName, this.sandbox.metadata?.createdAt]) + ':'
+    );
+  }
+
   private driveTargetKey(mountPath: string): string {
-    return JSON.stringify([
-      this.sandbox.metadata?.workspace,
-      this.state.sandboxName,
-      mountPath,
-    ]);
+    return this.driveScope + mountPath;
   }
 
-  private recordDrive(
-    update: DriveUpdate,
-    mountPath: string,
-    expected: Mount | TypedMount,
-  ): void {
-    const key = this.driveTargetKey(mountPath);
-    const claim = this.sandbox.drives?.list
-      ? observeDrive(key)
-      : { detaching: false };
-    if (this.sandbox.drives?.list) update.observed.set(key, claim);
-    update.acquired.push(mountPath);
-    this.driveState.active.set(mountPath, { expected, claim });
+  private recordDrive(update: DriveUpdate, claim: DriveClaim): void {
+    const path = claim.expected.mountPath;
+    const key = this.driveTargetKey(path);
+    if (this.sandbox.drives?.list)
+      update.observed.set(key, observeDrive(key, claim));
+    update.acquired.push(claim);
+    this.driveState.active.set(path, { claim });
   }
 
-  private detachDrive(
-    mountPath: string,
-    expected: Mount | TypedMount,
-    claim?: DriveClaim,
-  ): Promise<void> {
+  private detachDrive(mountPath: string, claim: DriveClaim): Promise<void> {
     return this.unlessSandboxDeleted(async () => {
+      if (!(await this.verifyMountInstance())) return;
       // DELETE addresses only a path. A peer may have replaced even a verified mount.
       if (
         this.sandbox.drives?.list &&
-        (await this.driveStatus(mountPath, expected)) !== 'matching'
+        (await this.driveStatus(claim.expected)) !== 'matching'
       )
         return;
       await this.unlessSandboxDeleted(async () => {
+        if (this.driveState.retired) return;
         if (
-          claim &&
           this.sandbox.drives?.list &&
           driveClaims.get(this.driveTargetKey(mountPath))?.deref() !== claim
         )
@@ -1062,25 +1183,26 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     await action();
   }
 
-  private async tryUnmountDrive(mountPath: string): Promise<boolean> {
+  private async tryUnmountDrive(claim: DriveClaim): Promise<boolean> {
+    const { mountPath } = claim.expected;
     const drive = this.driveState.active.get(mountPath);
-    if (!drive) {
+    if (!drive || drive.claim !== claim) {
       return true;
     }
     if (drive.pending) {
       return drive.pending;
     }
     const key = this.driveTargetKey(mountPath);
-    const { claim } = drive;
     if (this.sandbox.drives?.list && driveClaims.get(key)?.deref() !== claim) {
       this.driveState.active.delete(mountPath);
       return true;
     }
     claim.detaching = true;
-    drive.pending = this.detachDrive(mountPath, drive.expected, claim).then(
+    drive.pending = this.detachDrive(mountPath, claim).then(
       () => {
         retireDriveClaim(key, claim);
-        this.driveState.active.delete(mountPath);
+        if (this.driveState.active.get(mountPath) === drive)
+          this.driveState.active.delete(mountPath);
         return true;
       },
       () => {
@@ -1091,34 +1213,88 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
     return drive.pending;
   }
 
-  private async unmountActiveMounts(retryOnly = false): Promise<void> {
-    let fuseFailureCount = 0;
-    for (const mountPath of [...this.activeFuseMountPaths.keys()].reverse()) {
+  private async unmountBucket(
+    mountPath: string,
+    handle: BlaxelFuseMountHandle,
+  ): Promise<void> {
+    if (!(await this.verifyMountInstance())) return;
+    if (this.sandbox.drives?.list) {
+      const rows = await this.observeDrives();
+      const target = mountTablePath(mountPath, 'target');
+      for (const path of rows.keys()) {
+        if (inSubtree(path, target)) throw unverifiableDrives();
+      }
+    }
+    await this.unlessSandboxDeleted(async () => {
+      if (
+        this.driveState.retired ||
+        this.activeFuseMountPaths.get(mountPath) !== handle
+      )
+        return;
+      // A local client can finish attaching a child after the provider took
+      // the listing. Check live claims and outstanding acquisitions at dispatch.
+      const target = this.driveTargetKey(mountPath);
+      for (const [key, ref] of driveClaims) {
+        if (inSubtree(key, target) && ref.deref()) throw unverifiableDrives();
+      }
+      for (const key of driveAcquisitions.keys()) {
+        if (inSubtree(key, target)) throw unverifiableDrives();
+      }
+      if (pendingBucketUnmounts.has(target)) throw unverifiableDrives();
+      pendingBucketUnmounts.add(target);
       try {
         await unmountBlaxelFuseMount({
           mountPath,
           artifactScope: this.ensureMountArtifactScope(),
           runCommand: this.mountCommandRunner(),
-          handle: this.activeFuseMountPaths.get(mountPath),
+          handle,
         });
-        this.activeFuseMountPaths.delete(mountPath);
-      } catch {
-        fuseFailureCount += 1;
+      } finally {
+        pendingBucketUnmounts.delete(target);
       }
-    }
+    });
+  }
+
+  private async unmountActiveMounts(retryOnly = false): Promise<void> {
+    let fuseFailureCount = 0;
     let driveFailureCount = 0;
-    for (const mountPath of [...this.driveState.active.keys()].reverse()) {
-      // A different handle may already have completed the retry and remounted.
-      if (
-        retryOnly &&
-        !this.driveState.active.get(mountPath)?.claim.detaching
-      ) {
+    // Release children first. A lazy bucket unmount can detach its entire subtree.
+    const mounts = [
+      ...Array.from(this.activeFuseMountPaths, ([path, handle]) => ({
+        path,
+        handle,
+      })),
+      ...Array.from(this.driveState.active, ([path, drive]) => ({
+        path,
+        drive,
+      })),
+    ]
+      .reverse()
+      .sort((a, b) => b.path.split('/').length - a.path.split('/').length);
+    for (const mount of mounts) {
+      const { path } = mount;
+      if ('drive' in mount) {
+        const { claim } = mount.drive;
+        if (retryOnly && !claim.detaching) continue;
+        if (!(await this.tryUnmountDrive(claim))) driveFailureCount++;
         continue;
       }
-      if (!(await this.tryUnmountDrive(mountPath))) {
-        driveFailureCount += 1;
+      const { handle } = mount;
+      try {
+        handle.pending ??= this.unmountBucket(path, handle);
+        await handle.pending;
+        if (this.activeFuseMountPaths.get(path) === handle)
+          this.activeFuseMountPaths.delete(path);
+      } catch {
+        delete handle.pending;
+        fuseFailureCount++;
       }
     }
+    if (this.driveState.retired === 'replaced')
+      throw new SandboxMountError(
+        'The original Blaxel sandbox has been replaced.',
+        { provider: 'blaxel' },
+      );
     if (fuseFailureCount === 0 && driveFailureCount === 0) {
       return;
     }
@@ -1445,22 +1621,38 @@ export class BlaxelSandboxClient implements SandboxClient<
         }
 
         let sandboxForIdentity = sandbox;
-        if (ownsSandbox && (resolvedOptions.pauseOnExit ?? false)) {
+        if (ownsSandbox && resolvedOptions.pauseOnExit) {
+          let current;
           try {
-            sandboxForIdentity = await canonicalizeBlaxelSandboxIdentitySource({
+            current = await lookupBlaxelInstance(
               SandboxInstance,
               sandboxName,
-            });
-          } catch (error) {
+              sandbox,
+            );
+          } catch {
+            // A failed lookup grants no authority to delete by name. Retry the
+            // lookup for cleanup without turning a failed creation into success.
             try {
-              await sandbox.delete();
-            } catch (deleteError) {
+              const retry = await lookupBlaxelInstance(
+                SandboxInstance,
+                sandboxName,
+                sandbox,
+              );
+              if (typeof retry !== 'string') await sandbox.delete();
+            } catch {
               throw new UserError(
-                `Failed to verify a Blaxel sandbox identity and delete the sandbox. Identity error: ${providerErrorMessage(error)} Delete error: ${providerErrorMessage(deleteError)}`,
+                'Failed to verify a Blaxel sandbox identity and clean up the sandbox.',
               );
             }
-            throw error;
+            throw new UserError(
+              'The Blaxel sandbox cannot be safely preserved because its identity could not be verified after create.',
+            );
           }
+          if (typeof current === 'string')
+            throw new UserError(
+              'The original Blaxel sandbox is no longer available.',
+            );
+          sandboxForIdentity = current;
         }
         const sandboxUrl =
           extractBlaxelSandboxUrl(sandboxForIdentity) ??
@@ -1776,17 +1968,60 @@ async function createAutogeneratedBlaxelSandbox(args: {
   throw lastConflict;
 }
 
-async function canonicalizeBlaxelSandboxIdentitySource(args: {
-  SandboxInstance: BlaxelSandboxClass;
-  sandboxName: string;
-}): Promise<BlaxelSandboxLike> {
+// Verify the instance before granting or exercising mount cleanup authority.
+// Only the first successful get may pin the provider's lower timestamp precision.
+async function lookupBlaxelInstance(
+  SandboxInstance: BlaxelSandboxClass,
+  name: string,
+  original: BlaxelSandboxLike,
+): Promise<BlaxelSandboxLike | 'gone' | 'replaced'> {
+  let current: BlaxelSandboxLike | undefined;
   try {
-    return await args.SandboxInstance.get(args.sandboxName);
+    current = await SandboxInstance.get(name);
   } catch (error) {
-    throw new UserError(
-      `Blaxel sandbox ${args.sandboxName} cannot be safely preserved because its identity could not be verified after create. ${providerErrorMessage(error)}`,
-    );
+    if (
+      isRecord(error) &&
+      (error.status === 404 ||
+        error.code === 404 ||
+        error.code === '404' ||
+        (isRecord(error.response) && error.response.status === 404))
+    )
+      return 'gone';
   }
+  if (current?.status?.trim().toUpperCase() === 'TERMINATED') return 'gone';
+  const prior = { ...original.metadata };
+  const fresh = current?.metadata;
+  if (
+    original.fromCreate &&
+    prior.createdAt &&
+    fresh?.createdAt &&
+    prior.createdAt.replace(/\.\d+Z$/, 'Z') ===
+      fresh.createdAt.replace(/\.0+Z$/, 'Z')
+  ) {
+    prior.createdAt = fresh.createdAt;
+  }
+  const fields = ['name', 'createdAt', 'workspace', 'createdBy'] as const;
+  // A known mismatch is conclusive even if other metadata is missing.
+  if (
+    fields.some(
+      (field) =>
+        prior[field] && fresh?.[field] && prior[field] !== fresh[field],
+    )
+  )
+    return 'replaced';
+  if (
+    !current ||
+    !fresh?.name ||
+    !fresh.createdAt ||
+    fields.some((field) => prior[field] !== fresh[field])
+  ) {
+    throw new SandboxMountError('Cannot verify the original Blaxel sandbox.', {
+      provider: 'blaxel',
+    });
+  }
+  original.metadata = prior;
+  original.fromCreate = false;
+  return current;
 }
 
 function generateBlaxelSandboxName(): string {
@@ -1880,12 +2115,14 @@ function adaptBlaxelSandboxClass(
   SandboxInstance: typeof import('@blaxel/core').SandboxInstance,
 ): BlaxelSandboxClass {
   return {
-    create: async (params) =>
-      adaptBlaxelSandbox(
+    create: async (params) => ({
+      ...adaptBlaxelSandbox(
         await SandboxInstance.create(
           params as Parameters<typeof SandboxInstance.create>[0],
         ),
       ),
+      fromCreate: true,
+    }),
     get: async (name) => adaptBlaxelSandbox(await SandboxInstance.get(name)),
   };
 }
@@ -1898,7 +2135,7 @@ function adaptBlaxelSandbox(
     (sandbox as { previews?: unknown }).previews,
   );
   return {
-    metadata: sandbox.metadata,
+    metadata: { ...sandbox.metadata },
     url: sandboxUrl,
     status: typeof sandbox.status === 'string' ? sandbox.status : undefined,
     ...(sandboxUrl ? { sandbox: { metadata: { url: sandboxUrl } } } : {}),
