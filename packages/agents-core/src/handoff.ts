@@ -1,3 +1,4 @@
+import { sharedRegistry } from './utils/sharedRegistry';
 import { Agent, AgentOutputType } from './agent';
 import { RunContext } from './runContext';
 import {
@@ -19,11 +20,14 @@ import { isAsyncStandardSchemaValidationError } from './utils/standardSchema';
 
 // Direct invocations retain their released parse error. Runner can propagate a fatal
 // validator failure without attaching its potentially sensitive cause to that error.
-const fatalHandoffInputErrors = new WeakMap<ModelBehaviorError, unknown>();
+const fatalHandoffInputErrors = sharedRegistry(
+  'fatalHandoffInputErrors',
+  () => new WeakMap<Error, unknown>(),
+);
 
 /** @internal */
 export function getFatalHandoffInputError(error: unknown): unknown {
-  return error instanceof ModelBehaviorError
+  return error instanceof Error
     ? fatalHandoffInputErrors.get(error)
     : undefined;
 }
@@ -119,10 +123,10 @@ export type HandoffEnabledFunction<TContext = UnknownContext> = (args: {
 
 // Only SDK-created callbacks guarantee a fixed recipient. A custom callback
 // can choose a different agent even when it has a declared target.
-const fixedTargets = new WeakMap<
-  Handoff<any, any>['onInvokeHandoff'],
-  Agent<any, any>
->();
+const fixedTargets = sharedRegistry(
+  'fixedHandoffTargets',
+  () => new WeakMap<Handoff<any, any>['onInvokeHandoff'], Agent<any, any>>(),
+);
 
 /** @internal */
 export function getFixedHandoffTarget(handoff: Handoff<any, any>) {
@@ -131,10 +135,14 @@ export function getFixedHandoffTarget(handoff: Handoff<any, any>) {
 
 // Clones preserve the enabled function unless explicitly overridden. Retain
 // boolean configuration without evaluating a dynamic predicate during restore.
-const booleanHandoffOptions = new WeakMap<
-  HandoffEnabledFunction<any>,
-  { isEnabled?: HandoffEnabledOption<any> }
->();
+const booleanHandoffOptions = sharedRegistry(
+  'booleanHandoffOptions',
+  () =>
+    new WeakMap<
+      HandoffEnabledFunction<any>,
+      { isEnabled?: HandoffEnabledOption<any> }
+    >(),
+);
 
 /** @internal */
 export function getStaticHandoffEnablement(
@@ -520,6 +528,13 @@ export function handoff<
   return handoff;
 }
 
+// The runner and a handoff can come from different Node export conditions.
+export function isHandoff<TContext, TOutput extends AgentOutputType>(
+  value: Agent<TContext, TOutput> | Handoff<TContext, TOutput>,
+): value is Handoff<TContext, TOutput> {
+  return 'getHandoffAsFunctionTool' in value;
+}
+
 /**
  * Returns a handoff for the given agent. If the agent is already wrapped into a handoff,
  * it will be returned as is. Otherwise, a new handoff instance will be created.
@@ -530,7 +545,7 @@ export function handoff<
 export function getHandoff<TContext, TOutput extends AgentOutputType>(
   agent: Agent<TContext, TOutput> | Handoff<TContext, TOutput>,
 ) {
-  if (agent instanceof Handoff) {
+  if (isHandoff(agent)) {
     return agent;
   }
 

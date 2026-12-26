@@ -1,5 +1,6 @@
-import type { Agent, AgentOutputType } from '../../agent';
-import { Handoff } from '../../handoff';
+import { UserError } from '../../errors';
+import { Agent, type AgentOutputType } from '../../agent';
+import { isHandoff } from '../../handoff';
 import type { SandboxAgent } from '../agent';
 import { SANDBOX_AGENT_BRAND } from '../brand';
 
@@ -55,7 +56,7 @@ function collectReachableAgents<TContext>(
 
     for (const handoff of agent.handoffs) {
       queue.push(
-        handoff instanceof Handoff
+        isHandoff(handoff)
           ? (handoff.agent as Agent<TContext, AgentOutputType>)
           : (handoff as Agent<TContext, AgentOutputType>),
       );
@@ -111,10 +112,16 @@ export function releaseSandboxAgents<TContext>(
 export function isSandboxAgent<TContext>(
   agent: Agent<TContext, AgentOutputType>,
 ): agent is SandboxAgent<TContext, AgentOutputType> {
-  return (
+  const branded =
     Object.prototype.hasOwnProperty.call(agent, SANDBOX_AGENT_BRAND) &&
-    (agent as unknown as Record<symbol, unknown>)[SANDBOX_AGENT_BRAND] === true
-  );
+    (agent as unknown as Record<symbol, unknown>)[SANDBOX_AGENT_BRAND] === true;
+  // Sandbox concurrency and session ownership are local to one SDK instance.
+  if (branded && !(agent instanceof Agent)) {
+    throw new UserError(
+      'Use the same SDK module for the Runner and SandboxAgent.',
+    );
+  }
+  return branded;
 }
 
 export function getObjectId(value: object): number {

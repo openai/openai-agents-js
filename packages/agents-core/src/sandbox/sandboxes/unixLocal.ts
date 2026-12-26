@@ -62,6 +62,7 @@ import {
   applyOwnershipRecursive,
   assertLocalWorkspaceManifestMetadataSupported,
   materializeLocalWorkspaceManifest,
+  withNewWorkspace,
   materializeLocalWorkspaceManifestEntry,
   materializeLocalWorkspaceManifestMounts,
   restoreLocalWorkspaceManifestStickyPermissions,
@@ -1229,35 +1230,36 @@ export class UnixLocalSandboxClient implements SandboxClient<
       manifest,
     );
     const files = new UnixLocalFiles(resolvedOptions.fileIOProtection);
-    const workspaceRootPath = await mkdtemp(
+    return withNewWorkspace(
       join(
         resolvedOptions.workspaceBaseDir ?? tmpdir(),
         'openai-agents-sandbox-',
       ),
-    );
+      async (workspaceRootPath) => {
+        await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
+          concurrencyLimits: resolvedOptions.concurrencyLimits,
+        });
+        const environment = await manifest.resolveEnvironment();
+        const configuredExposedPorts = normalizeExposedPorts(
+          resolvedOptions.exposedPorts,
+        );
 
-    await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
-      concurrencyLimits: resolvedOptions.concurrencyLimits,
-    });
-    const environment = await manifest.resolveEnvironment();
-    const configuredExposedPorts = normalizeExposedPorts(
-      resolvedOptions.exposedPorts,
-    );
-
-    return new UnixLocalSandboxSession({
-      [preparedFileIO]: files,
-      state: {
-        manifest,
-        workspaceRootPath,
-        workspaceRootOwned: true,
-        environment,
-        snapshotSpec: resolvedOptions.snapshot ?? null,
-        snapshot: null,
-        configuredExposedPorts,
+        return new UnixLocalSandboxSession({
+          [preparedFileIO]: files,
+          state: {
+            manifest,
+            workspaceRootPath,
+            workspaceRootOwned: true,
+            environment,
+            snapshotSpec: resolvedOptions.snapshot ?? null,
+            snapshot: null,
+            configuredExposedPorts,
+          },
+          defaultShell: resolvedOptions.defaultShell,
+          archiveLimits: resolvedOptions.archiveLimits,
+        });
       },
-      defaultShell: resolvedOptions.defaultShell,
-      archiveLimits: resolvedOptions.archiveLimits,
-    });
+    );
   }
 
   async resume(

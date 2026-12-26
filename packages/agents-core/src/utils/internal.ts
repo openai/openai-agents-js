@@ -1,3 +1,8 @@
+export {
+  hasRealtimeSkillCatalog,
+  shareRealtimeSkillSelections,
+} from '../skills/catalog';
+export { setSkillClientProvider } from '../skills/sources';
 export { bindMcpApprovalArguments, getInputGuardrailToolCall } from '../items';
 export { getHostedMcpApprovalRequestIdentity } from '../toolIdentity';
 export { getFunctionToolApprovalInput } from './functionToolApproval';

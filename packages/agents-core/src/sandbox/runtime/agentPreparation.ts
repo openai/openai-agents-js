@@ -1,4 +1,6 @@
 import type { AgentOutputType } from '../../agent';
+import { catalogOf } from '../../skills/catalog';
+import { workspaceSkillNames } from '../../skills/registry';
 import { registerPreparedAgentTools } from '../../agentToolConfiguration';
 import { getDefaultModel } from '../../defaultModel';
 import { UserError } from '../../errors';
@@ -85,7 +87,10 @@ export function prepareSandboxAgent<TContext, TOutput extends AgentOutputType>({
       )
     : resolveManifest(agent, session);
 
+  const directNames = catalogOf(agent)?.names;
   for (const capability of boundCapabilities) {
+    if (directNames && capability.type === 'skills')
+      workspaceSkillNames.set(capability, directNames);
     const missingTypes = [...capability.requiredCapabilityTypes()].filter(
       (requiredType) => !boundCapabilityTypes.has(requiredType),
     );

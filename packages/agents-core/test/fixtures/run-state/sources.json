@@ -484,7 +484,7 @@
     {
       "schemaVersion": "1.29",
       "status": "current_unreleased",
-      "reason": "Preserves pending Session approvals, provider records and model turn decisions."
+      "reason": "Preserves pending Session approvals, provider records, model turn decisions, skill catalogs and script approvals."
     }
   ],
   "expectedNormalizedFixtures": [

@@ -99,6 +99,8 @@ function createProjects(reviewTestProfile: boolean) {
         include: [
           'helpers/tests/consoleGuard.test.ts',
           'integration-tests/_helpers/setup.test.ts',
+          'integration-tests/skills/eval.test.ts',
+          'examples/skills/workflows.test.ts',
           'integration-tests/cloudflare-workers/worker.test.ts',
           'helpers/vitest/codeChangeVerificationPolicy.test.ts',
           'helpers/vitest/reviewTestProfile.test.ts',

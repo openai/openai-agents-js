@@ -1,3 +1,4 @@
+import { sharedRegistry } from './utils/sharedRegistry';
 import type { MCPTool } from './mcpShared';
 
 // Agent approval applies only to the definition used to make the decision.
@@ -210,18 +211,10 @@ export function localToolsCache(server: {
 
 // A CJS caller can invalidate bindings issued by an ESM server, and vice versa.
 // Share only live invalidation records, never tools or clients.
-function getActiveListings() {
-  const key = Symbol.for('openai.agents.core.activeServerToolsCacheListings');
-  type Listings = Map<string, Set<ActiveServerToolsCacheListing>>;
-  const scope = globalThis as typeof globalThis & { [key]?: Listings };
-  if (scope[key]) return scope[key];
-  const listings: Listings = new Map();
-  if (Object.isExtensible(scope)) {
-    Object.defineProperty(scope, key, { value: listings });
-  }
-  return listings;
-}
-const activeServerToolsCacheListings = getActiveListings();
+const activeServerToolsCacheListings = sharedRegistry(
+  'activeServerToolsCacheListings',
+  () => new Map<string, Set<ActiveServerToolsCacheListing>>(),
+);
 
 export function beginServerToolsCacheListing(
   serverName: string,

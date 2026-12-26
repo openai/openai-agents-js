@@ -1,4 +1,9 @@
 import {
+  restoreSkills,
+  skillCheckpoint,
+  resolvedMcpServers,
+} from './skills/catalog';
+import {
   serializedNativeTool,
   selectNativeTool,
   bindNativeAction,
@@ -247,6 +252,7 @@ import {
  * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
  * - 1.28: Binds durable local MCP tool approvals to the reviewed arguments.
  * - 1.29: Preserves provider records, turn decisions, local approval continuations and unpublished Session approvals.
+ *   Binds skill catalogs and script approvals to the original package and runtime.
  */
 export const CURRENT_SCHEMA_VERSION = '1.29' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
@@ -2259,6 +2265,13 @@ const functionApprovalContextSchema = z.object({
 
 export const SerializedRunState = z.object({
   $schemaVersion,
+  skillCatalog: z
+    .object({
+      digest: z.string(),
+      selections: z.array(z.tuple([z.string(), z.string()])),
+      pending: z.array(z.tuple([z.string(), z.string()])),
+    })
+    .optional(),
   mcpApprovalAgents: z
     .array(
       z.object({
@@ -3972,7 +3985,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
-   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails or resumed Session approvals.
+   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.
    * An unconfirmed streamed input write prevents saving until live reconciliation succeeds.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
@@ -3987,7 +4000,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const snapshot = this.#serialize(options);
     if (schemaVersionSupportsV127State(snapshot.$schemaVersion)) {
       throw new UserError(
-        'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals, handoff input guardrails or resumed Session approvals.',
+        'Use state.toString() or JSON.stringify(state) to save a run with provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.',
       );
     }
     return snapshot;
@@ -4144,8 +4157,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       (this._currentTurnSessionHistoryTransactionSessionId !== undefined ||
         this._currentTurnSessionHistoryTransactionInputItems?.length) &&
       ownsSessionInput(this);
+    const skillCatalog = skillCheckpoint(this, agentIdentity.byIdentity);
     const output = {
       $schemaVersion: CURRENT_SCHEMA_VERSION,
+      ...(skillCatalog ? { skillCatalog } : {}),
       ...(mcpApprovalAgents.length ? { mcpApprovalAgents } : {}),
       currentTurn: this._currentTurn,
       currentAgent: serializeAgentReference(
@@ -4320,6 +4335,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     );
     if (
       requiresProviderReader(state) ||
+      state.skillCatalog ||
       state.sessionApprovalContinuation ||
       state.pendingSessionWrite?.unpublishedApprovals ||
       nestedVersions.has(CURRENT_SCHEMA_VERSION)
@@ -5948,6 +5964,7 @@ function selectSerializedRuntimeTools<TContext>(args: {
 async function getConfiguredAgentTools<TContext>(args: {
   agent: Agent<TContext, any>;
   context: RunContext<TContext>;
+  owner: object;
   configuredToolsByAgent: Map<Agent<TContext, any>, Tool<TContext>[]>;
 }): Promise<Tool<TContext>[]> {
   const { agent, context, configuredToolsByAgent } = args;
@@ -5958,6 +5975,8 @@ async function getConfiguredAgentTools<TContext>(args: {
 
   const configuredTools = (await agent.getAllTools(
     context,
+    undefined,
+    args.owner,
   )) as Tool<TContext>[];
   configuredToolsByAgent.set(agent, configuredTools);
   return configuredTools;
@@ -6507,6 +6526,7 @@ async function rehydrateToolSearchRuntimeTools<
       agent,
       context: state._context,
       configuredToolsByAgent,
+      owner: state,
     });
     const existingRuntimeTools = state.getToolSearchRuntimeTools(agent);
     const enabledRuntimeTools = await getEnabledToolSearchRuntimeTools(
@@ -7877,6 +7897,15 @@ function restoreRunContext<TContext>(
     }
   }
   const agentMap = identities?.byIdentity ?? buildAgentMap(initialAgent);
+  const currentCatalog = skillCheckpoint({}, agentMap);
+  if (
+    (schemaVersion !== CURRENT_SCHEMA_VERSION && stateJson.skillCatalog) ||
+    stateJson.skillCatalog?.digest !== currentCatalog?.digest
+  ) {
+    throw new UserError(
+      'Restore the original pinned skill catalog and runtime.',
+    );
+  }
   const hasReviewedArguments = invocations.some(
     (entry) => entry.approvedMcpArguments !== undefined,
   );
@@ -7889,6 +7918,7 @@ function restoreRunContext<TContext>(
     );
   }
   const requiresNewReader =
+    stateJson.skillCatalog ||
     stateJson.sessionApprovalContinuation ||
     stateJson.pendingSessionWrite?.unpublishedApprovals ||
     Object.values(stateJson.pendingAgentToolRuns).some(
@@ -7898,7 +7928,7 @@ function restoreRunContext<TContext>(
   if (schemaVersion === CURRENT_SCHEMA_VERSION) {
     if (!requiresNewReader && !requiresProviderReader(stateJson))
       throw new UserError(
-        'RunState schema 1.29 requires provider records, turn decisions or resumed Session approvals in this run or a child.',
+        'RunState schema 1.29 requires provider records, turn decisions, a skill catalog or resumed Session approvals in this run or a child.',
       );
   } else if (requiresNewReader) {
     throw new UserError(
@@ -8145,6 +8175,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     initialAgent,
     stateJson.maxTurns,
   );
+  if (stateJson.skillCatalog)
+    restoreSkills(state, agentMap, stateJson.skillCatalog);
   state._currentAgent = currentAgent as TAgent;
   state._currentTurn = stateJson.currentTurn;
   state._currentTurnInProgress = stateJson.currentTurnInProgress ?? false;
@@ -9610,7 +9642,7 @@ async function rebindInterruptionFunctionToolStateKeys<TContext>(
     // configuration. Use the enabled tool's current parser in either direction.
     const { serverIndex, serverName, approvalDefinitionHash } = recipient;
     const server =
-      serverIndex === null ? undefined : agent.mcpServers[serverIndex];
+      serverIndex === null ? undefined : resolvedMcpServers(agent)[serverIndex];
     const discover =
       state._context._mcpApprovalCalls(agent)?.has(call.callId) &&
       approvalDefinitionHash &&
@@ -10514,6 +10546,8 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
     : [
         ...((await currentAgent.getAllTools(
           state._context,
+          undefined,
+          state,
         )) as Tool<TContext>[]),
         ...(await getEnabledToolSearchRuntimeTools(state, currentAgent)),
       ];
