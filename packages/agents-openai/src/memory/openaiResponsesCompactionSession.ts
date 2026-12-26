@@ -160,7 +160,10 @@ export type OpenAIResponsesCompactionSessionOptions = {
  * approvals and hosted MCP approval responses. When shell, apply_patch or computer pauses,
  * the session stores a private pairing ID in the call and result's providerData. Replay strips
  * it before passing history to the model. Unmarked shell calls keep their previous behavior.
- * Explicit manual compaction remains caller-controlled.
+ * Manual compaction also waits for function results and hosted MCP approval
+ * responses, even with force enabled. Retry after saving the missing results.
+ * If a pending request first appears after the API call, the session returns
+ * that call's usage and keeps the stored history unchanged.
  *
  * To debug compaction decisions, enable the `debug` logger for
  * `openai-agents:openai:compaction` (for example, `DEBUG=openai-agents:openai:compaction`).
@@ -244,7 +247,7 @@ export class OpenAIResponsesCompactionSession
       let completeApprovalGroups = true;
       if (ownership !== undefined) {
         if (!modelExchange) return null;
-        // The latest owned exchange remains available to an explicit force request.
+        // Remember the latest owned exchange for manual mode selection.
         if (
           modelExchange.opaque ||
           modelExchange.items.some(skipsAutomaticCompaction)
@@ -308,7 +311,7 @@ export class OpenAIResponsesCompactionSession
     if (args.store !== undefined) {
       this.lastStore = args.store;
     }
-    // Manual compaction still needs the response ID and store setting of a paused turn.
+    // Remember the store setting even when automatic compaction must wait.
     if (!completeApprovalGroups) {
       logger.debug('skip: stored history has an incomplete approval group');
       return null;
@@ -326,10 +329,10 @@ export class OpenAIResponsesCompactionSession
       );
     }
 
-    let storedItemCount: number | undefined;
+    let storedItems: AgentInputItem[] | undefined;
     if (args.force === true && this.maxRollbackItems !== undefined) {
       // Forced calls do not need a decision hook or potentially unlimited candidates first.
-      storedItemCount = (await this.getAllUnderlyingSessionItems()).length;
+      storedItems = await this.getAllUnderlyingSessionItems();
     }
 
     const { compactionCandidateItems, sessionItems } =
@@ -363,20 +366,32 @@ export class OpenAIResponsesCompactionSession
         logger.debug('skip: replayed history exceeds maxRollbackItems');
         return null;
       }
-      storedItemCount = (await this.getAllUnderlyingSessionItems()).length;
+      storedItems = await this.getAllUnderlyingSessionItems();
     }
 
-    if (resolvedMode === 'input' && automaticInput === undefined) {
-      // Check for omitted history without widening the input sent to the model.
-      storedItemCount ??= (
-        await this.underlyingSession.getItems(sessionItems.length + 1)
-      ).length;
-      if (storedItemCount > sessionItems.length) {
+    if (automaticInput === undefined) {
+      // Inspect the rows we will replace without widening the hook or request input.
+      storedItems ??=
+        resolvedMode === 'input'
+          ? await this.underlyingSession.getItems(sessionItems.length + 1)
+          : await this.getAllUnderlyingSessionItems();
+      if (
+        resolvedMode === 'input' &&
+        storedItems.length > sessionItems.length
+      ) {
         this.compactionCandidateItems = undefined;
         this.sessionItems = undefined;
         throw new UserError(
           'Manual compaction input may be incomplete. Retry compaction. If this persists, check whether getItems() without a limit returns only part of the stored history.',
         );
+      }
+      if (
+        !hasCompleteApprovalGroups(sessionItems, 'manual') ||
+        !hasCompleteApprovalGroups(storedItems, 'manual')
+      ) {
+        this.compactionCandidateItems = undefined;
+        this.sessionItems = undefined;
+        return null;
       }
     }
 
@@ -422,6 +437,18 @@ export class OpenAIResponsesCompactionSession
     try {
       // The underlying session may clear the array returned by getItems in place.
       const previousItems = [...(await this.getAllUnderlyingSessionItems())];
+      if (
+        automaticInput === undefined &&
+        !hasCompleteApprovalGroups(previousItems, 'manual')
+      ) {
+        // The request incurred usage, but the refreshed history cannot be replaced.
+        this.compactionCandidateItems = undefined;
+        this.sessionItems = undefined;
+        this.responseId = undefined;
+        return {
+          usage: toRequestUsageEntry(compacted.usage, 'responses.compact'),
+        };
+      }
       try {
         await this.replaceUnderlyingSessionItems({
           outputItems,

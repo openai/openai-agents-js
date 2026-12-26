@@ -7,9 +7,12 @@ import {
   type Session,
 } from '@openai/agents-core';
 
-import { OpenAIResponsesCompactionSession } from '../src';
+import {
+  OpenAIConversationsSession,
+  OpenAIResponsesCompactionSession,
+} from '../src';
 import { OPENAI_SESSION_API } from '../src/memory/openaiSessionApi';
-import { assistantMessage } from '@openai/agents-core/testing';
+import { assistantMessage, functionCall } from '@openai/agents-core/testing';
 
 function createDeferred() {
   let resolve!: () => void;
@@ -2139,6 +2142,119 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
     },
   ];
 
+  it.each([undefined, 4])(
+    'waits for every parallel call outside the decision window (budget %s)',
+    async (maxRollbackItems) => {
+      const result = (callId: string): AgentInputItem => ({
+        type: 'function_call_result',
+        name: 'lookup',
+        callId,
+        status: 'completed',
+        output: 'found',
+      });
+      const items = [
+        functionCall('lookup', '{}', { callId: 'pending' }),
+        functionCall('lookup', '{}', { callId: 'done' }),
+        result('done'),
+      ];
+      const underlyingSession = new WindowedSession({ initialItems: items });
+      const compact = vi.fn().mockResolvedValue({ output });
+      const decision = vi.fn(() => true);
+      const session = new OpenAIResponsesCompactionSession({
+        underlyingSession,
+        maxRollbackItems,
+        shouldTriggerCompaction: decision,
+        client: { responses: { compact } } as any,
+      });
+
+      await expect(
+        session.runCompaction({ responseId: 'resp_pending' }),
+      ).resolves.toBeNull();
+      expect(decision).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionItems: [result('done')] }),
+      );
+      expect(compact).not.toHaveBeenCalled();
+      expect(await session.getItems(4)).toEqual(items);
+
+      await session.addItems([result('pending')]);
+      await session.runCompaction({ force: true, responseId: 'resp_complete' });
+      expect(compact).toHaveBeenCalledTimes(1);
+      expect(compact.mock.calls[0][0]).toMatchObject({
+        previous_response_id: 'resp_complete',
+      });
+      expect(compact.mock.calls[0][0]).not.toHaveProperty('input');
+    },
+  );
+
+  it('matches hosted MCP decisions copied from Conversations by request ID', async () => {
+    const request = {
+      type: 'mcp_approval_request',
+      id: 'req',
+      server_label: 'records',
+      name: 'lookup',
+      arguments: '{}',
+    };
+    const decision = {
+      type: 'mcp_approval_response',
+      id: 'decision',
+      approval_request_id: 'req',
+      approve: true,
+    };
+    const source = new OpenAIConversationsSession({
+      conversationId: 'conv',
+      client: {
+        conversations: { items: { list: () => [request, decision] } },
+      } as any,
+    });
+    const [call, response] = await source.getItems();
+    const compact = vi.fn().mockResolvedValue({ output });
+    const session = new OpenAIResponsesCompactionSession({
+      client: { responses: { compact } } as any,
+    });
+    await session.addItems([
+      call,
+      {
+        type: 'hosted_tool_call',
+        name: 'mcp_approval_response',
+        providerData: { approval_request_id: 'other', approve: false },
+      },
+    ]);
+    await expect(session.runCompaction({ force: true })).resolves.toBeNull();
+    expect(compact).not.toHaveBeenCalled();
+    await session.addItems([response]);
+    await session.runCompaction({ force: true });
+    expect(compact).toHaveBeenCalledTimes(1);
+    expect(compact.mock.calls[0][0].input).toContainEqual(
+      expect.objectContaining(decision),
+    );
+  });
+
+  it('allows manual input with only the results left after filtering', async () => {
+    const compact = vi.fn().mockResolvedValue({ output });
+    const session = new OpenAIResponsesCompactionSession({
+      client: { responses: { compact } } as any,
+    });
+    await session.addItems([
+      {
+        type: 'function_call_result',
+        name: 'lookup',
+        callId: 'filtered',
+        status: 'completed',
+        output: 'ok',
+      },
+      {
+        type: 'hosted_tool_call',
+        name: 'mcp_approval_response',
+        providerData: { approval_request_id: 'req', approve: true },
+      },
+    ]);
+    await session.runCompaction({ force: true, compactionMode: 'input' });
+    expect(compact.mock.calls[0][0].input).toMatchObject([
+      { type: 'function_call_output', call_id: 'filtered' },
+      { type: 'mcp_approval_response', approval_request_id: 'req' },
+    ]);
+  });
+
   it.each([0, -1, 1.5])(
     'rejects an invalid item budget: %s',
     (maxRollbackItems) => {
@@ -2272,6 +2388,63 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
     expect(decision).toHaveBeenCalledTimes(1);
     expect(compact).not.toHaveBeenCalled();
     await expect(underlyingSession.getItems()).resolves.toEqual(history);
+  });
+
+  it('does not send a cached pending call after it expires from storage', async () => {
+    const pending = functionCall('lookup', '{}', { callId: 'expired' });
+    const underlyingSession = new MemorySession({ initialItems: [pending] });
+    const compact = vi.fn().mockResolvedValue({ output });
+    const session = new OpenAIResponsesCompactionSession({
+      underlyingSession,
+      client: { responses: { compact } } as any,
+      shouldTriggerCompaction: () => false,
+    });
+    await session.runCompaction();
+    await underlyingSession.popItem();
+    await expect(session.runCompaction({ force: true })).resolves.toBeNull();
+    expect(compact).not.toHaveBeenCalled();
+    await session.runCompaction({ force: true });
+    expect(compact.mock.calls[0][0].input).toEqual([]);
+  });
+
+  it('keeps a call first visible on rollback refresh and reports the paid request', async () => {
+    const pending = functionCall('lookup', '{}', { callId: 'late' });
+    const underlyingSession = new MemorySession({ initialItems: history });
+    const clear = vi.spyOn(underlyingSession, 'clearSession');
+    const add = vi.spyOn(underlyingSession, 'addItems');
+    const compact = vi.fn(async () => {
+      // Simulate a row becoming visible while the provider request is outstanding.
+      await underlyingSession.addItems([pending]);
+      return {
+        output,
+        usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 },
+      };
+    });
+    const decision = vi.fn(() => true);
+    const session = new OpenAIResponsesCompactionSession({
+      underlyingSession,
+      shouldTriggerCompaction: decision,
+      client: { responses: { compact } } as any,
+    });
+
+    const result = await session.runCompaction({
+      force: true,
+      responseId: 'resp_before',
+    });
+    expect(result?.usage.totalTokens).toBe(10);
+    expect(clear).not.toHaveBeenCalled();
+    expect(add).toHaveBeenCalledTimes(1);
+    const current = [...history, pending];
+    expect(await session.getItems()).toEqual(current);
+    await expect(session.runCompaction()).resolves.toBeNull();
+    expect(decision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        responseId: undefined,
+        sessionItems: current,
+        compactionCandidateItems: [pending],
+      }),
+    );
+    expect(compact).toHaveBeenCalledTimes(1);
   });
 
   it('reloads history and candidates after growth rejects a post-request snapshot', async () => {

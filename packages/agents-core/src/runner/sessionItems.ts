@@ -122,15 +122,26 @@ export function getModelVisibleSessionItems(
   return visible;
 }
 
-/** Check the covered history before automatically compacting an approval group. */
+/** Manual compaction only waits for function results and hosted MCP decisions. */
 export function hasCompleteApprovalGroups(
   items: AgentInputItem[],
-  getCompactionApprovalId?: (index: number) => string | undefined,
+  pairing?: 'manual' | ((index: number) => string | undefined),
 ): boolean {
   const pending = new Map<string, number>();
   for (const [index, item] of items.entries()) {
     const call = getToolResultCorrelationForCall(item);
-    const correlation = call ?? getToolResultCorrelationForResult(item);
+    // Conversations history can replay a decision through its provider tag alone.
+    const resultItem: AgentInputItem =
+      pairing === 'manual' &&
+      (item.type === 'unknown' || item.type === 'hosted_tool_call') &&
+      item.providerData?.type === 'mcp_approval_response'
+        ? {
+            type: 'hosted_tool_call',
+            name: 'mcp_approval_response',
+            providerData: item.providerData,
+          }
+        : item;
+    const correlation = call ?? getToolResultCorrelationForResult(resultItem);
     if (!correlation) continue;
     let key = getToolResultCorrelationKey(correlation);
     switch (correlation.resultType) {
@@ -140,7 +151,8 @@ export function hasCompleteApprovalGroups(
       case 'computer_call_result':
       case 'apply_patch_call_output':
       case 'shell_call_output': {
-        const approvalId = getCompactionApprovalId?.(index);
+        if (pairing === 'manual') continue;
+        const approvalId = pairing?.(index);
         if (!approvalId && correlation.resultType === 'shell_call_output')
           continue;
         if (approvalId) key = JSON.stringify([key, approvalId]);
@@ -154,6 +166,8 @@ export function hasCompleteApprovalGroups(
     if (call) {
       pending.set(key, count + 1);
     } else if (count === 0) {
+      // A filtered manual history may retain the result without its call.
+      if (pairing === 'manual') continue;
       return false;
     } else if (count === 1) {
       pending.delete(key);
