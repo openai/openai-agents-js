@@ -4402,6 +4402,13 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           ),
         });
       }
+      const sandboxRuntime = new SandboxRuntimeManager<TContext>({
+        startingAgent: agent,
+        sandboxConfig: options.sandbox ?? this.config.sandbox,
+        runState: isResumedState
+          ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
+          : undefined,
+      });
       const useTaskAndTurnSpans =
         !this.config.tracingDisabled &&
         includeTaskAndTurnSpans(options.tracing);
@@ -4434,13 +4441,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       } else if (optOutResumeAgentSpan) {
         state.setCurrentAgentSpan(optOutResumeAgentSpan);
       }
-      const sandboxRuntime = new SandboxRuntimeManager<TContext>({
-        startingAgent: agent,
-        sandboxConfig: options.sandbox ?? this.config.sandbox,
-        runState: isResumedState
-          ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
-          : undefined,
-      });
       if (!isResumedState) {
         state.setConversationContext(
           resolvedConversationId,

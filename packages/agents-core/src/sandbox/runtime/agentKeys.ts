@@ -1,5 +1,7 @@
 import type { Agent, AgentOutputType } from '../../agent';
+import { UserError } from '../../errors';
 import { Handoff } from '../../handoff';
+import { collectHandoffRoutes } from '../../runStateIdentity';
 import type { SandboxAgent } from '../agent';
 import { SANDBOX_AGENT_BRAND } from '../brand';
 
@@ -17,11 +19,8 @@ export function allocateAgentKeys<TContext>(
   const keys = new Map<number, string>();
   const counts = new Map<string, number>();
   const usedKeys = new Set<string>();
-  for (const agent of collectReachableAgents(startingAgent)) {
-    keys.set(
-      getObjectId(agent),
-      allocateUniqueAgentKey(agent.name, counts, usedKeys),
-    );
+  for (const [agent, key] of collectReachableAgents(startingAgent)) {
+    keys.set(getObjectId(agent), allocateUniqueAgentKey(key, counts, usedKeys));
   }
   return keys;
 }
@@ -31,7 +30,7 @@ export function indexAgentsByKey<TContext>(
   keys: ReadonlyMap<number, string>,
 ): Map<string, Agent<TContext, AgentOutputType>> {
   return new Map(
-    collectReachableAgents(startingAgent).flatMap((agent) => {
+    collectReachableAgents(startingAgent).flatMap(([agent]) => {
       const key = keys.get(getObjectId(agent));
       return key ? [[key, agent]] : [];
     }),
@@ -40,10 +39,11 @@ export function indexAgentsByKey<TContext>(
 
 function collectReachableAgents<TContext>(
   startingAgent: Agent<TContext, AgentOutputType>,
-): Agent<TContext, AgentOutputType>[] {
-  const agents: Agent<TContext, AgentOutputType>[] = [];
+): [Agent<TContext, AgentOutputType>, string][] {
+  const agents: [Agent<TContext, AgentOutputType>, string][] = [];
   const queue: Agent<TContext, AgentOutputType>[] = [startingAgent];
   const visited = new Set<Agent<TContext, AgentOutputType>>();
+  let hasTargets = false;
 
   while (queue.length > 0) {
     const agent = queue.shift()!;
@@ -51,9 +51,11 @@ function collectReachableAgents<TContext>(
       continue;
     }
     visited.add(agent);
-    agents.push(agent);
+    agents.push([agent, agent.name]);
 
     for (const handoff of agent.handoffs) {
+      if (handoff instanceof Handoff && handoff.targetAgents?.length)
+        hasTargets = true;
       queue.push(
         handoff instanceof Handoff
           ? (handoff.agent as Agent<TContext, AgentOutputType>)
@@ -62,6 +64,22 @@ function collectReachableAgents<TContext>(
     }
   }
 
+  // Reserve existing keys first. A declared worker can be reached in a
+  // different order on resume, so bind its workspace to its handoff path.
+  if (hasTargets) {
+    for (const { agent, path, deferred } of collectHandoffRoutes(
+      startingAgent,
+    )) {
+      if (visited.has(agent) || !isSandboxAgent(agent)) continue;
+      // A tie anywhere on the route can change which workspace is selected.
+      if (deferred) {
+        throw new UserError(
+          'Declared sandbox handoff destinations need distinct routes.',
+        );
+      }
+      agents.push([agent, path]);
+    }
+  }
   return agents;
 }
 
