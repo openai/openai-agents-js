@@ -32,6 +32,7 @@ import {
   run,
   computerTool,
   MemorySession,
+  RunInputQueue,
   RunInputItem,
   RunItemStreamEvent,
   RunState,
@@ -3474,6 +3475,42 @@ describe('sandbox runner integration', () => {
       expect(JSON.stringify(seenContexts)).not.toContain(
         '__openai_agents_internal_context_provenance_',
       );
+    },
+  );
+
+  it.each([false, true])(
+    'processes live input through sandbox capabilities before delivery (stream=%s)',
+    async (stream) => {
+      const inputQueue = new RunInputQueue();
+      inputQueue.addInput('private follow-up');
+      const session = new MemorySession();
+      const model = new ScriptedModel([
+        [fakeModelMessage('one')],
+        [fakeModelMessage('two')],
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Editor',
+        model,
+        capabilities: [new CloningPrefixContextCapability()],
+      });
+      const opts = {
+        session,
+        inputQueue,
+        sandbox: { client: new FakeSandboxClient() },
+      };
+      const result = stream
+        ? await run(agent, 'task', { ...opts, stream: true })
+        : await run(agent, 'task', opts);
+      if ('completed' in result) await result.completed;
+      expect(model.calls[1].request.input).toMatchObject([{ content: 'task' }]);
+      expect(result.state.pendingInput).toMatchObject([
+        { content: 'private follow-up' },
+      ]);
+      expect(await session.getItems()).toMatchObject([
+        { role: 'user' },
+        { role: 'assistant' },
+        { role: 'assistant' },
+      ]);
     },
   );
 

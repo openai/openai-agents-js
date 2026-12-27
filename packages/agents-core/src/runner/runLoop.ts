@@ -1,3 +1,4 @@
+import { rebaseSessionHandoff } from './sessionItems';
 import { finishCommittedNativeActions } from './nativeToolBinding';
 import { checkCancellation } from './cooperativeCancellation';
 import { randomUUID } from '@openai/agents-core/_shims';
@@ -264,6 +265,7 @@ type ApplyTurnResultOptions<
   session?: Session;
   toolsUsed: string[];
   resetTurnPersistence: boolean;
+  tracksLiveInput?: boolean;
   onStepItems?: (turnResult: SingleStepResult) => void;
 };
 
@@ -287,23 +289,26 @@ export function applyTurnResult<
   if (
     options.session &&
     turnResult.nextStep.type === 'next_step_handoff' &&
-    state._currentTurnPersistedItemCount > 0 &&
-    turnResult.preStepItems.length < state._generatedItems.length
+    state._currentTurnPersistedItemCount > 0
   ) {
-    // A filter can remove already saved input. Count only retained entries
-    // in the saved prefix, leaving new output for the next session write.
-    const retained = turnResult.preStepItems;
-    let next = 0;
-    let removed = 0;
-    for (const [index, item] of state._generatedItems.entries()) {
-      if (retained[next] === item) {
-        next++;
-      } else if (index < state._currentTurnPersistedItemCount) {
-        removed++;
+    if (options.tracksLiveInput)
+      rebaseSessionHandoff(state, turnResult.preStepItems);
+    else if (turnResult.preStepItems.length < state._generatedItems.length) {
+      // A filter can remove already saved input. Count only retained entries
+      // in the saved prefix, leaving new output for the next session write.
+      const retained = turnResult.preStepItems;
+      let next = 0;
+      let removed = 0;
+      for (const [index, item] of state._generatedItems.entries()) {
+        if (retained[next] === item) {
+          next++;
+        } else if (index < state._currentTurnPersistedItemCount) {
+          removed++;
+        }
       }
+      // Only a deletion-only filter preserves this correspondence.
+      if (next === retained.length) state.rewindTurnPersistence(removed);
     }
-    // Only a deletion-only filter preserves this correspondence.
-    if (next === retained.length) state.rewindTurnPersistence(removed);
   }
   state._replaceGeneratedItems(turnResult.generatedItems);
   if (state._currentStep && state._currentStep !== turnResult.nextStep) {

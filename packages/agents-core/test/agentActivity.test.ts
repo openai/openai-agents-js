@@ -9,6 +9,7 @@ import {
   type AgentRunRef,
   MultiTracingProcessor,
   Runner,
+  RunInputQueue,
   Usage,
   retryPolicies,
   handoff,
@@ -60,6 +61,40 @@ afterEach(() => {
   setTraceProcessors([defaultProcessor()]);
   setTracingDisabled(true);
 });
+
+it.each([false, true])(
+  'keeps the turn available for a correction from onModelCallStart (stream=%s)',
+  async (stream) => {
+    class Interruptible extends ScriptedModel {
+      getLiveInputMode() {
+        return 'steer' as const;
+      }
+    }
+    const inputQueue = new RunInputQueue();
+    const model = new Interruptible([[assistantMessage('corrected')]]);
+    const agent = new Agent({ name: 'Editor', model });
+    setTraceProcessors([
+      processor({
+        onModelCallStart: vi
+          .fn()
+          .mockImplementationOnce(() => inputQueue.steer('correction')),
+      }),
+    ]);
+    const runner = new Runner();
+    const options = { inputQueue, maxTurns: 1 };
+    const result = stream
+      ? await runner.run(agent, 'draft', { ...options, stream: true })
+      : await runner.run(agent, 'draft', options);
+    if ('completed' in result) await result.completed;
+    expect(result.finalOutput).toBe('corrected');
+    expect(model.calls).toHaveLength(1);
+    expect(model.calls[0].request.input).toMatchObject([
+      { content: 'draft' },
+      { content: 'correction' },
+    ]);
+    expect(result.state._currentTurn).toBe(1);
+  },
+);
 
 it('identifies only the runner agent span, even under a manual agent span', async () => {
   const agent = new Agent({

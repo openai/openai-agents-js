@@ -419,11 +419,10 @@ export async function* convertChatCompletionsStreamToResponses(
     completion_tokens_details: usage?.completion_tokens_details,
   };
 
+  // Compatible providers can also end quietly on abort. Do not turn
+  // their buffered, unfinished tool calls into an accepted response.
+  if (state.finishReason === null && options.signal?.aborted) return;
   if (options.requireFinishReason && state.finishReason === null) {
-    // The provider iterator can end normally when the caller cancels the stream.
-    if (options.signal?.aborted) {
-      return;
-    }
     throw createChatCompletionTruncationError(
       'Chat Completions stream ended before receiving a finish_reason for choice 0.',
     );

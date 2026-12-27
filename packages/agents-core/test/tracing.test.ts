@@ -87,6 +87,7 @@ import {
 import { TraceProvider, getGlobalTraceProvider } from '../src/tracing/provider';
 
 import { Runner } from '../src/run';
+import { RunInputQueue } from '../src';
 import { Agent } from '../src/agent';
 import { StreamedRunResult } from '../src/result';
 import { RunContext } from '../src/runContext';
@@ -101,6 +102,7 @@ import {
   assistantMessage,
   functionCall,
   modelResponse,
+  modelResponder,
   modelStream,
 } from '../src/testing';
 import type { StreamEvent } from '../src/types/protocol';
@@ -2352,85 +2354,146 @@ describe('withTrace & span helpers (integration)', () => {
     });
   });
 
-  it('streaming run waits for stream loop to complete before calling onTraceEnd', async () => {
-    // Set up model provider
-    setDefaultModelProvider(new ScriptedModelProvider());
+  it.each([false, true])(
+    'attributes steered replacement usage to its own turn (stream=%s)',
+    async (stream) => {
+      const inputQueue = new RunInputQueue();
+      class Interruptible extends ScriptedModel {
+        getLiveInputMode() {
+          return 'steer' as const;
+        }
+      }
+      const model = new Interruptible([
+        modelResponder(({ request }) => {
+          inputQueue.steer('correction');
+          request.signal!.throwIfAborted();
+          return [];
+        }),
+        modelResponder(() => ({
+          output: [assistantMessage('corrected')],
+          usage: new Usage({
+            requests: 1,
+            inputTokens: 12,
+            outputTokens: 4,
+            totalTokens: 16,
+          }),
+        })),
+      ]);
+      const agent = new Agent({ name: 'editor', model });
+      // First correct the draft before dispatch. Only the later abort consumes a turn.
+      let first = true;
+      const runner = new Runner({
+        tracingDisabled: false,
+        callModelInputFilter: ({ modelData }) => {
+          if (first) {
+            first = false;
+            inputQueue.steer('before dispatch');
+          }
+          return modelData;
+        },
+      });
+      const result = stream
+        ? await runner.run(agent, 'draft', { stream: true, inputQueue })
+        : await runner.run(agent, 'draft', { inputQueue });
+      if ('completed' in result) await result.completed;
+      const turns = processor.spansEnded.filter(
+        (s) => s.spanData.type === 'turn',
+      );
+      expect(turns.map((s) => s.spanData.turn)).toEqual([1, 2]);
+      expect(turns[1].spanData.usage).toMatchObject({
+        input_tokens: 12,
+        output_tokens: 4,
+      });
+    },
+  );
 
-    const traceStartTimes: number[] = [];
-    const traceEndTimes: number[] = [];
-    const spanEndTimes: number[] = [];
+  it.each([false, true])(
+    'streaming run waits for stream loop to complete before calling onTraceEnd (live=%s)',
+    async (live) => {
+      // Set up model provider
+      setDefaultModelProvider(new ScriptedModelProvider());
 
-    class OrderTrackingProcessor implements TracingProcessor {
-      async onTraceStart(_trace: Trace): Promise<void> {
-        traceStartTimes.push(Date.now());
-      }
-      async onTraceEnd(_trace: Trace): Promise<void> {
-        traceEndTimes.push(Date.now());
-      }
-      async onSpanStart(_span: Span<any>): Promise<void> {
-        // noop
-      }
-      async onSpanEnd(_span: Span<any>): Promise<void> {
-        spanEndTimes.push(Date.now());
-      }
-      async shutdown(): Promise<void> {
-        /* noop */
-      }
-      async forceFlush(): Promise<void> {
-        /* noop */
-      }
-    }
+      const traceStartTimes: number[] = [];
+      const traceEndTimes: number[] = [];
+      const spanEndTimes: number[] = [];
 
-    const orderProcessor = new OrderTrackingProcessor();
-    setTraceProcessors([orderProcessor]);
+      class OrderTrackingProcessor implements TracingProcessor {
+        async onTraceStart(_trace: Trace): Promise<void> {
+          traceStartTimes.push(Date.now());
+        }
+        async onTraceEnd(_trace: Trace): Promise<void> {
+          traceEndTimes.push(Date.now());
+        }
+        async onSpanStart(_span: Span<any>): Promise<void> {
+          // noop
+        }
+        async onSpanEnd(_span: Span<any>): Promise<void> {
+          spanEndTimes.push(Date.now());
+        }
+        async shutdown(): Promise<void> {
+          /* noop */
+        }
+        async forceFlush(): Promise<void> {
+          /* noop */
+        }
+      }
 
-    const agent = new Agent({
-      name: 'TestAgent',
-      model: new ScriptedModel([
-        modelStream([
-          {
-            type: 'response_done',
-            response: {
-              id: 'resp-1',
-              usage: {
-                requests: 1,
-                inputTokens: 0,
-                outputTokens: 0,
-                totalTokens: 0,
+      const orderProcessor = new OrderTrackingProcessor();
+      setTraceProcessors([orderProcessor]);
+
+      const agent = new Agent({
+        name: 'TestAgent',
+        model: new ScriptedModel([
+          modelStream([
+            {
+              type: 'response_done',
+              response: {
+                id: 'resp-1',
+                usage: {
+                  requests: 1,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  totalTokens: 0,
+                },
+                output: [fakeModelMessage('Final output')],
               },
-              output: [fakeModelMessage('Final output')],
-            },
-          } as StreamEvent,
+            } as StreamEvent,
+          ]),
         ]),
-      ]),
-    });
+      });
 
-    const runner = new Runner({
-      tracingDisabled: false,
-    });
+      const runner = new Runner({
+        tracingDisabled: false,
+      });
 
-    // Run with streaming
-    const result = await runner.run(agent, 'test input', { stream: true });
+      // Run with streaming
+      const inputQueue = live ? new RunInputQueue() : undefined;
+      const result = await runner.run(agent, 'test input', {
+        stream: true,
+        inputQueue,
+      });
 
-    // Consume the stream
-    for await (const _event of result) {
-      // consume all events
-    }
+      // Consume the stream
+      for await (const _event of result) {
+        // consume all events
+      }
 
-    // Wait for completion
-    await result.completed;
+      // Wait for completion
+      await result.completed;
 
-    // onTraceEnd should be called after all spans have ended
-    expect(traceStartTimes.length).toBe(1);
-    expect(traceEndTimes.length).toBe(1);
-    expect(spanEndTimes.length).toBeGreaterThan(0);
+      // onTraceEnd should be called after all spans have ended
+      expect(traceStartTimes.length).toBe(1);
+      expect(traceEndTimes.length).toBe(1);
+      if (inputQueue) expect(inputQueue.takePendingInput()).toEqual([]);
+      expect(spanEndTimes.length).toBeGreaterThan(0);
 
-    // The trace should end after all spans have ended
-    const lastSpanEndTime = Math.max(...spanEndTimes);
-    const traceEndTime = traceEndTimes[0];
+      // The trace should end after all spans have ended
+      const lastSpanEndTime = Math.max(...spanEndTimes);
+      const traceEndTime = traceEndTimes[0];
 
-    expect(traceEndTime).toBeGreaterThanOrEqual(lastSpanEndTime);
-  });
+      expect(traceEndTime).toBeGreaterThanOrEqual(lastSpanEndTime);
+    },
+  );
 });
 
 // -----------------------------------------------------------------------------------------

@@ -73,6 +73,16 @@
       "types": "./dist/a2a/index.d.ts",
       "require": "./dist/a2a/index.js",
       "import": "./dist/a2a/index.mjs"
+    },
+    "./run-input-queue/sqlite": {
+      "types": "./dist/run-input-queue/sqlite.d.ts",
+      "require": "./dist/run-input-queue/sqlite.js",
+      "import": "./dist/run-input-queue/sqlite.mjs"
+    },
+    "./run-input-queue/redis": {
+      "types": "./dist/run-input-queue/redis.d.ts",
+      "require": "./dist/run-input-queue/redis.js",
+      "import": "./dist/run-input-queue/redis.mjs"
     }
   },
   "peerDependencies": {
@@ -177,6 +187,12 @@
       ],
       "a2a": [
         "dist/a2a/index.d.ts"
+      ],
+      "run-input-queue/sqlite": [
+        "dist/run-input-queue/sqlite.d.ts"
+      ],
+      "run-input-queue/redis": [
+        "dist/run-input-queue/redis.d.ts"
       ]
     }
   }

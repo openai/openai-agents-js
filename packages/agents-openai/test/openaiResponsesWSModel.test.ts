@@ -14,6 +14,7 @@ import {
   Agent,
   run,
   RunState,
+  RunInputQueue,
   type ModelRequest,
   setTraceProcessors,
   setTracingDisabled,
@@ -267,6 +268,59 @@ describe('OpenAIResponsesWSModel', () => {
         });
         terminal = 'response.failed';
         await expect(read()).rejects.toThrow('response.failed');
+      } finally {
+        await model.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'preserves the last turn when steered during WS setup (stream=%s)',
+    async (stream) => {
+      const inputQueue = new RunInputQueue();
+      const model = new OpenAIResponsesWSModel(createFakeClient(), 'gpt-ws');
+      const agent = new Agent({
+        name: 'Worker',
+        model,
+        modelSettings: {
+          reasoning: { experimental: { persistent: { deadline: '24h' } } },
+        },
+      });
+      TestWebSocket.onCreate = (socket) => {
+        if (TestWebSocket.instances.length === 1)
+          inputQueue.steer('correction');
+        socket.onSend(() =>
+          socket.queueJSON({
+            type: 'response.completed',
+            sequence_number: 0,
+            response: {
+              id: 'resp',
+              status: 'completed',
+              output: [
+                {
+                  type: 'message',
+                  role: 'assistant',
+                  id: 'msg',
+                  status: 'completed',
+                  content: [
+                    { type: 'output_text', text: 'updated', annotations: [] },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+      };
+      try {
+        const options = { inputQueue, maxTurns: 1 };
+        const result = stream
+          ? await run(agent, 'start', { ...options, stream: true })
+          : await run(agent, 'start', options);
+        if ('completed' in result) await result.completed;
+        expect(result.finalOutput).toBe('updated');
+        const frames = TestWebSocket.instances.flatMap((socket) => socket.sent);
+        expect(frames).toHaveLength(1);
+        expect(frames[0]).toContain('correction');
       } finally {
         await model.close();
       }

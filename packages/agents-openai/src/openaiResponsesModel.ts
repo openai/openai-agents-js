@@ -1508,6 +1508,10 @@ async function* withAttachedResponseRequestId(
  * Model implementation that uses OpenAI's Responses API to generate responses.
  */
 export class OpenAIResponsesModel implements Model {
+  getLiveInputMode(): ReturnType<NonNullable<Model['getLiveInputMode']>> {
+    return 'steer';
+  }
+
   /**
    * Stage a fresh 24-hour renewal with state.addInput([OpenAIResponsesModel.persistentReasoningUpdate()]) after a deadline checkpoint.
    * Configure the same native deadline on every worker. Renewal does not reset maxTurns.
@@ -1792,6 +1796,15 @@ export class OpenAIResponsesModel implements Model {
       };
     }
 
+    if (
+      (request as ModelRequest & { _internal?: { protectedInput?: boolean } })
+        ._internal?.protectedInput &&
+      requestData.input !== input
+    ) {
+      throw new UserError(
+        'Cannot override input when sending pending input or tool decisions.',
+      );
+    }
     // Guarded handoffs require the checked input. Server references and
     // encrypted compaction items carry history the guardrails cannot inspect.
     if (

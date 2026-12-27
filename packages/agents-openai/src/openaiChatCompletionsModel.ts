@@ -179,6 +179,10 @@ export type OpenAIChatCompletionsModelOptions = {
 };
 
 export class OpenAIChatCompletionsModel implements Model {
+  getLiveInputMode(): ReturnType<NonNullable<Model['getLiveInputMode']>> {
+    return 'steer';
+  }
+
   /** @internal */
   readonly persistentReasoningMode = 'unsupported' as const;
   #client: OpenAI;
@@ -802,12 +806,18 @@ export class OpenAIChatCompletionsModel implements Model {
         _internal?: {
           reasoningEffortImplicit?: boolean;
           guardedHandoff?: boolean;
+          protectedInput?: boolean;
         };
       }
     )._internal;
     if (requestInternal?.guardedHandoff && 'messages' in providerData) {
       throw new UserError(
         'A guarded handoff cannot override the checked messages.',
+      );
+    }
+    if (requestInternal?.protectedInput && 'messages' in providerData) {
+      throw new UserError(
+        'Cannot override messages when sending pending input or tool decisions.',
       );
     }
     const omitImplicitReasoningEffort =

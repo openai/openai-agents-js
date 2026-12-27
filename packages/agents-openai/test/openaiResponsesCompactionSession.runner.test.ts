@@ -8,6 +8,7 @@ import {
   Runner,
   RunContext,
   RunState,
+  RunInputQueue,
   UserError,
   applyPatchTool,
   computerTool,
@@ -22,6 +23,7 @@ import {
   assistantMessage,
   functionCall,
   modelStreamResponder,
+  modelResponder,
 } from '@openai/agents-core/testing';
 import { OpenAIResponsesCompactionSession, OpenAIResponsesModel } from '../src';
 
@@ -511,6 +513,45 @@ describe('Standalone compaction replay', () => {
     const runner = new Runner({ tracingDisabled: true });
     return { session, model, agent, runner };
   }
+
+  it.each([false, true])(
+    'replays retained users after steering the first request (stream=%s)',
+    async (stream) => {
+      const { session, agent, runner } = await setupReplay();
+      const inputQueue = new RunInputQueue();
+      class Interruptible extends ScriptedModel {
+        getLiveInputMode() {
+          return 'steer' as const;
+        }
+      }
+      const model = new Interruptible([
+        modelResponder(async ({ request }) => {
+          inputQueue.steer('correction');
+          request.signal!.throwIfAborted();
+          return [];
+        }),
+        [assistantMessage('updated')],
+      ]);
+      agent.model = model;
+      const options = { inputQueue, session };
+      const result = stream
+        ? await runner.run(agent, 'task', { ...options, stream: true })
+        : await runner.run(agent, 'task', options);
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('updated');
+      expect(model.calls[0].request.input).toMatchObject([
+        ...retained,
+        marker,
+        { content: 'task' },
+      ]);
+      expect(model.calls[1].request.input).toMatchObject([
+        ...retained,
+        marker,
+        { content: 'task' },
+        { content: 'correction' },
+      ]);
+    },
+  );
 
   it.each([
     { replay: undefined, stream: false },

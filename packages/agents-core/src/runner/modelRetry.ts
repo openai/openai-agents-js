@@ -1,3 +1,4 @@
+import type { Steering } from '../runInputQueue/steering';
 import {
   checkCancellation,
   cooperativeSignal,
@@ -78,6 +79,7 @@ type EvaluateRetryParams = {
 };
 
 type ModelRetryHandlers = {
+  steering?: Steering;
   /** Synchronous so a guardrail cannot trip between the check and the next call. */
   canRetry?: () => boolean;
   onModelFailureUsage?: (usage: Usage) => void;
@@ -273,6 +275,7 @@ function createModelTimeoutError(
 function createModelAttemptScope(
   request: ModelRequest,
   timeoutMs: number | undefined,
+  steering?: Steering,
 ): ModelAttemptScope {
   if (timeoutMs === undefined) {
     return {
@@ -310,6 +313,8 @@ function createModelAttemptScope(
   } else {
     parentSignal?.addEventListener('abort', onParentAbort, { once: true });
     timeout = setTimeout(() => {
+      // The timeout owns this failure before transport cleanup starts.
+      steering?.decidingRetry();
       didTimeOut = true;
       timeoutError = createModelTimeoutError(timeoutMs);
       timeout = undefined;
@@ -799,6 +804,8 @@ async function awaitWithTimedModelCallParentAbort<T>(
     return await promise;
   }
   if (signal.aborted) {
+    // Advice or policy has already started and can reject after cancellation.
+    void promise.catch(() => {});
     throwAbortError(signal);
   }
   return await new Promise<T>((resolve, reject) => {
@@ -1163,6 +1170,7 @@ export async function getResponseWithRetry(
       const attemptScope = createModelAttemptScope(
         requestForAttempt,
         timeoutMs,
+        handlers.steering,
       );
       const usageScope = createModelFailureUsageScope(
         attemptScope.request,
@@ -1184,6 +1192,7 @@ export async function getResponseWithRetry(
           usage: failedAttemptUsage.addTo(response.usage),
         };
       } catch (caughtError) {
+        handlers.steering?.decidingRetry();
         failedAttemptUsage.record(caughtError);
         attemptScope.cleanup();
         const error = attemptScope.normalizeError(caughtError);
@@ -1269,6 +1278,7 @@ export async function getResponseWithRetry(
         }
 
         try {
+          handlers.steering?.retryAllowed();
           await waitForRetryDelay(request.signal, decision.delayMs ?? 0);
           if (handlers.canRetry?.() === false) {
             throw error;
@@ -1284,6 +1294,7 @@ export async function getResponseWithRetry(
       }
     }
   } catch (error) {
+    handlers.steering?.recordModelFailure(error);
     failedAttemptUsage.finishFailure(error);
     throw error;
   } finally {
@@ -1318,6 +1329,7 @@ export async function* getStreamedResponseWithRetry(
       const attemptScope = createModelAttemptScope(
         requestForAttempt,
         timeoutMs,
+        handlers.steering,
       );
       const usageScope = createModelFailureUsageScope(
         attemptScope.request,
@@ -1365,6 +1377,7 @@ export async function* getStreamedResponseWithRetry(
         }
         return;
       } catch (caughtError) {
+        handlers.steering?.decidingRetry();
         failedAttemptUsage.record(caughtError);
         attemptScope.cleanup();
         const error = attemptScope.normalizeError(caughtError);
@@ -1467,6 +1480,7 @@ export async function* getStreamedResponseWithRetry(
         }
 
         try {
+          handlers.steering?.retryAllowed();
           await waitForRetryDelay(request.signal, decision.delayMs ?? 0);
           if (handlers.canRetry?.() === false) {
             throw error;
@@ -1483,6 +1497,7 @@ export async function* getStreamedResponseWithRetry(
       }
     }
   } catch (error) {
+    handlers.steering?.recordModelFailure(error);
     failedAttemptUsage.finishFailure(error);
     throw error;
   } finally {
