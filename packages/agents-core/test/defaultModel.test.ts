@@ -70,9 +70,9 @@ describe('GPT-5-and-newer settings family', () => {
   });
 });
 describe('getDefaultModel', () => {
-  test('falls back to gpt-5.6-luna when env var missing', () => {
+  test('falls back to gpt-6-luna when env var missing', () => {
     mockedLoadEnv.mockReturnValue({});
-    expect(getDefaultModel()).toBe('gpt-5.6-luna');
+    expect(getDefaultModel()).toBe('gpt-6-luna');
   });
   test('lowercases provided env value', () => {
     mockedLoadEnv.mockReturnValue({
@@ -97,9 +97,10 @@ describe('getDefaultModel', () => {
   );
 });
 describe('isGpt5Default', () => {
-  test('returns true for the built-in GPT-5 default model', () => {
+  test('returns false for the built-in GPT-6 default model', () => {
     mockedLoadEnv.mockReturnValue({});
-    expect(isGpt5Default()).toBe(true);
+    expect(isGpt5Default()).toBe(false);
+    expect(isGpt5OrNewerDefault()).toBe(true);
   });
 
   test('returns true only when env points to GPT-5', () => {
@@ -147,10 +148,9 @@ describe('getDefaultModelSettings', () => {
     },
   );
 
-  test('returns GPT-5.6 Luna defaults when no model is specified', () => {
+  test('leaves GPT-6 Luna reasoning to the API when no model is specified', () => {
     mockedLoadEnv.mockReturnValue({});
     expect(getDefaultModelSettings()).toEqual({
-      reasoning: { effort: 'none' },
       text: { verbosity: 'low' },
     });
   });
