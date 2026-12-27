@@ -133,6 +133,19 @@ To customize this default setup, to send traces to alternative or additional bac
 1. [`addTraceProcessor()`](/openai-agents-js/openai/agents-core/functions/addtraceprocessor) lets you add an **additional** trace processor that will receive traces and spans as they are ready. This lets you do your own processing in addition to sending traces to OpenAI's backend.
 2. [`setTraceProcessors()`](/openai-agents-js/openai/agents-core/functions/settraceprocessors) lets you **replace** the default processors with your own trace processors. This means traces will not be sent to the OpenAI backend unless you include a `TracingProcessor` that does so.
 
+### Count model calls and tool attempts
+
+With tracing enabled, implement these optional callbacks on a `TracingProcessor` to track work per agent span. Each callback receives a read-only `AgentRunRef`. Use its `traceId` and `spanId` together as the key for your counters.
+
+- `onAgentRunStart(agent)` lets you initialize counters even if the agent makes no model calls. On resume, the runner invokes this callback before running approved tools. Keep existing counts if the runner reuses the same agent span.
+- `onModelCallStart(agent)` runs once before the first attempt of each logical model call. Retries do not trigger another start.
+- `onModelCallEnd(agent, usage)` receives a copy of the usage counters the runner recorded for that call, including usage from retries and failed attempts. If the runner records no usage, it skips this callback.
+- `onLocalToolStart(agent)` runs after the runner and agent start hooks return for a local function, computer, shell, or apply-patch tool. Count this as an attempt. Argument validation or an input guardrail can still prevent a function tool's `execute` callback from running.
+
+The runner invokes these four callbacks synchronously. Initialize counters in `onAgentRunStart` because the runner can start work before an asynchronous `onSpanStart` handler for the agent span finishes. Manual spans and runs with tracing disabled do not trigger these four callbacks.
+
+To [count function executions](/openai-agents-js/guides/agents#count-function-executions), record each call when `execute` starts. Count successes separately when your application confirms that the operation succeeded.
+
 ## External tracing processors list
 
 - [AgentOps](https://docs.agentops.ai/v2/usage/typescript-sdk#openai-agents-integration)
