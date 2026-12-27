@@ -8,7 +8,6 @@ import logger from '../src/logger';
 
 describe('Runner GPT-5-and-newer settings', () => {
   beforeEach(() => {
-    vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-5.6-luna');
     setTracingDisabled(true);
   });
 
@@ -30,11 +29,13 @@ describe('Runner GPT-5-and-newer settings', () => {
   }[] = [
     ...(['low', 'high'] as const).map((effort) => ({
       name: `provider reasoning ${effort}`,
+      model: 'gpt-6-astra',
       settings: { providerData: { reasoning: { effort, summary: 'auto' } } },
       expectedReasoning: { effort, summary: 'auto' },
     })),
     {
       name: 'mixed reasoning with provider overrides',
+      model: 'gpt-6-astra',
       settings: {
         reasoning: { effort: 'high', summary: 'auto', mode: 'pro' },
         providerData: { reasoning: { effort: 'low' } },
@@ -42,7 +43,12 @@ describe('Runner GPT-5-and-newer settings', () => {
       expectedReasoning: { effort: 'low', summary: 'auto', mode: 'pro' },
     },
     {
+      name: 'the built-in Luna default without a reasoning override',
+      expectedVerbosity: 'low',
+    },
+    {
       name: 'Astra defaults',
+      model: 'gpt-6-astra',
       expectedReasoning: { effort: 'low' },
       expectedVerbosity: 'low',
     },
@@ -134,16 +140,14 @@ describe('Runner GPT-5-and-newer settings', () => {
       async ({
         settings,
         expectedReasoning,
-        model,
+        model: selectedModel,
         modelSource,
         prompt,
         runnerSettings,
         defaultModel,
         expectedVerbosity,
       }) => {
-        if (defaultModel) vi.stubEnv('OPENAI_DEFAULT_MODEL', defaultModel);
-        const selectedModel =
-          model ?? (defaultModel ? undefined : 'gpt-6-astra');
+        vi.stubEnv('OPENAI_DEFAULT_MODEL', defaultModel);
         const originalSettings = structuredClone(settings);
         const originalRunnerSettings = structuredClone(runnerSettings);
         const promptCallback =
@@ -211,7 +215,7 @@ describe('Runner GPT-5-and-newer settings', () => {
         expect(bodies[0].model).toBe(
           prompt && !selectedModel
             ? undefined
-            : (selectedModel ?? defaultModel),
+            : (selectedModel ?? defaultModel ?? 'gpt-6-luna'),
         );
         if (prompt) expect(bodies[0].prompt).toBeDefined();
         if (promptCallback) expect(promptCallback).toHaveBeenCalledTimes(1);
@@ -227,6 +231,7 @@ describe('Runner GPT-5-and-newer settings', () => {
     'keeps defaults when Chat Completions ignores a prompt (stream=%s)',
     async (stream) => {
       const bodies: Record<string, any>[] = [];
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-5.6-luna');
       const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const message = { role: 'assistant', content: '391' };
       // Capture client serialization for the adapter that ignores reusable prompts.

@@ -25,10 +25,12 @@ import { Usage } from '../src/usage';
 
 describe('Agent', () => {
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
   it('should create an agent with default values', () => {
+    vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
     const agent = new Agent({ name: 'TestAgent' });
 
     expect(agent.name).toBe('TestAgent');
@@ -37,7 +39,6 @@ describe('Agent', () => {
     expect(agent.handoffs).toEqual([]);
     expect(agent.model).toBe('');
     expect(agent.modelSettings).toEqual({
-      reasoning: { effort: 'none' },
       text: { verbosity: 'low' },
     });
     expect(agent.tools).toEqual([]);
