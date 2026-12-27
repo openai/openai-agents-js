@@ -628,6 +628,8 @@ export type ModelRequest = {
     onDispatch?: () => void;
     runnerManagedRetry?: boolean;
     guardedHandoff?: boolean;
+    // Only the provider selected the model, without an agent, runner or prompt override.
+    modelImplicit?: boolean;
     // Undefined when the merged settings supplied no effort before legacy cleanup.
     reasoningEffortImplicit?: boolean;
     tracingParent?: Span<any> | Trace;

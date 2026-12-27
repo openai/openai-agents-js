@@ -42,7 +42,10 @@ import {
 
 import { protocol } from '@openai/agents-core';
 import { getOpenAIRetryAdvice } from './retryAdvice';
-import { normalizePromptCacheRetention } from './utils/modelSettings';
+import {
+  normalizePromptCacheRetention,
+  shouldDefaultLunaSamplingEffort,
+} from './utils/modelSettings';
 import type { OpenAIClient } from './openaiClient';
 import {
   contentFilterRefusal,
@@ -872,13 +875,18 @@ export class OpenAIChatCompletionsModel implements Model {
     };
 
     // These Chat Completions models require non-reasoning mode for function tools.
-    if (
+    const defaultForTools =
       (requestData.model === 'gpt-6-sol' ||
         requestData.model === 'gpt-6-luna') &&
       requestData.tools === tools &&
       (requestInternal?.reasoningEffortImplicit ??
         request.modelSettings.reasoning?.effort === undefined) &&
-      request.modelSettings.providerData?.reasoning_effort === undefined &&
+      request.modelSettings.providerData?.reasoning_effort === undefined;
+    const defaultForSampling =
+      requestData.reasoning_effort === undefined &&
+      shouldDefaultLunaSamplingEffort(request, requestData, 'chat_completions');
+    if (
+      (defaultForTools || defaultForSampling) &&
       isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')
     ) {
       requestData.reasoning_effort = 'none';
