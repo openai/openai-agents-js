@@ -4173,6 +4173,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       modelSettings.reasoning?.effort !== undefined ||
       modelSettings.providerData?.reasoning_effort !== undefined;
     const modelRequestInternal = {
+      modelImplicit: !explicitlyModelSet && !promptOwnsModel,
       reasoningEffortImplicit: hasReasoningEffort
         ? implicitModelSettings?.reasoning?.effort !== undefined &&
           !hasExplicitTopLevelReasoningEffort(this.config.modelSettings) &&

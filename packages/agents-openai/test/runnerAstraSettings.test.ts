@@ -24,6 +24,8 @@ describe('Runner GPT-5-and-newer settings', () => {
     prompt?: Agent['prompt'];
     runnerSettings?: ModelSettings;
     defaultModel?: string;
+    baseURL?: string;
+    expectedFields?: Record<string, unknown>;
     expectedVerbosity?: string;
     expectedReasoning?: Record<string, unknown>;
   }[] = [
@@ -45,6 +47,81 @@ describe('Runner GPT-5-and-newer settings', () => {
     {
       name: 'the built-in Luna default without a reasoning override',
       expectedVerbosity: 'low',
+    },
+    {
+      name: 'zero temperature on the runner with default Luna',
+      runnerSettings: { temperature: 0 },
+      expectedFields: { temperature: 0 },
+      expectedReasoning: { effort: 'none' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'agent sampling with Luna selected by the environment',
+      defaultModel: 'gpt-6-luna',
+      settings: { topP: 0.85 },
+      expectedFields: { top_p: 0.85 },
+      expectedReasoning: { effort: 'none' },
+    },
+    {
+      name: 'provider logprobs on default Luna',
+      settings: { providerData: { top_logprobs: 3 } },
+      expectedFields: { top_logprobs: 3 },
+      expectedReasoning: { effort: 'none' },
+    },
+    {
+      name: 'logprobs requested through the transport body',
+      settings: {
+        providerData: {
+          extraBody: { include: ['message.output_text.logprobs'] },
+        },
+      },
+      expectedFields: { include: ['message.output_text.logprobs'] },
+      expectedReasoning: { effort: 'none' },
+    },
+    {
+      name: 'sampling cleared by a transport override',
+      settings: {
+        temperature: 0,
+        providerData: { extra_body: { temperature: null } },
+      },
+      expectedFields: { temperature: null },
+    },
+    {
+      name: 'explicit reasoning alongside sampling',
+      runnerSettings: { reasoning: { effort: 'high' } },
+      settings: { temperature: 0 },
+      expectedReasoning: { effort: 'high' },
+    },
+    {
+      name: 'provider-owned reasoning without effort',
+      settings: {
+        temperature: 0,
+        providerData: { reasoning: { summary: 'auto' } },
+      },
+      expectedReasoning: { summary: 'auto' },
+    },
+    {
+      name: 'transport-owned reasoning with sampling',
+      settings: {
+        topP: 0.5,
+        providerData: { extraBody: { reasoning: { effort: 'high' } } },
+      },
+      expectedReasoning: { effort: 'high' },
+    },
+    {
+      name: 'explicit Luna with sampling',
+      model: 'gpt-6-luna',
+      settings: { temperature: 0 },
+    },
+    {
+      name: 'prompt-owned model with sampling',
+      prompt: { promptId: 'pmpt_sampling' },
+      settings: { temperature: 0 },
+    },
+    {
+      name: 'a compatible endpoint with sampling',
+      baseURL: 'https://compatible.example/v1',
+      settings: { temperature: 0 },
     },
     {
       name: 'Astra defaults',
@@ -146,6 +223,8 @@ describe('Runner GPT-5-and-newer settings', () => {
         runnerSettings,
         defaultModel,
         expectedVerbosity,
+        expectedFields,
+        baseURL,
       }) => {
         vi.stubEnv('OPENAI_DEFAULT_MODEL', defaultModel);
         const originalSettings = structuredClone(settings);
@@ -171,6 +250,7 @@ describe('Runner GPT-5-and-newer settings', () => {
         // Exercise client serialization; a ScriptedModel bypasses the provider wire boundary.
         const client = new OpenAI({
           apiKey: 'test-key',
+          baseURL: baseURL ?? 'https://api.openai.com/v1',
           fetch: async (_url, init) => {
             bodies.push(JSON.parse(init!.body as string));
             return new Response(
@@ -220,6 +300,7 @@ describe('Runner GPT-5-and-newer settings', () => {
         if (prompt) expect(bodies[0].prompt).toBeDefined();
         if (promptCallback) expect(promptCallback).toHaveBeenCalledTimes(1);
         expect(bodies[0].stream).toBe(stream);
+        if (expectedFields) expect(bodies[0]).toMatchObject(expectedFields);
         expect(bodies[0].reasoning).toEqual(expectedReasoning);
         expect(bodies[0].text?.verbosity).toBe(expectedVerbosity);
         expect(settings).toEqual(originalSettings);
@@ -227,45 +308,116 @@ describe('Runner GPT-5-and-newer settings', () => {
       },
     );
   });
+
+  function chatClient(stream: boolean, bodies: Record<string, any>[]) {
+    const message = { role: 'assistant', content: '391' };
+    // Capture client serialization at the Chat Completions boundary.
+    return new OpenAI({
+      baseURL: 'https://api.openai.com/v1',
+      apiKey: 'test-key',
+      fetch: async (_url, init) => {
+        const body = JSON.parse(init!.body as string);
+        bodies.push(body);
+        const response = {
+          id: 'chatcmpl_prompt',
+          object: 'chat.completion',
+          created: 1,
+          model: body.model,
+          choices: [{ index: 0, message, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        };
+        const chunk = {
+          ...response,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: message, finish_reason: 'stop' }],
+        };
+        return new Response(
+          stream
+            ? `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
+            : JSON.stringify(response),
+          {
+            headers: {
+              'content-type': stream ? 'text/event-stream' : 'application/json',
+            },
+          },
+        );
+      },
+    });
+  }
+
+  it.each([false, true])(
+    'defaults Chat effort only for sampling on implicit Luna (stream=%s)',
+    async (stream) => {
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+      const bodies: Record<string, any>[] = [];
+      const modelProvider = new OpenAIProvider({
+        openAIClient: chatClient(stream, bodies),
+        useResponses: false,
+      });
+      const agent = new Agent({ name: 'Chat' });
+      async function runChat(modelSettings?: ModelSettings, target = agent) {
+        const runner = new Runner({
+          modelProvider,
+          modelSettings,
+          tracingDisabled: true,
+        });
+        const result = stream
+          ? await runner.run(target, 'Hi', { stream: true })
+          : await runner.run(target, 'Hi');
+        if ('completed' in result) await result.completed;
+        expect(result.finalOutput).toBe('391');
+        expect(bodies).toHaveLength(1);
+        return bodies.pop()!;
+      }
+
+      expect(await runChat({ temperature: 0 })).toMatchObject({
+        model: 'gpt-6-luna',
+        temperature: 0,
+        reasoning_effort: 'none',
+        verbosity: 'low',
+        stream,
+      });
+      expect(await runChat()).not.toHaveProperty('reasoning_effort');
+      const sampled = new Agent({
+        name: 'Sample',
+        modelSettings: { topP: 0.85 },
+      });
+      expect(await runChat(undefined, sampled)).toMatchObject({
+        top_p: 0.85,
+        reasoning_effort: 'none',
+      });
+      expect(await runChat({ providerData: { logprobs: true } })).toMatchObject(
+        {
+          logprobs: true,
+          reasoning_effort: 'none',
+        },
+      );
+      expect(
+        await runChat({ providerData: { logprobs: false } }),
+      ).not.toHaveProperty('reasoning_effort');
+      expect(
+        await runChat({ temperature: 0, reasoning: { effort: null } }),
+      ).not.toHaveProperty('reasoning_effort');
+      expect(
+        await runChat({
+          temperature: 0,
+          providerData: { reasoning_effort: 'high' },
+        }),
+      ).toHaveProperty('reasoning_effort', 'high');
+      expect(
+        await runChat({ temperature: 0, providerData: { model: 'gpt-6-sol' } }),
+      ).not.toHaveProperty('reasoning_effort');
+      expect(agent.modelSettings.reasoning).toBeUndefined();
+    },
+  );
+
   it.each([false, true])(
     'keeps defaults when Chat Completions ignores a prompt (stream=%s)',
     async (stream) => {
       const bodies: Record<string, any>[] = [];
       vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-5.6-luna');
       const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-      const message = { role: 'assistant', content: '391' };
-      // Capture client serialization for the adapter that ignores reusable prompts.
-      const client = new OpenAI({
-        apiKey: 'test-key',
-        fetch: async (_url, init) => {
-          bodies.push(JSON.parse(init!.body as string));
-          const response = {
-            id: 'chatcmpl_prompt',
-            object: 'chat.completion',
-            created: 1,
-            model: 'gpt-5.6-luna',
-            choices: [{ index: 0, message, finish_reason: 'stop' }],
-            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-          };
-          const chunk = {
-            ...response,
-            object: 'chat.completion.chunk',
-            choices: [{ index: 0, delta: message, finish_reason: 'stop' }],
-          };
-          return new Response(
-            stream
-              ? `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
-              : JSON.stringify(response),
-            {
-              headers: {
-                'content-type': stream
-                  ? 'text/event-stream'
-                  : 'application/json',
-              },
-            },
-          );
-        },
-      });
+      const client = chatClient(stream, bodies);
       const runner = new Runner({
         modelProvider: new OpenAIProvider({
           openAIClient: client,

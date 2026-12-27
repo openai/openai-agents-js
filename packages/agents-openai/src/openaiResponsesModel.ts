@@ -62,7 +62,10 @@ import {
 } from './responsesTransportUtils';
 import type { OpenAIClient } from './openaiClient';
 import { camelOrSnakeToSnakeCase } from './utils/providerData';
-import { normalizePromptCacheRetention } from './utils/modelSettings';
+import {
+  normalizePromptCacheRetention,
+  shouldDefaultLunaSamplingEffort,
+} from './utils/modelSettings';
 import {
   normalizeInstructions,
   searchParamsToAuthHeaderQuery,
@@ -1873,6 +1876,15 @@ export class OpenAIResponsesModel implements Model {
       ...requestData,
       ...this._getResponsesCreateRequestOverrides(request, requestData),
     };
+
+    if (
+      requestData.reasoning === undefined &&
+      transportOverrides.extraBody?.model === undefined &&
+      shouldDefaultLunaSamplingEffort(request, requestData, 'responses') &&
+      this._usesOfficialOpenAIEndpoint()
+    ) {
+      requestData.reasoning = { effort: 'none' };
+    }
 
     // Keep the transport mode aligned with the calling path even if extra_body includes stream.
     requestData.stream = stream;
