@@ -11,7 +11,7 @@ const execa = execaBase({
   env: createIntegrationSubprocessEnv(),
 });
 
-describe.sequential('Node.js published SDK behavior', () => {
+describe('Node.js published SDK behavior', { concurrent: false }, () => {
   beforeAll(async () => {
     console.log('[node-sdk-behavior] Removing node_modules');
     await rm(`${fixtureDirectory}/node_modules`, {
