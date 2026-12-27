@@ -1892,8 +1892,12 @@ export class OpenAIResponsesModel implements Model {
 
     if (
       requestData.reasoning === undefined &&
-      transportOverrides.extraBody?.model === undefined &&
-      shouldDefaultLunaSamplingEffort(request, requestData, 'responses') &&
+      shouldDefaultLunaSamplingEffort(
+        request,
+        effectiveRequestModel,
+        requestData,
+        'responses',
+      ) &&
       this._usesOfficialOpenAIEndpoint()
     ) {
       requestData.reasoning = { effort: 'none' };

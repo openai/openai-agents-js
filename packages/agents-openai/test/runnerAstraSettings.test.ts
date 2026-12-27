@@ -24,6 +24,7 @@ describe('Runner GPT-5-and-newer settings', () => {
     prompt?: Agent['prompt'];
     runnerSettings?: ModelSettings;
     defaultModel?: string;
+    expectedModel?: string;
     baseURL?: string;
     expectedFields?: Record<string, unknown>;
     expectedVerbosity?: string;
@@ -54,6 +55,37 @@ describe('Runner GPT-5-and-newer settings', () => {
       expectedFields: { temperature: 0 },
       expectedReasoning: { effort: 'none' },
       expectedVerbosity: 'low',
+    },
+    {
+      name: 'default Luna repeated in provider data',
+      settings: { temperature: 0, providerData: { model: 'gpt-6-luna' } },
+      expectedFields: { temperature: 0 },
+      expectedReasoning: { effort: 'none' },
+    },
+    {
+      name: 'default Luna repeated in the transport body',
+      settings: {
+        temperature: 0,
+        providerData: { extraBody: { model: 'gpt-6-luna' } },
+      },
+      expectedFields: { temperature: 0 },
+      expectedReasoning: { effort: 'none' },
+    },
+    {
+      name: 'a transport override from default Luna to Sol',
+      settings: {
+        temperature: 0,
+        providerData: { extraBody: { model: 'gpt-6-sol' } },
+      },
+      expectedModel: 'gpt-6-sol',
+      expectedFields: { temperature: 0 },
+    },
+    {
+      name: 'a provider override from default Sol to Luna',
+      defaultModel: 'gpt-6-sol',
+      settings: { temperature: 0, providerData: { model: 'gpt-6-luna' } },
+      expectedModel: 'gpt-6-luna',
+      expectedFields: { temperature: 0 },
     },
     {
       name: 'agent sampling with Luna selected by the environment',
@@ -222,6 +254,7 @@ describe('Runner GPT-5-and-newer settings', () => {
         prompt,
         runnerSettings,
         defaultModel,
+        expectedModel,
         expectedVerbosity,
         expectedFields,
         baseURL,
@@ -295,7 +328,7 @@ describe('Runner GPT-5-and-newer settings', () => {
         expect(bodies[0].model).toBe(
           prompt && !selectedModel
             ? undefined
-            : (selectedModel ?? defaultModel ?? 'gpt-6-luna'),
+            : (expectedModel ?? selectedModel ?? defaultModel ?? 'gpt-6-luna'),
         );
         if (prompt) expect(bodies[0].prompt).toBeDefined();
         if (promptCallback) expect(promptCallback).toHaveBeenCalledTimes(1);
@@ -407,6 +440,19 @@ describe('Runner GPT-5-and-newer settings', () => {
       expect(
         await runChat({ temperature: 0, providerData: { model: 'gpt-6-sol' } }),
       ).not.toHaveProperty('reasoning_effort');
+      const repeatLuna = {
+        temperature: 0,
+        providerData: { model: 'gpt-6-luna' },
+      };
+      expect(await runChat(repeatLuna)).toMatchObject({
+        model: 'gpt-6-luna',
+        temperature: 0,
+        reasoning_effort: 'none',
+      });
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-6-sol');
+      const switched = await runChat(repeatLuna);
+      expect(switched).toMatchObject({ model: 'gpt-6-luna', temperature: 0 });
+      expect(switched).not.toHaveProperty('reasoning_effort');
       expect(agent.modelSettings.reasoning).toBeUndefined();
     },
   );

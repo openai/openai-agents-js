@@ -13,6 +13,7 @@ import {
   ModelBehaviorError,
   Agent,
   run,
+  Runner,
   RunState,
   RunInputQueue,
   type ModelRequest,
@@ -23,6 +24,7 @@ import {
   withTrace,
 } from '@openai/agents-core';
 import { HEADERS } from '../src/defaults';
+import { OpenAIProvider } from '../src/openaiProvider';
 import { OpenAIResponsesWSModel } from '../src/openaiResponsesModel';
 import { ResponsesWebSocketConnection } from '../src/responsesWebSocketConnection';
 
@@ -615,6 +617,60 @@ describe('OpenAIResponsesWSModel', () => {
     } finally {
       await model.close();
       vi.useRealTimers();
+    }
+  });
+
+  it('keeps sampling defaults when extra_body repeats Luna on the socket', async () => {
+    const client = createFakeClient();
+    client.baseURL = 'https://api.openai.com/v1';
+    const modelProvider = new OpenAIProvider({
+      openAIClient: client,
+      useResponsesWebSocket: true,
+    });
+    // Capture the serialized frame after the transport applies body overrides.
+    const frames: unknown[] = [];
+    TestWebSocket.onCreate = (socket) =>
+      socket.onSend((raw) => {
+        frames.push(JSON.parse(raw));
+        socket.queueJSON({
+          type: 'response.completed',
+          sequence_number: 0,
+          response: {
+            id: 'resp_luna',
+            output: [
+              {
+                type: 'message',
+                id: 'msg_1',
+                role: 'assistant',
+                status: 'completed',
+                content: [{ type: 'output_text', text: 'hello' }],
+              },
+            ],
+          },
+        });
+      });
+    vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+    try {
+      const runner = new Runner({ modelProvider, tracingDisabled: true });
+      const agent = new Agent({
+        name: 'Worker',
+        modelSettings: {
+          temperature: 0,
+          providerData: { extra_body: { model: 'gpt-6-luna' } },
+        },
+      });
+      await runner.run(agent, 'Hi');
+      expect(frames).toMatchObject([
+        {
+          type: 'response.create',
+          model: 'gpt-6-luna',
+          temperature: 0,
+          reasoning: { effort: 'none' },
+        },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+      await modelProvider.close();
     }
   });
 
