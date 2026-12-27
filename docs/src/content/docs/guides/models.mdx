@@ -390,9 +390,21 @@ Some failures are never retried automatically:
 - Streamed runs after any visible event or raw model event has already been emitted.
 - Provider advice that marks replay as unsafe.
 
-Stateful follow-up requests using `previousResponseId` or `conversationId` are also treated more conservatively. For those requests, non-provider predicates such as `networkError()` or `httpStatus([500])` are not enough by themselves. The retry policy must include a replay-safe approval from the provider, typically via `retryPolicies.providerSuggested()`.
+When `replaySafety` is `'unknown'`, the runner blocks retries for the following requests.
+
+- A follow-up request that uses `previousResponseId` or `conversationId`.
+- A request that offers a hosted MCP tool, even on the first turn.
+- A request that sends an MCP approval response (`mcp_approval_response`), even if the request no longer offers the tool.
+
+For these requests, a match from `networkError()` or `httpStatus([500])` is insufficient. Even when `retryPolicies.providerSuggested()` recommends a retry, the provider must also indicate that replay is safe. Setting `approveUnsafeReplay: true` cannot override an unknown classification.
+
+The runner checks the tools and input in its model request. These checks do not cover hosted MCP tools or approval responses added only through `modelSettings.providerData`, including `extraBody`.
 
 An application can override a provider's unsafe classification for a non-streaming request by returning `{ retry: true, approveUnsafeReplay: true }`. This is an explicit acknowledgement that the earlier request may already have been accepted and that retrying can duplicate a response or other provider-side work. Use it only when your application can tolerate that outcome. It does not override abort handling, a streamed request that emitted an event, or an unsafe streamed replay. When you compose policies with `retryPolicies.any(...)` or `retryPolicies.all(...)`, the approval is preserved only when a returned decision explicitly sets `approveUnsafeReplay: true`.
+
+If a request times out after the client sends it, a hosted MCP tool may already have performed the action. Even if the service returns no result when you check, the action may still be in progress or the lookup may be out of date.
+
+If the service uses idempotency keys to prevent duplicates, reuse the same key and action parameters while that guarantee lasts. Otherwise, retry only after the service confirms that earlier attempts did not perform the action and can no longer do so. See the [booking example](/openai-agents-js/guides/running-agents#exceptions).
 
 #### Runner and agent merge behavior
 
