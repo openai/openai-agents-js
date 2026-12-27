@@ -13,7 +13,7 @@ import {
   OpenAIResponsesWSModel,
 } from './openaiResponsesModel';
 import { OpenAIChatCompletionsModel } from './openaiChatCompletionsModel';
-import type { OpenAIClient } from './openaiClient';
+import { providerOwnedClients, type OpenAIClient } from './openaiClient';
 
 /**
  * Options for OpenAIProvider.
@@ -83,7 +83,6 @@ export class OpenAIProvider implements ModelProvider {
    * never actually use the client.
    */
   #getClient(): OpenAI {
-    // If the constructor does not accept the OpenAI client,
     if (!this.#client) {
       const hasProviderClientOptions = [
         this.#options.apiKey,
@@ -91,18 +90,19 @@ export class OpenAIProvider implements ModelProvider {
         this.#options.organization,
         this.#options.project,
       ].some((value) => typeof value !== 'undefined');
-      this.#client =
-        // Provider-specific construction options take precedence over the SDK-wide default client.
-        (!hasProviderClientOptions
-          ? (getDefaultOpenAIClient() as OpenAI | undefined)
-          : undefined) ??
-        // and then manually creates a new one.
-        new OpenAI({
+      // Provider-specific options take precedence over the SDK-wide default client.
+      if (!hasProviderClientOptions) {
+        this.#client = getDefaultOpenAIClient<OpenAI>();
+      }
+      if (!this.#client) {
+        this.#client = new OpenAI({
           apiKey: this.#options.apiKey ?? getDefaultOpenAIKey(),
           baseURL: this.#options.baseURL,
           organization: this.#options.organization,
           project: this.#options.project,
         });
+        providerOwnedClients.add(this.#client);
+      }
     }
     return this.#client;
   }
