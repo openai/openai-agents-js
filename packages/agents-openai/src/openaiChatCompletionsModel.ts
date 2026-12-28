@@ -894,7 +894,12 @@ export class OpenAIChatCompletionsModel implements Model {
       request.modelSettings.providerData?.reasoning_effort === undefined;
     const defaultForSampling =
       requestData.reasoning_effort === undefined &&
-      shouldDefaultLunaSamplingEffort(request, requestData, 'chat_completions');
+      shouldDefaultLunaSamplingEffort(
+        request,
+        this.#model,
+        requestData,
+        'chat_completions',
+      );
     if (
       (defaultForTools || defaultForSampling) &&
       isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')

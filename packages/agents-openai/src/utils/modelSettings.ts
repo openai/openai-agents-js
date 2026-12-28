@@ -3,6 +3,7 @@ import type { ModelRequest } from '@openai/agents-core';
 // Check the serialized fields after provider and transport overrides have been applied.
 export function shouldDefaultLunaSamplingEffort(
   request: ModelRequest,
+  selectedModel: string | undefined,
   body: Record<string, unknown>,
   api: 'responses' | 'chat_completions',
 ): boolean {
@@ -11,8 +12,8 @@ export function shouldDefaultLunaSamplingEffort(
   )._internal;
   if (
     !internal?.modelImplicit ||
-    body.model !== 'gpt-6-luna' ||
-    request.modelSettings.providerData?.model !== undefined ||
+    selectedModel !== 'gpt-6-luna' ||
+    body.model !== selectedModel ||
     request.modelSettings.reasoning !== undefined
   ) {
     return false;
