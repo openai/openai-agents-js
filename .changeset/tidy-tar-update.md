@@ -2,4 +2,4 @@
 '@openai/agents-core': patch
 ---
 
-fix: update tar to 8.1.8 for sandbox archive handling
+fix(deps): bump tar from 8.1.8 to 8.1.9
