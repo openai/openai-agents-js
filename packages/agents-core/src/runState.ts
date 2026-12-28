@@ -8345,34 +8345,93 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         stateJson.sandbox as SerializedSandboxState,
       )
     : undefined;
+  // A completed transfer advances the run to the destination, but the saved
+  // plan still belongs to the source. Pending approvals keep their own step.
+  const saved = stateJson.lastProcessedResponse;
+  const transfer =
+    state._currentStep?.type === 'next_step_run_again' && saved?.handoffs.length
+      ? saved.newItems.find((item) => item.type === 'handoff_call_item')
+      : undefined;
+  // A callback can transfer back to the same agent. Use the committed
+  // output, which also survives handoff filters, to distinguish a successful
+  // transfer from an error returned to the model.
+  const output =
+    transfer &&
+    state._completedToolInvocationEvidence
+      .get(resolveSerializedAgent(transfer.agent, agentMap))
+      ?.get(transfer.rawItem.callId)?.items[1];
+  const completedTransfer =
+    output instanceof RunHandoffOutputItem &&
+    output.targetAgent === currentAgent;
+  if (
+    completedTransfer &&
+    identities?.unresolvedApprovalIds.has(
+      stateJson.currentAgent.identity ?? stateJson.currentAgent.name,
+    )
+  ) {
+    throwCurrentResponseOwnershipError('ambiguous handoff destination');
+  }
+  const pendingResponse = completedTransfer ? undefined : saved;
   const capabilitySnapshotsByAgent = await rehydrateToolSearchRuntimeTools(
     state,
     {
       agentMap,
       schemaVersion,
-      serializedProcessedResponse: stateJson.lastProcessedResponse,
+      serializedProcessedResponse: pendingResponse,
       prepareCurrentAgentForLegacyApprovals:
         !schemaVersionSupportsV116State(schemaVersion) &&
         shouldRestoreSerializedContext &&
         Object.keys(stateJson.context.approvals).length > 0,
     },
   );
-  const currentCapabilitySnapshot = capabilitySnapshotsByAgent.get(
-    state._currentAgent as Agent<TContext, any>,
-  );
-  state._lastProcessedResponse = stateJson.lastProcessedResponse
-    ? await deserializeProcessedResponse(
-        agentMap,
-        state,
-        stateJson.lastProcessedResponse,
-        {
-          executionTools: currentCapabilitySnapshot!.availableTools,
-          executionHandoffs: currentCapabilitySnapshot!.handoffs,
-          executionFunctionToolsByCallId:
-            currentCapabilitySnapshot!.functionToolsByCallId,
-        },
-      )
-    : undefined;
+  if (pendingResponse) {
+    const snapshot = capabilitySnapshotsByAgent.get(currentAgent)!;
+    state._lastProcessedResponse = await deserializeProcessedResponse(
+      agentMap,
+      state,
+      pendingResponse,
+      {
+        executionTools: snapshot.availableTools,
+        executionHandoffs: snapshot.handoffs,
+        executionFunctionToolsByCallId: snapshot.functionToolsByCallId,
+      },
+    );
+  } else if (
+    completedTransfer &&
+    transfer &&
+    saved &&
+    saved.handoffs.length > 1 &&
+    getServerConversationOwner(state._conversationId, state._previousResponseId)
+  ) {
+    // Managed history still owes a result for each ignored call. These
+    // records supply call IDs only. An ignored target has no executed route
+    // to prove its ordinal among same-name agents on another worker.
+    const handoffs = saved.handoffs.map(({ toolCall, handoff }) => ({
+      toolCall,
+      handoff,
+    }));
+    const executionHandoffs = output.sourceAgent.handoffs
+      .map((entry) => getHandoff(entry))
+      .filter((entry) =>
+        handoffs.some(
+          ({ handoff }) =>
+            entry.toolName === handoff.toolName &&
+            entry.agentName === handoff.agentName,
+        ),
+      );
+    state._lastProcessedResponse = await deserializeProcessedResponse(
+      agentMap,
+      state,
+      {
+        newItems: [transfer],
+        handoffs,
+        functions: [],
+        toolsUsed: [],
+        computerActions: [],
+      },
+      { executionTools: [], executionHandoffs },
+    );
+  }
   restoreCurrentResponseProcessedOwnership(state, stateJson);
   restorePendingAgentToolRunAliases(
     state,
