@@ -2161,6 +2161,35 @@ describe('OpenAIRealtimeWebSocket', () => {
     ws.close();
   });
 
+  it('keeps default cancellation independent of an out-of-band response', async () => {
+    const ws = new OpenAIRealtimeWebSocket();
+    await connectForPlayback(ws);
+    emitServerEvent('response.created', { response: { id: 'voice' } });
+    const other = { id: 'other', conversation_id: null };
+    emitServerEvent('response.created', { response: other });
+    ws.sendEvent({ type: 'response.cancel', response_id: other.id });
+    emitServerEvent('response.done', { response: other });
+    ws.interrupt();
+    expect(sentPayloads()).toEqual([
+      { type: 'response.cancel', response_id: other.id },
+      { type: 'response.cancel' },
+    ]);
+    ws.close();
+  });
+
+  it('does not cancel twice when a parallel response starts during interruption', async () => {
+    const ws = new OpenAIRealtimeWebSocket();
+    await connectForPlayback(ws);
+    emitServerEvent('response.created', { response: { id: 'voice' } });
+    ws.interrupt();
+    emitServerEvent('response.created', {
+      response: { id: 'other', conversation_id: null },
+    });
+    ws.interrupt();
+    expect(sentPayloads()).toEqual([{ type: 'response.cancel' }]);
+    ws.close();
+  });
+
   it('defers follow-up response.create until response.done after interrupt', async () => {
     const ws = new OpenAIRealtimeWebSocket();
     const p = ws.connect({ apiKey: 'ek', model: 'm' });

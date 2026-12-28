@@ -195,9 +195,10 @@ describe('TwilioRealtimeTransportLayer', () => {
     expect(warnSpy).toHaveBeenCalledWith(
       'Invalid mark name received. Mark data is redacted.',
     );
-    transport.emit('response.created', {
+    transport.emit('*', {
+      type: 'response.created',
       response: { id: 'response-1' },
-    } as any);
+    });
     transport._interrupt(0);
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     expect(twilio.send).toHaveBeenCalledWith(
@@ -802,9 +803,10 @@ describe('TwilioRealtimeTransportLayer', () => {
         JSON.stringify({ event: 'mark', mark: { name: 'done:u' } }),
     });
 
-    transport.emit('response.created', {
+    transport.emit('*', {
+      type: 'response.created',
       response: { id: 'response-1' },
-    } as any);
+    });
     transport._interrupt(0);
 
     expect(twilio.send).toHaveBeenCalledWith(

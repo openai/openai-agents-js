@@ -185,6 +185,16 @@ export class OpenAIRealtimeWebSocket
     (event) => this.#sendEventNow(event),
     (error) => this._onError(error),
   );
+  // Parallel responses must not release or cancel the default conversation's turn.
+  // An untargeted cancel applies to that turn. Keep standalone response sequencing.
+  #controlsResponseSequence(responseId?: string) {
+    return (
+      !this.#defaultResponseId ||
+      !responseId ||
+      responseId === this.#defaultResponseId
+    );
+  }
+
   #resetAudioPlaybackState() {
     this.#currentPlayback = undefined;
     this._firstAudioTimestamp = undefined;
@@ -491,11 +501,13 @@ export class OpenAIRealtimeWebSocket
       const { data: parsed } = parseRealtimeEvent(message);
       // Session listeners can interrupt synchronously from agent_start or agent_end.
       if (parsed?.type === 'response.created') {
-        this.#responseCreateSequencer.markResponseCreated();
         const { id, audio } = parsed.response;
         // An untargeted response.cancel belongs to the default conversation.
         if (parsed.response.conversation_id !== null) {
           this.#defaultResponseId = id;
+        }
+        if (this.#controlsResponseSequence(id)) {
+          this.#responseCreateSequencer.markResponseCreated();
         }
         if (id) {
           this.#responseAudio.set(id, {
@@ -506,8 +518,10 @@ export class OpenAIRealtimeWebSocket
           });
         }
       } else if (parsed?.type === 'response.done') {
-        this.#responseCreateSequencer.markResponseDone();
         const { id } = parsed.response;
+        if (this.#controlsResponseSequence(id)) {
+          this.#responseCreateSequencer.markResponseDone();
+        }
         if (id) {
           this.#responseAudio.delete(id);
         }
@@ -765,7 +779,10 @@ export class OpenAIRealtimeWebSocket
       return;
     }
 
-    if (event.type === 'response.cancel') {
+    if (
+      event.type === 'response.cancel' &&
+      this.#controlsResponseSequence(event.response_id)
+    ) {
       this.#responseCreateSequencer.beginCancelResponse();
     }
 
