@@ -129,6 +129,12 @@ export function getFixedHandoffTarget(handoff: Handoff<any, any>) {
   return fixedTargets.get(handoff.onInvokeHandoff);
 }
 
+/** @internal A custom destination list supplements the primary registration. */
+export function getDeclaredHandoffTargets(handoff: Handoff<any, any>) {
+  if (!handoff.targetAgents?.length) return undefined;
+  return new Set([handoff.agent, ...handoff.targetAgents]);
+}
+
 // Clones preserve the enabled function unless explicitly overridden. Retain
 // boolean configuration without evaluating a dynamic predicate during restore.
 const booleanHandoffOptions = new WeakMap<
@@ -157,6 +163,12 @@ export type HandoffCloneOptions<
    * The agent that the cloned handoff should target.
    */
   agent?: Agent<TContext, TOutput>;
+
+  /**
+   * Replaces the possible RunState destinations. Pass an empty array to clear them.
+   * A clone that replaces only the agent has a fixed destination and drops inherited candidates.
+   */
+  targetAgents?: readonly Agent<TContext, TOutput>[];
 
   /**
    * The callback that should run when the cloned handoff is invoked.
@@ -282,6 +294,16 @@ export class Handoff<
   public agent: Agent<TContext, TOutput>;
 
   /**
+   * Additional destinations a custom callback can return. Declare the same
+   * agents when saving and restoring RunState, including inside agent tools.
+   * The callback still chooses the destination. This list neither restricts
+   * routing nor exposes more tools to the model.
+   * With a sandbox runtime, give additional sandbox agents distinct handoff
+   * paths so each workspace can be restored to its owner.
+   */
+  public targetAgents?: readonly Agent<TContext, TOutput>[];
+
+  /**
    * Returns a function tool definition that can be used to invoke the handoff.
    */
   getHandoffAsFunctionTool() {
@@ -313,9 +335,13 @@ export class Handoff<
           }
         : this.onInvokeHandoff);
     const cloned = new Handoff(agent, onInvokeHandoff);
-    if (overrides.agent && !overrides.onInvokeHandoff) {
+    const fixedReplacement = overrides.agent && !overrides.onInvokeHandoff;
+    if (fixedReplacement) {
       fixedTargets.set(onInvokeHandoff, agent);
     }
+    cloned.targetAgents =
+      overrides.targetAgents ??
+      (fixedReplacement ? undefined : this.targetAgents);
 
     cloned.agentName =
       overrides.agentName ??

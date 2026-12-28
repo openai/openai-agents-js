@@ -2262,6 +2262,169 @@ describe('nested approval restoration', () => {
   );
 
   it.each([
+    ['direct', 'approve'],
+    ['direct', 'reject'],
+    ['nested', 'approve'],
+    ['nested', 'reject'],
+    ['disabled additional', 'approve'],
+    ['disabled primary', 'approve'],
+    ['disabled registration', 'approve'],
+  ] as const)(
+    'restores a custom handoff target (%s, %s)',
+    async (mode, decision) => {
+      const nested = mode !== 'direct';
+      const primary = mode === 'disabled primary';
+      const route = vi.fn();
+      function graph(enabled = true) {
+        const selected = specialist(new ScriptedModel());
+        const support = new Agent({
+          name: 'Support',
+          model: new ScriptedModel(),
+        });
+        const deskModel = new ScriptedModel();
+        const transfer = handoff(primary ? selected.agent : support, {
+          toolNameOverride: 'route',
+          isEnabled: enabled,
+        }).clone({
+          onInvokeHandoff: () => {
+            route();
+            return selected.agent;
+          },
+          targetAgents:
+            mode === 'disabled registration'
+              ? undefined
+              : [primary ? support : selected.agent],
+        });
+        const desk = new Agent({
+          name: 'Desk',
+          model: deskModel,
+          handoffs:
+            mode === 'disabled registration'
+              ? [transfer, handoff(selected.agent, { isEnabled: false })]
+              : [transfer],
+        });
+        const managerModel = new ScriptedModel();
+        const root = nested
+          ? new Agent({
+              name: 'Manager',
+              model: managerModel,
+              tools: [
+                desk.asTool({
+                  toolName: 'ask_desk',
+                  toolDescription: 'Contact the desk',
+                }),
+              ],
+            })
+          : desk;
+        return { root, selected, deskModel, managerModel };
+      }
+      const runner = new Runner({ tracingDisabled: true });
+      const live = graph();
+      if (nested)
+        live.managerModel.enqueue([
+          functionCall('ask_desk', { input: 'Book' }, { callId: 'outer' }),
+        ]);
+      live.deskModel.enqueue([call('route', 'transfer')]);
+      live.selected.model.enqueue([call('book', 'ticket-42')]);
+      const paused = await runner.run(live.root, 'Book');
+      expect(
+        live.deskModel.lastCall?.request.handoffs.map((h) => h.toolName),
+      ).toEqual(['route']);
+      const fresh = graph(!primary && mode !== 'disabled additional');
+      const restored = await RunState.fromString(
+        fresh.root,
+        paused.state.toString(),
+      );
+      const [request] = restored.getInterruptions();
+      expect(request.agent).toBe(fresh.selected.agent);
+      expect(request.rawItem).toMatchObject({ callId: 'ticket-42' });
+      expect(route).toHaveBeenCalledOnce();
+      if (decision === 'approve') restored.approve(request);
+      else restored.reject(request, { message: 'Declined' });
+      fresh.selected.model.enqueue([message('Handled')]);
+      if (nested) fresh.managerModel.enqueue([message('Done')]);
+      const result = await runner.run(fresh.root, restored);
+      expect(result.finalOutput).toBe(nested ? 'Done' : 'Handled');
+      expect(result.interruptions).toHaveLength(0);
+      expect(result.state.hasPendingAgentToolRun('ask_desk', 'outer')).toBe(
+        false,
+      );
+      expect(fresh.selected.execute).toHaveBeenCalledTimes(
+        decision === 'approve' ? 1 : 0,
+      );
+      expect(fresh.selected.model.lastCall?.request.input).toContainEqual(
+        expect.objectContaining({
+          type: 'function_call_result',
+          callId: 'ticket-42',
+          output: expect.objectContaining({
+            text: decision === 'approve' ? 'booked' : 'Declined',
+          }),
+        }),
+      );
+      expect(live.selected.execute).not.toHaveBeenCalled();
+      expect(route).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('keeps candidate registrations out of pending transfers and model requests', async () => {
+    const desk = specialist();
+    const privateTarget = new Agent({ name: 'Private destination' });
+    const choose = vi.fn(() => privateTarget);
+    desk.agent.handoffs = [
+      handoff(new Agent({ name: 'Support' }), {
+        toolNameOverride: 'route',
+      }).clone({
+        onInvokeHandoff: choose,
+        targetAgents: [privateTarget],
+      }),
+    ];
+    desk.model.enqueue([call('book', 'ticket'), call('route', 'transfer')]);
+    const paused = await new Runner({ tracingDisabled: true }).run(
+      desk.agent,
+      'Book',
+    );
+    const saved = paused.state.toString();
+    expect(JSON.parse(saved).lastProcessedResponse.handoffs).toHaveLength(1);
+    expect(saved).not.toContain(privateTarget.name);
+    expect(JSON.stringify(desk.model.lastCall?.request.handoffs)).not.toContain(
+      privateTarget.name,
+    );
+    const restored = await RunState.fromString(desk.agent, saved);
+    expect(restored.getInterruptions()).toHaveLength(1);
+    expect(choose).not.toHaveBeenCalled();
+  });
+
+  it('rejects indistinguishable declared handoff owners before executing either tool', async () => {
+    const first = specialist();
+    const second = specialist();
+    const candidates = [first.agent, second.agent];
+    const root = new Agent({
+      name: 'Desk',
+      model: new ScriptedModel([[call('route', 'transfer')]]),
+      handoffs: [
+        handoff(new Agent({ name: 'Support' }), {
+          toolNameOverride: 'route',
+        }).clone({
+          onInvokeHandoff: () => second.agent,
+          targetAgents: candidates,
+        }),
+      ],
+    });
+    second.model.enqueue([call('book', 'ticket')]);
+    const paused = await new Runner({ tracingDisabled: true }).run(
+      root,
+      'Book',
+    );
+    const saved = paused.state.toString();
+    candidates.reverse();
+    await expect(RunState.fromString(root, saved)).rejects.toThrow(
+      /ambiguous nested approval/i,
+    );
+    expect(first.execute).not.toHaveBeenCalled();
+    expect(second.execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
     'filtered',
     'wrapper',
     'custom',
@@ -3392,6 +3555,38 @@ describe('nested approval restoration', () => {
     expect(
       (await RunState.fromString(manager, state.toString())).currentAgent,
     ).toBe(specialist);
+  });
+
+  it('preserves existing identities when a custom handoff adds a namesake', async () => {
+    const existing = new Agent({ name: 'Booking' });
+    const extra = new Agent({ name: 'Booking' });
+    const route = handoff(new Agent({ name: 'Support' })).clone({
+      onInvokeHandoff: () => extra,
+    });
+    const root = new Agent({
+      name: 'Desk',
+      handoffs: [route],
+      tools: toolNamespace({
+        name: 'team',
+        description: 'Team',
+        tools: [existing.asTool({ toolName: 'book', toolDescription: 'Book' })],
+      }),
+    });
+    const state = new RunState(new RunContext(), 'start', root, 3);
+    state.setCurrentAgent(existing);
+    const before = state.toString();
+    route.targetAgents = [existing, extra];
+    expect((await RunState.fromString(root, before)).currentAgent).toBe(
+      existing,
+    );
+    state.setCurrentAgent(extra);
+    const saved = state.toString();
+    route.targetAgents = [extra, existing];
+    expect((await RunState.fromString(root, saved)).currentAgent).toBe(extra);
+    route.targetAgents = [];
+    await expect(RunState.fromString(root, saved)).rejects.toThrow(
+      /Agent identity .* not found/,
+    );
   });
 
   it('reads name-only checkpoints when a namespaced agent shares the original name', async () => {

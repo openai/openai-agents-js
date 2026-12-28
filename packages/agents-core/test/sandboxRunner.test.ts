@@ -9530,8 +9530,117 @@ describe('sandbox runner integration', () => {
         [functionCall(back.toolName, {}, { callId: 'return' })],
       ]);
     }
-    return { agent, execute };
+    return { agent, worker, execute };
   }
+
+  it.each(['session', 'manifest'])(
+    'resumes the declared sandbox handoff with its own %s',
+    async (mode) => {
+      const client =
+        mode === 'session'
+          ? new ApprovalRetryClient(true)
+          : new ClientEnvironmentPreparingFakeSandboxClient();
+      const sandbox = { client };
+      function graph() {
+        const {
+          agent: first,
+          worker: second,
+          execute,
+        } = approvalHandoff('stop_on_first_tool');
+        first.name = second.name;
+        first.defaultManifest = new Manifest({ root: '/first' });
+        second.defaultManifest = new Manifest({ root: '/second' });
+        const transfer = handoff(new Agent({ name: 'Support' })).clone({
+          onInvokeHandoff: () => first,
+          targetAgents: [first],
+        });
+        const root = new Agent({
+          name: 'Desk',
+          handoffs: [transfer],
+          model: new ScriptedModel([
+            [functionCall(transfer.toolName, {}, { callId: 'route' })],
+          ]),
+        });
+        return { root, execute };
+      }
+      const paused = await run(graph().root, 'Hello', { sandbox });
+      const { root, execute } = graph();
+      const restored = await RunState.fromString(root, paused.state.toString());
+      restored.approve(restored.getInterruptions()[0]!);
+      client.startCalls.length = 0;
+      const result = await run(root, restored, { sandbox });
+      expect(result.finalOutput).toBe('approved');
+      expect(execute).toHaveBeenCalledOnce();
+      if (client instanceof ApprovalRetryClient) {
+        expect(client.startCalls).toEqual([
+          { sessionId: 'session-2', reason: 'resume' },
+        ]);
+      } else {
+        expect(
+          client.resumeOptions.map((o) => o.trustedManifest?.root),
+        ).toEqual(['/first', '/second']);
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'rejects ambiguous declared workspaces before opening a span or session (stream=%s)',
+    async (stream) => {
+      const processor = new RecordingTracingProcessor();
+      const startSpan = vi.spyOn(processor, 'onSpanStart');
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
+      const client = new ApprovalRetryClient(true);
+      const first = new SandboxAgent({ name: 'Worker' });
+      const transfer = handoff(new Agent({ name: 'Support' })).clone({
+        onInvokeHandoff: () => first,
+        targetAgents: [first, first.clone({})],
+      });
+      const root = new Agent({
+        name: 'Desk',
+        handoffs: [transfer],
+        model: new ScriptedModel(),
+      });
+      const sandbox = { client };
+      await expect(
+        stream
+          ? run(root, 'Hello', { sandbox, stream: true })
+          : run(root, 'Hello', { sandbox }),
+      ).rejects.toThrow(/distinct routes/);
+      expect(processor.tracesStarted).toHaveLength(1);
+      expect(processor.tracesEnded).toEqual(processor.tracesStarted);
+      expect(startSpan).not.toHaveBeenCalled();
+      expect(client.createCalls).toHaveLength(0);
+    },
+  );
+
+  it('rejects a workspace reached only through indistinguishable routers in either order', async () => {
+    const client = new ApprovalRetryClient(true);
+    const worker = new SandboxAgent({ name: 'Worker' });
+    const routers = ['left', 'right'].map(
+      (toolNameOverride) =>
+        new Agent({
+          name: 'Router',
+          handoffs: [handoff(worker, { toolNameOverride })],
+        }),
+    );
+    for (const order of [routers, [...routers].reverse()]) {
+      const root = new Agent({
+        name: 'Desk',
+        model: new ScriptedModel(),
+        handoffs: [
+          handoff(new Agent({ name: 'Support' })).clone({
+            onInvokeHandoff: () => routers[0]!,
+            targetAgents: order,
+          }),
+        ],
+      });
+      await expect(run(root, 'Hello', { sandbox: { client } })).rejects.toThrow(
+        /distinct routes/,
+      );
+    }
+    expect(client.createCalls).toHaveLength(0);
+  });
 
   function failRouterPersistenceLookup(client: ApprovalRetryClient) {
     return vi

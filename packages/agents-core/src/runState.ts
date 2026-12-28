@@ -10,6 +10,7 @@ import { Agent, type ToolUseBehavior } from './agent';
 import { getEnabledAgentTools } from './agentToolEnablement';
 import {
   getHandoff,
+  getDeclaredHandoffTargets,
   getFixedHandoffTarget,
   getStaticHandoffEnablement,
   type Handoff,
@@ -7295,9 +7296,13 @@ function recordedHandoffRoute(
             const enabled = getStaticHandoffEnablement(handoff);
             const agent = getFixedHandoffTarget(handoff);
             if (!agent) {
-              // A disabled callback could have selected any of the same-name
-              // recipients before the checkpoint was written.
-              if (enabled === false && !relativeApprovalOwners.has(to))
+              // A completed transfer to a declared destination survives
+              // deactivation. Keep all possibilities for relative owners.
+              if (
+                enabled === false &&
+                !relativeApprovalOwners.has(to) &&
+                !getDeclaredHandoffTargets(handoff)?.has(byIdentity.get(to)!)
+              )
                 continue;
               custom = true;
               if (
@@ -8954,7 +8959,11 @@ function serializeProcessedResponse<TContext>(
     handoffs: processedResponse.handoffs.map(
       ({ toolCall, handoff: processedHandoff }) => ({
         toolCall,
-        handoff: processedHandoff,
+        // A pending transfer stores its registration. Only the live host
+        // supplies possible destinations for the callback.
+        handoff: processedHandoff.targetAgents
+          ? { ...processedHandoff, targetAgents: undefined }
+          : processedHandoff,
         targetAgent: serializeAgentReference(
           processedHandoff.agent,
           agentIdentityKeys,

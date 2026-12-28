@@ -1,6 +1,6 @@
 import { Agent } from './agent';
 import { getAgentToolSource } from './agentToolSourceRegistry';
-import { getHandoff } from './handoff';
+import { getDeclaredHandoffTargets, getHandoff } from './handoff';
 import type { Tool } from './tool';
 import { getFunctionToolStateKey } from './toolIdentity';
 
@@ -35,9 +35,9 @@ export function buildAgentIdentityMap(
   };
   // Reserve released identities before considering namespaced copies. Even a
   // literal name like "Booking#2" must not renumber a previously reachable agent.
-  const original = collectAgentGraph(initialAgent, false);
+  const original = collectAgentGraph(initialAgent, 'original');
   const graph = original.copies.size
-    ? collectAgentGraph(initialAgent, true)
+    ? collectAgentGraph(initialAgent, 'copies')
     : undefined;
   assignAgentIdentities(
     original.agents,
@@ -50,6 +50,21 @@ export function buildAgentIdentityMap(
     // completed agent tool whose only remaining state is a saved grant.
     assignAgentIdentities(
       graph.agents.filter(({ agent }) => !identities.byAgent.has(agent)),
+      identities,
+    );
+  }
+  // Reserve both original and copied tool identities before adding routes
+  // that are reachable only through custom handoff declarations.
+  if (
+    (graph ?? original).agents.some(({ agent }) =>
+      agent.handoffs.some(
+        (entry) => !(entry instanceof Agent) && entry.targetAgents?.length,
+      ),
+    )
+  ) {
+    const expanded = collectAgentGraph(initialAgent, 'targets');
+    assignAgentIdentities(
+      expanded.agents.filter(({ agent }) => !identities.byAgent.has(agent)),
       identities,
     );
   }
@@ -143,9 +158,15 @@ function assignAgentIdentities(
   }
 }
 
+// Each agent tool starts its own sandbox runtime. Only handoff paths belong
+// to the current runtime, including handoffs below a declared destination.
+export function collectHandoffRoutes(initialAgent: Agent<any, any>) {
+  return collectAgentGraph(initialAgent, 'handoffs').agents;
+}
+
 function collectAgentGraph(
   initialAgent: Agent<any, any>,
-  includeCopies: boolean,
+  mode: 'original' | 'copies' | 'targets' | 'handoffs',
 ) {
   const agents: TraversedAgent[] = [];
   const visitedAgents = new Set<Agent<any, any>>();
@@ -182,8 +203,8 @@ function collectAgentGraph(
       deferred: deferredPath,
     });
 
-    if (includeCopies) {
-      enqueueGraphChildren(currentAgent, path, queue, deferred, copies);
+    if (mode !== 'original') {
+      enqueueGraphChildren(currentAgent, path, queue, deferred, copies, mode);
       continue;
     }
     visitOriginalChildren(currentAgent, (child) =>
@@ -192,7 +213,7 @@ function collectAgentGraph(
   }
   // A copied tool may delegate again. Its descendants can also have
   // released IDs through a plain alias. The set terminates cycles.
-  if (includeCopies) {
+  if (mode === 'copies') {
     for (const agent of copies)
       visitOriginalChildren(agent, (child) => copies.add(child));
   }
@@ -207,13 +228,14 @@ function enqueueGraphChildren(
   queue: AgentRoute[],
   deferred: AgentRoute[],
   copies: Set<Agent<any, any>>,
+  mode: 'copies' | 'targets' | 'handoffs',
 ) {
   // Current enablement governs future calls. It cannot identify the owner
   // of a completed call when two registrations share the same path.
   const routes = new Map<Agent<any, any>, string[]>();
   function add(
     target: Agent<any, any>,
-    kind: 'handoff' | 'tool',
+    kind: 'handoff' | 'tool' | 'target',
     key: string | undefined,
   ) {
     const keys = routes.get(target) ?? [];
@@ -222,10 +244,16 @@ function enqueueGraphChildren(
   }
 
   for (const entry of parent.handoffs) {
-    const { agent, toolName } = getHandoff(entry);
+    const handoff = getHandoff(entry);
+    const { agent, toolName } = handoff;
     if (agent) add(agent, 'handoff', toolName);
+    if (mode !== 'copies') {
+      for (const target of getDeclaredHandoffTargets(handoff) ?? []) {
+        if (target !== agent) add(target, 'target', toolName);
+      }
+    }
   }
-  for (const tool of parent.tools) {
+  for (const tool of mode === 'handoffs' ? [] : parent.tools) {
     if (tool.type !== 'function') continue;
     const source = getAgentToolSource(tool);
     if (!source) continue;

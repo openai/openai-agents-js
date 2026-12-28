@@ -155,6 +155,24 @@ describe('handoff()', () => {
 });
 
 describe('Handoff#clone', () => {
+  it('keeps custom destinations local and drops them on fixed retargeting', async () => {
+    const primary = new Agent({ name: 'Primary' });
+    const other = new Agent({ name: 'Other' });
+    const route = new Handoff(primary, () => other);
+    route.targetAgents = [other];
+    const clone = route.clone();
+    expect(clone.targetAgents?.[0]).toBe(other);
+    expect(clone.getHandoffAsFunctionTool()).toEqual(
+      route.getHandoffAsFunctionTool(),
+    );
+    const cleared = route.clone({ targetAgents: [] });
+    expect(cleared.targetAgents).toEqual([]);
+    expect(await cleared.onInvokeHandoff(new RunContext(), '{}')).toBe(other);
+    const fixed = route.clone({ agent: primary });
+    expect(fixed.targetAgents).toBeUndefined();
+    expect(await fixed.onInvokeHandoff(new RunContext(), '{}')).toBe(primary);
+  });
+
   it('returns a distinct Handoff instance and leaves the original unchanged', async () => {
     const targetAgent = new Agent({ name: 'Target Agent' });
     const filter = vi.fn((data) => data);
