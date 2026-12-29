@@ -2868,6 +2868,22 @@ describe('ModalSandboxClient', () => {
     }
   });
 
+  test('keeps surrogate pairs intact when capping unread process output', async () => {
+    sandboxExecMock.mockResolvedValueOnce({
+      stdout: textStream('😀🙂' + 'a'.repeat(1024 * 1024 - 3)),
+      stderr: textStream(''),
+      wait: async () => 0,
+    });
+    const session = await new ModalSandboxClient().create(new Manifest(), {
+      appName: 'sandbox-tests',
+    });
+    const output = await session.execCommand({ cmd: 'noisy' });
+
+    expect(output.slice(0, 256)).toContain(
+      '[...2 characters truncated from process output...]\n🙂',
+    );
+  });
+
   test('bounds unread active process output', async () => {
     let stdoutController!: ReadableStreamDefaultController<string>;
     let resolveWait!: (code: number) => void;

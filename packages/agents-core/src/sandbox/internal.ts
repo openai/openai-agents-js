@@ -61,6 +61,7 @@ export {
   replaceManifestMountCredentialExposurePolicy,
 } from './manifest';
 export {
+  appendBoundedOutput,
   elapsedSeconds,
   formatExecResponse,
   truncateOutput,
