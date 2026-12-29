@@ -65,13 +65,13 @@ describe('sandbox shell tools', () => {
     );
   });
 
-  it('matches the Python shell guidance', () => {
+  it('recommends an explicit search path to avoid waiting for stdin', () => {
     expect(shell().instructions()).toBe(
       'When using the shell:\n' +
         '- Use `exec_command` for shell execution.\n' +
         '- If available, use `write_stdin` to interact with or poll running sessions.\n' +
         '- To interrupt a long-running process via `write_stdin`, start it with `tty=true` and send Ctrl-C (`\\u0003`).\n' +
-        '- Prefer `rg` and `rg --files` for text/file discovery when available.\n' +
+        '- When available, prefer `rg PATTERN .` to search the current directory and `rg --files` to list files. Without a path, `rg` may wait for stdin.\n' +
         '- Avoid using Python scripts just to print large file chunks.',
     );
   });
@@ -86,6 +86,9 @@ describe('sandbox shell tools', () => {
     const tools = capability.tools();
 
     expect(tools.map((tool) => tool.name)).toEqual(['exec_command']);
+    expect(tools[0]).toMatchObject({
+      description: expect.stringContaining('without a PTY by default'),
+    });
     expect((tools[0] as any).parameters.properties).toMatchObject({
       cmd: expect.any(Object),
       workdir: expect.any(Object),

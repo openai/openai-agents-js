@@ -19,7 +19,7 @@ const SHELL_INSTRUCTIONS = [
   '- Use `exec_command` for shell execution.',
   '- If available, use `write_stdin` to interact with or poll running sessions.',
   '- To interrupt a long-running process via `write_stdin`, start it with `tty=true` and send Ctrl-C (`\\u0003`).',
-  '- Prefer `rg` and `rg --files` for text/file discovery when available.',
+  '- When available, prefer `rg PATTERN .` to search the current directory and `rg --files` to list files. Without a path, `rg` may wait for stdin.',
   '- Avoid using Python scripts just to print large file chunks.',
 ].join('\n');
 
@@ -46,7 +46,7 @@ class ShellCapability extends Capability {
       tool({
         name: 'exec_command',
         description:
-          'Runs a command in a PTY, returning output or a session ID for ongoing interaction.',
+          'Runs a shell command without a PTY by default and returns output or a session ID for ongoing interaction.',
         parameters: z.object({
           cmd: z.string().min(1).describe('Shell command to execute.'),
           workdir: z
