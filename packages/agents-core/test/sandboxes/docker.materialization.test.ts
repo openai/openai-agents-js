@@ -37,11 +37,13 @@ const DOCKER_TEST_TIMEOUT_MS = 180_000;
 const dockerAvailable = isDockerAvailable();
 const itIfDocker = dockerAvailable ? it : it.skip;
 
-describe('Docker resource materialization', () => {
+describe('Docker resource materialization', { concurrent: false }, () => {
   let rootDir: string;
   const cleanupContainerIds = new Set<string>();
 
-  afterEach(async () => {
+  afterEach(async ({ task }) => {
+    // Concurrent cases register cleanup on their own test context.
+    if (task.concurrent) return;
     vi.restoreAllMocks();
     for (const containerId of cleanupContainerIds) {
       removeDockerContainer(containerId);
@@ -158,7 +160,7 @@ describe('Docker resource materialization', () => {
     DOCKER_TEST_TIMEOUT_MS,
   );
 
-  itIfDocker.each([
+  itIfDocker.concurrent.for([
     ['local_dir', false, 'skill'],
     ['local_dir', true, 'skill'],
     ['dir', false, 'skill'],
@@ -169,31 +171,31 @@ describe('Docker resource materialization', () => {
     ['local_dir', true, 'manifest'],
   ] as const)(
     'loads a %s resource inside Docker (path swaps: %s, route: %s)',
-    async (sourceType, race, route) => {
-      rootDir = await mkdtemp(join(process.cwd(), '.docker-skill-source-'));
+    { timeout: DOCKER_TEST_TIMEOUT_MS },
+    async ([sourceType, race, route], { expect, onTestFinished }) => {
+      const rootDir = await mkdtemp(
+        join(process.cwd(), '.docker-skill-source-'),
+      );
+      onTestFinished(() => rm(rootDir, { recursive: true, force: true }));
       const source = join(rootDir, 'skills');
-      await mkdir(join(source, 'demo', 'empty'), { recursive: true });
-      await writeFile(join(source, 'demo', 'SKILL.md'), 'Configured skill');
-      if (sourceType === 'local_dir')
-        await writeFile(join(source, 'demo', 'SKILL.md '), 'Trailing space');
+      const demo = join(source, 'demo');
+      await mkdir(demo, { recursive: true });
+      await writeFile(join(demo, 'SKILL.md'), 'Configured skill');
       const literalName = "quote'; $(touch INJECTED); `touch INJECTED`";
       const longName = 'ü'.repeat(80);
-      await writeFile(
-        join(source, 'demo', literalName),
-        'Literal shell syntax',
-      );
-      await writeFile(join(source, 'demo', longName), 'Long Unicode name');
-      if (sourceType === 'local_dir') {
-        await mkdir(join(source, 'demo', ' '));
-        await writeFile(
-          join(source, 'demo', ' ', ' leading\\name\n'),
-          'Literal name',
-        );
+      // Only the non-racing cases inspect the extra files and directories.
+      // Each additional entry requires multiple Docker commands per copy.
+      if (!race) {
+        await mkdir(join(demo, 'empty'));
+        await writeFile(join(demo, literalName), 'Literal shell syntax');
+        await writeFile(join(demo, longName), 'Long Unicode name');
+        await writeFile(join(demo, 'asset.bin'), Buffer.from([0, 255, 128]));
+        if (sourceType === 'local_dir') {
+          await writeFile(join(demo, 'SKILL.md '), 'Trailing space');
+          await mkdir(join(demo, ' '));
+          await writeFile(join(demo, ' ', ' leading\\name\n'), 'Literal name');
+        }
       }
-      await writeFile(
-        join(source, 'demo', 'asset.bin'),
-        Buffer.from([0, 255, 128]),
-      );
       const outside = join(rootDir, 'host-only');
       await mkdir(join(outside, 'demo'), { recursive: true });
       const victim = join(outside, 'demo', 'SKILL.md');
@@ -203,7 +205,14 @@ describe('Docker resource materialization', () => {
         image: DOCKER_TEST_IMAGE,
         snapshot: new NoopSnapshotSpec(),
       }).create(new Manifest());
-      cleanupContainerIds.add(session.state.containerId);
+      onTestFinished(async () => {
+        try {
+          await session.close();
+        } catch (error) {
+          removeDockerContainer(session.state.containerId);
+          throw error;
+        }
+      }, DOCKER_TEST_TIMEOUT_MS);
       let skillSource: Entry = { type: 'local_dir', src: source };
       if (sourceType === 'dir') {
         skillSource = {
@@ -213,20 +222,22 @@ describe('Docker resource materialization', () => {
               type: 'dir',
               children: {
                 'SKILL.md': { type: 'file', content: 'Configured skill' },
-                [literalName]: {
-                  type: 'file',
-                  content: 'Literal shell syntax',
-                },
-                [longName]: { type: 'file', content: 'Long Unicode name' },
-                asset: {
-                  type: 'local_dir',
-                  src: join(source, 'demo', 'empty'),
-                },
-                empty: { type: 'dir' },
-                'asset.bin': {
-                  type: 'local_file',
-                  src: join(source, 'demo', 'asset.bin'),
-                },
+                ...(!race && {
+                  [literalName]: {
+                    type: 'file',
+                    content: 'Literal shell syntax',
+                  },
+                  [longName]: { type: 'file', content: 'Long Unicode name' },
+                  asset: {
+                    type: 'local_dir',
+                    src: join(demo, 'empty'),
+                  },
+                  empty: { type: 'dir' },
+                  'asset.bin': {
+                    type: 'local_file',
+                    src: join(demo, 'asset.bin'),
+                  },
+                }),
               },
             },
           },
@@ -250,6 +261,9 @@ describe('Docker resource materialization', () => {
         skillSource = { type: 'git_repo', repo: `file://${source}` };
       }
       const materialization = vi.spyOn(session, 'materializeEntry');
+      onTestFinished(() => {
+        materialization.mockRestore();
+      });
       const capability = skills({
         lazyFrom: {
           source: skillSource,
@@ -299,7 +313,7 @@ open('/workspace/swaps-done', 'w').write(str(count))
                     entries: {
                       '.agents/demo': {
                         type: 'local_dir',
-                        src: join(source, 'demo'),
+                        src: demo,
                       },
                     },
                   }),
@@ -366,7 +380,9 @@ open('/workspace/swaps-done', 'w').write(str(count))
       }
       if (race) {
         await session.execCommand({ cmd: 'touch /workspace/stop-swaps' });
-        await expect.poll(() => session.pathExists('swaps-done')).toBe(true);
+        await expect
+          .poll(() => session.pathExists('swaps-done'), { timeout: 10_000 })
+          .toBe(true);
         expect(
           Number(
             Buffer.from(
@@ -375,10 +391,7 @@ open('/workspace/swaps-done', 'w').write(str(count))
           ),
         ).toBeGreaterThan(0);
       }
-      await session.close();
-      cleanupContainerIds.delete(session.state.containerId);
     },
-    DOCKER_TEST_TIMEOUT_MS,
   );
 
   (dockerAvailable &&

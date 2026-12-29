@@ -26,9 +26,14 @@ vi.mock('../../src/sandbox/sandboxes/shared/runProcess', () => ({
   },
 }));
 
-it.each([UnixLocalSandboxClient, DockerSandboxClient])(
-  'waits for staging writers and rolls back only the new workspace on failure with %s',
-  async (Client) => {
+const clients = [
+  { Client: UnixLocalSandboxClient },
+  { Client: DockerSandboxClient },
+];
+
+it.each(clients)(
+  'waits for staging writers and rolls back only the new workspace on failure with $Client.name',
+  async ({ Client }) => {
     const base = await fs.mkdtemp(join(tmpdir(), 'sdk-staging-'));
     const real =
       await vi.importActual<typeof import('node:fs/promises')>(
@@ -83,11 +88,9 @@ it.each([UnixLocalSandboxClient, DockerSandboxClient])(
   },
 );
 
-it
-  .skipIf(process.platform === 'win32')
-  .each([UnixLocalSandboxClient, DockerSandboxClient])(
-  'removes populated read-only directories when staging fails in %s',
-  async (Client) => {
+it.skipIf(process.platform === 'win32').each(clients)(
+  'removes populated read-only directories when staging fails in $Client.name',
+  async ({ Client }) => {
     const base = await fs.mkdtemp(join(tmpdir(), 'readonly-staging-'));
     try {
       const client = new Client({

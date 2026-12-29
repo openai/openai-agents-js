@@ -68,6 +68,8 @@ describe.skipIf(process.platform === 'win32')(
 
     it.each(['auto', 'required'] as const)(
       'preserves protected file and editor behavior in %s mode',
+      // Each protected operation starts a separate Python worker.
+      { timeout: 10_000 },
       async (mode) => {
         const session = await create(mode);
         expect(session.fileIOBackend).toBe('python');

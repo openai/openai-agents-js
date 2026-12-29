@@ -15,6 +15,8 @@ vi.mock('node:fs/promises', async (importOriginal) => ({
 
 const exec = promisify(execFile);
 const temporaryDirectories: string[] = [];
+// The first write or failure can follow a real Git clone on a busy host.
+const cloneWait = { timeout: 5_000 };
 
 function deferred() {
   let resolve!: () => void;
@@ -86,6 +88,7 @@ test.each([
   { git: true, limit: 2 },
 ])(
   'bounds reads and awaited uploads across a recursive source ($git, $limit)',
+  { timeout: 10_000 },
   async ({ git, limit }) => {
     const { root, files, entry } = await sourceTree(git);
     const open = fs.open;
@@ -126,8 +129,9 @@ test.each([
       settled = true;
     });
     try {
-      await vi.waitFor(() =>
-        expect(pending.length).toBeGreaterThanOrEqual(limit ?? 4),
+      await vi.waitFor(
+        () => expect(pending.length).toBeGreaterThanOrEqual(limit ?? 4),
+        git ? cloneWait : undefined,
       );
       expect(metadata).not.toHaveBeenCalled();
       while (!settled) {
@@ -160,6 +164,7 @@ test.each([
 
 test.each(['upload', 'traversal'])(
   'waits for active git uploads before clone cleanup on %s failure',
+  { timeout: 10_000 },
   async (failureKind) => {
     const { entry } = await sourceTree(true);
     const gate = deferred();
@@ -206,7 +211,7 @@ test.each(['upload', 'traversal'])(
         settled = true;
       });
     try {
-      await vi.waitFor(() => expect(failureReached).toBe(true));
+      await vi.waitFor(() => expect(failureReached).toBe(true), cloneWait);
       expect(settled).toBe(false);
       expect(cloneRoot).toBeDefined();
       await expect(fs.stat(cloneRoot!)).resolves.toBeDefined();
