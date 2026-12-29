@@ -491,6 +491,81 @@ describe('Standalone compaction replay', () => {
   } as const;
   const compacted = [...retained, marker];
 
+  it.each([false, true])(
+    'compacts another ten turns after a retained window (stream=%s)',
+    async (stream) => {
+      const store = new MemorySession();
+      const questions = Array.from({ length: 20 }, (_, i) => ({
+        type: 'message' as const,
+        role: 'user' as const,
+        content: [{ type: 'input_text' as const, text: `question ${i + 1}` }],
+      }));
+      const firstWindow: AgentInputItem[] = questions.slice(0, 10);
+      // Exercise both user-only and mixed histories returned before the marker.
+      if (!stream) firstWindow.splice(1, 0, assistantMessage('answer 1'));
+      const secondWindow = questions.slice(10);
+      const nextMarker = { ...marker, id: 'cmp_second' };
+      const compact = vi
+        .fn()
+        .mockResolvedValueOnce({ output: [...firstWindow, marker] })
+        .mockResolvedValueOnce({ output: [...secondWindow, nextMarker] });
+      const model = new ScriptedModel(
+        Array.from({ length: 21 }, (_, i) => [
+          assistantMessage(`answer ${i + 1}`),
+        ]),
+      );
+      const agent = new Agent({
+        name: 'Chat',
+        model,
+        modelSettings: { store: stream },
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const wrap = () =>
+        new OpenAIResponsesCompactionSession({
+          client: { responses: { compact } } as any,
+          underlyingSession: store,
+        });
+      const shared = wrap();
+      for (let turn = 1; turn <= 21; turn++) {
+        const session = stream ? wrap() : shared;
+        const question = `question ${turn}`;
+        if (stream) {
+          const result = await runner.run(agent, question, {
+            session,
+            stream: true,
+          });
+          await result.completed;
+        } else {
+          await runner.run(agent, question, { session });
+        }
+        if (turn === 19) expect(compact).toHaveBeenCalledTimes(1);
+        if (turn === 20)
+          expect(await store.getItems()).toEqual([
+            ...firstWindow,
+            ...secondWindow,
+            nextMarker,
+          ]);
+      }
+      expect(compact).toHaveBeenCalledTimes(2);
+      const request = compact.mock.calls[1][0];
+      if (stream) {
+        expect(request.previous_response_id).toBe('scripted-response-20');
+      } else {
+        expect(request.input).toHaveLength(21);
+        expect(request.input[0]).toEqual(marker);
+        expect(
+          request.input
+            .filter((item: { role?: string }) => item.role === 'user')
+            .map((item: { content: string }) => item.content),
+        ).toEqual(Array.from({ length: 10 }, (_, i) => `question ${i + 11}`));
+      }
+      expect(model.calls[20].request.input).toEqual([
+        nextMarker,
+        user('question 21'),
+      ]);
+    },
+  );
+
   async function setupReplay(
     Session = OpenAIResponsesCompactionSession,
     underlyingSession = new MemorySession({ initialItems: texts.map(user) }),
@@ -837,6 +912,263 @@ describe('Standalone compaction replay', () => {
         : items.slice(Math.max(0, items.length - limit));
     }
   }
+
+  it('keeps filtered turns until the full active history is covered', async () => {
+    const archived = [retained[0], assistantMessage('saved')];
+    const visible = user('earlier');
+    const store = new MemorySession({
+      initialItems: [...archived, marker, visible],
+    });
+    const { session, runner, compact, decision } = setup(store, 'input');
+    const next = { ...marker, id: 'cmp_next' };
+    compact.mockResolvedValue({ output: [next] });
+    const first = assistantMessage('first');
+    const second = assistantMessage('second');
+    const agent = new Agent({
+      name: 'Chat',
+      model: new ScriptedModel([[first], [second]]),
+    });
+    await runner.run(agent, 'hello', {
+      session,
+      callModelInputFilter: ({ modelData }) => ({
+        ...modelData,
+        input: [marker, user('hello')],
+      }),
+    });
+    expect(compact).not.toHaveBeenCalled();
+    await runner.run(agent, 'again', { session });
+    expect(decision).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        sessionItems: [
+          ...archived,
+          marker,
+          visible,
+          user('hello'),
+          first,
+          user('again'),
+          second,
+        ],
+        compactionCandidateItems: [first, second],
+      }),
+    );
+    expect(compact.mock.calls[0][0].input[1]).toMatchObject({
+      role: 'user',
+      content: 'earlier',
+    });
+    expect(await store.getItems()).toEqual([...archived, next]);
+  });
+
+  it.each([1, 2])(
+    'replays only a fully verified replacement after %i archived rows expire',
+    async (expired) => {
+      const store = new ExpiringSession({ initialItems: compacted });
+      const next = { ...marker, id: 'cmp_next' };
+      const fresh = {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'hello' }],
+      } satisfies AgentInputItem;
+      const started = deferred();
+      const proceed = deferred();
+      const compact = vi.fn(async () => {
+        started.resolve();
+        await proceed.promise;
+        return { output: [fresh, next] };
+      });
+      const session = new OpenAIResponsesCompactionSession({
+        client: { responses: { compact } } as any,
+        underlyingSession: store,
+        replayRetainedUserMessages: true,
+        shouldTriggerCompaction: () => compact.mock.calls.length === 0,
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const model = new ScriptedModel([
+        [assistantMessage('one')],
+        [assistantMessage('two')],
+      ]);
+      const agent = new Agent({ name: 'Chat', model });
+      const pending = runner.run(agent, 'hello', { session });
+      await started.promise;
+      store.expired = expired;
+      proceed.resolve();
+      await pending;
+      store.expired = 0;
+      const surviving = retained.slice(expired);
+      expect(await store.getItems()).toEqual([...surviving, fresh, next]);
+      await runner.run(agent, 'again', { session });
+      expect(model.calls[1].request.input).toEqual([
+        ...(surviving.length ? [] : [fresh]),
+        next,
+        user('again'),
+      ]);
+    },
+  );
+
+  it('restores archived content when the failed replacement consumes the batch', async () => {
+    const failure = new Error('replacement failed');
+    const next = { ...marker, id: 'cmp_next' };
+    class ConsumingSession extends MemorySession {
+      override async addItems(items: AgentInputItem[]) {
+        if (
+          items.some(
+            (item) => item.type === 'compaction' && item.id === next.id,
+          )
+        ) {
+          const first = items[0];
+          if (first.type === 'message' && Array.isArray(first.content))
+            first.content.splice(0);
+          throw failure;
+        }
+        await super.addItems(items);
+      }
+    }
+    const store = new ConsumingSession({ initialItems: compacted });
+    const { session, runner, compact } = setup(store, 'input');
+    compact.mockResolvedValue({ output: [next] });
+    const reply = assistantMessage('done');
+    const agent = new Agent({
+      name: 'Chat',
+      model: new ScriptedModel([[reply]]),
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(runner.run(agent, 'hello', { session })).rejects.toBe(
+        failure,
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await store.getItems()).toEqual([
+      ...compacted,
+      user('hello'),
+      reply,
+    ]);
+  });
+
+  const invalidImage = {
+    type: 'message',
+    role: 'user',
+    content: [{ type: 'input_image' }],
+  };
+  it.each([
+    {
+      name: 'initial image',
+      history: [],
+      output: [invalidImage, marker],
+      error: 'Compaction input_image item missing',
+    },
+    {
+      name: 'retained image',
+      history: compacted,
+      output: [invalidImage, marker],
+      error: 'Compaction input_image item missing',
+    },
+    {
+      name: 'replacement marker',
+      history: compacted,
+      output: [{ type: 'compaction', id: 'cmp_invalid' }],
+      error: 'missing encrypted_content',
+    },
+  ])(
+    'preserves history and records usage once for an invalid $name',
+    async ({ history, output, error }) => {
+      const store = new MemorySession({ initialItems: history });
+      const clear = vi.spyOn(store, 'clearSession');
+      const { session, runner, compact } = setup(store, 'input');
+      compact.mockResolvedValue({
+        output,
+        usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+      });
+      const reply = assistantMessage('done');
+      const agent = new Agent({
+        name: 'Chat',
+        model: new ScriptedModel([[reply]]),
+      });
+      const context = new RunContext();
+      await expect(
+        runner.run(agent, 'hello', { session, context }),
+      ).rejects.toThrow(error);
+      expect(clear).not.toHaveBeenCalled();
+      expect(await store.getItems()).toEqual([
+        ...history,
+        user('hello'),
+        reply,
+      ]);
+      expect(
+        context.usage.requestUsageEntries?.filter(
+          (entry) => entry.endpoint === 'responses.compact',
+        ),
+      ).toEqual([expect.objectContaining({ totalTokens: 7 })]);
+    },
+  );
+
+  it('keeps the surviving history if the marker expires during compaction', async () => {
+    const store = new ExpiringSession({ initialItems: compacted });
+    const { session, runner, compact } = setup(store, 'input');
+    compact.mockImplementationOnce(async () => {
+      store.expired = compacted.length;
+      return {
+        output: [{ ...marker, id: 'cmp_stale' }],
+        usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+      };
+    });
+    const reply = assistantMessage('done');
+    const agent = new Agent({
+      name: 'Chat',
+      model: new ScriptedModel([[reply]]),
+    });
+    const result = await runner.run(agent, 'hello', { session });
+    expect(result.runContext.usage.requestUsageEntries).toContainEqual(
+      expect.objectContaining({
+        endpoint: 'responses.compact',
+        totalTokens: 7,
+      }),
+    );
+    expect(await session.getItems()).toEqual([user('hello'), reply]);
+  });
+
+  it('uses full input for manual compaction after a declined automatic request', async () => {
+    const compact = vi.fn().mockResolvedValue({ output: [marker] });
+    const session = new OpenAIResponsesCompactionSession({
+      client: { responses: { compact } } as any,
+      underlyingSession: new MemorySession({ initialItems: compacted }),
+      maxRollbackItems: 5,
+      shouldTriggerCompaction: () => false,
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const agent = new Agent({
+      name: 'Chat',
+      model: new ScriptedModel([[assistantMessage('one')]]),
+    });
+    await runner.run(agent, 'hello', { session });
+    await session.runCompaction({ force: true });
+    expect(compact.mock.calls[0][0].input).toHaveLength(5);
+    expect(compact.mock.calls[0][0].input[2]).toEqual(marker);
+  });
+
+  it('skips an oversized automatic replacement without losing the saved answer', async () => {
+    const compact = vi.fn();
+    const session = new OpenAIResponsesCompactionSession({
+      client: { responses: { compact } } as any,
+      underlyingSession: new MemorySession({ initialItems: compacted }),
+      maxRollbackItems: 4,
+      shouldTriggerCompaction: () => true,
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const reply = assistantMessage('one');
+    const agent = new Agent({
+      name: 'Chat',
+      model: new ScriptedModel([[reply]]),
+    });
+    const result = await runner.run(agent, 'hello', { session });
+    expect(result.finalOutput).toBe('one');
+    expect(compact).not.toHaveBeenCalled();
+    expect(await session.getItems()).toEqual([
+      ...compacted,
+      user('hello'),
+      reply,
+    ]);
+  });
 
   it('reloads surviving history for manual compaction after an over-budget replay skip', async () => {
     const store = new ExpiringSession();
@@ -2355,4 +2687,36 @@ describe('Runner compaction rollback budget', () => {
       reply,
     ]);
   });
+});
+
+it('records failed compaction usage from a separately loaded session', async () => {
+  // An ESM runner and a CommonJS session load separate copies of core.
+  vi.resetModules();
+  const { OpenAIResponsesCompactionSession: SeparateSession } =
+    await import('../src');
+  expect(SeparateSession).not.toBe(OpenAIResponsesCompactionSession);
+  const compact = vi.fn().mockResolvedValue({
+    output: [
+      { type: 'message', role: 'user', content: [{ type: 'input_file' }] },
+    ],
+    usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+  });
+  const session = new SeparateSession({
+    client: { responses: { compact } } as any,
+    shouldTriggerCompaction: () => true,
+  });
+  const context = new RunContext();
+  const runner = new Runner({ tracingDisabled: true });
+  const agent = new Agent({
+    name: 'Chat',
+    model: new ScriptedModel([[assistantMessage('done')]]),
+  });
+  await expect(
+    runner.run(agent, 'hello', { session, context }),
+  ).rejects.toThrow('Compaction input_file item missing');
+  expect(
+    context.usage.requestUsageEntries?.filter(
+      (entry) => entry.endpoint === 'responses.compact',
+    ),
+  ).toEqual([expect.objectContaining({ totalTokens: 7 })]);
 });

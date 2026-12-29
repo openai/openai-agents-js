@@ -9,6 +9,7 @@ export { getFunctionToolApprovalInput } from './functionToolApproval';
 export {
   getModelVisibleSessionItems,
   recordRetainedWindow,
+  sessionItemArraysMatch,
   hasCompleteApprovalGroups,
 } from '../runner/sessionItems';
 export { formatInlineData, getInlineMediaType } from './inlineData';
@@ -19,6 +20,7 @@ export {
 } from '../runner/usageTracking';
 export {
   assertValidCompactionItems,
+  trimToLatestCompaction,
   CompactionItemValidationError,
 } from '../runner/items';
 export { normalizeToolAllowedCallers } from './toolCallers';

@@ -55,6 +55,7 @@ import {
 import logger, { logModelAndToolActionWarning } from '../logger';
 import {
   consumeModelFailureUsage,
+  createModelFailureUsageScope,
   getRunStateUsageRecorder,
 } from './usageTracking';
 import {
@@ -3606,25 +3607,36 @@ async function runCompactionOnSession(
           ...(typeof store === 'undefined' ? {} : { store }),
           ...(typeof compactionMode === 'undefined' ? {} : { compactionMode }),
         };
+  const recordUsage = (usage: Usage) => {
+    state._context.usage.add(usage);
+    getRunStateUsageRecorder(state)?.(usage);
+  };
+  const binding = getSessionCompactionState(session, state);
+  // The runner and session can load separate copies of core.
+  const usageScope = binding?.modelExchange
+    ? createModelFailureUsageScope(
+        { ...binding.modelExchange, _internal: {} },
+        recordUsage,
+      )
+    : undefined;
   let compactionResult: OpenAIResponsesCompactionResult | null | void;
   try {
-    compactionResult = isOpenAIResponsesCompactionOwnershipAwareSession(session)
+    compactionResult = binding
       ? await session.runCompaction(
           compactionArgs,
           state._context,
-          getSessionCompactionState(session, state)?.ownership ?? null,
-          getSessionCompactionState(session, state)?.modelExchange,
+          binding.ownership,
+          usageScope?.request,
         )
       : isRunContextAwareSession(session)
         ? await session.runCompaction(compactionArgs, state._context)
         : await session.runCompaction(compactionArgs);
   } catch (error) {
     const usage = consumeModelFailureUsage(error);
-    if (usage) {
-      state._context.usage.add(usage);
-      getRunStateUsageRecorder(state)?.(usage);
-    }
+    if (usage) recordUsage(usage);
     throw error;
+  } finally {
+    usageScope?.close();
   }
   if (!compactionResult) {
     return;
@@ -3639,8 +3651,7 @@ async function runCompactionOnSession(
     outputTokensDetails: usage.outputTokensDetails,
     requestUsageEntries: [usage],
   });
-  state._context.usage.add(usageIncrement);
-  getRunStateUsageRecorder(state)?.(usageIncrement);
+  recordUsage(usageIncrement);
 }
 
 function buildItemFrequencyMap(
