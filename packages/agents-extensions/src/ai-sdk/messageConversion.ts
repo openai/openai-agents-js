@@ -1235,6 +1235,8 @@ export function toProviderOptions(
   delete options.model;
   delete options.responseId;
   delete options.response_id;
+  // The Chat Completions adapter records turn boundaries for local replay only.
+  delete options.__openaiAgentsChatCompletionsLeadingCall;
 
   if (isGeminiModel(model)) {
     const googleFields = isRecord(options.google) ? { ...options.google } : {};

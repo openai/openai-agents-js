@@ -39,6 +39,7 @@ import {
   convertHandoffTool,
   itemsToMessages,
   prependReasoning,
+  markLeadingToolCalls,
 } from './openaiChatCompletionsConverter';
 
 import { protocol } from '@openai/agents-core';
@@ -446,6 +447,7 @@ export class OpenAIChatCompletionsModel implements Model {
         prependReasoning(output, message.reasoning);
       }
     }
+    markLeadingToolCalls(output);
     const modelResponse: ModelResponse = {
       usage:
         preservedUsage ??

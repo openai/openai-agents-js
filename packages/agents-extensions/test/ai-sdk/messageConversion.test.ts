@@ -21,7 +21,7 @@ describe('itemsToLanguageV2Messages', () => {
         callId: '1',
         name: 'foo',
         arguments: '{}',
-        providerData: { a: 1 },
+        providerData: { a: 1, __openaiAgentsChatCompletionsLeadingCall: true },
       } as any,
       {
         type: 'function_call_result',

@@ -2254,6 +2254,7 @@ describe('OpenAIChatCompletionsModel', () => {
         status: 'completed',
         providerData: {
           type: 'function',
+          __openaiAgentsChatCompletionsLeadingCall: true,
           some: 'x',
           function: { name: 'do', arguments: '{"a":1}', extra: 'y' },
           extra: 'y',

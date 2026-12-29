@@ -7,7 +7,10 @@ import {
   type ChatCompletionAudio,
   ChatCompletionChunk,
 } from 'openai/resources/chat';
-import { prependReasoning } from './openaiChatCompletionsConverter';
+import {
+  prependReasoning,
+  markLeadingToolCalls,
+} from './openaiChatCompletionsConverter';
 import { FAKE_ID } from './openaiItemIds';
 import { OPENAI_CHAT_COMPLETIONS_RAW_MODEL_EVENT_SOURCE } from './rawModelEvents';
 import logger from './logger';
@@ -517,6 +520,8 @@ export async function* convertChatCompletionsStreamToResponses(
   ) {
     throw createChatCompletionTruncationError();
   }
+
+  markLeadingToolCalls(outputs);
 
   // Compose final response
   const finalEvent: protocol.StreamEventResponseCompleted = {
