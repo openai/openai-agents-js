@@ -952,7 +952,11 @@ async function reconcileStreamInput(
       ),
       sessionInputItems: pending.items,
       lastResponseId: undefined,
-      persistenceOptions: { runCompaction: false, recoverStoppedWrite: true },
+      persistenceOptions: {
+        runCompaction: false,
+        recoverStoppedWrite: true,
+        inputReceipt: pending.inputReceipt,
+      },
     });
     pendingStreamInputs.delete(state);
     return;
@@ -1579,12 +1583,16 @@ async function persistSessionRunItemPlan(options: {
     if (
       session &&
       persistenceOptions.recoverStoppedWrite &&
+      // A later compaction failure must not replay an acknowledged append.
+      state._currentTurnPersistedItemCount ===
+        persistencePlan.alreadyPersistedCount &&
       !persistencePlan.useHistoryTransaction &&
       !hasPendingStreamInput(state)
     ) {
       try {
         pendingStreamInputs.set(state, {
           operation: 'prepare',
+          inputReceipt: persistenceOptions.inputReceipt,
           sessionId: await session.getSessionId(),
           items: normalizeItemsForSessionPersistence(sessionInputItems ?? []),
         });
