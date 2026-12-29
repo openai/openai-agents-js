@@ -3,7 +3,7 @@ title: Sessions
 description: Persist multi-turn conversation history so agents can resume context across runs.
 ---
 
-import { Code } from '@astrojs/starlight/components';
+import { Aside, Code } from '@astrojs/starlight/components';
 import sessionsQuickstart from '../../../../../examples/docs/sessions/basicSession.ts?raw';
 import manageHistory from '../../../../../examples/docs/sessions/manageHistory.ts?raw';
 import customSession from '../../../../../examples/docs/sessions/customSession.ts?raw';
@@ -176,6 +176,14 @@ Human-in-the-loop flows often pause a run to wait for approval:
   code={resumableRunExample}
   title="Resume a run with the same session"
 />
+
+<Aside type="caution" title="New messages while approval is pending">
+
+Wait for the paused run to finish before starting a new run with the same session. A new run can save messages between a tool call and its result. Chat Completions may reject that history on later turns.
+
+If the paused run will call the model again, use [`RunState.addInput()`](/openai-agents-js/guides/human-in-the-loop#add-input-before-resuming) before resolving approvals to queue the message for that call. To answer an independent question immediately, use a separate session.
+
+</Aside>
 
 When you resume from a previous `RunState`, the new turn is appended to the same memory record to preserve a single conversation history. Most human-in-the-loop (HITL) approval checkpoints round-trip through `RunState` while the session keeps the conversation history complete.
 
