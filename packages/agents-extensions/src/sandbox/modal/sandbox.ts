@@ -1,3 +1,4 @@
+import { workspaceMountCheckCommand } from '../shared/workspaceCommands';
 import { UserError, type ToolOutputImage } from '@openai/agents-core';
 import {
   cloneManifest,
@@ -35,6 +36,9 @@ import {
   relativePosixPathWithinRoot,
   shellQuote,
   withExclusiveSandboxManifestMutation,
+  withExclusiveSandboxStateInspection,
+  workspaceProtectedPaths,
+  workspaceMountPaths,
 } from '@openai/agents-core/sandbox/internal';
 import { posix as pathPosix } from 'node:path';
 import {
@@ -759,32 +763,43 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    if (this.state.workspacePersistence === 'snapshot_filesystem') {
-      const archive = await this.persistSnapshotFilesystem();
-      if (archive) {
-        return archive;
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      if (this.state.workspacePersistence === 'snapshot_filesystem') {
+        const archive = await this.persistSnapshotFilesystem();
+        if (archive) {
+          return archive;
+        }
+      } else if (this.state.workspacePersistence === 'snapshot_directory') {
+        const archive = await this.persistSnapshotDirectory();
+        if (archive) {
+          return archive;
+        }
+      } else {
+        assertTarWorkspacePersistence(
+          'ModalSandboxClient',
+          this.state.workspacePersistence,
+        );
       }
-    } else if (this.state.workspacePersistence === 'snapshot_directory') {
-      const archive = await this.persistSnapshotDirectory();
-      if (archive) {
-        return archive;
-      }
-    } else {
-      assertTarWorkspacePersistence(
-        'ModalSandboxClient',
-        this.state.workspacePersistence,
-      );
-    }
 
-    assertModalTarWorkspacePersistenceMountsSupported(this.state.manifest);
-    return await persistRemoteWorkspaceTar({
-      providerName: 'ModalSandboxClient',
-      manifest: this.state.manifest,
-      io: this.archiveIo(),
+      assertModalTarWorkspacePersistenceMountsSupported(this.state.manifest);
+      return await persistRemoteWorkspaceTar({
+        providerName: 'ModalSandboxClient',
+        manifest: this.state.manifest,
+        io: this.archiveIo(),
+      });
     });
   }
 
   async hydrateWorkspace(
+    data: WorkspaceArchiveData,
+    options: WorkspaceArchiveOptions = {},
+  ): Promise<void> {
+    return await withExclusiveSandboxStateInspection(this.state, () =>
+      this.hydrateWorkspaceExclusive(data, options),
+    );
+  }
+
+  private async hydrateWorkspaceExclusive(
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
@@ -802,6 +817,15 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
         snapshotRef.workspacePersistence ?? 'snapshot_directory',
         'snapshot_directory',
       );
+      if (workspaceMountPaths(this.state.manifest).size) {
+        throw new SandboxUnsupportedFeatureError(
+          'Modal cannot mount a directory snapshot over workspace mounts.',
+          {
+            provider: 'modal',
+            feature: 'snapshot_directory hydration with mounts',
+          },
+        );
+      }
       await this.restoreSnapshotDirectory(snapshotRef.snapshotId);
       return;
     }
@@ -833,6 +857,7 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
       return undefined;
     }
 
+    await this.checkBorrowedWorkspace();
     const snapshotId = snapshotIdFromModalResult(
       await withProviderError(
         'ModalSandboxClient',
@@ -879,6 +904,7 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
       return undefined;
     }
 
+    await this.checkBorrowedWorkspace();
     const snapshotId = snapshotIdFromModalResult(
       await withProviderError(
         'ModalSandboxClient',
@@ -918,7 +944,7 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
   }
 
   private nativeSnapshotRequiresTarFallback(): boolean {
-    return this.state.manifest.ephemeralPersistencePaths().size > 0;
+    return workspaceProtectedPaths(this.state.manifest).size > 0;
   }
 
   private assertExpectedSnapshotPersistence(
@@ -1017,6 +1043,7 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
             this.state.snapshotFilesystemRestoreTimeoutMs,
             'Modal snapshot_directory restore timed out.',
           );
+          await this.checkBorrowedWorkspace();
           await sandbox.mountImage!(this.state.manifest.root, image);
           return;
         }
@@ -1325,8 +1352,26 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
     };
   }
 
+  // A selector or a resumed borrowed sandbox can have buckets attached by
+  // its owner even though selectors require an empty mount manifest.
+  private async checkBorrowedWorkspace(): Promise<void> {
+    if (this.ownsSandbox) return;
+    const result = await this.archiveIo().runCommand(
+      workspaceMountCheckCommand(this.state.manifest.root),
+    );
+    if (result.status !== 0) {
+      throw new SandboxUnsupportedFeatureError(
+        'Modal cannot verify an unmounted workspace for this borrowed sandbox.',
+        { provider: 'modal', feature: 'native snapshot with unknown mounts' },
+      );
+    }
+  }
+
   private archiveIo() {
     return {
+      sharedMounts: this.ownsSandbox
+        ? undefined
+        : 'modal:' + this.sandbox.sandboxId,
       runCommand: async (command: string) => {
         const process = await this.sandbox.exec(['/bin/sh', '-c', command], {
           mode: 'text',
@@ -2096,7 +2141,7 @@ function assertModalTarWorkspacePersistenceMountsSupported(
   manifest: Manifest,
 ): void {
   const mountPaths = collectModalMountPathsWithinManifestRoot(manifest);
-  if (mountPaths.length === 0) {
+  if (!workspaceMountPaths(manifest).size) {
     return;
   }
 

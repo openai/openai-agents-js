@@ -8,11 +8,15 @@ export type TarFixtureEntry = {
   rawUid?: string | Uint8Array;
   rawSize?: string;
   rawMagic?: string;
+  gnuAccessTime?: number;
+  gnuSparseOffset?: number;
 };
 
 const BLOCK_SIZE = 512;
 
-export function makeTarArchive(entries: TarFixtureEntry[]): Uint8Array {
+export function makeTarArchive(
+  entries: TarFixtureEntry[],
+): Uint8Array<ArrayBuffer> {
   const chunks: Uint8Array[] = [];
   for (const entry of entries) {
     const content =
@@ -62,6 +66,12 @@ function makeTarHeader(entry: TarFixtureEntry, size: number): Uint8Array {
     writeField(header, 263, 2, '00');
   }
 
+  if (entry.gnuAccessTime !== undefined) {
+    writeField(header, 345, 12, toOctal(entry.gnuAccessTime, 11));
+  }
+  if (entry.gnuSparseOffset !== undefined) {
+    writeField(header, 386, 12, toOctal(entry.gnuSparseOffset, 11));
+  }
   const checksum = header.reduce((sum, value) => sum + value, 0);
   writeField(header, 148, 8, `${toOctal(checksum, 6)}\0 `);
   return header;
@@ -90,7 +100,7 @@ function padToBlock(bytes: Uint8Array): Uint8Array {
   return padded;
 }
 
-function concatBytes(chunks: Uint8Array[]): Uint8Array {
+function concatBytes(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const size = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
   const result = new Uint8Array(size);
   let offset = 0;

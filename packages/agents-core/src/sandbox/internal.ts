@@ -26,6 +26,9 @@ export {
   captureLiveMountEnvironmentAuthority,
   captureLiveMountRuntimeAuthority,
   copyValidatedMountEffectivePaths,
+  validatedMountPath,
+  workspaceMountPaths,
+  workspaceProtectedPaths,
   copyTrustedMountCredentialRebindProvenance,
   configuredMountCredentialFields,
   getLiveSandboxSessionKey,
@@ -125,3 +128,4 @@ export {
   sniffImageMediaType,
   toUint8Array,
 } from './shared/media';
+export { MOUNTED_WORKSPACE_HELPERS } from './shared/mountedWorkspace';

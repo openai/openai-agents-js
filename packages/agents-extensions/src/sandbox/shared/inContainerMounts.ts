@@ -1,3 +1,4 @@
+import { trackWorkspaceRequest } from './workspaceAccess';
 import {
   Environment,
   Manifest,
@@ -47,6 +48,7 @@ export type RemoteMountFileWriter = (
 ) => Promise<void>;
 
 export type RcloneCloudBucketMountOptions = {
+  workspaceKey?: string;
   providerName: string;
   providerId: string;
   strategyType: string;
@@ -586,6 +588,7 @@ async function mountRcloneFuse(
 
   await runRequiredMountCommand(options, {
     label: 'rclone mount',
+    attachesStorage: true,
     command: joinShellArgs(mountArgs),
     timeoutMs: 60_000,
   });
@@ -649,6 +652,7 @@ async function mountRcloneNfs(
     ) ?? ['vers=4.1', 'tcp', `port=${port}`, 'soft', 'timeo=50', 'retrans=1'];
     await runRequiredMountCommand(options, {
       label: 'mount rclone nfs client',
+      attachesStorage: true,
       command: [
         'for i in 1 2 3; do',
         `${timeoutPrefix}mount -v -t nfs -o ${shellQuote(mountOptions.join(','))} ${shellQuote(`${host}:/`)} ${shellQuote(options.mountPath)}`,
@@ -1265,16 +1269,18 @@ async function runRequiredMountCommand(
   options: RcloneCloudBucketMountOptions,
   command: {
     label: string;
+    attachesStorage?: boolean;
     command: string;
     timeoutMs?: number;
     user?: string;
   },
 ): Promise<RemoteMountCommandResult> {
-  const result = await runMountCommandSafely(
-    options,
-    command.label,
-    command.command,
-    { timeoutMs: command.timeoutMs, user: command.user },
+  const result = await trackWorkspaceRequest(
+    command.attachesStorage ? options.workspaceKey : undefined,
+    runMountCommandSafely(options, command.label, command.command, {
+      timeoutMs: command.timeoutMs,
+      user: command.user,
+    }),
   );
   if (result.status !== 0) {
     throw new SandboxMountError(

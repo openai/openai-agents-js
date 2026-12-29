@@ -1,7 +1,10 @@
 import {
   mkdtemp,
+  readdir,
+  readFile,
   mkdir,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -3172,6 +3175,466 @@ describe('remote sandbox path helpers', () => {
       }),
     ).not.toThrow();
   });
+
+  test('uses the member format for old GNU timestamps after a POSIX header', async () => {
+    const manifest = new Manifest({
+      entries: {
+        store: mount({ source: 's3://bucket/data', ephemeral: false }),
+      },
+    });
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(),
+      runCommand: vi.fn(),
+    };
+    const data = makeTarArchive([
+      { name: 'ordinary' },
+      { name: 'store/item', rawMagic: 'ustar  \0', gnuAccessTime: 1234 },
+    ]);
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        manifest,
+        providerName: 'FakeProvider',
+        io,
+        data,
+      }),
+    ).rejects.toThrow(/overlaps protected/);
+    expect(io.runCommand).not.toHaveBeenCalled();
+    expect(io.writeFile).not.toHaveBeenCalled();
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'extracts only checked names beside a mount, including shared PAX fallbacks and long links',
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), 'agents-tar-names-'));
+      tempDirs.push(root);
+      const archive = join(root, 'upload.tar');
+      const long = 'é'.repeat(65);
+      const decomposed = 'cafe\u0301';
+      const data = makeTarArchive([
+        ...[long, long + '2', decomposed].flatMap((path) => [
+          {
+            name: 'pax',
+            type: 'x' as const,
+            content: makePaxRecord('path', path),
+          },
+          { name: 'store/item', content: path },
+        ]),
+        { name: 'pax', type: 'x', content: makePaxRecord('linkpath', long) },
+        { name: 'link', type: '2', linkName: '/outside' },
+        {
+          name: 'old',
+          rawMagic: 'ustar  \0',
+          gnuSparseOffset: 0,
+          content: 'ok',
+        },
+      ]);
+      await mkdir(join(root, 'store'));
+      await writeFile(join(root, 'store/item'), 'external');
+      await hydrateRemoteWorkspaceTar({
+        manifest: new Manifest({
+          entries: { store: mount({ source: 's3://bucket/data' }) },
+        }),
+        providerName: 'FakeProvider',
+        data,
+        allowInternalSymlinks: true,
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile: async (_path, bytes) => writeFile(archive, bytes),
+          runCommand: async () => ({ status: 0, stdout: '/workspace' }),
+        },
+      });
+      await execFileAsync('tar', ['-xf', archive, '-C', root]);
+      for (const path of [long, long + '2', decomposed]) {
+        expect(await readFile(join(root, path), 'utf8')).toBe(path);
+      }
+      expect(await readFile(join(root, 'link'), 'utf8')).toBe(long);
+      expect(await readFile(join(root, 'old'), 'utf8')).toBe('ok');
+      expect(await readFile(join(root, 'store/item'), 'utf8')).toBe('external');
+    },
+  );
+
+  test('stages a replacement outside a workspace rooted at /tmp', async () => {
+    const data = makeTarArchive([{ name: 'note', content: 'saved' }]);
+    const io = {
+      mkdir: vi.fn(),
+      readFile: vi.fn(),
+      writeFile: vi.fn(),
+      runCommand: vi.fn(async () => ({ status: 0, stdout: '/tmp' })),
+    };
+    const args = {
+      manifest: new Manifest({ root: '/tmp' }),
+      providerName: 'FakeProvider',
+      data,
+      io,
+    };
+    await expect(
+      hydrateRemoteWorkspaceTar({ ...args, archivePath: '/tmp/upload.tar' }),
+    ).rejects.toThrow(/outside the workspace/);
+    expect(io.writeFile).not.toHaveBeenCalled();
+    await hydrateRemoteWorkspaceTar(args);
+    expect(io.writeFile).toHaveBeenCalledWith(
+      expect.stringMatching(/^\/var\/tmp\//u),
+      data,
+    );
+  });
+
+  test('protects literal nested destinations during capture, validation and replacement', async () => {
+    const manifest = new Manifest({
+      entries: {
+        alias: mount({
+          source: 's3://bucket/data',
+          mountPath: 'nested/store[1]',
+          ephemeral: false,
+        }),
+      },
+    });
+    const runCommand = vi.fn(async (command: string) => ({
+      status: 0,
+      stdout: command.includes('resolve-workspace-path.sh')
+        ? '/workspace\n'
+        : '',
+    }));
+    const conflict = makeTarArchive([{ name: 'nested/store[1]/item' }]);
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(async () => conflict),
+      runCommand,
+    };
+    const args = { manifest, providerName: 'FakeProvider', io };
+    await expect(
+      hydrateRemoteWorkspaceTar({ ...args, data: conflict }),
+    ).rejects.toThrow(/overlaps protected/);
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(io.writeFile).not.toHaveBeenCalled();
+    await expect(persistRemoteWorkspaceTar(args)).rejects.toThrow(
+      /overlaps protected/,
+    );
+    const data = makeTarArchive([{ name: 'nested/store1' }, { name: 'alias' }]);
+    await hydrateRemoteWorkspaceTar({ ...args, data });
+    expect(io.writeFile).toHaveBeenCalledWith(expect.any(String), data);
+  });
+
+  test('rejects lossy effective names while ignoring truncated fallback names', async () => {
+    const invalid = new Uint8Array([0x61, 0xff]);
+    const data = makeTarArchive([{ name: invalid }]);
+    const io = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+      readFile: vi.fn(async () => data),
+      runCommand: vi.fn(async () => ({ status: 0, stdout: '/workspace' })),
+    };
+    const args = {
+      io,
+      providerName: 'FakeProvider',
+      manifest: new Manifest({
+        entries: { store: mount({ source: 's3://bucket/data' }) },
+      }),
+    };
+    await expect(persistRemoteWorkspaceTar(args)).rejects.toThrow(
+      /invalid UTF-8/,
+    );
+    await expect(hydrateRemoteWorkspaceTar({ ...args, data })).rejects.toThrow(
+      /invalid UTF-8/,
+    );
+    expect(io.writeFile).not.toHaveBeenCalled();
+    await hydrateRemoteWorkspaceTar({
+      ...args,
+      data: makeTarArchive([
+        { name: 'pax', type: 'x', content: makePaxRecord('path', 'valid') },
+        { name: invalid },
+      ]),
+    });
+    expect(io.writeFile).toHaveBeenCalledWith(
+      expect.any(String),
+      makeTarArchive([{ name: 'valid' }]),
+    );
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'rejects a staging parent redirected into the workspace before upload or clear',
+    async () => {
+      const base = await realpath(
+        await mkdtemp(join(tmpdir(), 'agents-tar-staging-')),
+      );
+      tempDirs.push(base);
+      const root = join(base, 'workspace');
+      const stage = join(base, 'stage');
+      await mkdir(root);
+      await writeFile(join(root, 'keep'), 'original');
+      await symlink(root, stage, 'dir');
+      const io = {
+        mkdir: vi.fn(),
+        readFile: vi.fn(),
+        writeFile: vi.fn(
+          async (_path: string, _bytes: string | Uint8Array) => {},
+        ),
+        runCommand: async (command: string) => {
+          if (command.includes('resolve-workspace-path.sh'))
+            return { status: 0, stdout: root };
+          try {
+            await execFileAsync('/bin/sh', ['-c', command]);
+            return { status: 0 };
+          } catch {
+            return { status: 1 };
+          }
+        },
+      };
+      const args = {
+        io,
+        providerName: 'FakeProvider',
+        manifest: new Manifest({ root }),
+        archivePath: join(stage, 'upload.tar'),
+        data: makeTarArchive([]),
+      };
+      await expect(hydrateRemoteWorkspaceTar(args)).rejects.toThrow(
+        /staging directory/,
+      );
+      expect(io.writeFile).not.toHaveBeenCalled();
+      await rm(stage);
+      await mkdir(stage);
+      io.writeFile.mockImplementationOnce(async (path, data) => {
+        await writeFile(path, data);
+        await rename(stage, join(base, 'old'));
+        await symlink(root, stage, 'dir');
+      });
+      await expect(hydrateRemoteWorkspaceTar(args)).rejects.toThrow(
+        /failed to hydrate/,
+      );
+      expect(await readFile(join(root, 'keep'), 'utf8')).toBe('original');
+    },
+  );
+
+  test.skipIf(process.platform !== 'linux')(
+    'preserves a nested attachment and clears only ordinary siblings during extraction',
+    async () => {
+      const base = await realpath(
+        await mkdtemp(join(tmpdir(), 'agents-tar-restore-')),
+      );
+      tempDirs.push(base);
+      const root = join(base, 'workspace');
+      const target = join(root, 'nested/store[1]');
+      await mkdir(target, { recursive: true });
+      await writeFile(join(target, 'item'), 'external');
+      await writeFile(join(root, 'nested/store1'), 'stale');
+      const manifest = new Manifest({
+        root,
+        entries: {
+          alias: mount({
+            source: 's3://bucket/data',
+            mountPath: 'nested/store[1]',
+            ephemeral: false,
+          }),
+        },
+      });
+      const layout = join(base, 'mountinfo');
+      const rootRecord = (await readFile('/proc/self/mountinfo', 'utf8'))
+        .split('\n')
+        .find((line) => line.split(' ')[4] === '/')!;
+      const record = (path: string) =>
+        rootRecord + '\n' + '21 20 0:3 / ' + path + ' rw - fuse storage rw\n';
+      await writeFile(layout, record(target));
+      const options = {
+        manifest,
+        providerName: 'FakeProvider',
+        archivePath: join(base, 'workspace.tar'),
+        data: makeTarArchive([{ name: 'nested/file', content: 'saved' }]),
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile: async (path: string, content: string | Uint8Array) => {
+            await writeFile(path, content);
+          },
+          runCommand: async (command: string) => {
+            if (command.includes('resolve-workspace-path.sh'))
+              return { status: 0, stdout: root };
+            // Simulate the provider mount table without consulting the host.
+            try {
+              const { stdout, stderr } = await execFileAsync('/bin/sh', [
+                '-c',
+                command.replace(/\/proc\/self\/mountinfo/gu, () => layout),
+              ]);
+              return { status: 0, stdout, stderr };
+            } catch {
+              return { status: 1 };
+            }
+          },
+        },
+      };
+      const otherHandle = {
+        ...options,
+        manifest: new Manifest({ root }),
+        io: { ...options.io, sharedMounts: 'test:shared' },
+      };
+      await expect(persistRemoteWorkspaceTar(otherHandle)).rejects.toThrow(
+        /failed to create a workspace tar/,
+      );
+      await expect(hydrateRemoteWorkspaceTar(otherHandle)).rejects.toThrow(
+        /failed to hydrate a workspace tar/,
+      );
+      expect(await readFile(join(root, 'nested/store1'), 'utf8')).toBe('stale');
+      await writeFile(layout, record(root));
+      await expect(hydrateRemoteWorkspaceTar(otherHandle)).rejects.toThrow(
+        /failed to hydrate a workspace tar/,
+      );
+      await writeFile(layout, rootRecord + '\n');
+      await expect(
+        hydrateRemoteWorkspaceTar({
+          ...otherHandle,
+          io: {
+            ...otherHandle.io,
+            writeFile: async (path, content) => {
+              await options.io.writeFile(path, content);
+              await writeFile(layout, record(target));
+            },
+          },
+        }),
+      ).rejects.toThrow(/failed to hydrate/);
+      await expect(readFile(options.archivePath)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      await writeFile(layout, record(target));
+      const longName = 'é'.repeat(65) + '\n';
+      const linkName = 'link'.repeat(32) + '\n';
+      await writeFile(join(root, longName), 'literal');
+      await symlink(longName, join(root, linkName));
+      const captured = await persistRemoteWorkspaceTar({
+        ...options,
+        allowInternalSymlinks: true,
+        io: { ...options.io, readFile: async (path) => readFile(path) },
+      });
+      await rm(join(root, longName));
+      const restore = {
+        ...options,
+        data: captured,
+        allowInternalSymlinks: true,
+      };
+      await hydrateRemoteWorkspaceTar(restore);
+      expect(await readFile(join(root, linkName), 'utf8')).toBe('literal');
+
+      // Restore identical bytes with and without unrelated ephemeral exclusions.
+      for (const ephemeral of [false, true]) {
+        const detached = join(base, ephemeral ? 'filtered' : 'detached');
+        await hydrateRemoteWorkspaceTar({
+          ...restore,
+          manifest: new Manifest({
+            root: detached,
+            entries: ephemeral
+              ? { logs: { type: 'dir', ephemeral: true } }
+              : {},
+          }),
+        });
+        expect(await readFile(join(detached, longName), 'utf8')).toBe(
+          'literal',
+        );
+        expect(await readFile(join(detached, linkName), 'utf8')).toBe(
+          'literal',
+        );
+      }
+      await hydrateRemoteWorkspaceTar(options);
+      expect(await readFile(join(target, 'item'), 'utf8')).toBe('external');
+      expect(await readFile(join(root, 'nested/file'), 'utf8')).toBe('saved');
+      await expect(readFile(join(root, 'nested/store1'))).rejects.toMatchObject(
+        { code: 'ENOENT' },
+      );
+      // The declared parent can be a link while the provider mounts at the resolved target.
+      await symlink('nested', join(root, 'intermediate'));
+      await symlink('intermediate', join(root, 'alias'));
+      const aliased = {
+        ...options,
+        additionalMountPaths: new Set([join(root, 'alias/store[1]')]),
+      };
+      const ordinary = await persistRemoteWorkspaceTar({
+        ...aliased,
+        io: { ...options.io, readFile: async (path) => readFile(path) },
+      });
+      await expect(
+        hydrateRemoteWorkspaceTar({
+          ...aliased,
+          data: makeTarArchive([{ name: 'alias/other' }]),
+        }),
+      ).rejects.toThrow(/failed to hydrate/);
+      expect(await readFile(join(root, 'nested/file'), 'utf8')).toBe('saved');
+      await hydrateRemoteWorkspaceTar({ ...aliased, data: ordinary });
+      expect(await readFile(join(root, 'alias/store[1]/item'), 'utf8')).toBe(
+        'external',
+      );
+      expect(await readFile(join(root, 'nested/file'), 'utf8')).toBe('saved');
+      const moved = join(root, 'moved/store[1]');
+      await rename(join(root, 'nested'), join(root, 'moved'));
+      await mkdir(target, { recursive: true });
+      await writeFile(layout, record(moved));
+      await expect(persistRemoteWorkspaceTar(options)).rejects.toThrow(
+        /failed to create a workspace tar/,
+      );
+      expect(options.io.readFile).not.toHaveBeenCalled();
+      // The attachment can also move while the provider is uploading the archive.
+      await writeFile(layout, record(target));
+      const upload = options.io.writeFile;
+      options.io.writeFile = async (path, content) => {
+        await upload(path, content);
+        await writeFile(layout, record(moved));
+      };
+      await expect(
+        hydrateRemoteWorkspaceTar({ ...options, data: makeTarArchive([]) }),
+      ).rejects.toThrow(/failed to hydrate a workspace tar/);
+      expect(await readFile(join(moved, 'item'), 'utf8')).toBe('external');
+      await writeFile(layout, record(target));
+      const saved = join(base, 'saved');
+      const external = join(saved, 'moved/store[1]');
+      options.io.writeFile = async (path, content) => {
+        await upload(path, content);
+        await rename(root, saved);
+        await symlink(external, root, 'dir');
+        await writeFile(layout, record(external));
+      };
+      await expect(hydrateRemoteWorkspaceTar(options)).rejects.toThrow(
+        /failed to hydrate a workspace tar/,
+      );
+      await expect(persistRemoteWorkspaceTar(options)).rejects.toThrow(
+        /failed to create a workspace tar/,
+      );
+      expect(await readdir(external)).toEqual(['item']);
+      expect(await readFile(join(external, 'item'), 'utf8')).toBe('external');
+    },
+  );
+
+  test.each(['/mnt/work', '/mnt'])(
+    'leaves a workspace covered by %s untouched even when hydrating an empty tar',
+    async (mountPath) => {
+      const manifest = new Manifest({
+        root: '/mnt/work',
+        entries: {
+          alias: mount({
+            source: 's3://bucket/data',
+            mountPath,
+            ephemeral: false,
+          }),
+        },
+      });
+      const io = {
+        mkdir: vi.fn(),
+        writeFile: vi.fn(),
+        readFile: vi.fn(),
+        runCommand: vi.fn(),
+      };
+      const args = { manifest, providerName: 'FakeProvider', io };
+      const data = await persistRemoteWorkspaceTar(args);
+      expect(data).toEqual(makeTarArchive([]));
+      await hydrateRemoteWorkspaceTar({ ...args, data });
+      await expect(
+        hydrateRemoteWorkspaceTar({
+          ...args,
+          data: makeTarArchive([{ name: '.', type: '5' }]),
+        }),
+      ).rejects.toThrow(/overlaps protected/);
+      expect(io.runCommand).not.toHaveBeenCalled();
+      expect(io.writeFile).not.toHaveBeenCalled();
+    },
+  );
 
   test('rejects symbolic links before hydrating tar archives', async () => {
     const writeFile = vi.fn();

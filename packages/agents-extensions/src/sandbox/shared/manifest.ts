@@ -223,6 +223,7 @@ export type ManifestMaterializationOptions = {
 };
 
 export type PreparedManifestMount = {
+  declaredMountPath?: string;
   logicalPath: string;
   absolutePath: string;
   entry: Mount | TypedMount;
@@ -233,12 +234,14 @@ export type PreparedManifestMount = {
 };
 
 export type ManifestMountMaterializationContext = {
+  declaredMountPath?: string;
   environment?: Readonly<Record<string, string>>;
   allowAmbientCredentials?: boolean;
   revalidateMountAuthority?: () => Promise<void>;
 };
 
 type DeferredMountMaterializationOptions = ManifestMaterializationOptions & {
+  declaredMountPath?: string;
   skipMountEntries?: boolean;
   materializationEnvironment?: Readonly<Record<string, string>>;
   preparedMountEnvironment?: Readonly<Record<string, string>>;
@@ -531,6 +534,7 @@ export async function prepareManifestMounts(
     const candidate = await prepareCandidate();
     const preparedMount: PreparedManifestMount = {
       logicalPath,
+      declaredMountPath: mountPath,
       ...candidate,
       revalidateMountAuthority: async () => {
         if (!candidate.credentialExposureAcknowledged) {
@@ -705,6 +709,7 @@ export async function materializeManifestEntries<TOptions extends object>(
 
   for (const {
     absolutePath,
+    declaredMountPath,
     entry,
     broadCredentialExposureAcknowledged,
     environment,
@@ -713,6 +718,7 @@ export async function materializeManifestEntries<TOptions extends object>(
     await revalidateMountAuthority();
     await materializeEntry(writer, absolutePath, entry, providerLabel, {
       ...options,
+      declaredMountPath,
       broadCredentialExposureAcknowledged,
       preparedMountEnvironment: environment,
       revalidateMountAuthority,
@@ -839,6 +845,8 @@ export async function materializeInlineManifestEntry(
     }
     if (options.materializeMount) {
       await options.materializeMount(absolutePath, entry, {
+        declaredMountPath: (options as DeferredMountMaterializationOptions)
+          .declaredMountPath,
         environment:
           (options as DeferredMountMaterializationOptions)
             .preparedMountEnvironment ??

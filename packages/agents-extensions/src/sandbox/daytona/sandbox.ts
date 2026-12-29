@@ -1,3 +1,7 @@
+import {
+  withWorkspaceAccess,
+  confirmedWorkspaceExit,
+} from '../shared/workspaceAccess';
 import { UserError, type ToolOutputImage } from '@openai/agents-core';
 import {
   cloneManifest,
@@ -35,6 +39,7 @@ import {
   manifestHasInContainerMounts,
   validateMountCredentialBoundaries,
   withExclusiveSandboxManifestMutation,
+  withExclusiveSandboxStateInspection,
 } from '@openai/agents-core/sandbox/internal';
 import {
   appendPtyOutput,
@@ -603,7 +608,9 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
   async materializeEntry(args: MaterializeEntryArgs): Promise<void> {
     const entry = structuredClone(args.entry);
     return await withExclusiveSandboxManifestMutation(this.state, async () =>
-      this.materializeEntryExclusive({ ...args, entry }),
+      withWorkspaceAccess(this.workspaceKey, 'manifest', () =>
+        this.materializeEntryExclusive({ ...args, entry }),
+      ),
     );
   }
 
@@ -679,7 +686,9 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
   async applyManifest(manifest: Manifest, runAs?: string): Promise<void> {
     const manifestSnapshot = cloneManifest(manifest);
     return await withExclusiveSandboxManifestMutation(this.state, async () =>
-      this.applyManifestExclusive(manifestSnapshot, runAs),
+      withWorkspaceAccess(this.workspaceKey, 'manifest', () =>
+        this.applyManifestExclusive(manifestSnapshot, runAs),
+      ),
     );
   }
 
@@ -735,66 +744,72 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
 
   async materializeInitialManifest(manifest: Manifest): Promise<void> {
     const manifestSnapshot = cloneManifest(manifest);
-    await withExclusiveSandboxManifestMutation(this.state, async () => {
-      assertLiveMountCredentialAuthorityMatches(
-        this.state.manifest,
-        manifestSnapshot,
-      );
-      assertRcloneMountEnvironmentAuthorityMatches(
-        this.state,
-        manifestSnapshot,
-        this.state.environment,
-      );
-      validateMountCredentialBoundaries(manifestSnapshot);
-      validateRcloneMountEnvironmentCredentialExposure(
-        manifestSnapshot,
-        this.state.environment,
-      );
-      try {
-        await materializeLocalSourceManifest(
-          this.writer(),
+    await withExclusiveSandboxManifestMutation(this.state, () =>
+      withWorkspaceAccess(this.workspaceKey, 'manifest', async () => {
+        assertLiveMountCredentialAuthorityMatches(
+          this.state.manifest,
           manifestSnapshot,
-          'daytona',
-          this.remotePathResolver,
-          this.manifestMaterializationOptions(),
         );
-      } catch (error) {
-        if (manifestHasInContainerMounts(manifestSnapshot)) {
-          await this.invalidateAfterFailedPrivilegedManifestTransition();
+        assertRcloneMountEnvironmentAuthorityMatches(
+          this.state,
+          manifestSnapshot,
+          this.state.environment,
+        );
+        validateMountCredentialBoundaries(manifestSnapshot);
+        validateRcloneMountEnvironmentCredentialExposure(
+          manifestSnapshot,
+          this.state.environment,
+        );
+        try {
+          await materializeLocalSourceManifest(
+            this.writer(),
+            manifestSnapshot,
+            'daytona',
+            this.remotePathResolver,
+            this.manifestMaterializationOptions(),
+          );
+        } catch (error) {
+          if (manifestHasInContainerMounts(manifestSnapshot)) {
+            await this.invalidateAfterFailedPrivilegedManifestTransition();
+          }
+          throw error;
         }
-        throw error;
-      }
-      copyValidatedMountEffectivePaths(this.state.manifest, manifestSnapshot);
-      captureLiveMountCredentialAuthority(
-        this.state.manifest,
-        this.state.environment,
-      );
-      captureRcloneMountEnvironmentAuthorityForManifest(this.state);
-    });
+        copyValidatedMountEffectivePaths(this.state.manifest, manifestSnapshot);
+        captureLiveMountCredentialAuthority(
+          this.state.manifest,
+          this.state.environment,
+        );
+        captureRcloneMountEnvironmentAuthorityForManifest(this.state);
+      }),
+    );
   }
 
   async rematerializeMountEntries(): Promise<void> {
-    await withExclusiveSandboxManifestMutation(this.state, async () => {
-      assertRcloneMountEnvironmentAuthorityMatches(
-        this.state,
-        this.state.manifest,
-        this.state.environment,
-      );
-      validateMountCredentialBoundaries(this.state.manifest);
-      validateRcloneMountEnvironmentCredentialExposure(
-        this.state.manifest,
-        this.state.environment,
-      );
-      await this.rematerializeMountEntriesExclusive();
-    });
+    await withExclusiveSandboxManifestMutation(this.state, () =>
+      withWorkspaceAccess(this.workspaceKey, 'manifest', async () => {
+        assertRcloneMountEnvironmentAuthorityMatches(
+          this.state,
+          this.state.manifest,
+          this.state.environment,
+        );
+        validateMountCredentialBoundaries(this.state.manifest);
+        validateRcloneMountEnvironmentCredentialExposure(
+          this.state.manifest,
+          this.state.environment,
+        );
+        await this.rematerializeMountEntriesExclusive();
+      }),
+    );
   }
 
   private async rematerializeMountEntriesExclusive(): Promise<void> {
+    // Publish the resolved destinations only after all replacement mounts succeed.
+    const prepared = cloneManifest(this.state.manifest);
     const targets = await prepareManifestMounts(
-      this.state.manifest,
+      prepared,
       this.remotePathResolver,
       {
-        credentialBoundaryManifest: this.state.manifest,
+        credentialBoundaryManifest: prepared,
         environment: this.state.environment,
         resolveCredentialPath: async (path) =>
           await this.resolveRemoteCredentialPath(path),
@@ -822,6 +837,7 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
           revalidateMountAuthority,
         });
       }
+      copyValidatedMountEffectivePaths(this.state.manifest, prepared);
       captureLiveMountCredentialAuthority(
         this.state.manifest,
         this.state.environment,
@@ -855,12 +871,15 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    this.assertSessionUsable();
-    assertTarWorkspacePersistence('DaytonaSandboxClient', 'tar');
-    return await persistRemoteWorkspaceTar({
-      providerName: 'DaytonaSandboxClient',
-      manifest: this.state.manifest,
-      io: this.archiveIo(),
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      assertTarWorkspacePersistence('DaytonaSandboxClient', 'tar');
+      return await persistRemoteWorkspaceTar({
+        providerName: 'DaytonaSandboxClient',
+        manifest: this.state.manifest,
+        additionalMountPaths: new Set(this.activeMountPaths.keys()),
+        io: this.archiveIo(),
+      });
     });
   }
 
@@ -868,17 +887,20 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
-    this.assertSessionUsable();
-    assertTarWorkspacePersistence('DaytonaSandboxClient', 'tar');
-    await hydrateRemoteWorkspaceTar({
-      providerName: 'DaytonaSandboxClient',
-      manifest: this.state.manifest,
-      io: this.archiveIo(),
-      data,
-      archiveLimits:
-        options.archiveLimits === undefined
-          ? this.archiveLimits
-          : options.archiveLimits,
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      assertTarWorkspacePersistence('DaytonaSandboxClient', 'tar');
+      await hydrateRemoteWorkspaceTar({
+        providerName: 'DaytonaSandboxClient',
+        manifest: this.state.manifest,
+        additionalMountPaths: new Set(this.activeMountPaths.keys()),
+        io: this.archiveIo(),
+        data,
+        archiveLimits:
+          options.archiveLimits === undefined
+            ? this.archiveLimits
+            : options.archiveLimits,
+      });
     });
   }
 
@@ -995,6 +1017,7 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
     }
     const mountPath = absolutePath;
     const handle = await mountRcloneCloudBucket({
+      workspaceKey: this.workspaceKey,
       providerName: 'DaytonaSandboxClient',
       providerId: 'daytona',
       strategyType: 'daytona_cloud_bucket',
@@ -1044,7 +1067,7 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
         options.timeoutMs ? Math.ceil(options.timeoutMs / 1000) : undefined,
       );
       return {
-        status: result.exitCode,
+        status: confirmedWorkspaceExit(result.exitCode),
         stdout: result.artifacts?.stdout ?? result.result ?? '',
         stderr: '',
       };
@@ -1068,8 +1091,13 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
     };
   }
 
+  private get workspaceKey(): string {
+    return 'daytona:' + this.sandbox.id;
+  }
+
   private archiveIo() {
     return {
+      sharedMounts: this.workspaceKey,
       runCommand: async (command: string) => {
         const result = await this.sandbox.process.executeCommand(
           command,
@@ -1078,7 +1106,7 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
           this.state.timeoutSec,
         );
         return {
-          status: result.exitCode,
+          status: confirmedWorkspaceExit(result.exitCode),
           stdout: result.artifacts?.stdout ?? result.result ?? '',
           stderr: '',
         };

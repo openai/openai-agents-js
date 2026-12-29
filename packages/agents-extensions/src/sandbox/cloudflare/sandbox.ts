@@ -33,11 +33,16 @@ import {
   NON_RESUMABLE_MOUNT_AUTHORITY_KEY,
   stableJsonStringify,
   withExclusiveSandboxManifestMutation,
+  withExclusiveSandboxStateInspection,
+  workspaceMountPaths,
+  relativePosixPathWithinRoot,
 } from '@openai/agents-core/sandbox/internal';
 import {
   assertTarWorkspacePersistence,
   createEmptyWorkspaceTarArchive,
   prepareWorkspaceTarForHydration,
+  hydrateRemoteWorkspaceTar,
+  persistRemoteWorkspaceTar,
   validateWorkspaceTarArchive,
   workspaceTarProtectedPaths,
 } from '../shared/archive';
@@ -51,6 +56,7 @@ import {
   applyInlineManifestToState,
   entryContainsLocalSource,
   manifestContainsLocalSource,
+  type ManifestMountMaterializationContext,
 } from '../shared/manifest';
 import { imageOutputFromBytes } from '../shared/media';
 import {
@@ -84,6 +90,7 @@ import {
 } from '../shared/pty';
 import {
   posixDirname,
+  resolveSandboxAbsolutePath,
   resolveSandboxWorkdir,
   shellQuote,
   validateRemoteSandboxPathForManifest,
@@ -157,10 +164,43 @@ export interface CloudflareSandboxSessionState extends SandboxSessionState {
   environment: Record<string, string>;
 }
 
+type CloudflareEndpoint = {
+  readonly workerUrl: string;
+  readonly sandboxId: string;
+};
+
+// Key by the worker target so a confirmed unmount also retires its aliases.
+type LiveBuckets = {
+  paths: Map<string, Set<string>>;
+  uncertain: boolean;
+  opaque: boolean;
+  key: string;
+};
+const liveBuckets = new WeakMap<CloudflareSandboxSessionState, LiveBuckets>();
+
+// Verified handles share attachment state and serialization, never worker credentials.
+const backendBuckets = new Map<string, LiveBuckets>();
+
+function joinBackendBuckets(state: CloudflareSandboxSessionState): LiveBuckets {
+  const current = liveBuckets.get(state)!;
+  const buckets = backendBuckets.get(current.key);
+  if (!buckets) {
+    backendBuckets.set(current.key, current);
+    return current;
+  }
+  if (current.opaque && !buckets.opaque) {
+    throw new UserError(
+      'Cloudflare cannot verify opaque mounts for this handle.',
+    );
+  }
+  liveBuckets.set(state, buckets);
+  return buckets;
+}
+
 export class CloudflareSandboxSession implements SandboxSession<CloudflareSandboxSessionState> {
   readonly state: CloudflareSandboxSessionState;
   private readonly apiKey?: string;
-  private readonly workerUrl: string;
+  private readonly endpoint: CloudflareEndpoint;
   private readonly ptyProcesses = new PtyProcessRegistry();
   private readonly concurrencyLimits?: SandboxConcurrencyLimits;
   private archiveLimits?: SandboxArchiveLimits | null;
@@ -175,11 +215,31 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     concurrencyLimits?: SandboxConcurrencyLimits;
     archiveLimits?: SandboxArchiveLimits | null;
   }) {
-    this.state = {
-      ...args.state,
+    // Live requests and mount tracking must keep the same identity even if state is edited.
+    this.endpoint = {
+      workerUrl: normalizeCloudflareWorkerUrl(
+        args.state.workerUrl,
+        'workerUrl',
+      ),
       sandboxId: normalizeCloudflarePersistedSandboxId(args.state.sandboxId),
     };
-    this.workerUrl = args.state.workerUrl;
+    this.state = { ...args.state, ...this.endpoint };
+    const key = JSON.stringify([
+      this.endpoint.workerUrl,
+      this.endpoint.sandboxId,
+    ]);
+    const previous = liveBuckets.get(args.state);
+    liveBuckets.set(
+      this.state,
+      previous?.key === key
+        ? previous
+        : {
+            paths: new Map(),
+            uncertain: false,
+            key,
+            opaque: Boolean(args.state.mounts?.length),
+          },
+    );
     this.apiKey = args.apiKey;
     this.concurrencyLimits = args.concurrencyLimits;
     this.setArchiveLimits(args.archiveLimits);
@@ -221,7 +281,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
             {
               provider: 'cloudflare',
               operation: 'delete path',
-              sandboxId: this.state.sandboxId,
+              sandboxId: this.endpoint.sandboxId,
               path,
               exitCode: result.exitCode,
               output: result.output,
@@ -284,13 +344,12 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     let registered = false;
     let sessionId: number;
     try {
-      const endpoint = { ...this.state, workerUrl: this.workerUrl };
       socket = await openPtyWebSocket({
-        url: buildCloudflarePtyWebSocketUrl(endpoint),
+        url: buildCloudflarePtyWebSocketUrl(this.endpoint),
         providerName: 'CloudflareSandboxClient',
         headers: buildCloudflarePtyWebSocketHeaders(this.apiKey),
         headersUnsupportedUrl: buildCloudflarePtyWebSocketUrl(
-          endpoint,
+          this.endpoint,
           this.apiKey,
         ),
         configure: (pendingSocket) => {
@@ -457,7 +516,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
 
   async running(): Promise<boolean> {
     const response = await this.fetch(
-      `/v1/sandbox/${this.state.sandboxId}/running`,
+      `/v1/sandbox/${this.endpoint.sandboxId}/running`,
       {
         method: 'GET',
       },
@@ -470,7 +529,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         'check running state',
         response,
         {
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
         },
       );
     }
@@ -497,8 +556,9 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
 
   async materializeEntry(args: MaterializeEntryArgs): Promise<void> {
     const entry = structuredClone(args.entry);
-    return await withExclusiveSandboxManifestMutation(this.state, async () =>
-      this.materializeEntryExclusive({ ...args, entry }),
+    return await this.withBucketAccess(
+      withExclusiveSandboxManifestMutation,
+      async () => this.materializeEntryExclusive({ ...args, entry }),
     );
   }
 
@@ -539,8 +599,9 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
 
   async applyManifest(manifest: Manifest, runAs?: string): Promise<void> {
     const manifestSnapshot = cloneManifest(manifest);
-    return await withExclusiveSandboxManifestMutation(this.state, async () =>
-      this.applyManifestExclusive(manifestSnapshot, runAs),
+    return await this.withBucketAccess(
+      withExclusiveSandboxManifestMutation,
+      async () => this.applyManifestExclusive(manifestSnapshot, runAs),
     );
   }
 
@@ -584,20 +645,47 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     mountPath: string;
     options: CloudflareBucketMountRequestOptions;
   }): Promise<void> {
-    const mountPath = await this.resolveRemotePath(args.mountPath, {
-      forWrite: true,
-    });
-    await this.mountBucketAtResolvedPath({ ...args, mountPath });
+    return await this.withBucketAccess(
+      withExclusiveSandboxManifestMutation,
+      async () => {
+        const declaredMountPath = resolveSandboxAbsolutePath(
+          this.state.manifest.root,
+          args.mountPath,
+          {
+            forWrite: true,
+            extraPathGrants: this.state.manifest.extraPathGrants,
+          },
+        );
+        const mountPath = await this.resolveRemotePath(declaredMountPath, {
+          forWrite: true,
+        });
+        await this.mountBucketAtResolvedPath({
+          ...args,
+          mountPath,
+          declaredMountPath,
+        });
+      },
+    );
   }
 
   private async mountBucketAtResolvedPath(args: {
+    declaredMountPath?: string;
     bucket: string;
     mountPath: string;
     options: CloudflareBucketMountRequestOptions;
   }): Promise<void> {
-    const response = await this.fetch(
-      `/v1/sandbox/${this.state.sandboxId}/mount`,
-      {
+    const relative = relativePosixPathWithinRoot(
+      this.state.manifest.root,
+      args.mountPath,
+    );
+    if (relative === null) {
+      throw new UserError(
+        'Cloudflare bucket target must resolve within the configured workspace root.',
+      );
+    }
+    const buckets = liveBuckets.get(this.state)!;
+    const response = await this.trackBucketRequest(
+      this.fetch(`/v1/sandbox/${this.endpoint.sandboxId}/mount`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -607,7 +695,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
           mountPath: args.mountPath,
           options: args.options,
         }),
-      },
+      }),
     );
     if (!response.ok) {
       throw await cloudflareMountError({
@@ -617,54 +705,184 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         bucket: args.bucket,
       });
     }
+    const paths =
+      buckets.paths.get(args.mountPath) ?? new Set([args.mountPath]);
+    if (args.declaredMountPath) paths.add(args.declaredMountPath);
+    buckets.paths.set(args.mountPath, paths);
+  }
+
+  // A lost response cannot establish completion. The worker could still
+  // replace the workspace after a new mount or attach storage during restore.
+  private async trackBucketRequest<T>(request: Promise<T>): Promise<T> {
+    const buckets = liveBuckets.get(this.state)!;
+    try {
+      const result = await request;
+      // A worker or gateway error also leaves the remote outcome unknown.
+      if (result instanceof Response && !result.ok) buckets.uncertain = true;
+      return result;
+    } catch (error) {
+      buckets.uncertain = true;
+      throw error;
+    }
   }
 
   async unmountBucket(mountPath: string): Promise<void> {
-    const resolvedMountPath = await this.resolveRemotePath(mountPath, {
-      forWrite: true,
-    });
-    const response = await this.fetch(
-      `/v1/sandbox/${this.state.sandboxId}/unmount`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          mountPath: resolvedMountPath,
-        }),
+    return await this.withBucketAccess(
+      withExclusiveSandboxManifestMutation,
+      async () => {
+        const resolvedMountPath = await this.resolveRemotePath(mountPath, {
+          forWrite: true,
+        });
+        const paths = liveBuckets.get(this.state)!.paths;
+        const response = await this.trackBucketRequest(
+          this.fetch(`/v1/sandbox/${this.endpoint.sandboxId}/unmount`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              mountPath: resolvedMountPath,
+            }),
+          }),
+        );
+        if (!response.ok) {
+          throw await cloudflareMountError({
+            response,
+            message: 'Cloudflare bucket unmount failed.',
+            mountPath: resolvedMountPath,
+          });
+        }
+        paths.delete(resolvedMountPath);
       },
     );
-    if (!response.ok) {
-      throw await cloudflareMountError({
-        response,
-        message: 'Cloudflare bucket unmount failed.',
-        mountPath: resolvedMountPath,
+  }
+
+  private withBucketAccess<T>(
+    access: typeof withExclusiveSandboxStateInspection,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return access(this.state, async () => {
+      // Directly constructed sessions can carry a copy of a live state. Join
+      // the verified backend queue before selecting any archive endpoint.
+      const current = liveBuckets.get(this.state)!;
+      if (!backendBuckets.has(current.key) && !(await this.running())) {
+        throw new UserError('Cloudflare sandbox is no longer running.');
+      }
+      const buckets = joinBackendBuckets(this.state);
+      return withExclusiveSandboxStateInspection(buckets, async () => {
+        if (buckets.uncertain) {
+          throw new UserError(
+            'Cloudflare workspace state is uncertain. Create a fresh sandbox before changing mounts or using archives.',
+          );
+        }
+        return operation();
       });
+    });
+  }
+
+  private mountedArchiveOptions() {
+    const { opaque, paths } = liveBuckets.get(this.state)!;
+    if (opaque || this.state.mounts?.length) {
+      throw new SandboxUnsupportedFeatureError(
+        'Cloudflare cannot determine workspace exclusions for opaque mounts. Use manifest bucket entries.',
+        {
+          provider: 'cloudflare',
+          feature: 'workspace archives with opaque mounts',
+        },
+      );
+    }
+    if (!paths.size && !workspaceMountPaths(this.state.manifest).size) return;
+    // The worker hydrate endpoint cannot express a selective workspace clear.
+    return {
+      providerName: 'CloudflareSandboxClient',
+      manifest: this.state.manifest,
+      additionalMountPaths: new Set(
+        [...paths.values()].flatMap((targets) => [...targets]),
+      ),
+      allowInternalSymlinks: true,
+      io: {
+        ...this.writer(),
+        // Keep the PUT observable after a local deadline. Aborting the client
+        // would lose the signal to clean up a late write on the worker.
+        writeFile: (path: string, bytes: Uint8Array) =>
+          this.writeFile(path, bytes, null),
+        waitForUpload: (upload: Promise<void>, cleanup: () => Promise<void>) =>
+          this.trackBucketRequest(this.waitForArchiveUpload(upload, cleanup)),
+        readFile: (path: string) => this.readFileBytes(path),
+        runCommand: async (command: string) => {
+          const result = await this.trackBucketRequest(
+            this.execShell(command, { requireExit: true }),
+          );
+          return {
+            status: result.exitCode,
+            stdout: result.stdout,
+            stderr: result.stderr,
+          };
+        },
+      },
+    };
+  }
+
+  private async waitForArchiveUpload(
+    upload: Promise<void>,
+    cleanup: () => Promise<void>,
+  ): Promise<void> {
+    const timeout =
+      this.state.timeouts?.requestTimeoutMs ?? this.state.requestTimeoutMs;
+    if (timeout === undefined) return upload;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        upload,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void upload.then(cleanup, cleanup).catch(() => {});
+            reject(
+              new SandboxArchiveError(
+                'Cloudflare workspace archive upload timed out.',
+                { provider: 'cloudflare' },
+              ),
+            );
+          }, timeout);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
+    return await this.withBucketAccess(
+      withExclusiveSandboxStateInspection,
+      () => this.persistWorkspaceExclusive(),
+    );
+  }
+
+  private async persistWorkspaceExclusive(): Promise<Uint8Array> {
     assertTarWorkspacePersistence('CloudflareSandboxClient', 'tar');
+    const mounted = this.mountedArchiveOptions();
+    if (mounted) return await persistRemoteWorkspaceTar(mounted);
     const protectedPaths = workspaceTarProtectedPaths(this.state.manifest);
     if (protectedPaths.includes('')) {
       return createEmptyWorkspaceTarArchive();
     }
     const excludes = protectedPaths.join(',');
-    const response = await this.fetch(
-      `/v1/sandbox/${this.state.sandboxId}/persist${
-        excludes ? `?excludes=${encodeURIComponent(excludes)}` : ''
-      }`,
-      {
-        method: 'POST',
-      },
+    const response = await this.trackBucketRequest(
+      this.fetch(
+        `/v1/sandbox/${this.endpoint.sandboxId}/persist${
+          excludes ? `?excludes=${encodeURIComponent(excludes)}` : ''
+        }`,
+        {
+          method: 'POST',
+        },
+      ),
     );
     if (!response.ok) {
       throw new SandboxArchiveError(
         `Cloudflare sandbox persist failed with HTTP ${response.status}.`,
         {
           provider: 'cloudflare',
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
           status: response.status,
         },
       );
@@ -673,7 +891,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
       new Uint8Array(await response.arrayBuffer()),
       response.headers,
     );
-    validateWorkspaceTarArchive(archive);
+    validateWorkspaceTarArchive(archive, { rejectRelPaths: protectedPaths });
     return archive;
   }
 
@@ -681,7 +899,28 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
+    return await this.withBucketAccess(
+      withExclusiveSandboxStateInspection,
+      () => this.hydrateWorkspaceExclusive(data, options),
+    );
+  }
+
+  private async hydrateWorkspaceExclusive(
+    data: WorkspaceArchiveData,
+    options: WorkspaceArchiveOptions = {},
+  ): Promise<void> {
     assertTarWorkspacePersistence('CloudflareSandboxClient', 'tar');
+    const mounted = this.mountedArchiveOptions();
+    if (mounted) {
+      return await hydrateRemoteWorkspaceTar({
+        ...mounted,
+        data,
+        archiveLimits:
+          options.archiveLimits === undefined
+            ? this.archiveLimits
+            : options.archiveLimits,
+      });
+    }
     const archive = prepareWorkspaceTarForHydration(data, {
       allowExternalSymlinkTargets: false,
       rejectRelPaths: workspaceTarProtectedPaths(this.state.manifest),
@@ -690,22 +929,21 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
           ? this.archiveLimits
           : options.archiveLimits,
     });
-    const response = await this.fetch(
-      `/v1/sandbox/${this.state.sandboxId}/hydrate`,
-      {
+    const response = await this.trackBucketRequest(
+      this.fetch(`/v1/sandbox/${this.endpoint.sandboxId}/hydrate`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
         },
         body: archive.buffer,
-      },
+      }),
     );
     if (!response.ok) {
       throw new SandboxArchiveError(
         `Cloudflare sandbox hydrate failed with HTTP ${response.status}.`,
         {
           provider: 'cloudflare',
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
           status: response.status,
         },
       );
@@ -718,11 +956,11 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
       'sandbox.stop',
       {
         backend_id: 'cloudflare',
-        sandbox_id: this.state.sandboxId,
+        sandbox_id: this.endpoint.sandboxId,
       },
       async () => {
         const response = await this.fetch(
-          `/v1/sandbox/${this.state.sandboxId}`,
+          `/v1/sandbox/${this.endpoint.sandboxId}`,
           {
             method: 'DELETE',
           },
@@ -732,12 +970,16 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
             'delete sandbox',
             response,
             {
-              sandboxId: this.state.sandboxId,
+              sandboxId: this.endpoint.sandboxId,
             },
           );
         }
       },
     );
+    const buckets = liveBuckets.get(this.state)!;
+    if (backendBuckets.get(buckets.key) === buckets) {
+      backendBuckets.delete(buckets.key);
+    }
   }
 
   async shutdown(): Promise<void> {
@@ -782,6 +1024,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
   private async materializeMountEntry(
     absolutePath: string,
     entry: Mount | TypedMount,
+    context: ManifestMountMaterializationContext,
   ): Promise<void> {
     if (!isCloudflareBucketMountEntry(entry)) {
       throw new SandboxUnsupportedFeatureError(
@@ -798,6 +1041,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     const config = buildCloudflareBucketMountConfig(entry);
     await this.mountBucketAtResolvedPath({
       bucket: config.bucketName,
+      declaredMountPath: context.declaredMountPath,
       mountPath: absolutePath,
       options: cloudflareBucketMountRequestOptions(config),
     });
@@ -805,7 +1049,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
 
   private async execShell(
     shellCommand: string,
-    options: { login?: boolean } = {},
+    options: { login?: boolean; requireExit?: boolean } = {},
   ): Promise<{
     exitCode: number;
     output: string;
@@ -813,7 +1057,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     stderr: string;
   }> {
     const response = await this.fetch(
-      `/v1/sandbox/${this.state.sandboxId}/exec`,
+      `/v1/sandbox/${this.endpoint.sandboxId}/exec`,
       {
         method: 'POST',
         headers: {
@@ -836,7 +1080,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         'execute command',
         response,
         {
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
         },
       );
     }
@@ -846,7 +1090,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         {
           provider: 'cloudflare',
           operation: 'execute command',
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
           cause: 'missing response body',
         },
       );
@@ -873,11 +1117,11 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
           const payload = JSON.parse(event.data) as { exit_code?: number };
           exitCode =
             typeof payload.exit_code === 'number' &&
-            Number.isFinite(payload.exit_code)
-              ? Math.trunc(payload.exit_code)
-              : 1;
+            Number.isInteger(payload.exit_code)
+              ? payload.exit_code
+              : undefined;
         } catch {
-          exitCode = 1;
+          exitCode = undefined;
         }
         return;
       }
@@ -887,7 +1131,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
           {
             provider: 'cloudflare',
             operation: 'execute command',
-            sandboxId: this.state.sandboxId,
+            sandboxId: this.endpoint.sandboxId,
             cause: event.data || 'unknown error',
           },
         );
@@ -921,13 +1165,19 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         processEvent(event);
       }
     }
+    if (options.requireExit && exitCode === undefined) {
+      throw new SandboxProviderError(
+        'Cloudflare did not confirm workspace command completion.',
+        { provider: 'cloudflare', operation: 'workspace archive' },
+      );
+    }
     if (exitCode === undefined && !stdout && !stderr && rawStream.trim()) {
       throw new SandboxProviderError(
         'CloudflareSandboxClient failed to execute command.',
         {
           provider: 'cloudflare',
           operation: 'execute command',
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
           cause: formatCloudflareResponseBody(rawStream),
         },
       );
@@ -944,7 +1194,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
           {
             provider: 'cloudflare',
             operation: 'execute command',
-            sandboxId: this.state.sandboxId,
+            sandboxId: this.endpoint.sandboxId,
             cause,
           },
         );
@@ -975,7 +1225,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
 
   private async readFileBytes(path: string): Promise<Uint8Array> {
     const response = await this.fetch(
-      `/v1/sandbox/${this.state.sandboxId}/file/${encodeSandboxPath(path)}`,
+      `/v1/sandbox/${this.endpoint.sandboxId}/file/${encodeSandboxPath(path)}`,
       {
         method: 'GET',
       },
@@ -985,7 +1235,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         `Cloudflare sandbox path not found: ${path}.`,
         {
           provider: 'cloudflare',
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
           path,
           status: response.status,
         },
@@ -993,7 +1243,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     }
     if (!response.ok) {
       throw await cloudflareProviderHttpErrorWithBody('read file', response, {
-        sandboxId: this.state.sandboxId,
+        sandboxId: this.endpoint.sandboxId,
         path,
       });
     }
@@ -1001,9 +1251,13 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     return decodeStreamedPayload(bytes, response.headers);
   }
 
-  private async writeFile(path: string, content: Uint8Array): Promise<void> {
+  private async writeFile(
+    path: string,
+    content: Uint8Array,
+    timeoutMs?: number | null,
+  ): Promise<void> {
     const response = await this.fetch(
-      `/v1/sandbox/${this.state.sandboxId}/file/${encodeSandboxPath(path)}`,
+      `/v1/sandbox/${this.endpoint.sandboxId}/file/${encodeSandboxPath(path)}`,
       {
         method: 'PUT',
         headers: {
@@ -1011,10 +1265,11 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         },
         body: toArrayBuffer(content),
       },
+      timeoutMs,
     );
     if (!response.ok) {
       throw await cloudflareProviderHttpErrorWithBody('write file', response, {
-        sandboxId: this.state.sandboxId,
+        sandboxId: this.endpoint.sandboxId,
         path,
       });
     }
@@ -1035,7 +1290,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         {
           provider: 'cloudflare',
           operation,
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
           path,
           exitCode: result.exitCode,
           output: result.output,
@@ -1047,7 +1302,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
   private async fetch(
     path: string,
     init: RequestInit,
-    timeoutMs?: number,
+    timeoutMs?: number | null,
   ): Promise<Response> {
     const headers = new Headers(init.headers ?? {});
     const apiKey = this.apiKey;
@@ -1055,9 +1310,11 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
       headers.set('Authorization', `Bearer ${apiKey}`);
     }
     const requestTimeoutMs =
-      timeoutMs ??
-      this.state.timeouts?.requestTimeoutMs ??
-      this.state.requestTimeoutMs;
+      timeoutMs === null
+        ? undefined
+        : (timeoutMs ??
+          this.state.timeouts?.requestTimeoutMs ??
+          this.state.requestTimeoutMs);
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
     if (typeof requestTimeoutMs === 'number' && !init.signal) {
@@ -1072,13 +1329,13 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         'cloudflare',
         'request worker',
         async () =>
-          await fetch(`${this.workerUrl}${path}`, {
+          await fetch(`${this.endpoint.workerUrl}${path}`, {
             ...init,
             headers,
             ...(controller ? { signal: controller.signal } : {}),
           }),
         {
-          sandboxId: this.state.sandboxId,
+          sandboxId: this.endpoint.sandboxId,
           path,
           method: init.method ?? 'GET',
         },
@@ -1125,11 +1382,7 @@ export class CloudflareSandboxClient implements SandboxClient<
   // Only trusted creation can bind a worker override and its credential.
   readonly #liveWorkers = new WeakMap<
     CloudflareSandboxSessionState,
-    {
-      workerUrl: string;
-      sandboxId: string;
-      apiKey: string | undefined;
-    }
+    CloudflareEndpoint & { apiKey: string | undefined }
   >();
   private static readonly deserializedSessionStates =
     new WeakSet<CloudflareSandboxSessionState>();
@@ -1147,8 +1400,9 @@ export class CloudflareSandboxClient implements SandboxClient<
       ...options.clientOptions,
     };
     return (
+      (!liveBuckets.get(state)?.opaque || Boolean(state.mounts?.length)) &&
       stableJsonStringify(state.mounts ?? []) ===
-      stableJsonStringify(resolvedOptions.mounts ?? [])
+        stableJsonStringify(resolvedOptions.mounts ?? [])
     );
   }
 
@@ -1209,6 +1463,9 @@ export class CloudflareSandboxClient implements SandboxClient<
           workerUrl,
           'options.workerUrl',
         );
+        // Snapshot the wire options before dispatch. Callers may reuse the options array.
+        const mounts =
+          resolvedOptions.mounts && structuredClone(resolvedOptions.mounts);
         const response = await withProviderError(
           'CloudflareSandboxClient',
           'cloudflare',
@@ -1229,9 +1486,7 @@ export class CloudflareSandboxClient implements SandboxClient<
                   ...(typeof timeouts.createTimeoutMs === 'number'
                     ? { createTimeoutMs: timeouts.createTimeoutMs }
                     : {}),
-                  ...(resolvedOptions.mounts
-                    ? { mounts: resolvedOptions.mounts }
-                    : {}),
+                  ...(mounts ? { mounts } : {}),
                 }),
               },
               timeouts.createTimeoutMs ?? timeouts.requestTimeoutMs,
@@ -1265,17 +1520,20 @@ export class CloudflareSandboxClient implements SandboxClient<
           archiveLimits,
           state: {
             manifest,
-            workerUrl: normalizedWorkerUrl,
+            workerUrl,
             sandboxId,
             configuredExposedPorts: resolvedOptions.exposedPorts,
             timeoutMs: resolvedOptions.timeoutMs,
             createTimeoutMs: timeouts.createTimeoutMs,
             requestTimeoutMs: timeouts.requestTimeoutMs,
             timeouts,
-            mounts: resolvedOptions.mounts,
+            mounts,
             environment,
           },
         });
+        // A successful create starts a fresh attachment lifetime.
+        const buckets = liveBuckets.get(session.state)!;
+        backendBuckets.set(buckets.key, buckets);
         try {
           await session.applyManifest(manifest);
         } catch (error) {
@@ -1298,7 +1556,7 @@ export class CloudflareSandboxClient implements SandboxClient<
     return serializeRemoteSandboxSessionState(
       {
         ...persistentState,
-        ...(state.mounts?.length
+        ...(liveBuckets.get(state)?.opaque || state.mounts?.length
           ? { [NON_RESUMABLE_MOUNT_AUTHORITY_KEY]: true }
           : {}),
       },
@@ -1351,8 +1609,9 @@ export class CloudflareSandboxClient implements SandboxClient<
     const sandboxId = normalizeCloudflarePersistedSandboxId(
       (state as Record<string, unknown>).sandboxId,
     );
+    const originalUrl = state.workerUrl;
     const workerUrl = normalizeCloudflareWorkerUrl(
-      state.workerUrl,
+      originalUrl,
       'persisted workerUrl',
     );
     const live = this.#liveWorkers.get(state);
@@ -1389,11 +1648,7 @@ export class CloudflareSandboxClient implements SandboxClient<
 
     const session = new CloudflareSandboxSession({
       archiveLimits: this.options.archiveLimits,
-      state: {
-        ...state,
-        sandboxId,
-        workerUrl,
-      },
+      state: { ...state, sandboxId, workerUrl: originalUrl },
       apiKey,
     });
     if (!(await session.running())) {
@@ -1401,6 +1656,8 @@ export class CloudflareSandboxClient implements SandboxClient<
         `Cloudflare sandbox ${sandboxId} is no longer running.`,
       );
     }
+    const buckets = joinBackendBuckets(session.state);
+    if (!liveBuckets.has(state)) liveBuckets.set(state, buckets);
     if (live) this.#liveWorkers.set(session.state, live);
     return session;
   }
@@ -1529,7 +1786,7 @@ async function fetchWithOptionalTimeout(
 }
 
 function buildCloudflarePtyWebSocketUrl(
-  state: CloudflareSandboxSessionState,
+  state: CloudflareEndpoint,
   apiKey?: string,
 ): string {
   const base = state.workerUrl.replace(/\/$/u, '');

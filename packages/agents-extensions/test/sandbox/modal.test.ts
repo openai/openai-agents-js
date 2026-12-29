@@ -1117,6 +1117,93 @@ describe('ModalSandboxClient', () => {
     expect(sandboxExecMock).not.toHaveBeenCalled();
   });
 
+  test('checks the live bucket layout on borrowed and resumed Modal sandboxes', async () => {
+    const owner = await new ModalSandboxClient().create(
+      new Manifest({
+        entries: {
+          data: {
+            type: 's3_mount',
+            bucket: 'logs',
+            mountStrategy: new ModalCloudBucketMountStrategy({
+              secretName: 'modal-bucket-secret',
+            }),
+          },
+        },
+      }),
+      { appName: 'sandbox-tests' },
+    );
+    const client = new ModalSandboxClient({
+      appName: 'sandbox-tests',
+      sandbox: ModalSandboxSelector.fromId(owner.state.sandboxId!),
+    });
+    const selected = await client.create(new Manifest());
+    const native = await client.create(new Manifest(), {
+      workspacePersistence: 'snapshot_directory',
+    });
+    const resumed = await client.resume(native.state);
+    const exec = sandboxExecMock.getMockImplementation()!;
+    let mounted = true;
+    sandboxExecMock.mockImplementation(async (command: string[], options) => {
+      const result = await exec(command, options);
+      if (mounted && command[2]?.includes('/proc/self/mountinfo'))
+        return { ...result, wait: async () => 1 };
+      return result;
+    });
+    const snapshot = encodeNativeSnapshotRef({
+      provider: 'modal_snapshot_directory',
+      snapshotId: 'im_existing',
+      workspacePersistence: 'snapshot_directory',
+    });
+    await expect(selected.persistWorkspace()).rejects.toThrow(
+      /failed to create a workspace tar/,
+    );
+    await expect(selected.hydrateWorkspace(makeTarArchive([]))).rejects.toThrow(
+      /failed to hydrate/,
+    );
+    await expect(resumed.persistWorkspace()).rejects.toThrow(
+      /unmounted workspace/,
+    );
+    await expect(resumed.hydrateWorkspace(snapshot)).rejects.toThrow();
+    expect(sandboxSnapshotDirectoryMock).not.toHaveBeenCalled();
+    expect(sandboxMountImageMock).not.toHaveBeenCalled();
+    expect(sandboxFilesystemWriteBytesMock).not.toHaveBeenCalled();
+    expect(sandboxTerminateMock).not.toHaveBeenCalled();
+    mounted = false;
+    await selected.hydrateWorkspace(makeTarArchive([]));
+    await resumed.hydrateWorkspace(await resumed.persistWorkspace());
+    expect(sandboxMountImageMock).toHaveBeenCalledOnce();
+    await resumed.close();
+    expect(sandboxTerminateMock).not.toHaveBeenCalled();
+  });
+
+  test('prevents directory snapshots from covering a non-ephemeral workspace mount', async () => {
+    const session = await new ModalSandboxClient().create(
+      new Manifest({
+        entries: {
+          data: {
+            type: 's3_mount',
+            bucket: 'logs',
+            ephemeral: false,
+            mountStrategy: new ModalCloudBucketMountStrategy({
+              secretName: 'modal-bucket-secret',
+            }),
+          },
+        },
+      }),
+      { appName: 'sandbox-tests', workspacePersistence: 'snapshot_directory' },
+    );
+    await expect(session.persistWorkspace()).rejects.toThrow(/cannot use tar/);
+    await expect(
+      session.hydrateWorkspace(
+        encodeNativeSnapshotRef({
+          provider: 'modal_snapshot_directory',
+          snapshotId: 'im_test',
+          workspacePersistence: 'snapshot_directory',
+        }),
+      ),
+    ).rejects.toThrow(/over workspace mounts/);
+  });
+
   test('rejects tar hydration with mounts under the workspace root', async () => {
     const client = new ModalSandboxClient();
     const session = await client.create(
