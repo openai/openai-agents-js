@@ -38,6 +38,7 @@ import {
   registerFunctionToolInvocation,
   getToolInvocationRejectionMessage,
   isTracingDisabledByEnvironment,
+  logModelAndToolActionError,
   logToolActionError,
   validateHandoffToolInvocation,
   validateToolInvocationApproval,
@@ -2063,7 +2064,12 @@ export class RealtimeSession<
         }
         await this.#handleFunctionCall(event, dispatchSnapshot);
       } catch (error) {
-        logToolActionError(logger, 'Error handling function call', error);
+        // A function tool can propagate a child model's request in its error.
+        logModelAndToolActionError(
+          logger,
+          'Error handling function call',
+          error,
+        );
         this.emit('error', {
           type: 'error',
           error,

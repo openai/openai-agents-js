@@ -3,6 +3,8 @@ import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
 import { FakeTransport } from './stubs';
 import {
+  Agent,
+  Runner,
   ModelBehaviorError,
   tool,
   defineToolInputGuardrail,
@@ -11,6 +13,8 @@ import {
   ToolInputGuardrailTripwireTriggered,
   ToolOutputGuardrailTripwireTriggered,
 } from '@openai/agents-core';
+import { ScriptedModel, modelResponder } from '@openai/agents-core/testing';
+import { ScriptedRealtimeTransport } from '../src/testing';
 import type { TransportToolCallEvent } from '../src/transportLayerEvents';
 import { backgroundResult } from '../src/tool';
 import { z } from 'zod';
@@ -211,11 +215,88 @@ describe('RealtimeSession', () => {
     errorSpy.mockRestore();
   });
 
+  it.each([
+    { hideModel: true, hideTool: false },
+    { hideModel: false, hideTool: true },
+    { hideModel: true, hideTool: true },
+    { hideModel: false, hideTool: false },
+  ])(
+    'protects child run errors in function call logs (hideModel=$hideModel, hideTool=$hideTool)',
+    async ({ hideModel, hideTool }) => {
+      const prompt = 'PRIVATE_CHILD_RUN_INPUT';
+      const failure = new Error('Provider request failed');
+      const child = new Agent({
+        name: 'Child',
+        model: new ScriptedModel([
+          modelResponder(({ request }) => {
+            throw Object.assign(failure, { requestBodyValues: request.input });
+          }),
+        ]),
+      });
+      const delegate = tool({
+        name: 'delegate',
+        description: 'Run the child agent.',
+        parameters: z.object({}),
+        errorFunction: null,
+        execute: async () => {
+          const result = await new Runner({ tracingDisabled: true }).run(
+            child,
+            prompt,
+          );
+          return result.finalOutput;
+        },
+      });
+      const transport = new ScriptedRealtimeTransport();
+      const session = new RealtimeSession(
+        new RealtimeAgent({ name: 'Parent', tools: [delegate] }),
+        { transport, tracingDisabled: true },
+      );
+      const log = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      vi.stubEnv('OPENAI_AGENTS_DONT_LOG_MODEL_DATA', String(hideModel));
+      vi.stubEnv('OPENAI_AGENTS_DONT_LOG_TOOL_DATA', String(hideTool));
+      try {
+        await session.connect({ apiKey: 'test' });
+        await transport.expectCall('connect');
+        const errorEvent = waitForEvent<[{ error: unknown }]>(session, 'error');
+        transport.emit('function_call', {
+          type: 'function_call',
+          name: delegate.name,
+          callId: 'delegate-call',
+          arguments: '{}',
+          responseId: 'delegate-response',
+        });
+        const [event] = await errorEvent;
+        expect(event.error).toBe(failure);
+        expect(JSON.stringify(event.error)).toContain(prompt);
+        if (hideModel || hideTool) {
+          expect(log.mock.calls).toEqual([
+            ['Error handling function call', 'object'],
+          ]);
+        } else {
+          expect(log).toHaveBeenCalledExactlyOnceWith(
+            'Error handling function call',
+            failure,
+          );
+          expect(log.mock.calls[0][1]).toBe(failure);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        log.mockRestore();
+        session.close();
+      }
+      await transport.expectCall('close');
+      transport.assertComplete();
+    },
+  );
+
   it.each([true, false])(
-    'applies tool-data logging policy to function call failures (%s)',
+    'applies tool-data logging policy to guardrail errors with model logging enabled (%s)',
     async (redactToolData) => {
       const secret = 'SECRET_REALTIME_FUNCTION_VALUE_123';
       const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const modelFlag = vi
+        .spyOn(logger, 'dontLogModelData', 'get')
+        .mockReturnValue(false);
       const flagSpy = vi
         .spyOn(logger, 'dontLogToolData', 'get')
         .mockReturnValue(redactToolData);
@@ -265,6 +346,7 @@ describe('RealtimeSession', () => {
           );
         }
       } finally {
+        modelFlag.mockRestore();
         flagSpy.mockRestore();
         errorSpy.mockRestore();
       }
