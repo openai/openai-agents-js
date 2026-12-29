@@ -4000,7 +4000,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
    * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.
-   * An unconfirmed streamed input write prevents saving until live reconciliation succeeds.
+   * An unconfirmed write of streamed input or a completed tool turn prevents saving until live reconciliation succeeds.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
   toJSON(options?: { includeTracingApiKey?: boolean }): CompatibleRunStateJSON;
@@ -4036,7 +4036,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     this.#assertHandoffCheckSettled();
     if (pendingStreamInputs.has(this)) {
       throw new UserError(
-        'Cannot save RunState after an unconfirmed streamed input write. Resume with the original RunState and the same Session to attempt reconciliation.',
+        'Cannot save RunState after an unconfirmed write of streamed input or a completed tool turn. Resume with the original RunState and the same Session to attempt reconciliation.',
       );
     }
     assertSandboxStateUsesCurrentSessionEnvelope(this._sandbox);
@@ -4423,7 +4423,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * Serializes the run state to a string.
    *
    * This method is used to serialize the run state to a string that can be used to
-   * resume the run later. An unconfirmed streamed input write prevents saving
+   * resume the run later. An unconfirmed write of streamed input or a completed tool turn prevents saving
    * until live reconciliation succeeds.
    *
    * @returns The serialized run state.

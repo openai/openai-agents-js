@@ -27,6 +27,7 @@ import { Agent, AgentOutputType } from './agent';
 import { RunAgentUpdatedStreamEvent } from './events';
 import {
   AgentsError,
+  MaxTurnsExceededError,
   SystemError,
   ModelBehaviorError,
   ModelTimeoutError,
@@ -126,7 +127,7 @@ import {
   getSessionCompactionState,
   getMixedTurnSessionWrite,
   hasPendingStreamInput,
-  hasUnpersistedToolExecution,
+  shouldPersistStoppedToolTurn,
   bindRunSessionState,
   bindCheckpointSession,
   prepareSessionCompactionExchange,
@@ -2797,6 +2798,15 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 errorHandlers: options.errorHandlers,
                 responseAccepted: isAcceptedResponseCheckpoint(state),
                 attemptedErrors: attemptedRunErrorHandlers,
+              }).catch((handlerError: unknown) => {
+                // Rethrowing the original limit also declines the fallback.
+                if (
+                  handlerError === err &&
+                  err instanceof MaxTurnsExceededError
+                ) {
+                  return undefined;
+                }
+                throw handlerError;
               });
         if (errorHandled) {
           try {
@@ -2804,6 +2814,27 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           } catch (finalizationError) {
             recordNonStreamingError(finalizationError);
             throw finalizationError;
+          }
+        }
+        // Only the current run's limit proves that the previous turn finished.
+        if (
+          persistResult &&
+          err instanceof MaxTurnsExceededError &&
+          err.state === state
+        ) {
+          const result = new RunResult(state);
+          if (shouldPersistStoppedToolTurn(result, sessionPersistence)) {
+            try {
+              await persistNonStreamingResult(result, {
+                runCompaction: false,
+                recoverStoppedWrite: true,
+              });
+            } catch {
+              // Keep the limit error and its live state for write reconciliation.
+              logger.debug(
+                'Failed to persist completed tool turns at the turn limit.',
+              );
+            }
           }
         }
         recordNonStreamingError(err);
@@ -4278,19 +4309,17 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         !suppressStreamInputPersistence
       ) {
         try {
-          // A completed tool turn can still be waiting for the next model
-          // response. Save it with its input before publishing cancellation.
+          // Save finished tool work before the caller observes the stop.
           if (
-            result.cancelled &&
-            !runFailure &&
-            result.state._currentStep?.type === 'next_step_run_again' &&
-            !result.state.checkpointReason &&
-            !sessionPersistence?.tracksLiveInput &&
-            hasUnpersistedToolExecution(result)
+            (runFailure
+              ? runFailure.error instanceof MaxTurnsExceededError &&
+                runFailure.error.state === result.state
+              : result.cancelled) &&
+            shouldPersistStoppedToolTurn(result, sessionPersistence)
           ) {
             await saveStreamResultWithCompactionOwnership({
               runCompaction: false,
-              recoverStreamWrite: true,
+              recoverStoppedWrite: true,
             });
           } else if (!streamInputPersisted) {
             await ensureStreamInputPersisted(result.state);

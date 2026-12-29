@@ -90,8 +90,8 @@ type SessionInputSnapshot = {
 };
 
 export type SessionPersistenceOptions = {
-  /** Keep the stopped stream's saved range for recovery if acknowledgement fails. */
-  recoverStreamWrite?: boolean;
+  /** Keep the stopped run's saved range for recovery if acknowledgement fails. */
+  recoverStoppedWrite?: boolean;
   inputReceipt?: Set<string | number>;
   /** @internal Recover an unconfirmed live admission with the original state. */
   liveAdmission?: {
@@ -846,10 +846,18 @@ function comparableStoredItems(
   return currentItems;
 }
 
-export function hasUnpersistedToolExecution(
-  result: StreamedRunResult<any, any>,
+export function shouldPersistStoppedToolTurn(
+  result: RunResult<any, any>,
+  tracker: SessionPersistenceTracker | undefined,
 ): boolean {
   const state = result.state;
+  if (
+    state._currentStep?.type !== 'next_step_run_again' ||
+    state.checkpointReason ||
+    tracker?.tracksLiveInput
+  ) {
+    return false;
+  }
   return result.newItems.some((item, index) => {
     if (
       index < state._currentTurnPersistedItemCount ||
@@ -918,7 +926,7 @@ async function reconcileStreamInput(
   if (pending === undefined) return;
   if (pending === null) {
     throw new UserError(
-      'Cannot verify Session history before the failed streamed input write.',
+      'Cannot verify Session history before the failed Session write.',
     );
   }
   if (
@@ -927,7 +935,7 @@ async function reconcileStreamInput(
     (await session.getSessionId()) !== pending.sessionId
   ) {
     throw new UserError(
-      'A pending streamed input requires the same local Session to resume safely.',
+      'A pending write requires the same local Session to resume safely.',
     );
   }
   assertPendingWriteSessionCapability(session, state);
@@ -944,7 +952,7 @@ async function reconcileStreamInput(
       ),
       sessionInputItems: pending.items,
       lastResponseId: undefined,
-      persistenceOptions: { runCompaction: false, recoverStreamWrite: true },
+      persistenceOptions: { runCompaction: false, recoverStoppedWrite: true },
     });
     pendingStreamInputs.delete(state);
     return;
@@ -962,7 +970,7 @@ async function reconcileStreamInput(
     )
   ) {
     throw new UserError(
-      'Session persistence comparison changed while streamed input was pending.',
+      'Session persistence comparison changed while a write was pending.',
     );
   }
   const { operation, beforeItems, comparableItems } = pending;
@@ -997,7 +1005,7 @@ async function reconcileStreamInput(
         !sessionItemArraysMatch(currentItems, beforeItems)
       ) {
         throw new UserError(
-          'Session history changed or replacement support differs since the failed streamed input write.',
+          'Session history changed or replacement support differs since the failed Session write.',
         );
       }
       await replaceSessionItemsWithRecovery(
@@ -1532,7 +1540,9 @@ async function persistSessionRunItemPlan(options: {
     return;
   }
   const release =
-    session && state._isCheckpointWrite && !state._resumedSessionWriteInProgress
+    session &&
+    (state._isCheckpointWrite || persistenceOptions.recoverStoppedWrite) &&
+    !state._resumedSessionWriteInProgress
       ? acquireResumedSessionWriteOperation(state)
       : undefined;
   try {
@@ -1541,7 +1551,7 @@ async function persistSessionRunItemPlan(options: {
       state,
       inputReceipt: persistenceOptions.inputReceipt,
       liveAdmission: persistenceOptions.liveAdmission,
-      recoverStreamWrite: persistenceOptions.recoverStreamWrite,
+      recoverStoppedWrite: persistenceOptions.recoverStoppedWrite,
       newRunItems: persistencePlan.runItemsToPersist,
       runItemsToReplace: persistencePlan.runItemsToReplace,
       processedRunItemCount: persistencePlan.processedRunItemCount,
@@ -1568,7 +1578,7 @@ async function persistSessionRunItemPlan(options: {
     // append. Keep the input on the live state until the whole turn is saved.
     if (
       session &&
-      persistenceOptions.recoverStreamWrite &&
+      persistenceOptions.recoverStoppedWrite &&
       !persistencePlan.useHistoryTransaction &&
       !hasPendingStreamInput(state)
     ) {
@@ -3052,7 +3062,7 @@ function interleaveLiveInput(
 async function persistRunItemsToSession(options: {
   inputReceipt?: Set<string | number>;
   liveAdmission?: SessionPersistenceOptions['liveAdmission'];
-  recoverStreamWrite?: boolean;
+  recoverStoppedWrite?: boolean;
   session?: Session;
   state: RunState<any, any>;
   newRunItems: RunItem[];
@@ -3340,7 +3350,7 @@ async function persistRunItemsToSession(options: {
       replace ? compactedItems : sanitizedItems,
       newRunItems,
     );
-    if (options.liveAdmission || options.recoverStreamWrite) {
+    if (options.liveAdmission || options.recoverStoppedWrite) {
       await writeSessionInput(
         session,
         input,
