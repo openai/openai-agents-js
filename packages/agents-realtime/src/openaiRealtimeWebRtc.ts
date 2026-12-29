@@ -458,9 +458,13 @@ export class OpenAIRealtimeWebRTC
                 return;
               }
               // Listeners can interrupt synchronously as soon as they see the response.
-              if (parsed?.type === 'response.created') {
+              if (
+                parsed?.type === 'response.created' &&
+                this.#responseCreateSequencer.markResponseCreated(
+                  parsed.response,
+                )
+              ) {
                 this.#cancelOngoingResponse = true;
-                this.#responseCreateSequencer.markResponseCreated();
               }
               this._onMessage(event);
               if (
@@ -477,9 +481,13 @@ export class OpenAIRealtimeWebRTC
                 this.#responseCreateSequencer.handleResponseCreateError(parsed);
               }
 
-              if (parsed.type === 'response.done') {
+              if (
+                parsed.type === 'response.done' &&
+                this.#responseCreateSequencer.markResponseDone(
+                  parsed.response.id,
+                )
+              ) {
                 this.#cancelOngoingResponse = false;
-                this.#responseCreateSequencer.markResponseDone();
               }
 
               if (parsed.type === 'session.created') {
@@ -731,7 +739,7 @@ export class OpenAIRealtimeWebRTC
     }
 
     if (event.type === 'response.cancel') {
-      this.#responseCreateSequencer.beginCancelResponse();
+      this.#responseCreateSequencer.beginCancelResponse(event.response_id);
     }
 
     this.#sendEventNow(event);

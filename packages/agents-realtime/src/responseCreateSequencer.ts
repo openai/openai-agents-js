@@ -20,7 +20,9 @@ type ResponseCreateErrorEvent = {
 };
 
 export class ResponseCreateSequencer {
-  #ongoingResponse = false;
+  #ongoingResponse: { id?: string } | undefined;
+  // A parallel response can finish after the default turn and its next create request.
+  #outOfBandIds = new Set<string>();
   #responseControl: ResponseCreateControl = 'free';
   #responseCreateRequestVersion = 0;
   #responseCreateEventCounter = 0;
@@ -36,7 +38,7 @@ export class ResponseCreateSequencer {
   ) {}
 
   get ongoingResponse(): boolean {
-    return this.#ongoingResponse;
+    return this.#ongoingResponse !== undefined;
   }
 
   get responseControl(): ResponseCreateControl {
@@ -71,23 +73,51 @@ export class ResponseCreateSequencer {
     });
   }
 
-  markResponseCreated(): void {
-    this.#ongoingResponse = true;
-    this.#clearAcceptedResponseCreate();
-    this.#responseControl = 'free';
-    this.#notifyWaiters();
+  get defaultResponseId() {
+    const id = this.#ongoingResponse?.id;
+    return id && !this.#outOfBandIds.has(id) ? id : undefined;
   }
 
-  markResponseDone(): void {
-    this.#ongoingResponse = false;
+  // Parallel responses must not release or cancel the default conversation's turn.
+  // An untargeted cancel applies to that turn. Keep standalone response sequencing.
+  #controlsResponseSequence(responseId?: string) {
+    return (
+      !responseId ||
+      responseId === this.#ongoingResponse?.id ||
+      (!this.defaultResponseId && !this.#outOfBandIds.has(responseId))
+    );
+  }
+
+  markResponseCreated(
+    response: { id?: string; conversation_id?: string | null } = {},
+  ): boolean {
+    if (response.conversation_id === null && response.id) {
+      this.#outOfBandIds.add(response.id);
+      if (this.defaultResponseId) return false;
+    }
+    this.#ongoingResponse = { id: response.id };
     this.#clearAcceptedResponseCreate();
     this.#responseControl = 'free';
     this.#notifyWaiters();
+    return true;
+  }
+
+  markResponseDone(responseId?: string): boolean {
+    const controls = this.#controlsResponseSequence(responseId);
+    const endedId = responseId ?? this.#ongoingResponse?.id;
+    if (endedId) this.#outOfBandIds.delete(endedId);
+    if (!controls) return false;
+    this.#ongoingResponse = undefined;
+    this.#clearAcceptedResponseCreate();
+    this.#responseControl = 'free';
+    this.#notifyWaiters();
+    return true;
   }
 
   releaseWaiters(): void {
+    this.#outOfBandIds.clear();
     this.#generation += 1;
-    this.#ongoingResponse = false;
+    this.#ongoingResponse = undefined;
     this.#pendingRequestVersions.clear();
     this.#manualResponseCreateVersions.clear();
     this.#pendingResponseCreate = null;
@@ -95,8 +125,9 @@ export class ResponseCreateSequencer {
     this.#notifyWaiters();
   }
 
-  beginCancelResponse(): boolean {
+  beginCancelResponse(responseId?: string): boolean {
     if (
+      !this.#controlsResponseSequence(responseId) ||
       !this.#ongoingResponse ||
       this.#responseControl === 'cancel_requested'
     ) {

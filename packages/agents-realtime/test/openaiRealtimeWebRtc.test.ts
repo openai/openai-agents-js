@@ -205,6 +205,67 @@ describe('OpenAIRealtimeWebRTC.interrupt', () => {
     });
   });
 
+  it('keeps voice cancellation and follow-up ordering after a parallel text guardrail trips', async () => {
+    // Only a data channel exposes which cancellations reach the wire and when the queue drains.
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'Agent' }), {
+      transport: new OpenAIRealtimeWebRTC(),
+      outputGuardrails: [
+        {
+          name: 'policy',
+          execute: async ({ agentOutput }) => ({
+            tripwireTriggered: agentOutput === 'blocked',
+            outputInfo: null,
+          }),
+        },
+      ],
+      outputGuardrailSettings: { debounceTextLength: 1 },
+    });
+    await session.connect({ apiKey: 'ek_test' });
+    const channel = lastChannel!;
+    channel.sent.length = 0;
+    const emit = (event: object) =>
+      channel.dispatchEvent(
+        new MessageEvent('message', { data: JSON.stringify(event) }),
+      );
+    const sent = () => channel.sent.map((data) => JSON.parse(data));
+    const voice = { id: 'voice' };
+    const text = {
+      id: 'text',
+      conversation_id: null,
+      output_modalities: ['text'],
+    };
+    emit({ type: 'response.created', response: voice });
+    emit({ type: 'response.created', response: text });
+    emit({
+      type: 'response.output_text.delta',
+      response_id: text.id,
+      item_id: 'item',
+      delta: 'blocked',
+    });
+    await waitForAsyncResponseCreate();
+    session.interrupt();
+    expect(sent()).toEqual([
+      { type: 'response.cancel', response_id: 'text' },
+      { type: 'response.cancel' },
+      { type: 'output_audio_buffer.clear' },
+    ]);
+    session.sendMessage('next');
+    emit({ type: 'response.done', response: text });
+    await waitForAsyncResponseCreate();
+    expect(sent().map((event) => event.type)).toEqual([
+      'response.cancel',
+      'response.cancel',
+      'output_audio_buffer.clear',
+      'conversation.item.create',
+    ]);
+    emit({ type: 'response.done', response: voice });
+    await waitForAsyncResponseCreate();
+    expect(sent().slice(4)).toEqual([
+      expect.objectContaining({ type: 'response.create' }),
+    ]);
+    session.close();
+  });
+
   it('cancels the response once when agent_start interrupts synchronously', async () => {
     const session = new RealtimeSession(new RealtimeAgent({ name: 'Agent' }), {
       transport: new OpenAIRealtimeWebRTC(),
