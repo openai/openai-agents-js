@@ -1,4 +1,5 @@
 import { UserError } from '../../../errors';
+import { SandboxConfigError, SandboxSnapshotNotFoundError } from '../../errors';
 import type { SandboxArchiveLimits } from '../../client';
 import {
   isNoopSnapshotSpec,
@@ -54,6 +55,45 @@ export type LocalSnapshotState = {
   snapshotFingerprint?: string | null;
   snapshotFingerprintVersion?: string | null;
 };
+
+// Bind lookup and persistence to the same ID and live store even if the
+// caller reuses the configuration for another project during this session.
+export async function prepareLocalSnapshotOnCreate(
+  spec: LocalSandboxSnapshotSpec | undefined,
+): Promise<{
+  snapshotSpec: LocalSandboxSnapshotSpec | null;
+  initialSnapshot?: { data: Uint8Array };
+}> {
+  if (spec?.type !== 'remote' || spec.restoreOnCreate !== true) {
+    return { snapshotSpec: spec ?? null };
+  }
+  const { id, store } = spec;
+  if (id === undefined) {
+    throw new SandboxConfigError(
+      'restoreOnCreate requires a remote snapshot ID.',
+    );
+  }
+  const snapshotSpec: RemoteSnapshotSpec = {
+    ...spec,
+    type: 'remote',
+    id,
+    store,
+  };
+  const exists = await store.exists?.({ id });
+  if (exists === false) return { snapshotSpec };
+
+  // Once existence is confirmed even a subsequent not-found error must abort.
+  let loaded;
+  try {
+    loaded = await store.load({ id });
+  } catch (error) {
+    if (exists === undefined && error instanceof SandboxSnapshotNotFoundError) {
+      return { snapshotSpec };
+    }
+    throw error;
+  }
+  return { snapshotSpec, initialSnapshot: { data: loaded.data } };
+}
 
 export async function createLocalSnapshot(
   state: LocalSnapshotState,

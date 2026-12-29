@@ -6,6 +6,7 @@ import {
   isEnvValueReference,
   isSerializedEnvValueReference,
   Manifest,
+  normalizeRelativePath,
   PersistedEnvValueReference,
   type EnvValue,
 } from '../../manifest';
@@ -184,7 +185,10 @@ export function serializeManifestRecord(
   return {
     version: manifest.version,
     root: manifest.root,
-    entries: sanitizeEntriesForPersistence(manifest.entries),
+    entries: sanitizeEntriesForPersistence(
+      manifest.entries,
+      manifest.ephemeralEntryPaths(),
+    ),
     environment: serializePersistentManifestEnvironment(manifest),
     users: structuredClone(manifest.users),
     groups: structuredClone(manifest.groups),
@@ -322,16 +326,35 @@ function shouldMergeRemoteMountCommandAllowlist(update: Manifest): boolean {
   );
 }
 
+// A manifest may declare a child separately from its parent. Check the same
+// logical path prefixes that snapshot persistence excludes, including the root.
+export function isAtOrBelowAnyPath(
+  path: string,
+  paths: ReadonlySet<string>,
+): boolean {
+  if (paths.has('')) return true;
+  let end = path.length;
+  while (end > 0) {
+    if (paths.has(path.slice(0, end))) return true;
+    end = path.lastIndexOf('/', end - 1);
+  }
+  return false;
+}
+
 function sanitizeEntriesForPersistence(
   entries: Record<string, Entry>,
-  ancestorEphemeral = false,
+  ephemeralPaths: ReadonlySet<string>,
+  prefix = '',
 ): Record<string, Entry> {
   const sanitizedEntries: Record<string, Entry> = {};
 
   for (const [path, entry] of Object.entries(entries)) {
+    const name = normalizeRelativePath(path);
+    const logicalPath = prefix ? `${prefix}/${name}` : name;
     const sanitizedEntry = sanitizeEntryForPersistence(
       entry,
-      ancestorEphemeral,
+      logicalPath,
+      ephemeralPaths,
     );
     if (sanitizedEntry) {
       sanitizedEntries[path] = sanitizedEntry;
@@ -343,9 +366,10 @@ function sanitizeEntriesForPersistence(
 
 function sanitizeEntryForPersistence(
   entry: Entry,
-  ancestorEphemeral: boolean,
+  logicalPath: string,
+  ephemeralPaths: ReadonlySet<string>,
 ): Entry | undefined {
-  const effectiveEphemeral = ancestorEphemeral || Boolean(entry.ephemeral);
+  const effectiveEphemeral = isAtOrBelowAnyPath(logicalPath, ephemeralPaths);
 
   if (entry.type === 'file') {
     return !effectiveEphemeral
@@ -367,7 +391,8 @@ function sanitizeEntryForPersistence(
 
   const children = sanitizeEntriesForPersistence(
     entry.children,
-    effectiveEphemeral,
+    ephemeralPaths,
+    logicalPath,
   );
   if (effectiveEphemeral && Object.keys(children).length === 0) {
     return undefined;

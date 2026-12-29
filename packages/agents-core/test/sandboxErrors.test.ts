@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { UserError } from '../src';
 import {
+  InMemoryRemoteSnapshotStore,
+  SandboxSnapshotNotFoundError,
   SandboxApplyPatchDecodeError,
   SandboxApplyPatchDiffError,
   SandboxApplyPatchFileNotFoundError,
@@ -37,6 +39,16 @@ import {
 } from '../src/sandbox';
 
 describe('sandbox errors', () => {
+  it('reports a missing remote snapshot with a distinct non-retryable error', async () => {
+    const missing = new InMemoryRemoteSnapshotStore().load({ id: 'missing' });
+    await expect(missing).rejects.toBeInstanceOf(SandboxSnapshotNotFoundError);
+    await expect(missing).rejects.toMatchObject({
+      code: 'snapshot_not_found',
+      retryable: false,
+      message: 'Remote snapshot not found: missing',
+    });
+  });
+
   it('defaults the base sandbox error to runtime_error', () => {
     const error = new SandboxError('failed', undefined, { provider: 'fake' });
 

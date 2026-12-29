@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_SANDBOX_ARCHIVE_LIMITS } from '../../src/sandbox/client';
 import * as workspaceArchive from '../../src/sandbox/sandboxes/shared/workspaceArchive';
 import {
   EnvValueReference,
@@ -26,6 +27,7 @@ import {
   NoopSnapshotSpec,
   registerEnvValueReference,
   SandboxMountError,
+  SandboxSnapshotNotFoundError,
   s3Mount,
   skills,
   UnixLocalSandboxClient,
@@ -2973,6 +2975,270 @@ describe('UnixLocalSandboxClient', () => {
     ).rejects.toThrow(/no local snapshot could be restored/);
   });
 
+  it('keeps named remote snapshots save-only by default without exists', async () => {
+    const backing = new InMemoryRemoteSnapshotStore();
+    const store = {
+      load: vi.fn(backing.load.bind(backing)),
+      save: backing.save.bind(backing),
+    };
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: { type: 'remote', id: 'project', store },
+    });
+    const first = await client.create(
+      new Manifest({ entries: { note: { type: 'file', content: 'old' } } }),
+    );
+    await client.serializeSessionState(first.state);
+    await first.close();
+    const second = await client.create(new Manifest());
+    expect(await second.pathExists('note')).toBe(false);
+    expect(store.load).not.toHaveBeenCalled();
+    await second.close();
+  });
+
+  it('restores default modes only for matching manifest entries', async () => {
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const manifest = new Manifest({
+      entries: {
+        bin: {
+          type: 'dir',
+          children: { 'run.sh': { type: 'file', content: '#!/bin/sh\n' } },
+        },
+      },
+    });
+    const snapshot = {
+      type: 'remote' as const,
+      id: 'project',
+      store: new InMemoryRemoteSnapshotStore(),
+      restoreOnCreate: true,
+    };
+    const first = await client.create({ manifest, snapshot });
+    const root = first.state.workspaceRootPath;
+    expect((await stat(join(root, 'bin/run.sh'))).mode & 0o777).toBe(0o755);
+    await writeFile(join(root, 'bin/output'), 'saved');
+    await client.serializeSessionState(first.state);
+    await first.close();
+
+    const second = await client.create({ manifest, snapshot });
+    try {
+      const bin = join(second.state.workspaceRootPath, 'bin');
+      expect((await stat(bin)).mode & 0o777).toBe(0o755);
+      expect((await stat(join(bin, 'run.sh'))).mode & 0o777).toBe(0o755);
+      expect((await stat(join(bin, 'output'))).mode & 0o111).toBe(0);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('skips default modes on native aliases of a bind without following the link', async () => {
+    const source = join(rootDir, 'source');
+    await mkdir(source);
+    const ignoresCase = await pathExists(join(rootDir, 'Source'));
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: {
+        type: 'remote',
+        id: 'project',
+        store: new InMemoryRemoteSnapshotStore(),
+        restoreOnCreate: true,
+      },
+    });
+    const manifest = new Manifest({
+      entries: {
+        Data: {
+          type: 'dir',
+          children: { input: { type: 'file', content: 'placeholder' } },
+        },
+        external: {
+          type: 'mount',
+          source,
+          readOnly: false,
+          mountPath: 'data',
+          mountStrategy: { type: 'local_bind' },
+        },
+      },
+    });
+    const first = await client.create(manifest);
+    await client.serializeSessionState(first.state);
+    await first.close();
+    await writeFile(join(source, 'input'), 'bound');
+    await chmod(join(source, 'input'), 0o600);
+    await chmod(source, 0o700);
+    const second = await client.create(manifest);
+    try {
+      const root = second.state.workspaceRootPath;
+      expect(await readFile(join(root, 'data/input'), 'utf8')).toBe('bound');
+      expect((await stat(source)).mode & 0o777).toBe(0o700);
+      expect((await stat(join(source, 'input'))).mode & 0o777).toBe(0o600);
+      if (!ignoresCase) {
+        expect(await readFile(join(root, 'Data/input'), 'utf8')).toBe(
+          'placeholder',
+        );
+        expect((await stat(join(root, 'Data/input'))).mode & 0o777).toBe(0o755);
+      }
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('restores the saved tree with current ephemeral inputs and binds', async () => {
+    const store = new InMemoryRemoteSnapshotStore();
+    const snapshot = {
+      type: 'remote' as const,
+      id: 'project',
+      store,
+      restoreOnCreate: true,
+    };
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot,
+    });
+    const source = join(rootDir, 'source');
+    await mkdir(source);
+    await chmod(source, 0o755);
+    const manifest = (token: string) =>
+      new Manifest({
+        entries: {
+          note: { type: 'file', content: 'original' },
+          removed: { type: 'file', content: 'remove' },
+          scratch: { type: 'dir', ephemeral: true },
+          'scratch/input.txt': { type: 'file', content: token },
+          config: {
+            type: 'dir',
+            children: {
+              token: { type: 'file', content: token, ephemeral: true },
+            },
+          },
+          parent: { type: 'dir', permissions: 0o700 },
+          'parent/data': {
+            type: 'dir',
+            permissions: 0o700,
+            children: {
+              live: {
+                type: 'file',
+                content: 'placeholder',
+                permissions: 0o600,
+              },
+            },
+          },
+          external: {
+            mountPath: 'parent/data',
+            type: 'mount',
+            source,
+            readOnly: false,
+            mountStrategy: { type: 'local_bind' },
+          },
+        },
+      });
+    const first = await client.create(manifest('old'));
+    await writeFile(join(first.state.workspaceRootPath, 'note'), 'edited');
+    await writeFile(join(first.state.workspaceRootPath, 'empty'), '');
+    await rm(join(first.state.workspaceRootPath, 'removed'));
+    const saved = await client.serializeSessionState(first.state);
+    expect((saved.manifest as Manifest).entries).not.toHaveProperty([
+      'scratch/input.txt',
+    ]);
+    expect((saved.manifest as Manifest).entries).toHaveProperty('note');
+    expect(saved.snapshotSpec).toEqual({ type: 'remote', id: 'project' });
+    await first.close();
+    await writeFile(join(source, 'live'), 'current');
+    await chmod(join(source, 'live'), 0o644);
+    const load = vi.spyOn(store, 'load');
+    const second = await client.create(manifest('current'));
+    const root = second.state.workspaceRootPath;
+    expect(await readFile(join(root, 'note'), 'utf8')).toBe('edited');
+    expect(await readFile(join(root, 'empty'), 'utf8')).toBe('');
+    expect(await second.pathExists('removed')).toBe(false);
+    expect(await readFile(join(root, 'scratch/input.txt'), 'utf8')).toBe(
+      'current',
+    );
+    expect(await readFile(join(root, 'config/token'), 'utf8')).toBe('current');
+    expect(await readFile(join(root, 'parent/data/live'), 'utf8')).toBe(
+      'current',
+    );
+    expect((await stat(join(root, 'parent'))).mode & 0o777).toBe(0o700);
+    expect((await stat(source)).mode & 0o777).toBe(0o755);
+    expect((await stat(join(source, 'live'))).mode & 0o777).toBe(0o644);
+    expect(load).toHaveBeenCalledOnce();
+    const next = await client.serializeSessionState(second.state);
+    expect((next.manifest as Manifest).entries).not.toHaveProperty([
+      'scratch/input.txt',
+    ]);
+    await second.close();
+    await expect(
+      client.create(
+        new Manifest({
+          entries: {
+            note: { type: 'file', content: 'temporary', ephemeral: true },
+          },
+        }),
+      ),
+    ).rejects.toThrow(/overlaps a protected workspace path/);
+  });
+
+  it('keeps a restored workspace bound to its original store and ID', async () => {
+    const store = new InMemoryRemoteSnapshotStore();
+    const snapshot = {
+      type: 'remote' as const,
+      id: 'first',
+      store,
+      restoreOnCreate: true,
+    };
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const first = await client.create({ snapshot });
+    await client.serializeSessionState(first.state);
+    await first.close();
+    const restored = await client.create({ snapshot });
+    const save = vi.spyOn(store, 'save');
+    snapshot.id = 'other';
+    snapshot.store = new InMemoryRemoteSnapshotStore();
+    await client.serializeSessionState(restored.state);
+    await restored.close();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ id: 'first' }));
+    expect(await snapshot.store.exists({ id: 'other' })).toBe(false);
+  });
+
+  it('requires a remote snapshot ID for restoreOnCreate', async () => {
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    await expect(
+      client.create({
+        snapshot: { type: 'remote', store, restoreOnCreate: true },
+      }),
+    ).rejects.toThrow(/requires a remote snapshot ID/);
+  });
+
+  it('aborts on lookup failure or disappearance after a confirmed hit', async () => {
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const snapshot = {
+      type: 'remote' as const,
+      store,
+      id: 'project',
+      restoreOnCreate: true,
+    };
+    const failure = new Error('Storage unavailable');
+    const exists = vi
+      .spyOn(store, 'exists')
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(true);
+    await expect(client.create({ snapshot })).rejects.toBe(failure);
+    await expect(client.create({ snapshot })).rejects.toBeInstanceOf(
+      SandboxSnapshotNotFoundError,
+    );
+    expect(exists).toHaveBeenCalledTimes(2);
+    const loadOnly = {
+      load: async () => {
+        throw failure;
+      },
+      save: store.save.bind(store),
+    };
+    await expect(
+      client.create({ snapshot: { ...snapshot, store: loadOnly } }),
+    ).rejects.toBe(failure);
+    expect(await readdir(rootDir)).toEqual([]);
+  });
+
   it('persists and restores remote snapshots through a snapshot store', async () => {
     const store = new InMemoryRemoteSnapshotStore();
     const client = new UnixLocalSandboxClient({
@@ -3020,6 +3286,44 @@ describe('UnixLocalSandboxClient', () => {
     await expect(
       readFile(join(restored.state.workspaceRootPath, 'skip.txt'), 'utf8'),
     ).rejects.toThrow();
+  });
+
+  it('bounds automatic snapshot restoration unless explicitly disabled', async () => {
+    const client = new UnixLocalSandboxClient({ workspaceBaseDir: rootDir });
+    const snapshot = {
+      type: 'remote' as const,
+      id: 'project',
+      store: new InMemoryRemoteSnapshotStore(),
+      restoreOnCreate: true,
+    };
+    const first = await client.create({ snapshot });
+    await writeFile(join(first.state.workspaceRootPath, 'note'), 'saved');
+    await client.serializeSessionState(first.state);
+    await first.close();
+
+    // Exercise the default input limit with a small SDK-generated archive.
+    const original = DEFAULT_SANDBOX_ARCHIVE_LIMITS.maxInputBytes;
+    DEFAULT_SANDBOX_ARCHIVE_LIMITS.maxInputBytes = 1;
+    try {
+      await expect(client.create({ snapshot })).rejects.toMatchObject({
+        details: { reason: 'archive input size exceeds limit', limit: 1 },
+      });
+      expect(await readdir(rootDir)).toEqual([]);
+
+      const restored = await client.create({ snapshot, archiveLimits: null });
+      try {
+        expect(
+          await readFile(
+            join(restored.state.workspaceRootPath, 'note'),
+            'utf8',
+          ),
+        ).toBe('saved');
+      } finally {
+        await restored.close();
+      }
+    } finally {
+      DEFAULT_SANDBOX_ARCHIVE_LIMITS.maxInputBytes = original;
+    }
   });
 
   it('applies archive limits before restoring remote snapshots', async () => {

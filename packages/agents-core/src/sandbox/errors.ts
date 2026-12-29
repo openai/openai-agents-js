@@ -44,6 +44,7 @@ export type SandboxErrorCode =
   | 'sandbox_config_invalid'
   | 'snapshot_persist_error'
   | 'snapshot_restore_error'
+  | 'snapshot_not_found'
   | 'snapshot_not_restorable';
 
 export class SandboxError extends UserError {
@@ -422,6 +423,16 @@ export class SandboxSnapshotRestoreError extends SandboxSnapshotError {
   }
 }
 
+/**
+ * A remote store can throw this from load() to signal a confirmed missing ID.
+ * Other read failures must propagate so creation cannot overwrite saved data.
+ */
+export class SandboxSnapshotNotFoundError extends SandboxSnapshotError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(message, details, 'snapshot_not_found');
+  }
+}
+
 export class SandboxSnapshotNotRestorableError extends SandboxSnapshotError {
   constructor(message: string, details?: Record<string, unknown>) {
     super(message, details, 'snapshot_not_restorable');
@@ -470,6 +481,7 @@ function inferSandboxErrorRetryability(
     case 'mount_config_invalid':
     case 'skills_config_invalid':
     case 'sandbox_config_invalid':
+    case 'snapshot_not_found':
     case 'snapshot_not_restorable':
       return false;
     default:

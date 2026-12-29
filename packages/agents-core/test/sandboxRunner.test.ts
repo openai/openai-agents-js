@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -9231,6 +9232,211 @@ describe('sandbox runner integration', () => {
     expect(childModel.calls).toHaveLength(1);
     expect(model.calls).toHaveLength(1);
   });
+
+  it.each([false, true])(
+    'restores a named snapshot across fresh runs without exists (stream=%s)',
+    async (stream) => {
+      const backing = new InMemoryRemoteSnapshotStore();
+      const store = {
+        load: vi.fn(backing.load.bind(backing)),
+        save: backing.save.bind(backing),
+      };
+      const snapshot = {
+        type: 'remote' as const,
+        id: 'project',
+        store,
+        restoreOnCreate: true,
+      };
+      const sandbox = { client: new UnixLocalSandboxClient(), snapshot };
+      const runner = new Runner({ tracingDisabled: true });
+
+      async function runCommand(cmd: string) {
+        const agent = new SandboxAgent({
+          name: 'Writer',
+          defaultManifest: new Manifest({
+            entries: {
+              scratch: { type: 'dir', ephemeral: true },
+              'scratch/input.txt': {
+                type: 'file',
+                content: 'runtime-only-input',
+              },
+              'scratchpad.txt': { type: 'file', content: 'durable-sibling' },
+            },
+          }),
+          model: new ScriptedModel([
+            [functionCall('exec_command', { cmd }, { callId: 'shell' })],
+            [fakeModelMessage('done')],
+          ]),
+          capabilities: [shell()],
+        });
+        const result = stream
+          ? await runner.run(agent, 'go', { sandbox, stream: true })
+          : await runner.run(agent, 'go', { sandbox });
+        if ('completed' in result) await result.completed;
+        const checkpoint = result.state.toString();
+        expect(checkpoint).not.toContain('runtime-only-input');
+        expect(checkpoint).toContain('scratchpad.txt');
+        return result.newItems;
+      }
+
+      await runCommand('echo saved-note > note.txt');
+      const items = await runCommand('cat note.txt');
+      const output = items.find(
+        (item) => item.type === 'tool_call_output_item',
+      );
+      expect(output?.output).toContain('saved-note');
+      expect(store.load).toHaveBeenCalledTimes(2);
+      const saved = await backing.load({ id: snapshot.id });
+      expect(
+        JSON.parse(new TextDecoder().decode(saved.data)).files,
+      ).toContainEqual({
+        path: 'note.txt',
+        data: Buffer.from('saved-note\n').toString('base64'),
+      });
+    },
+  );
+
+  it.each([false, true])(
+    'redacts remote snapshot failures from sandbox spans (stream=%s)',
+    async (stream) => {
+      const processor = new RecordingTracingProcessor();
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
+      const failure = new Error('private-lookup-marker');
+      const store = new InMemoryRemoteSnapshotStore();
+      vi.spyOn(store, 'exists').mockRejectedValue(failure);
+      const sandbox = {
+        client: new UnixLocalSandboxClient(),
+        snapshot: {
+          type: 'remote',
+          id: 'project',
+          store,
+          restoreOnCreate: true,
+        },
+      };
+      const runner = new Runner({ traceIncludeSensitiveData: false });
+      const agent = new SandboxAgent({
+        name: 'Reader',
+        model: new ScriptedModel([[fakeModelMessage('done')]]),
+      });
+      if (stream) {
+        const result = await runner.run(agent, 'go', { sandbox, stream: true });
+        await expect(result.completed).rejects.toBe(failure);
+      } else {
+        await expect(runner.run(agent, 'go', { sandbox })).rejects.toBe(
+          failure,
+        );
+      }
+      for (const name of ['sandbox.prepare_agent', 'sandbox.create_session']) {
+        const span = processor.spansEnded.find(
+          (s) => s.spanData.type === 'custom' && s.spanData.name === name,
+        );
+        expect(span?.error?.message).toBe('Sandbox operation failed.');
+        expect(JSON.stringify([span?.spanData, span?.error])).not.toContain(
+          failure.message,
+        );
+      }
+    },
+  );
+
+  it('preserves both saved names or rejects the restore before saving on a case-insensitive host', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'sandbox-names-'));
+    onTestFinished(() => rm(baseDir, { recursive: true, force: true }));
+    await writeFile(join(baseDir, 'Probe'), '');
+    const ignoresCase = existsSync(join(baseDir, 'probe'));
+    const files = [
+      { path: 'Note', data: 'YQ==' },
+      { path: 'note', data: 'Yg==' },
+    ];
+    const data = new TextEncoder().encode(
+      JSON.stringify({ version: 1, directories: [], files }),
+    );
+    const store = new InMemoryRemoteSnapshotStore();
+    await store.save({ id: 'project', data });
+    const save = vi.spyOn(store, 'save');
+    const remove = vi.spyOn(store, 'delete');
+    const model = new ScriptedModel([[fakeModelMessage('done')]]);
+    const run = new Runner({ tracingDisabled: true }).run(
+      new SandboxAgent({ name: 'Reader', model }),
+      'go',
+      {
+        sandbox: {
+          client: new UnixLocalSandboxClient({ workspaceBaseDir: baseDir }),
+          snapshot: {
+            type: 'remote',
+            id: 'project',
+            store,
+            restoreOnCreate: true,
+          },
+        },
+      },
+    );
+    if (ignoresCase) {
+      await expect(run).rejects.toThrow(/Duplicate workspace archive/);
+      expect(model.calls).toHaveLength(0);
+      expect(save).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect((await store.load({ id: 'project' })).data).toEqual(data);
+    } else {
+      await run;
+      expect(save).toHaveBeenCalled();
+      const saved = await store.load({ id: 'project' });
+      expect(JSON.parse(new TextDecoder().decode(saved.data)).files).toEqual(
+        expect.arrayContaining(files),
+      );
+    }
+  });
+
+  it.each([
+    ['JSON', Buffer.from('invalid archive')],
+    [
+      'base64',
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          directories: [],
+          files: [{ path: 'note', data: 'Y!==' }],
+        }),
+      ),
+    ],
+    [
+      'UTF-8',
+      Buffer.concat([
+        Buffer.from('{"version":1,"directories":["'),
+        Buffer.from([0xff]),
+        Buffer.from('"],"files":[]}'),
+      ]),
+    ],
+  ] as const)(
+    'rejects invalid snapshot %s before the model or any store write',
+    async (kind, bytes) => {
+      const data = new Uint8Array(bytes);
+      const store = new InMemoryRemoteSnapshotStore();
+      await store.save({ id: 'project', data });
+      const save = vi.spyOn(store, 'save');
+      const remove = vi.spyOn(store, 'delete');
+      const model = new ScriptedModel([[fakeModelMessage('done')]]);
+      const agent = new SandboxAgent({ name: 'Reader', model });
+      const sandbox = {
+        client: new UnixLocalSandboxClient(),
+        snapshot: {
+          type: 'remote',
+          id: 'project',
+          store,
+          restoreOnCreate: true,
+        },
+      };
+      await expect(
+        new Runner({ tracingDisabled: true }).run(agent, 'go', { sandbox }),
+      ).rejects.toMatchObject({
+        message: `Invalid remote snapshot archive ${kind}.`,
+      });
+      expect(model.calls).toHaveLength(0);
+      expect(save).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect((await store.load({ id: 'project' })).data).toEqual(data);
+    },
+  );
 
   it.each([false, true])(
     'preserves the snapshot when an adopted sandbox fails to start (stream=%s)',

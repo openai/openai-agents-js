@@ -1,4 +1,5 @@
 import { randomUUID } from '@openai/agents-core/_shims';
+import { SandboxSnapshotNotFoundError } from './errors';
 
 export interface Snapshot {
   id: string;
@@ -47,6 +48,20 @@ export interface RemoteSnapshotSpec extends SnapshotSpec {
   type: 'remote';
   id?: string;
   store: RemoteSnapshotStore;
+  /**
+   * Restore this ID when creating a UnixLocal or Docker sandbox. Defaults to false,
+   * so a fresh workspace can overwrite an existing ID when saved.
+   *
+   * Requires an ID. The saved tree replaces durable manifest entries. Current
+   * ephemeral entries and mounts are applied after restore. A missing snapshot
+   * starts from the manifest when exists() returns false or, without exists(),
+   * load() throws SandboxSnapshotNotFoundError. Other failures abort creation.
+   *
+   * Automatic restoration uses the SDK archive limits by default. Set
+   * archiveLimits to null to disable them. Limits apply after store.load()
+   * returns, so the store must bound the download itself.
+   */
+  restoreOnCreate?: boolean;
   metadata?: Record<string, unknown>;
 }
 
@@ -89,7 +104,9 @@ export class InMemoryRemoteSnapshotStore implements RemoteSnapshotStore {
   }> {
     const snapshot = this.snapshots.get(args.id);
     if (!snapshot) {
-      throw new Error(`Remote snapshot not found: ${args.id}`);
+      throw new SandboxSnapshotNotFoundError(
+        `Remote snapshot not found: ${args.id}`,
+      );
     }
     return {
       data: new Uint8Array(snapshot.data),
