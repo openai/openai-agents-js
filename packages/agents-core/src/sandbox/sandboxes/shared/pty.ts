@@ -16,15 +16,12 @@ import sys
 sys.exit(0 if sys.version_info[0] >= 3 else 1)
 `;
 const PTY_BRIDGE_SCRIPT = String.raw`
-import array
 import errno
-import fcntl
 import os
 import pty
 import select
 import signal
 import sys
-import termios
 
 PTY_CHILD_SIGNAL_DEFAULTS = (signal.SIGINT, signal.SIGQUIT)
 
@@ -96,6 +93,8 @@ while drain_remaining is None or drain_remaining > 0:
         try:
             data = os.read(fd, 4096 if drain_remaining is None else min(4096, drain_remaining))
         except BlockingIOError:
+            if drain_remaining is not None:
+                break
             data = None
         except OSError as exc:
             if exc.errno == errno.EIO:
@@ -116,10 +115,10 @@ while drain_remaining is None or drain_remaining > 0:
                 exit_status = os.WEXITSTATUS(status)
             elif os.WIFSIGNALED(status):
                 exit_status = 128 + os.WTERMSIG(status)
-            # Snapshot queued bytes so new descendant output cannot extend the drain.
-            available = array.array('i', [0])
-            fcntl.ioctl(fd, termios.FIONREAD, available)
-            drain_remaining = available[0]
+            # Linux FIONREAD can report only the first batch of queued PTY data.
+            # Drain immediately readable batches, with a finite budget in case
+            # a descendant keeps writing after the target exits.
+            drain_remaining = 64 * 1024
 
     if drain_remaining is not None:
         continue
