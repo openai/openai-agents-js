@@ -18,6 +18,7 @@ import {
   toolNamespace,
   user,
   type AgentInputItem,
+  type RunErrorHandlers,
   type Session,
   type SessionHistoryTransactionArgs,
   type SessionHistoryTransactionAwareSession,
@@ -30,7 +31,7 @@ import * as protocol from '../src/types/protocol';
 import { attachClientToolSearchExecutor } from '../src/tool';
 import { buildMemoryRolloutPayload } from '../src/sandbox/memory/rollouts';
 import { SandboxRuntimeManager } from '../src/sandbox/runtime';
-import { ScriptedModel, modelResponder } from '../src/testing';
+import { ScriptedModel, functionCall, modelResponder } from '../src/testing';
 import {
   createApprovalRun,
   functionToolCall,
@@ -57,7 +58,11 @@ async function runOnce<TAgent extends Agent<any, any>>(
   agent: TAgent,
   input: string | RunState<unknown, TAgent>,
   session: Session,
-  options: { reasoningItemIdPolicy?: 'preserve' | 'omit' } = {},
+  options: {
+    reasoningItemIdPolicy?: 'preserve' | 'omit';
+    maxTurns?: number;
+    errorHandlers?: RunErrorHandlers<unknown, TAgent>;
+  } = {},
 ) {
   if (mode === 'streamed') {
     const result = await run(agent, input, {
@@ -269,6 +274,186 @@ function lookupTool() {
 describe('resumed Session write recovery', () => {
   beforeAll(() => {
     setTracingDisabled(true);
+  });
+
+  describe('turn limit Session recovery', () => {
+    const saved = [
+      { role: 'user', content: 'Ship both orders' },
+      { type: 'function_call', callId: 'first' },
+      {
+        type: 'function_call_result',
+        callId: 'first',
+        output: { text: 'shipped' },
+      },
+      { type: 'function_call', callId: 'second' },
+      {
+        type: 'function_call_result',
+        callId: 'second',
+        output: { text: 'shipped' },
+      },
+    ];
+
+    function shippingRun() {
+      const execute = vi.fn(async () => 'shipped');
+      const model = new ScriptedModel([
+        [functionCall('ship', { order: 1 }, { callId: 'first' })],
+        [functionCall('ship', { order: 2 }, { callId: 'second' })],
+        [fakeModelMessage('done')],
+      ]);
+      const agent = new Agent({
+        name: 'Shipping',
+        model,
+        tools: [
+          tool({
+            name: 'ship',
+            description: 'Ship an order.',
+            parameters: z.object({ order: z.number() }),
+            execute,
+          }),
+        ],
+      });
+      return { agent, model, execute };
+    }
+
+    async function reachLimit(mode: RunMode, session: Session) {
+      const { agent, model, execute } = shippingRun();
+      const error = await runOnce(mode, agent, 'Ship both orders', session, {
+        maxTurns: 2,
+      }).catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(MaxTurnsExceededError);
+      const state = (error as MaxTurnsExceededError).state as RunState<
+        unknown,
+        typeof agent
+      >;
+      return { agent, state, execute, model };
+    }
+
+    it.each(['non_streamed', 'streamed'] as const)(
+      'includes finished turns in a fresh follow-up (%s)',
+      async (mode) => {
+        const session = new MemorySession();
+        const { agent, execute, model } = await reachLimit(mode, session);
+        expect(await session.getItems()).toMatchObject(saved);
+        await runOnce(mode, agent, 'Continue', session);
+        expect(model.calls[2].request.input).toMatchObject([
+          ...saved,
+          { role: 'user', content: 'Continue' },
+        ]);
+        expect(execute).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.each(['non_streamed', 'streamed'] as const)(
+      'saves completed work when a handler rethrows the original limit (%s)',
+      async (mode) => {
+        const session = new MemorySession();
+        const { agent } = shippingRun();
+        let original: unknown;
+        const caught = await runOnce(mode, agent, 'Ship both orders', session, {
+          maxTurns: 2,
+          errorHandlers: {
+            maxTurns: ({ error }) => {
+              original = error;
+              throw error;
+            },
+          },
+        }).catch((error: unknown) => error);
+        expect(caught).toBeInstanceOf(MaxTurnsExceededError);
+        expect(caught).toBe(original);
+        expect(await session.getItems()).toMatchObject(saved);
+      },
+    );
+
+    it.each(['non_streamed', 'streamed'] as const)(
+      'resumes saved state without appending finished turns twice (%s)',
+      async (mode) => {
+        const session = new MemorySession();
+        const { agent, state, execute, model } = await reachLimit(
+          mode,
+          session,
+        );
+        const restored = await RunState.fromString(agent, state.toString());
+        await runOnce(mode, agent, restored, session, { maxTurns: 3 });
+        expect(model.calls[2].request.input).toMatchObject(saved);
+        expect(await session.getItems()).toMatchObject([
+          ...saved,
+          { role: 'assistant' },
+        ]);
+        expect(execute).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.each([
+      ['non_streamed', 'before'],
+      ['non_streamed', 'after'],
+      ['streamed', 'after'],
+    ] as const)(
+      'reconciles a %s write rejected %s commit before resuming',
+      async (mode, failure) => {
+        const session = new UncertainAppendSession();
+        session.failNextAppend(failure);
+        const { agent, state, execute, model } = await reachLimit(
+          mode,
+          session,
+        );
+        expect(await session.getItems()).toMatchObject(
+          failure === 'after' ? saved : [],
+        );
+        expect(() => state.toString()).toThrow('same Session');
+        await runOnce(mode, agent, state, session, { maxTurns: 3 });
+        expect(model.calls[2].request.input).toMatchObject(saved);
+        expect(await session.getItems()).toMatchObject([
+          ...saved,
+          { role: 'assistant' },
+        ]);
+        expect(execute).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('keeps the live stream state exclusive until the limit write settles', async () => {
+      const session = new UncertainAppendSession();
+      let gate: ReturnType<typeof session.blockNextRead> | undefined;
+      const { agent, model, execute } = shippingRun();
+      execute.mockImplementationOnce(async () => {
+        gate = session.blockNextRead();
+        return 'shipped';
+      });
+      const stream = await run(agent, 'Ship both orders', {
+        session,
+        stream: true,
+        maxTurns: 2,
+      });
+      const finished = expect(stream.completed).rejects.toBeInstanceOf(
+        MaxTurnsExceededError,
+      );
+      await vi.waitFor(() => expect(gate).toBeDefined());
+      try {
+        await Promise.race([gate!.started, finished]);
+        await expect(
+          run(agent, stream.state, { session, maxTurns: 3 }),
+        ).rejects.toThrow('concurrently');
+      } finally {
+        gate!.release();
+      }
+      await finished;
+      await run(agent, stream.state, { session, maxTurns: 3 });
+      expect(model.calls).toHaveLength(3);
+      expect(await session.getItems()).toMatchObject([
+        ...saved,
+        { role: 'assistant' },
+      ]);
+    });
+
+    it('refuses to replay a partial write before another model call', async () => {
+      const session = new UncertainAppendSession();
+      session.failNextAppend('partial');
+      const { agent, state, model } = await reachLimit('non_streamed', session);
+      await expect(run(agent, state, { session, maxTurns: 3 })).rejects.toThrow(
+        'cannot be reconciled safely',
+      );
+      expect(model.calls).toHaveLength(2);
+      expect(await session.getItems()).toMatchObject([saved[0]]);
+    });
   });
 
   it.each(['non_streamed', 'streamed'] as const)(
