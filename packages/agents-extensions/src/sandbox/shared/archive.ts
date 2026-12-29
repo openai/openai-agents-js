@@ -37,6 +37,8 @@ export type RemoteWorkspaceTarCommandResult = {
 export type RemoteWorkspaceTarIo = RemoteManifestWriter & {
   // Other handles can attach storage even with an empty local manifest.
   sharedMounts?: string;
+  // Live image mounts installed by the provider at the exact workspace root.
+  knownRootMounts?: string;
   // Vercel suspends all attachments under its own operation mutex.
   mountsDetached?: boolean;
   waitForUpload?(
@@ -345,7 +347,7 @@ async function prepareArchiveLayout(
     ' && ',
   );
   if (!mounts.size && args.io.sharedMounts)
-    checks.push(workspaceMountCheckCommand(root));
+    checks.push(workspaceMountCheckCommand(root, args.io.knownRootMounts));
   return { layout: checks.join(' && '), cleanup };
 }
 

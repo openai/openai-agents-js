@@ -1,10 +1,16 @@
+import { Runner } from '@openai/agents-core';
+import { ScriptedModel, assistantMessage } from '@openai/agents-core/testing';
 import {
+  Capability,
+  SandboxAgent,
   Manifest,
   SandboxProviderError,
   SandboxUnsupportedFeatureError,
 } from '@openai/agents-core/sandbox';
 import { captureLiveMountCredentialAuthorityIfAbsent } from '@openai/agents-core/sandbox/internal';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
@@ -1116,6 +1122,106 @@ describe('ModalSandboxClient', () => {
     });
     expect(sandboxExecMock).not.toHaveBeenCalled();
   });
+
+  test.skipIf(process.platform === 'win32')(
+    'checks the restored Modal image identity across borrowed checkpoints',
+    async ({ onTestFinished }) => {
+      const root = await realpath(
+        await mkdtemp(join(tmpdir(), 'modal-image-')),
+      );
+      onTestFinished(() => rm(root, { recursive: true, force: true }));
+      const client = new ModalSandboxClient({
+        appName: 'sandbox-tests',
+        sandbox: ModalSandboxSelector.fromId('sbx_test'),
+        workspacePersistence: 'snapshot_directory',
+      });
+      const session = await client.create(new Manifest({ root }));
+      const layout = join(root, 'mountinfo');
+      const base = '1 0 0:1 / / rw - overlay overlay rw\n';
+      const target = root.replace(/ /gu, '\\040');
+      const image = (id: number) =>
+        base + `${id} 1 0:2 / ${target} rw - overlay image rw\n`;
+      await writeFile(layout, base);
+      // Run the actual mount check against the provider's changing mount table.
+      const exec = sandboxExecMock.getMockImplementation()!;
+      sandboxExecMock.mockImplementation(async (command: string[], options) => {
+        const result = await exec(command, options);
+        if (!command[2]?.includes('/proc/self/mountinfo')) return result;
+        // Only execute the preflight, never the archive operation on the host.
+        const script = command[2].slice(0, command[2].indexOf('\n)') + 2);
+        const check = spawnSync(
+          '/bin/sh',
+          [
+            '-c',
+            script.replace(/\/proc\/self\/mountinfo/gu, '"$1"'),
+            'check',
+            layout,
+          ],
+          { encoding: 'utf8' },
+        );
+        return {
+          ...result,
+          stdout: textStream(check.stdout),
+          wait: async () => check.status,
+        };
+      });
+      let id = 2;
+      sandboxMountImageMock.mockImplementation(async () =>
+        writeFile(layout, image(id++)),
+      );
+      const snapshot = await session.persistWorkspace();
+      await session.hydrateWorkspace(snapshot);
+      const saved = await session.persistWorkspace();
+      expect(decodeNativeSnapshotRef(saved)?.provider).toBe(
+        'modal_snapshot_directory',
+      );
+      const resumed = await client.resume(session.state);
+      await resumed.hydrateWorkspace(saved);
+      await resumed.persistWorkspace();
+
+      await resumed.hydrateWorkspace(makeTarArchive([]));
+      expect(sandboxFilesystemWriteBytesMock).toHaveBeenCalledOnce();
+      class Checkpoint extends Capability {
+        readonly type = 'checkpoint';
+        override async instructions() {
+          await this._session!.persistWorkspace!();
+          return null;
+        }
+      }
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        defaultManifest: new Manifest({ root }),
+        capabilities: [new Checkpoint()],
+        model: new ScriptedModel([[assistantMessage('done')]]),
+      });
+      await new Runner({ tracingDisabled: true }).run(agent, 'Checkpoint', {
+        sandbox: { client, sessionState: session.state },
+      });
+      const other = await client.resume({ ...resumed.state });
+      await expect(other.persistWorkspace()).rejects.toThrow(
+        /unmounted workspace/,
+      );
+      await writeFile(
+        layout,
+        image(3) + `4 3 0:4 / ${target}/data rw - fuse bucket rw\n`,
+      );
+      await expect(resumed.persistWorkspace()).rejects.toThrow(
+        /unmounted workspace/,
+      );
+      await expect(
+        resumed.hydrateWorkspace(makeTarArchive([])),
+      ).rejects.toThrow(/failed to hydrate/);
+      expect(sandboxFilesystemWriteBytesMock).toHaveBeenCalledOnce();
+      await writeFile(layout, image(5));
+      await expect(resumed.persistWorkspace()).rejects.toThrow(
+        /unmounted workspace/,
+      );
+      await expect(resumed.hydrateWorkspace(saved)).rejects.toThrow();
+      expect(sandboxSnapshotDirectoryMock).toHaveBeenCalledTimes(4);
+      expect(sandboxMountImageMock).toHaveBeenCalledTimes(2);
+      expect(sandboxTerminateMock).not.toHaveBeenCalled();
+    },
+  );
 
   test('checks the live bucket layout on borrowed and resumed Modal sandboxes', async () => {
     const owner = await new ModalSandboxClient().create(
@@ -2644,8 +2750,14 @@ describe('ModalSandboxClient', () => {
       snapshotId: 'im_snapshot_dir',
       workspacePersistence: 'snapshot_directory',
     });
+    sandboxesFromIdMock.mockResolvedValueOnce(previousSandbox);
+    const peer = await client.resume(session.state);
     const pendingMount = deferred<void>();
-    sandboxMountImageMock.mockReturnValueOnce(pendingMount.promise);
+    const started = deferred<void>();
+    sandboxMountImageMock.mockImplementationOnce(() => {
+      started.resolve();
+      return pendingMount.promise;
+    });
 
     let restoreCompleted = false;
     const restorePromise = session.hydrateWorkspace(snapshotBytes).then(() => {
@@ -2653,7 +2765,9 @@ describe('ModalSandboxClient', () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 10));
 
+    await started.promise;
     expect(restoreCompleted).toBe(false);
+    await expect(peer.persistWorkspace()).rejects.toThrow(/in progress/);
     expect(sandboxMountImageMock).toHaveBeenCalledOnce();
     pendingMount.resolve();
     await restorePromise;

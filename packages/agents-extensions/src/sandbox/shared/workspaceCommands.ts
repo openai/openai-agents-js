@@ -3,7 +3,11 @@ import { shellQuote } from './paths';
 
 // A reconnected handle may have a checkpoint from before the first mount.
 // Keep the ordinary TAR path available on systems without Linux procfs.
-export function workspaceMountCheckCommand(root: string): string {
+export function workspaceMountCheckCommand(
+  root: string,
+  knownRootMounts = '',
+  observeImage = false,
+): string {
   const escaped = shellQuote(
     root.replace(
       /[\\ \t\n]/gu,
@@ -13,14 +17,28 @@ export function workspaceMountCheckCommand(root: string): string {
   return [
     '(',
     `cd -P ${shellQuote(root)} && test "$PWD" = ${shellQuote(root)} || exit 1`,
-    'test -e /proc/self/mountinfo || exit 0',
+    `test -e /proc/self/mountinfo || exit ${knownRootMounts ? 1 : 0}`,
     'seen=0',
+    'roots=""',
+    `known=${shellQuote(knownRootMounts)}`,
+    `remaining=${observeImage ? 1 : 0}`,
     'while IFS=" " read -r id parent device source target rest; do',
     '  seen=1',
+    // Modal can mount a snapshot Image over the workspace after a clean check.
+    // Only a successful mountImage can add one new root to the observed layout.
+    `  if test "$target" = ${escaped}; then`,
+    '    key="$id:$parent:$device"',
+    '    roots="$roots $key"',
+    '    case " $known " in *" $key "*) continue ;; esac',
+    '    test "$remaining" = 1 || exit 1',
+    '    remaining=0',
+    '    continue',
+    '  fi',
     `  case ${escaped}/ in "$target"/*) exit 1 ;; esac`,
     `  case "$target" in ${escaped}/*) exit 1 ;; esac`,
     'done < /proc/self/mountinfo',
-    'test "$seen" = 1',
+    'test "$seen" = 1 || exit 1',
+    observeImage ? 'printf "%s" "${roots# }"' : 'test "${roots# }" = "$known"',
     ')',
   ].join('\n');
 }
