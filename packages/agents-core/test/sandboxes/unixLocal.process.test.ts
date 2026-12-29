@@ -715,6 +715,32 @@ exec(script)
     expect(finished).not.toContain('ready');
   });
 
+  it('keeps surrogate pairs intact when capping unread process output', async () => {
+    const session = await new UnixLocalSandboxClient({
+      workspaceBaseDir: rootDir,
+    }).create(new Manifest());
+    try {
+      // The buffer would start halfway through the first emoji.
+      await writeFile(
+        join(session.state.workspaceRootPath, 'output.txt'),
+        '😀🙂' + 'a'.repeat(1024 * 1024 - 3),
+      );
+      const result = await session.exec({
+        cmd: 'cat output.txt',
+        shell: '/bin/sh',
+        login: false,
+        yieldTimeMs: 5000,
+        maxOutputTokens: 64,
+      });
+
+      const prefix = '[...2 characters truncated from process output...]\n🙂';
+      expect(result.stdout.slice(0, prefix.length)).toBe(prefix);
+      expect(result.output).toContain(prefix);
+    } finally {
+      await session.close();
+    }
+  });
+
   it('caps unread active session output', async () => {
     const client = new UnixLocalSandboxClient({
       workspaceBaseDir: rootDir,

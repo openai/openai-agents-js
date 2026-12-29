@@ -1,6 +1,42 @@
 import { randomUUID } from '@openai/agents-core/_shims';
 
 const APPROX_BYTES_PER_TOKEN = 4;
+const MAX_ACTIVE_PROCESS_OUTPUT_CHARS = 1024 * 1024;
+
+export function appendBoundedOutput(
+  output: string,
+  droppedChars: number,
+  chunk: string,
+): { output: string; droppedChars: number } {
+  let cut = output.length + chunk.length - MAX_ACTIVE_PROCESS_OUTPUT_CHARS;
+  if (cut <= 0) {
+    return { output: output + chunk, droppedChars };
+  }
+
+  // Check both sides of the cut without joining the entire unbounded chunk.
+  const codeUnitAt = (index: number) =>
+    index < output.length
+      ? output.charCodeAt(index)
+      : chunk.charCodeAt(index - output.length);
+  const before = codeUnitAt(cut - 1);
+  const after = codeUnitAt(cut);
+  if (
+    before >= 0xd800 &&
+    before <= 0xdbff &&
+    after >= 0xdc00 &&
+    after <= 0xdfff
+  ) {
+    cut++;
+  }
+
+  return {
+    output:
+      cut >= output.length
+        ? chunk.slice(cut - output.length)
+        : output.slice(cut) + chunk,
+    droppedChars: droppedChars + cut,
+  };
+}
 
 export function truncateOutput(
   output: string,
