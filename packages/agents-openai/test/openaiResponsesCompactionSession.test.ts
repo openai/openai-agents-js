@@ -2577,7 +2577,11 @@ describe('OpenAIResponsesCompactionSession rollback item budget', () => {
       });
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       try {
-        const operation = session.runCompaction({ force: true });
+        // Use the server chain so shrinking local input does not skip replacement.
+        const operation = session.runCompaction({
+          force: true,
+          responseId: 'resp_rollback',
+        });
         await started.promise;
         await underlyingSession.popItem();
         proceed.resolve();

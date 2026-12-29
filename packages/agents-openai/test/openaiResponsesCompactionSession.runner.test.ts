@@ -905,6 +905,10 @@ describe('Standalone compaction replay', () => {
 
   class ExpiringSession extends MemorySession {
     expired = 0;
+    override async clearSession() {
+      await super.clearSession();
+      this.expired = 0;
+    }
     override async getItems(limit?: number) {
       const items = (await super.getItems()).slice(this.expired);
       return limit === undefined
@@ -992,7 +996,6 @@ describe('Standalone compaction replay', () => {
       store.expired = expired;
       proceed.resolve();
       await pending;
-      store.expired = 0;
       const surviving = retained.slice(expired);
       expect(await store.getItems()).toEqual([...surviving, fresh, next]);
       await runner.run(agent, 'again', { session });
@@ -1169,6 +1172,54 @@ describe('Standalone compaction replay', () => {
       reply,
     ]);
   });
+
+  it.each(['manual', 'automatic'])(
+    'keeps surviving rows when input expires during the first %s compaction',
+    async (mode) => {
+      const store = new ExpiringSession({ initialItems: [retained[0]] });
+      const {
+        session,
+        runner,
+        compact,
+        compacted: replacement,
+      } = setup(store, 'input');
+      const reply = assistantMessage('done');
+      compact.mockImplementationOnce(async () => {
+        store.expired = 1;
+        return {
+          output: compacted,
+          usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 },
+        };
+      });
+
+      if (mode === 'manual') {
+        await session.addItems([user(texts[1]), reply]);
+        const result = await session.runCompaction({ force: true });
+        expect(result?.usage.totalTokens).toBe(10);
+      } else {
+        const agent = new Agent({
+          name: 'Inventory',
+          model: new ScriptedModel([[reply]]),
+        });
+        const result = await runner.run(agent, texts[1], { session });
+        expect(result.finalOutput).toBe('done');
+        expect(result.runContext.usage.totalTokens).toBe(10);
+      }
+
+      expect(compact.mock.calls[0][0].input[0]).toMatchObject({
+        role: 'user',
+        content: retained[0].content,
+      });
+      expect(await session.getItems()).toEqual([user(texts[1]), reply]);
+
+      await session.runCompaction({ force: true });
+      expect(compact.mock.calls[1][0].input).toMatchObject([
+        { role: 'user', content: texts[1] },
+        { role: 'assistant' },
+      ]);
+      expect(await session.getItems()).toEqual([replacement]);
+    },
+  );
 
   it('reloads surviving history for manual compaction after an over-budget replay skip', async () => {
     const store = new ExpiringSession();

@@ -438,13 +438,14 @@ export class OpenAIResponsesCompactionSession
       compactionMode: resolvedMode,
     });
 
+    const inputItems = automaticInput ?? sessionItems;
     const compactRequest: OpenAI.Responses.ResponseCompactParams = {
       model: this.model,
     };
     if (resolvedMode === 'previous_response_id') {
       compactRequest.previous_response_id = this.responseId!;
     } else {
-      compactRequest.input = getInputItems(automaticInput ?? sessionItems);
+      compactRequest.input = getInputItems(inputItems);
     }
 
     const compacted = await this.client.responses.compact(compactRequest);
@@ -486,6 +487,9 @@ export class OpenAIResponsesCompactionSession
             activeWindow,
           ) ||
             !outputItems.some((item) => item.type === 'compaction'))) ||
+        // Expiry can shrink the requested input even with serialized writes.
+        (resolvedMode === 'input' &&
+          previousItems.length < inputItems.length) ||
         (automaticInput === undefined &&
           !hasCompleteApprovalGroups(previousItems, 'manual'))
       ) {
