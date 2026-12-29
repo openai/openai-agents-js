@@ -14,8 +14,10 @@ import {
   Usage,
   RunStreamEvent,
   RunAgentUpdatedStreamEvent,
+  type RunItem,
   RunItemStreamEvent,
   RunMessageOutputItem,
+  RunToolCallOutputItem,
   StreamedRunResult,
   handoff,
   ModelRequest,
@@ -41,6 +43,7 @@ import {
   fakeModelMessage,
   fakeModelRefusal,
 } from './stubs';
+import { removeAllTools } from '../src/extensions';
 import { UncertainAppendSession } from './fixtures/sessionWriteRecovery';
 import * as protocol from '../src/types/protocol';
 import * as sessionPersistence from '../src/runner/sessionPersistence';
@@ -53,6 +56,7 @@ import { getToolInvocationFingerprint } from '../src/toolInvocation';
 import {
   ScriptedModel,
   assistantMessage,
+  functionCall,
   modelError,
   modelResponse,
   modelStream,
@@ -4786,6 +4790,270 @@ describe('Runner.run (streaming)', () => {
     expect(saveInputSpy).toHaveBeenCalledTimes(1);
     expect(saveResultSpy).not.toHaveBeenCalled();
     expect(guardrail.execute).toHaveBeenCalledTimes(1);
+  });
+
+  describe('stopping after a tool', () => {
+    const saved = [
+      { role: 'user', content: 'Restart checkout' },
+      { type: 'function_call', callId: 'restart-1' },
+      {
+        type: 'function_call_result',
+        callId: 'restart-1',
+        output: { type: 'text', text: 'restarted' },
+      },
+    ];
+
+    function shortenResult(item: RunItem) {
+      return item.type === 'tool_call_output_item' &&
+        item.rawItem.type === 'function_call_result'
+        ? new RunToolCallOutputItem(
+            { ...item.rawItem, output: { type: 'text', text: 'OK' } },
+            item.agent,
+            'OK',
+          )
+        : item;
+    }
+
+    async function start(
+      session: Session,
+      outcome?:
+        Error | 'filtered handoff' | 'approved handoff' | 'shortened handoff',
+    ) {
+      const stop = new AbortController();
+      const execute = vi.fn(async () => 'restarted');
+      const cancel = modelStreamResponder(({ request }) => {
+        stop.abort();
+        if (outcome instanceof Error) throw outcome;
+        request.signal?.throwIfAborted();
+        return [];
+      });
+      const transfer =
+        typeof outcome === 'string'
+          ? handoff(
+              new Agent({
+                name: 'Receiver',
+                model: new ScriptedModel([cancel, [assistantMessage('Done')]]),
+              }),
+              {
+                inputFilter:
+                  outcome === 'shortened handoff'
+                    ? (data) => ({
+                        ...data,
+                        preHandoffItems:
+                          data.preHandoffItems.map(shortenResult),
+                      })
+                    : removeAllTools,
+              },
+            )
+          : undefined;
+      const model = new ScriptedModel([
+        [functionCall('restart', {}, { callId: 'restart-1' })],
+        transfer
+          ? [functionCall(transfer.toolName, {}, { callId: 'handoff-1' })]
+          : cancel,
+        [assistantMessage('Done')],
+      ]);
+      const agent = new Agent({
+        name: 'Operator',
+        model,
+        handoffs: transfer ? [transfer] : [],
+        tools: [
+          tool({
+            name: 'restart',
+            description: 'Restart checkout.',
+            parameters: z.object({}),
+            needsApproval: outcome === 'approved handoff',
+            execute,
+          }),
+        ],
+      });
+      const stream = await run(agent, 'Restart checkout', {
+        stream: true,
+        session,
+        signal: stop.signal,
+      });
+      return { agent, stream, execute, model, signal: stop.signal };
+    }
+
+    it.each(['fresh', 'live', 'restored'])(
+      'keeps the completed pair once for a %s run',
+      async (mode) => {
+        const session = new MemorySession();
+        const { agent, stream, execute, model } = await start(session);
+        await stream.completed;
+        expect(stream.cancelled).toBe(true);
+        expect(await session.getItems()).toMatchObject(saved);
+        const next =
+          mode === 'fresh'
+            ? 'What happened?'
+            : mode === 'live'
+              ? stream.state
+              : await RunState.fromString<undefined, typeof agent>(
+                  agent,
+                  stream.state.toString(),
+                );
+        const resumed = await run(agent, next, { session, stream: true });
+        await resumed.completed;
+        const expected =
+          mode === 'fresh'
+            ? [...saved, { role: 'user', content: 'What happened?' }]
+            : saved;
+        expect(model.calls[2].request.input).toMatchObject(expected);
+        expect(await session.getItems()).toMatchObject([
+          ...expected,
+          { role: 'assistant' },
+        ]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('keeps input through failed preparation and a lost acknowledgement on retry', async () => {
+      const session = new UncertainAppendSession();
+      session.failPolicyReadAfter(1);
+      const { agent, stream, execute, model } = await start(session);
+      await expect(stream.completed).rejects.toThrow('policy read rejected');
+      expect(session.addCalls).toBe(0);
+      expect(() => stream.state.toString()).toThrow('streamed input');
+      await expect(
+        run(agent, stream.state, {
+          session: new UncertainAppendSession('other'),
+        }),
+      ).rejects.toThrow('same local Session');
+      session.failNextAppend('after');
+      await expect(run(agent, stream.state, { session })).rejects.toThrow(
+        'acknowledgement lost',
+      );
+      expect(model.calls).toHaveLength(2);
+      expect(await session.getItems()).toMatchObject(saved);
+      await run(agent, stream.state, { session });
+      expect(await session.getItems()).toMatchObject([
+        ...saved,
+        { role: 'assistant' },
+      ]);
+      expect(execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('reconciles a lost Session acknowledgement before resuming', async () => {
+      const session = new UncertainAppendSession();
+      session.failNextAppend('after');
+      const { agent, stream, execute } = await start(session);
+      await expect(stream.completed).rejects.toThrow('acknowledgement lost');
+      expect(await session.getItems()).toMatchObject(saved);
+      await run(agent, stream.state, { session });
+      expect(await session.getItems()).toMatchObject([
+        ...saved,
+        { role: 'assistant' },
+      ]);
+      expect(execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('saves the filtered result when a handoff rebuilds it before Stop', async () => {
+      const session = new MemorySession();
+      const { stream, execute } = await start(session, 'shortened handoff');
+      await stream.completed;
+      expect(stream.cancelled).toBe(true);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(await session.getItems()).toMatchObject([
+        saved[0],
+        saved[1],
+        { ...saved[2], output: { type: 'text', text: 'OK' } },
+        { type: 'function_call', callId: 'handoff-1' },
+        { type: 'function_call_result', callId: 'handoff-1' },
+      ]);
+    });
+
+    it('does not restore tool work removed by a handoff before Stop', async () => {
+      const session = new MemorySession();
+      const { stream, execute } = await start(session, 'filtered handoff');
+      await stream.completed;
+      expect(stream.cancelled).toBe(true);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(await session.getItems()).toMatchObject([saved[0]]);
+    });
+
+    it('clears the saved compaction marker when a handoff filters an approved tool', async () => {
+      const session = new MemorySession();
+      const { agent, stream, execute, signal } = await start(
+        session,
+        'approved handoff',
+      );
+      await stream.completed;
+      stream.state.approve(stream.interruptions[0]);
+      const stopped = await run(agent, stream.state, {
+        stream: true,
+        session,
+        signal,
+      });
+      await stopped.completed;
+      expect(stopped.cancelled).toBe(true);
+      // Inspect the durable marker separately from handoff resolution on restore.
+      const snapshot = JSON.parse(stopped.state.toString());
+      expect(
+        snapshot.currentTurnSessionWriteCompactedItemCount,
+      ).toBeUndefined();
+      const resumed = await run(agent, stopped.state, { session });
+      expect(resumed.finalOutput).toBe('Done');
+      expect(await session.getItems()).toMatchObject([
+        ...saved,
+        { role: 'assistant' },
+      ]);
+      expect(execute).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['summary', 'shortened result'])(
+      'saves the handoff once after resuming with a %s',
+      async (mode) => {
+        const session = new MemorySession();
+        const { agent, stream } = await start(session);
+        await stream.completed;
+        const model = new ScriptedModel([[assistantMessage('Done')]]);
+        const receiver = new Agent({ name: 'Receiver', model });
+        const transfer = handoff(receiver, {
+          inputFilter: (data) => ({
+            ...data,
+            preHandoffItems:
+              mode === 'summary'
+                ? [
+                    new RunMessageOutputItem(
+                      fakeModelMessage('Restart complete'),
+                      agent,
+                    ),
+                  ]
+                : data.preHandoffItems.map(shortenResult),
+          }),
+        });
+        agent.handoffs = [transfer];
+        agent.model = new ScriptedModel([
+          [functionCall(transfer.toolName, {}, { callId: 'handoff-1' })],
+        ]);
+        await run(agent, stream.state, { session });
+        if (mode === 'shortened result') {
+          expect(model.calls[0].request.input).toContainEqual(
+            expect.objectContaining({
+              callId: 'restart-1',
+              output: { type: 'text', text: 'OK' },
+            }),
+          );
+        }
+        expect(await session.getItems()).toMatchObject([
+          ...saved,
+          ...(mode === 'summary'
+            ? [{ role: 'assistant', content: [{ text: 'Restart complete' }] }]
+            : []),
+          { type: 'function_call', callId: 'handoff-1' },
+          { type: 'function_call_result', callId: 'handoff-1' },
+          { role: 'assistant', content: [{ text: 'Done' }] },
+        ]);
+      },
+    );
+
+    it('keeps input-only cleanup when a model failure races with Stop', async () => {
+      const session = new MemorySession();
+      const failure = new Error('model failed');
+      const { stream } = await start(session, failure);
+      await expect(stream.completed).rejects.toBe(failure);
+      expect(await session.getItems()).toMatchObject([saved[0]]);
+    });
   });
 
   it('restores a failed stream when the Session saved its input', async () => {

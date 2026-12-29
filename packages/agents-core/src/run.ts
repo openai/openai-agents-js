@@ -125,6 +125,7 @@ import {
   getSessionCompactionState,
   getMixedTurnSessionWrite,
   hasPendingStreamInput,
+  hasUnpersistedToolExecution,
   bindRunSessionState,
   bindCheckpointSession,
   prepareSessionCompactionExchange,
@@ -2668,7 +2669,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               session: serverManagesConversation ? undefined : options.session,
               toolsUsed: state._lastProcessedResponse?.toolsUsed ?? [],
               resetTurnPersistence: !isResumedState && !options.inputQueue,
-              tracksLiveInput: sessionPersistence?.tracksLiveInput,
             });
             const mixedWrite = getMixedTurnSessionWrite(
               resumedSessionWritePreparation,
@@ -4126,7 +4126,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             session: serverManagesConversation ? undefined : options.session,
             toolsUsed: processedResponse.toolsUsed,
             resetTurnPersistence: !isResumedState && !options.inputQueue,
-            tracksLiveInput: sessionPersistence?.tracksLiveInput,
           });
           const mixedWrite = getMixedTurnSessionWrite(
             resumedSessionWritePreparation,
@@ -4256,20 +4255,35 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       if (guardrailTracker.pending) {
         await guardrailTracker.awaitCompletion({ suppressErrors: true });
       }
-      let inputFailure: { error: unknown } | undefined;
+      let sessionFailure: { error: unknown } | undefined;
       if (
         ensureStreamInputPersisted &&
         sentInputToModel &&
-        !streamInputPersisted &&
         !guardrailTracker.failed &&
         !suppressStreamInputPersistence
       ) {
         try {
-          await ensureStreamInputPersisted(result.state);
-          markSessionHistoryTransactionInputPersisted(result.state);
+          // A completed tool turn can still be waiting for the next model
+          // response. Save it with its input before publishing cancellation.
+          if (
+            result.cancelled &&
+            !runFailure &&
+            result.state._currentStep?.type === 'next_step_run_again' &&
+            !result.state.checkpointReason &&
+            !sessionPersistence?.tracksLiveInput &&
+            hasUnpersistedToolExecution(result)
+          ) {
+            await saveStreamResultWithCompactionOwnership({
+              runCompaction: false,
+              recoverStreamWrite: true,
+            });
+          } else if (!streamInputPersisted) {
+            await ensureStreamInputPersisted(result.state);
+            markSessionHistoryTransactionInputPersisted(result.state);
+          }
         } catch (error) {
           // Defer rejection until cleanup without changing which cancellations can resume.
-          inputFailure = { error };
+          sessionFailure = { error };
         }
       }
       const preserveSandboxSessions =
@@ -4301,9 +4315,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               invocationSpanParent,
           });
         } catch (error) {
-          if (inputFailure) {
+          if (sessionFailure) {
             logger.warn(
-              'Both streamed input persistence and sandbox cleanup failed.',
+              'Both streamed session persistence and sandbox cleanup failed.',
             );
           } else {
             setRunnerSpanError(
@@ -4314,16 +4328,18 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             await Promise.reject(error);
           }
         }
-        if (inputFailure) {
+        if (sessionFailure) {
           if (!runFailure) {
             setRunnerSpanError(
               taskSpan,
-              inputFailure.error,
+              sessionFailure.error,
               this.config.traceIncludeSensitiveData,
             );
-            await Promise.reject(inputFailure.error);
+            await Promise.reject(sessionFailure.error);
           } else {
-            logger.debug('Failed to persist streamed input after a run error.');
+            logger.debug(
+              'Failed to persist streamed session items after a run error.',
+            );
           }
         }
       } finally {
