@@ -63,6 +63,7 @@ import {
   type DockerSandboxSessionState,
   EnvValueReference,
   inContainerMountStrategy,
+  InMemoryRemoteSnapshotStore,
   Manifest,
   NoopSnapshotSpec,
   registerEnvValueReference,
@@ -1250,7 +1251,194 @@ describe('DockerSandboxClient unit behavior', () => {
     expect(childProcessMocks.spawn).not.toHaveBeenCalled();
   });
 
-  it('hydrates workspace archives with Docker volume mount entries', async () => {
+  // Run the container script on a temporary filesystem. Model Linux mount IDs
+  // by inode so the identity follows a directory renamed after the layout check.
+  async function mockWorkspaceRestore(workspace: string, moveParent = false) {
+    const { spawn } =
+      await vi.importActual<typeof import('node:child_process')>(
+        'node:child_process',
+      );
+    childProcessMocks.spawn.mockImplementationOnce(
+      (_command, args: string[]) => {
+        expect(args.slice(-4, -1)).toEqual(['python3', '-IS', '-c']);
+        const fixture = String.raw`
+import io, os, sys
+base = sys.argv[1]
+mounted = {os.stat(base + "/nested/" + name).st_ino for name in ("inputs", "logs")}
+def open(path, mode):
+    if path == "/proc/self/mountinfo":
+        return io.BytesIO(b"20 1 0:2 / /mnt/work rw - bind root rw\n"
+                          b"21 20 0:2 / /mnt/work/nested/inputs rw - bind storage rw\n"
+                          b"22 20 0:3 / /mnt/work/nested/logs rw - fuse storage rw\n")
+    fd = int(os.path.basename(path))
+    if os.fstat(fd).st_ino in mounted:
+        return io.BytesIO(b"mnt_id: 21\n")
+    return io.BytesIO(b"mnt_id: 20\n")
+
+original_open = os.open
+def open_workspace(path, flags, *args, **kwargs):
+    return original_open(base if path == "/mnt/work" else path, flags, *args, **kwargs)
+os.open = open_workspace
+original_listdir = os.listdir
+def listdir(fd):
+    if sys.argv[2] == "move" and os.path.isdir(base + "/nested"):
+        os.rename(base + "/nested", base + "/moved")
+    return original_listdir(fd)
+os.listdir = listdir
+`;
+        return spawn(
+          'python3',
+          [
+            '-IS',
+            '-c',
+            fixture + args.at(-1),
+            workspace,
+            moveParent ? 'move' : 'keep',
+          ],
+          { stdio: 'pipe' },
+        );
+      },
+    );
+  }
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves the separate Docker workspace under a parent mount and protects its nested binds',
+    async () => {
+      processMocks.runSandboxProcess.mockImplementation(
+        async (_command: string, args: string[]) =>
+          success(args[0] === 'run' ? 'container-123\n' : ''),
+      );
+      const client = new DockerSandboxClient({
+        workspaceBaseDir: rootDir,
+        snapshot: { type: 'local', baseDir: rootDir },
+      });
+      const hostPath = await mkdtemp(join(rootDir, 'source-'));
+      const parent = await mkdtemp(join(rootDir, 'parent-'));
+      await mkdir(join(parent, 'work'));
+      const root = '/mnt/work';
+      const session = await client.create(
+        new Manifest({
+          root,
+          entries: {
+            logs: {
+              type: 's3_mount',
+              bucket: 'agent-logs',
+              mountPath: 'nested/logs',
+              mountStrategy: dockerVolumeMountStrategy({ driver: 'rclone' }),
+            },
+            parent: {
+              type: 'mount',
+              source: parent,
+              mountPath: '/mnt',
+              ephemeral: false,
+            },
+          },
+          extraPathGrants: [{ path: `${root}/nested/inputs`, hostPath }],
+        }),
+      );
+      // Only grants supplied at container creation become Docker bind mounts.
+      await session.applyManifest(
+        new Manifest({
+          root,
+          extraPathGrants: [{ path: `${root}/nested/ordinary` }],
+        }),
+      );
+      const nested = join(session.state.workspaceRootPath, 'nested');
+      const hidden = join(nested, 'inputs', 'data');
+      const ordinary = join(nested, 'ordinary');
+      await mkdir(join(nested, 'inputs'), { recursive: true });
+      await writeFile(join(nested, 'logs', 'out'), 'volume');
+      await writeFile(hidden, 'hidden');
+      await writeFile(ordinary, 'saved');
+      const archive = await session.persistWorkspace();
+      expect(JSON.parse(new TextDecoder().decode(archive)).files).toEqual([
+        {
+          path: 'nested/ordinary',
+          data: Buffer.from('saved').toString('base64'),
+        },
+      ]);
+      const saved = await client.serializeSessionState(session.state);
+      const snapshot = (saved.snapshot as { path: string }).path;
+      expect(await readdir(join(snapshot, 'nested'))).toEqual(['ordinary']);
+      await writeFile(hidden, 'changed');
+      const next = await client.serializeSessionState(session.state);
+      expect(next.snapshotFingerprint).toBe(saved.snapshotFingerprint);
+      await writeFile(ordinary, 'current');
+      const changed = await client.serializeSessionState(session.state);
+      expect(changed.snapshotFingerprint).not.toBe(saved.snapshotFingerprint);
+      await expect(
+        session.hydrateWorkspace(
+          JSON.stringify({
+            version: 1,
+            directories: ['nested/inputs/subdir'],
+            files: [],
+          }),
+        ),
+      ).rejects.toThrow(/protected/);
+      expect(await readFile(ordinary, 'utf8')).toBe('current');
+      // Two spellings of the same file would collide during no-overwrite extraction.
+      await expect(
+        session.hydrateWorkspace(
+          JSON.stringify({
+            version: 1,
+            directories: [],
+            files: ['nested/ordinary', './nested/ordinary'].map((path) => ({
+              path,
+              data: 'YQ==',
+            })),
+          }),
+        ),
+      ).rejects.toThrow(/duplicate/i);
+      expect(await readFile(ordinary, 'utf8')).toBe('current');
+      expect(childProcessMocks.spawn).not.toHaveBeenCalled();
+      childProcessMocks.spawn.mockImplementationOnce(() =>
+        dockerSpawnResult({ status: 127, stderr: 'python3: not found' }),
+      );
+      await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+        /Python 3/,
+      );
+      expect(await readFile(ordinary, 'utf8')).toBe('current');
+      // An empty scratch directory needs no read permission for removal.
+      const scratch = join(session.state.workspaceRootPath, 'scratch');
+      await mkdir(scratch, { mode: 0o300 });
+      await mockWorkspaceRestore(session.state.workspaceRootPath);
+      await session.hydrateWorkspace(archive);
+      await expect(lstat(scratch)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(ordinary, 'utf8')).toBe('saved');
+      expect(await readFile(hidden, 'utf8')).toBe('changed');
+      expect(await readFile(join(nested, 'logs', 'out'), 'utf8')).toBe(
+        'volume',
+      );
+      // JSON can preserve isolated surrogates that Node replaces on disk.
+      await mockWorkspaceRestore(session.state.workspaceRootPath);
+      await session.hydrateWorkspace(
+        JSON.stringify({
+          version: 1,
+          directories: ['\ud800'],
+          files: [{ path: '\ud800/\udfff-\u{1f680}', data: 'YQ==' }],
+        }),
+      );
+      expect(
+        await readFile(
+          join(session.state.workspaceRootPath, '\ufffd', '\ufffd-\u{1f680}'),
+          'utf8',
+        ),
+      ).toBe('a');
+      // Move the parent after validation, before the first directory listing.
+      await mockWorkspaceRestore(session.state.workspaceRootPath, true);
+      await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+        /restore/,
+      );
+      const moved = join(session.state.workspaceRootPath, 'moved');
+      expect(await readFile(join(moved, 'inputs', 'data'), 'utf8')).toBe(
+        'changed',
+      );
+      expect(await readFile(join(moved, 'logs', 'out'), 'utf8')).toBe('volume');
+      await session.close();
+    },
+  );
+
+  it('hydrates workspace archives with a Docker volume outside the workspace', async () => {
     processMocks.runSandboxProcess.mockImplementation(
       async (_command: string, args: string[]) => {
         if (args[0] === 'version') {
@@ -1282,6 +1470,7 @@ describe('DockerSandboxClient unit behavior', () => {
           logs: {
             type: 's3_mount',
             bucket: 'agent-logs',
+            mountPath: '/mnt/logs',
             prefix: 'runs',
             mountStrategy: dockerVolumeMountStrategy({
               driver: 'rclone',
@@ -4649,7 +4838,52 @@ describe('DockerSandboxClient unit behavior', () => {
     await session.close();
   });
 
-  it('removes stopped containers and volumes before restarting from an existing workspace', async () => {
+  it('cleans the allocated Docker workspace when the base changes during a failed load', async () => {
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) => {
+        if (args[0] === 'inspect') return success('false\n');
+        return success(args[0] === 'run' ? 'container-1\n' : '');
+      },
+    );
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new DockerSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: { type: 'remote', store },
+    });
+    const session = await client.create(new Manifest());
+    await client.serializeSessionState(session.state);
+    const note = join(session.state.workspaceRootPath, 'note');
+    await writeFile(note, 'live');
+    const base = await mkdtemp(join(rootDir, 'base-'));
+    const other = await mkdtemp(join(rootDir, 'other-'));
+    const link = join(rootDir, 'current');
+    await symlink(base, link, 'dir');
+    const reconnect = new DockerSandboxClient({
+      workspaceBaseDir: link,
+      snapshot: { type: 'remote', store },
+    });
+    store.load = async () => {
+      const [allocated] = await readdir(base);
+      await mkdir(join(other, allocated));
+      await unlink(link);
+      await symlink(other, link, 'dir');
+      throw new Error('load failed');
+    };
+    await expect(reconnect.resume(session.state)).rejects.toThrow(
+      'load failed',
+    );
+    expect(await readdir(base)).toEqual([]);
+    expect(await readdir(other)).toHaveLength(1);
+    expect(await readFile(note, 'utf8')).toBe('live');
+    expect(
+      processMocks.runSandboxProcess.mock.calls.some(
+        ([, args]) => args[0] === 'rm',
+      ),
+    ).toBe(false);
+    await session.close();
+  });
+
+  it('restores a drifted snapshot separately and retires old Docker resources before restart', async () => {
     let runCount = 0;
     processMocks.runSandboxProcess.mockImplementation(
       async (_command: string, args: string[]) => {
@@ -4715,6 +4949,16 @@ describe('DockerSandboxClient unit behavior', () => {
       readFile(join(restored.state.workspaceRootPath, 'notes.txt'), 'utf8'),
     ).resolves.toBe('snapshot\n');
 
+    expect(restored.state.workspaceRootPath).not.toBe(
+      session.state.workspaceRootPath,
+    );
+    expect(
+      await readFile(
+        join(session.state.workspaceRootPath, 'notes.txt'),
+        'utf8',
+      ),
+    ).toBe('drifted\n');
+
     const calls = processMocks.runSandboxProcess.mock.calls;
     const firstRunIndex = calls.findIndex(([, args]) => args[0] === 'run');
     const removeIndex = calls.findIndex(
@@ -4733,6 +4977,14 @@ describe('DockerSandboxClient unit behavior', () => {
     expect(removeIndex).toBeGreaterThan(firstRunIndex);
     expect(volumeRemoveIndex).toBeGreaterThan(removeIndex);
     expect(secondRunIndex).toBeGreaterThan(volumeRemoveIndex);
+    await session.close();
+    expect(
+      await readFile(
+        join(restored.state.workspaceRootPath, 'notes.txt'),
+        'utf8',
+      ),
+    ).toBe('snapshot\n');
+    await restored.close();
   });
 
   it('removes a running container before restoring a missing workspace', async () => {

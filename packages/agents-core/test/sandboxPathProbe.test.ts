@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import {
   chmod,
   mkdir,
@@ -20,7 +21,11 @@ import {
   probeSandboxPathExists,
 } from '../src/sandbox/shared/pathProbe';
 import { shellQuote } from '../src/sandbox/shared/shell';
-import { runSandboxProcess } from '../src/sandbox/sandboxes/shared/runProcess';
+
+// Keep the test shell separate from the SDK's direct Docker, Git and id invocations.
+async function runProbeShell(command: string) {
+  return spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8' });
+}
 
 describe('sandbox path probes', () => {
   it('recognizes typed and filesystem not-found errors only', () => {
@@ -270,7 +275,7 @@ describe('sandbox path probes', () => {
       const target = join(root, 'target');
       const marker = join(root, 'lookup-started');
       await writeFile(target, 'target');
-      const runCommand = async (command: string) => {
+      const runCommand = (command: string) => {
         const interceptedCommand = command.includes(
           'OPENAI_AGENTS_READ_PATH_PROBE_V1',
         )
@@ -285,7 +290,7 @@ describe('sandbox path probes', () => {
               command,
             ].join('\n')
           : command;
-        return await runSandboxProcess('/bin/sh', ['-c', interceptedCommand]);
+        return runProbeShell(interceptedCommand);
       };
 
       try {
@@ -310,8 +315,7 @@ describe('sandbox path probes', () => {
     await symlink('exists.txt/nested', invalid);
     await mkdir(inaccessible, { mode: 0o700 });
     await chmod(inaccessible, 0);
-    const runCommand = async (command: string) =>
-      await runSandboxProcess('/bin/sh', ['-c', command]);
+    const runCommand = runProbeShell;
 
     try {
       await expect(
