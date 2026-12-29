@@ -7,7 +7,7 @@ import type {
 import { UserError } from '../../errors';
 import type { ToolOutputImage } from '../../tool';
 import { applyDiff } from '../../utils/applyDiff';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { lstatSync, realpathSync } from 'node:fs';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
@@ -59,12 +59,14 @@ import {
 } from '../workspacePaths';
 import type { LocalSandboxSnapshot, LocalSandboxSnapshotSpec } from './types';
 import {
+  type FilesystemRoots,
   applyOwnershipRecursive,
   assertLocalWorkspaceManifestMetadataSupported,
   materializeLocalWorkspaceManifest,
   withNewWorkspace,
   materializeLocalWorkspaceManifestEntry,
   materializeLocalWorkspaceManifestMounts,
+  validateRetainedLocalWorkspace,
   restoreLocalWorkspaceManifestStickyPermissions,
   pathExists,
 } from './shared/localWorkspace';
@@ -83,8 +85,10 @@ import {
   assertSandboxStateGenerationUnchanged,
   captureLiveMountCredentialAuthority,
   captureSandboxStateGeneration,
+  getLiveSandboxSessionKey,
   validateMountCredentialBoundaries,
   withExclusiveSandboxManifestMutation,
+  withExclusiveSandboxStateInspection,
 } from '../mountSecurity';
 import {
   isHostPathWithinRoot,
@@ -109,6 +113,8 @@ import {
   canReuseLocalSnapshotWorkspace,
   isRemoteSnapshotSpec,
   localSnapshotIsRestorable,
+  localSnapshotExcludedPaths,
+  localSnapshotMountPaths,
   persistLocalSnapshot,
   restoreLocalSnapshotToWorkspace,
   serializeLocalSnapshotSpec,
@@ -157,6 +163,36 @@ export interface UnixLocalSandboxSessionState extends SandboxSessionState {
   snapshotFingerprint?: string | null;
   snapshotFingerprintVersion?: string | null;
   configuredExposedPorts?: number[];
+}
+
+// Retained handles use the same physical roots for file operations and bind repair.
+// A trusted Runner rebind shares the live key. Serialized state cannot supply it.
+const liveRoots = new WeakMap<object, FilesystemRoots>();
+
+function retainedRoots(state: UnixLocalSandboxSessionState): FilesystemRoots {
+  const key = getLiveSandboxSessionKey(state);
+  let roots = liveRoots.get(key);
+  if (!roots) {
+    roots = new Map();
+    liveRoots.set(key, roots);
+  }
+  return roots;
+}
+
+// Keep the lexical path for command translation. The recorded physical entry
+// can veto a changed base but never supplies a filesystem destination itself.
+function checkedWorkspaceRoot(state: UnixLocalSandboxSessionState): string {
+  const path = state.workspaceRootPath;
+  const entry = resolve(realpathSync(dirname(path)), basename(path));
+  if (
+    state.workspaceRootEntry !== undefined &&
+    state.workspaceRootEntry !== entry
+  ) {
+    throw new UserError('UnixLocal workspace root changed since creation.');
+  }
+  // Older states acquire their comparison value on first use.
+  state.workspaceRootEntry ??= entry;
+  return entry;
 }
 
 // Only children spawned directly here have an authoritative local shell status.
@@ -224,10 +260,7 @@ export class UnixLocalSandboxSession<
     }
     return this.hostFiles;
   }
-  private readonly filesystemRoots = new Map<
-    string,
-    { content: string; entry: string } | Error
-  >();
+  private readonly filesystemRoots: FilesystemRoots;
 
   constructor(args: {
     state: TState;
@@ -241,9 +274,15 @@ export class UnixLocalSandboxSession<
         ? null
         : (args[preparedFileIO] ?? new UnixLocalFiles(args.fileIOProtection));
     this.state = args.state;
+    this.filesystemRoots = this.hostFiles
+      ? retainedRoots(args.state)
+      : new Map();
     this.defaultShell = args.defaultShell;
     this.setArchiveLimits(args.archiveLimits);
     this.captureFilesystemRoots();
+    if (this.hostFiles) {
+      checkedWorkspaceRoot(this.state);
+    }
   }
 
   /** Selected once at creation or resume; Docker subclasses use the container backend. */
@@ -522,6 +561,7 @@ export class UnixLocalSandboxSession<
       args.entry,
       {
         localSourceGrants: this.state.manifest.extraPathGrants,
+        bindRoots: this.filesystemRoots,
       },
     );
     if (runAs) {
@@ -563,6 +603,7 @@ export class UnixLocalSandboxSession<
     await materializeLocalWorkspaceManifest(
       manifest,
       this.state.workspaceRootPath,
+      { bindRoots: this.filesystemRoots },
     );
     const environment = await manifest.resolveEnvironment();
     if (identity) {
@@ -584,21 +625,54 @@ export class UnixLocalSandboxSession<
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    return await withUnixLocalFileAccess(this.state, async () => {
-      this.assertSessionUsable();
-      return await createWorkspaceArchive(
-        this.state.workspaceRootPath,
-        this.state.manifest.ephemeralPersistencePaths(),
-      );
-    });
+    return await withExclusiveSandboxStateInspection(this.state, () =>
+      withUnixLocalFileAccess(this.state, async () => {
+        this.assertSessionUsable();
+        return await createWorkspaceArchive(
+          this.hostFiles
+            ? checkedWorkspaceRoot(this.state)
+            : this.state.workspaceRootPath,
+          localSnapshotExcludedPaths(this.state),
+        );
+      }),
+    );
   }
 
   async hydrateWorkspace(
     data: string | ArrayBuffer | Uint8Array,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
-    this.assertSessionUsable();
-    await restoreWorkspaceArchive(data, this.state.workspaceRootPath, {
+    await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      await this.hydrateWorkspaceExclusive(data, options);
+    });
+  }
+
+  protected async hydrateWorkspaceExclusive(
+    data: string | ArrayBuffer | Uint8Array,
+    options: WorkspaceArchiveOptions,
+  ): Promise<void> {
+    const root = this.hostFiles
+      ? checkedWorkspaceRoot(this.state)
+      : this.state.workspaceRootPath;
+    if (this.hostFiles) {
+      await validateRetainedLocalWorkspace(
+        this.state.manifest,
+        root,
+        this.filesystemRoots,
+      );
+    }
+    await restoreWorkspaceArchive(data, root, {
+      beforeClear: this.hostFiles
+        ? () =>
+            validateRetainedLocalWorkspace(
+              this.state.manifest,
+              checkedWorkspaceRoot(this.state),
+              this.filesystemRoots,
+            )
+        : undefined,
+      protectedPaths: localSnapshotExcludedPaths(this.state),
+      mounts: localSnapshotMountPaths(this.state),
       archiveLimits:
         options.archiveLimits === undefined
           ? this.archiveLimits
@@ -641,7 +715,10 @@ export class UnixLocalSandboxSession<
     await this.stop();
 
     if (this.state.workspaceRootOwned) {
-      await rm(this.state.workspaceRootPath, { recursive: true, force: true });
+      const root = this.hostFiles
+        ? checkedWorkspaceRoot(this.state)
+        : this.state.workspaceRootPath;
+      await rm(root, { recursive: true, force: true });
     }
   }
 
@@ -1013,7 +1090,8 @@ export class UnixLocalSandboxSession<
   protected async materializeRestoredWorkspaceMounts(): Promise<void> {
     await materializeLocalWorkspaceManifestMounts(
       this.state.manifest,
-      this.state.workspaceRootPath,
+      checkedWorkspaceRoot(this.state),
+      { reuseLocalBinds: true, bindRoots: this.filesystemRoots },
     );
   }
 
@@ -1230,31 +1308,30 @@ export class UnixLocalSandboxClient implements SandboxClient<
       manifest,
     );
     const files = new UnixLocalFiles(resolvedOptions.fileIOProtection);
-    return withNewWorkspace(
-      join(
-        resolvedOptions.workspaceBaseDir ?? tmpdir(),
-        'openai-agents-sandbox-',
-      ),
-      async (workspaceRootPath) => {
-        await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
+    return await withFreshWorkspace(
+      resolvedOptions.workspaceBaseDir,
+      async (workspaceRootPath, workspaceRootEntry) => {
+        const state: UnixLocalSandboxSessionState = {
+          manifest,
+          workspaceRootPath,
+          workspaceRootEntry,
+          workspaceRootOwned: true,
+          environment: {},
+          snapshotSpec: resolvedOptions.snapshot ?? null,
+          snapshot: null,
+          configuredExposedPorts: normalizeExposedPorts(
+            resolvedOptions.exposedPorts,
+          ),
+        };
+        await materializeLocalWorkspaceManifest(manifest, workspaceRootEntry, {
           concurrencyLimits: resolvedOptions.concurrencyLimits,
+          bindRoots: retainedRoots(state),
         });
-        const environment = await manifest.resolveEnvironment();
-        const configuredExposedPorts = normalizeExposedPorts(
-          resolvedOptions.exposedPorts,
-        );
+        state.environment = await manifest.resolveEnvironment();
 
         return new UnixLocalSandboxSession({
           [preparedFileIO]: files,
-          state: {
-            manifest,
-            workspaceRootPath,
-            workspaceRootOwned: true,
-            environment,
-            snapshotSpec: resolvedOptions.snapshot ?? null,
-            snapshot: null,
-            configuredExposedPorts,
-          },
+          state,
           defaultShell: resolvedOptions.defaultShell,
           archiveLimits: resolvedOptions.archiveLimits,
         });
@@ -1285,13 +1362,71 @@ export class UnixLocalSandboxClient implements SandboxClient<
     const files = new UnixLocalFiles(
       currentOptions?.fileIOProtection ?? this.options.fileIOProtection,
     );
-    const restoredState = await this.restoreIfNeeded(state, archiveLimits);
-    return new UnixLocalSandboxSession({
-      [preparedFileIO]: files,
-      state: restoredState,
-      defaultShell: this.options.defaultShell,
-      archiveLimits,
-    });
+    const open = (restored: UnixLocalSandboxSessionState) =>
+      new UnixLocalSandboxSession({
+        [preparedFileIO]: files,
+        state: restored,
+        defaultShell: this.options.defaultShell,
+        archiveLimits,
+      });
+    if (await pathExists(state.workspaceRootPath)) {
+      // All handles on the retained directory must observe the same manifest.
+      return withExclusiveSandboxStateInspection(state, async () => {
+        const root = checkedWorkspaceRoot(state);
+        const reusable = await canReuseLocalSnapshotWorkspace({
+          ...state,
+          workspaceRootPath: root,
+        });
+        if (!reusable && (await localSnapshotIsRestorable(state))) {
+          await restoreSnapshotAndMounts(
+            state,
+            checkedWorkspaceRoot(state),
+            archiveLimits,
+          );
+        } else {
+          // A checkpoint can expire while the fingerprint is being computed.
+          const bindRoots = retainedRoots(state);
+          await validateRetainedLocalWorkspace(
+            state.manifest,
+            checkedWorkspaceRoot(state),
+            bindRoots,
+          );
+          await materializeLocalWorkspaceManifestMounts(state.manifest, root, {
+            reuseLocalBinds: true,
+            bindRoots,
+          });
+        }
+        return open(state);
+      });
+    }
+
+    if (!(await localSnapshotIsRestorable(state))) {
+      throw new UserError(
+        'UnixLocal sandbox workspace is unavailable and no local snapshot could be restored.',
+      );
+    }
+
+    return await withFreshWorkspace(
+      this.options.workspaceBaseDir,
+      async (workspaceRootPath, workspaceRootEntry) => {
+        const replacement = {
+          ...state,
+          workspaceRootPath,
+          workspaceRootEntry,
+          workspaceRootOwned: true,
+        };
+        // A fresh workspace gets its own roots but keeps the live bind sources.
+        const roots = new Map(retainedRoots(state));
+        roots.delete(state.workspaceRootPath);
+        liveRoots.set(getLiveSandboxSessionKey(replacement), roots);
+        const restored = await restoreSnapshotAndMounts(
+          replacement,
+          workspaceRootEntry,
+          archiveLimits,
+        );
+        return open(restored);
+      },
+    );
   }
 
   async serializeSessionState(
@@ -1300,12 +1435,16 @@ export class UnixLocalSandboxClient implements SandboxClient<
     assertSandboxSessionStateUsable(state);
     const stateGeneration = captureSandboxStateGeneration(state);
     assertUnixLocalHostPathGrantsUnsupported(state.manifest);
+    const workspaceRootEntry = checkedWorkspaceRoot(state);
     const snapshotSpec = state.snapshotSpec ?? this.options.snapshot ?? null;
     const snapshot = await persistLocalSnapshot(
       'UnixLocalSandboxClient',
       state,
       snapshotSpec,
-      (capture) => withUnixLocalFileAccess(state, capture),
+      (capture) =>
+        withUnixLocalFileAccess(state, () =>
+          capture({ ...state, workspaceRootPath: checkedWorkspaceRoot(state) }),
+        ),
     );
     state.snapshotSpec = snapshotSpec;
 
@@ -1313,6 +1452,7 @@ export class UnixLocalSandboxClient implements SandboxClient<
       ...serializeMountCredentialRedactionMetadata(state),
       manifest: serializeManifest(state.manifest),
       workspaceRootPath: state.workspaceRootPath,
+      workspaceRootEntry,
       workspaceRootOwned: state.workspaceRootOwned,
       environment: sanitizeEnvironmentForPersistence(state),
       snapshotSpec: serializeLocalSnapshotSpec(snapshotSpec),
@@ -1329,50 +1469,27 @@ export class UnixLocalSandboxClient implements SandboxClient<
   async deserializeSessionState(
     state: Record<string, unknown>,
   ): Promise<UnixLocalSandboxSessionState> {
-    return deserializeLocalSandboxSessionStateValues(
-      state,
-      this.options.snapshot,
-    );
+    return {
+      ...(await deserializeLocalSandboxSessionStateValues(
+        state,
+        this.options.snapshot,
+      )),
+      workspaceRootEntry: state.workspaceRootEntry,
+    };
   }
+}
 
-  private async restoreIfNeeded(
-    state: UnixLocalSandboxSessionState,
-    archiveLimits?: SandboxArchiveLimits | null,
-  ): Promise<UnixLocalSandboxSessionState> {
-    if (await pathExists(state.workspaceRootPath)) {
-      if (await canReuseLocalSnapshotWorkspace(state)) {
-        return state;
-      }
-      if (await localSnapshotIsRestorable(state)) {
-        return await restoreSnapshotAndMounts(
-          state,
-          state.workspaceRootPath,
-          archiveLimits,
-        );
-      }
-      return state;
-    }
-
-    if (!(await localSnapshotIsRestorable(state))) {
-      throw new UserError(
-        'UnixLocal sandbox workspace is unavailable and no local snapshot could be restored.',
-      );
-    }
-
-    const workspaceRootPath = await mkdtemp(
-      join(this.options.workspaceBaseDir ?? tmpdir(), 'openai-agents-sandbox-'),
-    );
-
-    return await restoreSnapshotAndMounts(
-      {
-        ...state,
-        workspaceRootPath,
-        workspaceRootOwned: true,
-      },
-      workspaceRootPath,
-      archiveLimits,
-    );
-  }
+// Allocate through the physical base and retain cleanup ownership until the
+// session has accepted the lexical path, even across asynchronous store calls.
+async function withFreshWorkspace(
+  baseDir: string | undefined,
+  open: (path: string, entry: string) => Promise<UnixLocalSandboxSession>,
+): Promise<UnixLocalSandboxSession> {
+  const base = baseDir ?? tmpdir();
+  return withNewWorkspace(
+    join(realpathSync(base), 'openai-agents-sandbox-'),
+    (entry) => open(join(base, basename(entry)), entry),
+  );
 }
 
 async function restoreSnapshotAndMounts(
@@ -1380,10 +1497,20 @@ async function restoreSnapshotAndMounts(
   workspaceRootPath: string,
   archiveLimits?: SandboxArchiveLimits | null,
 ): Promise<UnixLocalSandboxSessionState> {
+  const bindRoots = retainedRoots(state);
   const restoredState = await restoreLocalSnapshotToWorkspace(
-    state,
+    { ...state },
     workspaceRootPath,
-    { archiveLimits },
+    {
+      archiveLimits,
+      // Store I/O and archive preparation can outlive the original bind layout.
+      beforeClear: () =>
+        validateRetainedLocalWorkspace(
+          state.manifest,
+          checkedWorkspaceRoot(state),
+          bindRoots,
+        ),
+    },
   );
   // Restore sticky intent before mounts can expose host-owned directories.
   await restoreLocalWorkspaceManifestStickyPermissions(
@@ -1393,8 +1520,11 @@ async function restoreSnapshotAndMounts(
   await materializeLocalWorkspaceManifestMounts(
     restoredState.manifest,
     restoredState.workspaceRootPath,
+    { bindRoots },
   );
-  return restoredState;
+  state.snapshotFingerprint = restoredState.snapshotFingerprint;
+  state.snapshotFingerprintVersion = restoredState.snapshotFingerprintVersion;
+  return state;
 }
 
 function localBindMountSource(entry: {
