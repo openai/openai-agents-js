@@ -8382,8 +8382,9 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   // A completed transfer advances the run to the destination, but the saved
   // plan still belongs to the source. Pending approvals keep their own step.
   const saved = stateJson.lastProcessedResponse;
+  const runAgain = state._currentStep?.type === 'next_step_run_again';
   const transfer =
-    state._currentStep?.type === 'next_step_run_again' && saved?.handoffs.length
+    runAgain && saved?.handoffs.length
       ? saved.newItems.find((item) => item.type === 'handoff_call_item')
       : undefined;
   // A callback can transfer back to the same agent. Use the committed
@@ -8397,8 +8398,22 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   const completedTransfer =
     output instanceof RunHandoffOutputItem &&
     output.targetAgent === currentAgent;
+  // Approval resume clears the source plan before a local Session append.
+  // The pending range keeps the original transfer even when a filter hides it.
+  const pending = state._pendingSessionWrite;
+  const transferInPendingWrite =
+    runAgain &&
+    !saved &&
+    pending &&
+    generatedItems
+      .slice(pending.alreadyPersistedCount, pending.persistedItemCount)
+      .some(
+        (item) =>
+          item instanceof RunHandoffOutputItem &&
+          item.targetAgent === currentAgent,
+      );
   if (
-    completedTransfer &&
+    (completedTransfer || transferInPendingWrite) &&
     identities?.unresolvedApprovalIds.has(
       stateJson.currentAgent.identity ?? stateJson.currentAgent.name,
     )

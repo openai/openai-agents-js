@@ -925,6 +925,82 @@ describe('resumed Session write recovery', () => {
     },
   );
 
+  it.each([
+    ['non_streamed', 'before', false],
+    ['streamed', 'after', false],
+    ['streamed', 'after', true],
+  ] as const)(
+    'checks a rebuilt handoff after a %s append failure (%s commit, distinct route=%s)',
+    async (mode, failure, distinct) => {
+      const filter = vi.fn(removeAllTools);
+      function graph(reverse: boolean) {
+        const { agent, target, execute } = createApprovalHandoffRun();
+        const selectedModel = new ScriptedModel([
+          [fakeModelMessage('selected')],
+        ]);
+        const otherModel = new ScriptedModel([[fakeModelMessage('other')]]);
+        const selected = new Agent({ name: 'Support', model: selectedModel });
+        const other = new Agent({ name: 'Support', model: otherModel });
+        const choose = vi.fn(() => selected);
+        agent.handoffs = [
+          handoff(target, {
+            inputFilter: failure === 'after' ? filter : undefined,
+          }).clone({
+            onInvokeHandoff: choose,
+            targetAgents: reverse ? [other, selected] : [selected, other],
+          }),
+        ];
+        if (distinct) agent.handoffs.push(selected);
+        return { agent, execute, choose, selected, selectedModel, otherModel };
+      }
+
+      const session = new UncertainAppendSession();
+      const live = graph(false);
+      const paused = await runOnce(mode, live.agent, 'Transfer', session);
+      paused.state.approve(paused.interruptions[0]!);
+      session.failNextAppend(failure);
+      await expect(
+        runOnce(mode, live.agent, paused.state, session),
+      ).rejects.toThrow(
+        failure === 'before' ? /before commit/ : /acknowledgement lost/,
+      );
+      expect(paused.state.currentAgent).toBe(live.selected);
+      expect(live.selectedModel.calls).toHaveLength(0);
+
+      const fresh = graph(true);
+      const restored = RunState.fromString(
+        fresh.agent,
+        paused.state.toString(),
+      );
+      if (distinct) {
+        const result = await runOnce(
+          mode,
+          fresh.agent,
+          await restored,
+          session,
+        );
+        expect(result.lastAgent).toBe(fresh.selected);
+        expect(result.finalOutput).toBe('selected');
+        expect(fresh.selectedModel.calls).toHaveLength(1);
+        expect(
+          (await session.getItems()).filter(
+            (item) =>
+              item.type === 'function_call_result' && item.callId === 'handoff',
+          ),
+        ).toHaveLength(1);
+      } else {
+        await expect(restored).rejects.toThrow(/ambiguous handoff destination/);
+        expect(fresh.selectedModel.calls).toHaveLength(0);
+      }
+      expect(fresh.otherModel.calls).toHaveLength(0);
+      expect(live.execute).toHaveBeenCalledOnce();
+      expect(live.choose).toHaveBeenCalledOnce();
+      expect(fresh.execute).not.toHaveBeenCalled();
+      expect(fresh.choose).not.toHaveBeenCalled();
+      expect(filter).toHaveBeenCalledTimes(failure === 'after' ? 1 : 0);
+    },
+  );
+
   it.each<RunMode>(['non_streamed', 'streamed'])(
     'waits for every approval before a %s handoff, including rejection',
     async (mode) => {
