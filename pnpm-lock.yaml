@@ -948,6 +948,9 @@ importers:
 
   packages/agents-core:
     dependencies:
+      '@modelcontextprotocol/client':
+        specifier: ^2.4.0
+        version: 2.4.0
       '@noble/hashes':
         specifier: 1.8.0
         version: 1.8.0
@@ -976,10 +979,6 @@ importers:
       zod:
         specifier: ^4.6.7
         version: 4.6.7
-    optionalDependencies:
-      '@modelcontextprotocol/client':
-        specifier: ^2.4.0
-        version: 2.4.0
 
   packages/agents-extensions:
     dependencies:
@@ -12338,12 +12337,10 @@ snapshots:
       jose: 6.1.3
       pkce-challenge: 5.0.1
       zod: 4.6.7
-    optional: true
 
   '@modelcontextprotocol/core@2.4.0':
     dependencies:
       zod: 4.6.7
-    optional: true
 
   '@modelcontextprotocol/sdk@1.32.3(supports-color@10.2.2)(zod@4.6.7)':
     dependencies:

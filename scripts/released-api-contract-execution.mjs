@@ -642,7 +642,12 @@ export async function installFromRegistry(registry, allOptionals) {
       `${JSON.stringify({ private: true, type: 'module', dependencies }, null, 2)}\n`,
     );
     await runNpm(
-      ['install', '--ignore-scripts', '--no-package-lock'],
+      [
+        'install',
+        '--ignore-scripts',
+        '--no-package-lock',
+        ...(allOptionals ? [] : ['--omit=optional']),
+      ],
       installRoot,
     );
     return {
