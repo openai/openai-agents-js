@@ -353,6 +353,110 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
   });
 
   it.each([false, true])(
+    'keeps standalone reasoning separate from later calls and answers (stream=%s)',
+    async (stream) => {
+      const calls = ['a', 'b'].map((id) => ({
+        id,
+        type: 'function',
+        function: { name: 'lookup', arguments: '{}' },
+      }));
+      const replies = [
+        { content: null, reasoning: 'before calls' },
+        { content: null, tool_calls: calls },
+        { content: null, reasoning: 'before answer' },
+        { content: 'done' },
+        { content: 'next' },
+      ];
+      // Capture the serialized request after the runner flattens each response.
+      const requests: OpenAI.Chat.ChatCompletionMessageParam[][] = [];
+      const client = new OpenAI({
+        apiKey: 'test',
+        baseURL: 'https://example.test/v1',
+        fetch: async (_, init) => {
+          const reply = replies[requests.length];
+          const body = JSON.parse(String(init?.body));
+          requests.push(body.messages);
+          const id = 'response-' + requests.length;
+          const finish_reason = reply.tool_calls
+            ? 'tool_calls'
+            : reply.reasoning
+              ? 'length'
+              : 'stop';
+          const message = { role: 'assistant', ...reply };
+          if (!body.stream) {
+            return Response.json({
+              id,
+              choices: [{ index: 0, message, finish_reason }],
+            });
+          }
+          const delta = {
+            ...message,
+            tool_calls: reply.tool_calls?.map((call, index) => ({
+              ...call,
+              index,
+            })),
+          };
+          const chunk = { id, choices: [{ index: 0, delta, finish_reason }] };
+          return new Response(
+            `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,
+            {
+              headers: { 'content-type': 'text/event-stream' },
+            },
+          );
+        },
+      });
+      const agent = new Agent({
+        name: 'Lookup',
+        model: new OpenAIChatCompletionsModel(client, 'compatible'),
+        tools: [
+          AgentsCore.tool({
+            name: 'lookup',
+            description: 'Look up a record.',
+            parameters: z.object({}),
+            execute: async () => 'found',
+          }),
+        ],
+      });
+      const runner = new Runner();
+      const session = new AgentsCore.MemorySession();
+      const result = stream
+        ? await runner.run(agent, 'start', { stream: true, session })
+        : await runner.run(agent, 'start');
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('done');
+      if (stream) {
+        await runner.run(agent, 'continue', { session });
+      } else {
+        await runner.run(agent, [
+          ...result.history,
+          AgentsCore.user('continue'),
+        ]);
+      }
+
+      const toolTurn = [
+        { role: 'assistant', content: null, reasoning: 'before calls' },
+        { role: 'assistant', content: null, tool_calls: calls },
+        ...calls.map(({ id }) => ({
+          role: 'tool',
+          tool_call_id: id,
+          content: 'found',
+        })),
+      ];
+      expect(requests[2].slice(1)).toEqual(toolTurn);
+      const replay = requests[4].slice(1, -1);
+      expect(replay.slice(0, -1)).toEqual([
+        ...toolTurn,
+        { role: 'assistant', content: null, reasoning: 'before answer' },
+      ]);
+      expect(replay.at(-1)).toMatchObject({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'done' }],
+      });
+      expect(replay.at(-1)).not.toHaveProperty('reasoning');
+    },
+  );
+
+  it.each([false, true])(
     'handles a filtered choice without a message or delta in one request (stream=%s)',
     async (stream) => {
       // Exercise the actual client parser with a compatible endpoint's wire format.

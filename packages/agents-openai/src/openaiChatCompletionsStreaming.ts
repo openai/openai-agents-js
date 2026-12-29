@@ -7,6 +7,7 @@ import {
   type ChatCompletionAudio,
   ChatCompletionChunk,
 } from 'openai/resources/chat';
+import { prependReasoning } from './openaiChatCompletionsConverter';
 import { FAKE_ID } from './openaiItemIds';
 import { OPENAI_CHAT_COMPLETIONS_RAW_MODEL_EVENT_SOURCE } from './rawModelEvents';
 import logger from './logger';
@@ -446,14 +447,6 @@ export async function* convertChatCompletionsStreamToResponses(
     };
   }
 
-  if (state.reasoning) {
-    outputs.push({
-      type: 'reasoning',
-      content: [],
-      rawContent: [{ type: 'reasoning_text', text: state.reasoning }],
-    });
-  }
-
   let audioContent: protocol.AudioContent | null = null;
   if (state.audio) {
     const { data, ...providerData } = state.audio;
@@ -503,6 +496,10 @@ export async function* convertChatCompletionsStreamToResponses(
       function_call.arguments = function_call.arguments.slice(2);
     }
     outputs.push(function_call);
+  }
+
+  if (state.reasoning) {
+    prependReasoning(outputs, state.reasoning);
   }
 
   const traceChoice = buildTraceChoice(state);

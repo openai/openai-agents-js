@@ -29,6 +29,27 @@ type ChatCompletionAssistantMessageWithReasoning =
     reasoning?: string;
   };
 
+// Only the producer knows whether this reasoning had a message or calls in
+// the same response. Keep that boundary on the raw text across history replay.
+export function prependReasoning(
+  output: protocol.OutputModelItem[],
+  text: string,
+) {
+  output.unshift({
+    type: 'reasoning',
+    content: [],
+    rawContent: [
+      {
+        type: 'reasoning_text',
+        text,
+        ...(output.length === 0
+          ? { providerData: { chatCompletionsStandalone: true } }
+          : {}),
+      },
+    ],
+  });
+}
+
 export function convertToolChoice(
   toolChoice: 'auto' | 'required' | 'none' | (string & {}) | undefined | null,
 ): ChatCompletionToolChoiceOption | undefined {
@@ -433,7 +454,9 @@ export function itemsToMessages(
         });
       }
     } else if (item.type === 'reasoning') {
-      if (currentAssistantMsg?.content !== null) {
+      const raw = item.rawContent?.[0];
+      const standalone = raw?.providerData?.chatCompletionsStandalone === true;
+      if (standalone || currentAssistantMsg?.content !== null) {
         // A reasoning item starts the next assistant turn. Do not let a
         // completed content-bearing assistant message absorb its reasoning or
         // following tool calls while waiting for a later flush boundary.
@@ -442,7 +465,10 @@ export function itemsToMessages(
       const asst = ensureAssistantMessage();
       // Some third-party providers support reasoning on assistant messages even
       // though it is not part of the official Chat Completions API type.
-      asst.reasoning = item.rawContent?.[0]?.text;
+      asst.reasoning = raw?.text;
+      if (standalone) {
+        flushAssistantMessage();
+      }
       continue;
     } else if (item.type === 'hosted_tool_call') {
       if (item.name === 'file_search_call') {
