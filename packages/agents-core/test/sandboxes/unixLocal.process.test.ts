@@ -22,7 +22,7 @@ const ACTIVE_PROCESS_MAX_POLLS = 80;
 
 // Keep real PTY output without macOS controlling-terminal exit teardown.
 const forkPtyWithoutControllingTerminal = String.raw`
-def fork_without_controlling_terminal():
+def fork_without_controlling_terminal(*, retain_slave=False):
     master, slave = pty.openpty()
     pid = os.fork()
     if pid == 0:
@@ -32,10 +32,9 @@ def fork_without_controlling_terminal():
         if slave > 2:
             os.close(slave)
         return 0, -1
-    os.close(slave)
+    if not retain_slave:
+        os.close(slave)
     return pid, master
-
-pty.fork = fork_without_controlling_terminal
 `;
 
 describe('UnixLocalSandboxClient process sessions', () => {
@@ -392,6 +391,8 @@ import pty
 import sys
 
 ${forkPtyWithoutControllingTerminal}
+# Keep queued output readable on macOS until the bridge exits.
+pty.fork = lambda: fork_without_controlling_terminal(retain_slave=True)
 
 original_write = os.write
 original_waitpid = os.waitpid
@@ -425,8 +426,11 @@ exec(script)
     process.env.OPENAI_AGENTS_PYTHON = controlledPython;
 
     try {
+      // Exceed one Linux PTY read while the bridge waits for exit. Keep the
+      // write small on macOS, where the terminal buffer is smaller.
+      const tail = '@'.repeat(process.platform === 'linux' ? 4096 : 128);
       const started = await session.execCommand({
-        cmd: 'read value; test "$value" = "hello stdin" || exit 1; printf "%s\\n" "$value"; exit 7',
+        cmd: `read value; test "$value" = "hello stdin" || exit 1; printf "%s\\n%s" "$value" "${tail}"; exit 7`,
         shell: '/bin/sh',
         login: false,
         tty: true,
@@ -444,6 +448,7 @@ exec(script)
       expect(started).toContain('Process running with session ID');
       expect(finished).toContain('Process exited with code 7');
       expect(finished).toContain('hello stdin');
+      expect(finished.match(/@/g)?.length).toBe(tail.length);
     } finally {
       if (originalPython === undefined) {
         delete process.env.OPENAI_AGENTS_PYTHON;
@@ -469,6 +474,7 @@ import pty
 import sys
 
 ${forkPtyWithoutControllingTerminal}
+pty.fork = fork_without_controlling_terminal
 
 index = sys.argv.index('-c') + 1
 script = sys.argv[index]
