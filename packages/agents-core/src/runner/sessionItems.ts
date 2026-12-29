@@ -485,6 +485,16 @@ export function rebaseSessionHandoff(
     if (item.type === 'message_output_item' && item.rawItem.id) {
       return 'answer:' + item.rawItem.id;
     }
+    // A handoff may shorten a saved tool result for the receiving agent.
+    // Its call identity survives a change to the payload.
+    const correlation =
+      item.type === 'tool_call_item'
+        ? getToolResultCorrelationForCall(item.rawItem)
+        : item.type === 'tool_call_output_item'
+          ? getToolResultCorrelationForResult(item.rawItem)
+          : undefined;
+    if (correlation)
+      return item.type + ':' + getToolResultCorrelationKey(correlation);
     return item.type + ':' + sessionReconciliationKey(item.rawItem);
   };
   const available = new Map<string, RunItem[]>();
@@ -520,5 +530,5 @@ export function rebaseSessionHandoff(
     }
     if (saved.has(source)) count++;
   }
-  state._currentTurnPersistedItemCount = count;
+  state.rewindTurnPersistence(state._currentTurnPersistedItemCount - count);
 }

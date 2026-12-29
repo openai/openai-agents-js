@@ -519,7 +519,9 @@ export type PendingStreamInput = {
 
 export const pendingStreamInputs = new WeakMap<
   RunState<any, any>,
-  PendingStreamInput | null
+  | PendingStreamInput
+  | { operation: 'prepare'; sessionId: string; items: AgentInputItem[] }
+  | null
 >();
 
 type PendingSessionWriteTerminalProducer = {

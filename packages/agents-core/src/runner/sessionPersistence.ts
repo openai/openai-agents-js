@@ -90,6 +90,8 @@ type SessionInputSnapshot = {
 };
 
 export type SessionPersistenceOptions = {
+  /** Keep the stopped stream's saved range for recovery if acknowledgement fails. */
+  recoverStreamWrite?: boolean;
   inputReceipt?: Set<string | number>;
   /** @internal Recover an unconfirmed live admission with the original state. */
   liveAdmission?: {
@@ -844,6 +846,31 @@ function comparableStoredItems(
   return currentItems;
 }
 
+export function hasUnpersistedToolExecution(
+  result: StreamedRunResult<any, any>,
+): boolean {
+  const state = result.state;
+  return result.newItems.some((item, index) => {
+    if (
+      index < state._currentTurnPersistedItemCount ||
+      item.type !== 'tool_call_output_item'
+    )
+      return false;
+    if (item.executionStatus === 'executed') return true;
+    // A handoff can rebuild an output without copying execution metadata.
+    // Consult the original invocation, but persist only the filtered history.
+    if (!item.callId) return false;
+    const original = state._completedToolInvocationEvidence
+      .get(item.agent)
+      ?.get(item.callId)?.items[1];
+    return (
+      original?.type === 'tool_call_output_item' &&
+      original.rawItem.type === item.rawItem.type &&
+      original.executionStatus === 'executed'
+    );
+  });
+}
+
 export function hasPendingStreamInput(state: RunState<any, any>): boolean {
   return pendingStreamInputs.has(state);
 }
@@ -905,6 +932,23 @@ async function reconcileStreamInput(
   }
   assertPendingWriteSessionCapability(session, state);
   checkCancellation(state._context);
+  if (pending.operation === 'prepare') {
+    await persistSessionRunItemPlan({
+      session,
+      state,
+      persistencePlan: buildRunItemPersistencePlan(
+        state,
+        state._generatedItems,
+        false,
+        isSessionHistoryTransactionAwareSession(session),
+      ),
+      sessionInputItems: pending.items,
+      lastResponseId: undefined,
+      persistenceOptions: { runCompaction: false, recoverStreamWrite: true },
+    });
+    pendingStreamInputs.delete(state);
+    return;
+  }
   const storedItems = await getSessionItems(
     session,
     state._context,
@@ -1497,6 +1541,7 @@ async function persistSessionRunItemPlan(options: {
       state,
       inputReceipt: persistenceOptions.inputReceipt,
       liveAdmission: persistenceOptions.liveAdmission,
+      recoverStreamWrite: persistenceOptions.recoverStreamWrite,
       newRunItems: persistencePlan.runItemsToPersist,
       runItemsToReplace: persistencePlan.runItemsToReplace,
       processedRunItemCount: persistencePlan.processedRunItemCount,
@@ -1518,6 +1563,26 @@ async function persistSessionRunItemPlan(options: {
       deferResumedSessionWrite:
         persistenceOptions.deferResumedSessionWrite === true,
     });
+  } catch (error) {
+    // Preparation can fail before writeSessionInput records an attempted
+    // append. Keep the input on the live state until the whole turn is saved.
+    if (
+      session &&
+      persistenceOptions.recoverStreamWrite &&
+      !persistencePlan.useHistoryTransaction &&
+      !hasPendingStreamInput(state)
+    ) {
+      try {
+        pendingStreamInputs.set(state, {
+          operation: 'prepare',
+          sessionId: await session.getSessionId(),
+          items: normalizeItemsForSessionPersistence(sessionInputItems ?? []),
+        });
+      } catch {
+        pendingStreamInputs.set(state, null);
+      }
+    }
+    throw error;
   } finally {
     release?.();
   }
@@ -2987,6 +3052,7 @@ function interleaveLiveInput(
 async function persistRunItemsToSession(options: {
   inputReceipt?: Set<string | number>;
   liveAdmission?: SessionPersistenceOptions['liveAdmission'];
+  recoverStreamWrite?: boolean;
   session?: Session;
   state: RunState<any, any>;
   newRunItems: RunItem[];
@@ -3274,7 +3340,7 @@ async function persistRunItemsToSession(options: {
       replace ? compactedItems : sanitizedItems,
       newRunItems,
     );
-    if (options.liveAdmission) {
+    if (options.liveAdmission || options.recoverStreamWrite) {
       await writeSessionInput(
         session,
         input,
