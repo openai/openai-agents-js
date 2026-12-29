@@ -286,10 +286,19 @@ export class TwilioRealtimeTransportLayer extends OpenAIRealtimeWebSocket {
         contentIndex: event.content_index,
       };
     });
-    this.on('response.created', (event) => {
-      if (typeof event.response.id === 'string') {
-        this.#activeResponseId = event.response.id;
+    // Track the response before application listeners can interrupt from the raw event.
+    this.on('*', (event) => {
+      if (
+        event.type !== 'response.created' ||
+        typeof event.response?.id !== 'string'
+      ) {
+        return;
       }
+      const { id, conversation_id, output_modalities } = event.response;
+      if (conversation_id === null && output_modalities?.[0] === 'text') {
+        return;
+      }
+      this.#activeResponseId = id;
     });
     this.on('response.done', (event) => {
       const responseId = event.response.id;

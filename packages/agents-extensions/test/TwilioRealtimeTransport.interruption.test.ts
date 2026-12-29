@@ -357,6 +357,103 @@ describe('TwilioRealtimeTransportLayer interruption ownership', () => {
     expect(audioListener).not.toHaveBeenCalled();
   });
 
+  test.each([
+    'voice only',
+    'classifier active',
+    'classifier done',
+    'classifier first',
+  ])(
+    'interrupts the default response before its first audio delta (%s)',
+    async (mode) => {
+      const { transport, twilio } = await createConnectedTransport();
+      const classifier = {
+        id: 'classifier',
+        conversation_id: null,
+        output_modalities: ['text'],
+      };
+      if (mode !== 'voice only') {
+        // A server-triggered voice response crosses the classifier request in flight.
+        transport.sendEvent({
+          type: 'response.create',
+          response: { conversation: 'none', output_modalities: ['text'] },
+        });
+      }
+      if (mode === 'classifier first') {
+        emitOpenAIEvent({ type: 'response.created', response: classifier });
+        transport.once('*', () => transport.interrupt());
+        emitResponseCreated('voice');
+      } else {
+        emitResponseCreated('voice');
+        if (mode !== 'voice only') {
+          emitOpenAIEvent({ type: 'response.created', response: classifier });
+        }
+        if (mode === 'classifier done') {
+          emitOpenAIEvent({ type: 'response.done', response: classifier });
+        }
+        transport.interrupt();
+      }
+
+      emitAudioDelta('late', 'voice');
+      expect
+        .soft(openAIEvents().filter((e) => e.type === 'response.cancel'))
+        .toEqual([{ type: 'response.cancel' }]);
+      expect
+        .soft(payloads(twilio.sent).filter((e) => e.event === 'media'))
+        .toEqual([]);
+
+      if (mode === 'classifier active' || mode === 'classifier first') {
+        emitOpenAIEvent({ type: 'response.done', response: classifier });
+      }
+      transport.requestResponse();
+      await vi.runAllTimersAsync();
+      const followUps = () =>
+        openAIEvents().filter(
+          (e) => e.type === 'response.create' && !e.response,
+        );
+      expect(followUps()).toHaveLength(0);
+      emitOpenAIEvent({ type: 'response.done', response: { id: 'voice' } });
+      await vi.runAllTimersAsync();
+      expect(followUps()).toHaveLength(1);
+      emitResponseCreated('next');
+      emitAudioDelta('fresh', 'next');
+      expect(
+        payloads(twilio.sent).filter((e) => e.event === 'media'),
+      ).toHaveLength(1);
+      transport.close();
+    },
+  );
+
+  test('interrupts out-of-band audio after a default text response finishes', async () => {
+    const { transport, twilio } = await createConnectedTransport();
+    const text = {
+      id: 'text',
+      conversation_id: 'conv',
+      output_modalities: ['text'],
+    };
+    emitOpenAIEvent({ type: 'response.created', response: text });
+    emitOpenAIEvent({
+      type: 'response.created',
+      response: {
+        id: 'voice',
+        conversation_id: null,
+        output_modalities: ['audio'],
+      },
+    });
+    emitOpenAIEvent({ type: 'response.done', response: text });
+
+    transport.interrupt();
+    emitAudioDelta('late', 'voice');
+    expect(payloads(twilio.sent).filter((e) => e.event === 'media')).toEqual(
+      [],
+    );
+    emitResponseCreated('next');
+    emitAudioDelta('fresh', 'next');
+    expect(
+      payloads(twilio.sent).filter((e) => e.event === 'media'),
+    ).toHaveLength(1);
+    transport.close();
+  });
+
   test('invalidates playback ownership when locally closed', async () => {
     const { transport, twilio } = await createConnectedTransport();
 
