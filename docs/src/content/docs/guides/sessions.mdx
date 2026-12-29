@@ -83,7 +83,7 @@ To create the conversation in advance, call `await startOpenAIConversationsSessi
 
 - **Before each run** it retrieves the session history, merges it with the new turn's input, and passes the combined list to your agent.
 - **After a non-streaming run** the runner uses `session.addItems()` to save the new input and generated items.
-- **For streaming runs** it writes the user input first and appends streamed outputs once the turn completes.
+- **For streaming runs** the runner normally saves the new input and generated items together when the run finishes or pauses for approval. A tool can run before the session records the user's request.
 - **When resuming from `RunResult.state`** (for approvals or other interruptions) keep passing the same `session`. The resumed turn is added to memory without re-preparing the input.
 
 [Handoff filters](/openai-agents-js/guides/handoffs/#input-filters) can affect which tool calls and results a local session saves.

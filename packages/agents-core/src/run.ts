@@ -4216,7 +4216,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           case 'next_step_interruption':
             // We are done for now. Don't run any output guardrails.
             if (!serverManagesConversation) {
-              await saveStreamResultWithCompactionOwnership();
+              // The first pause can append both the input and the approval call.
+              await saveStreamResultWithCompactionOwnership({
+                recoverStoppedWrite: !isResumedState,
+              });
             }
             return;
           case 'next_step_handoff':

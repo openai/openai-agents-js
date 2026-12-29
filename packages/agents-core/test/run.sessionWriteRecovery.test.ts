@@ -7,6 +7,7 @@ import {
   hostedMcpTool,
   MaxTurnsExceededError,
   MemorySession,
+  RunInputQueue,
   Runner,
   RunState,
   ToolGuardrailFunctionOutputFactory,
@@ -274,6 +275,133 @@ function lookupTool() {
 describe('resumed Session write recovery', () => {
   beforeAll(() => {
     setTracingDisabled(true);
+  });
+
+  describe('first streamed approval pause', () => {
+    const saved = [
+      { role: 'user', content: 'Ship order 42' },
+      { type: 'function_call', callId: 'approval-call' },
+      { type: 'function_call_result', callId: 'approval-call' },
+      { role: 'assistant' },
+    ];
+
+    it.each(['before', 'after'] as const)(
+      'recovers the user message and call once after a rejection %s commit',
+      async (failure) => {
+        const { agent, execute, model } = createApprovalRun();
+        const session = new TransactionAwareUncertainAppendSession();
+        session.failNextAppend(failure);
+        const stream = await run(agent, 'Ship order 42', {
+          session,
+          stream: true,
+        });
+        await expect(stream.completed).rejects.toThrow(/append/);
+        expect(() => stream.state.toString()).toThrow('unconfirmed write');
+
+        stream.state.approve(stream.interruptions[0]!);
+        const gate = session.blockNextRead();
+        const recovery = run(agent, stream.state, { session, stream: true });
+        try {
+          await gate.started;
+          expect(execute).not.toHaveBeenCalled();
+          await expect(run(agent, stream.state, { session })).rejects.toThrow(
+            'concurrently',
+          );
+        } finally {
+          gate.release();
+        }
+        const resumed = await recovery;
+        await resumed.completed;
+        expect(resumed.finalOutput).toBe('done');
+        // Model input deduplication can hide a duplicate call in stored history.
+        expect(await session.getItems()).toMatchObject(saved);
+        expect(() => resumed.state.toString()).not.toThrow();
+
+        model.enqueue([fakeModelMessage('It ships today.')]);
+        const followUp = await run(agent, 'When will it ship?', {
+          session,
+          stream: true,
+        });
+        await followUp.completed;
+        expect(model.calls[2].request.input).toMatchObject([
+          ...saved,
+          { role: 'user', content: 'When will it ship?' },
+        ]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('remembers filtered input after retrying preparation of the pause', async () => {
+      const session = new TransactionAwareUncertainAppendSession();
+      const { agent } = createApprovalRun();
+      const model = new ScriptedModel([
+        modelResponder(() => {
+          session.failNextSessionIdRead();
+          return { output: [functionToolCall()], usage: new Usage() };
+        }),
+        [fakeModelMessage('done')],
+      ]);
+      const editor = agent.clone({ model });
+      const runner = new Runner({
+        callModelInputFilter: ({ modelData }) => ({
+          input: [
+            { type: 'message', role: 'system', content: 'guidance' },
+            ...modelData.input,
+          ],
+        }),
+      });
+      const options = { session, inputQueue: new RunInputQueue() };
+      const stream = await runner.run(editor, 'Ship order 42', {
+        ...options,
+        stream: true,
+      });
+      await expect(stream.completed).rejects.toThrow(
+        'session ID read rejected',
+      );
+      expect(await session.getItems()).toEqual([]);
+      stream.state.approve(stream.interruptions[0]!);
+      await runner.run(editor, stream.state, options);
+      expect(await session.getItems()).toMatchObject([
+        { role: 'system', content: 'guidance' },
+        ...saved,
+      ]);
+    });
+
+    it('stops before executing an approved tool after a partial append', async () => {
+      const { agent, execute, model } = createApprovalRun();
+      const session = new UncertainAppendSession();
+      session.failNextAppend('partial');
+      const stream = await run(agent, 'Ship order 42', {
+        session,
+        stream: true,
+      });
+      await expect(stream.completed).rejects.toThrow('partial commit');
+      stream.state.approve(stream.interruptions[0]!);
+      await expect(run(agent, stream.state, { session })).rejects.toThrow(
+        'cannot be reconciled safely',
+      );
+      expect(execute).not.toHaveBeenCalled();
+      expect(model.calls).toHaveLength(1);
+      expect(await session.getItems()).toMatchObject([saved[0]]);
+    });
+
+    it('keeps an acknowledged pause serializable if compaction fails', async () => {
+      const { agent } = createApprovalRun();
+      const session = new UncertainAppendSession();
+      session.failNextCompaction();
+      const stream = await run(agent, 'Ship order 42', {
+        session,
+        stream: true,
+      });
+      await expect(stream.completed).rejects.toThrow('compaction rejected');
+      const restored = await RunState.fromString(
+        agent,
+        stream.state.toString(),
+      );
+      restored.approve(restored.getInterruptions()[0]!);
+      await run(agent, restored, { session });
+      expect(await session.getItems()).toMatchObject(saved);
+    });
   });
 
   describe('turn limit Session recovery', () => {
