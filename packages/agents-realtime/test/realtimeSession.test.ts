@@ -91,6 +91,131 @@ describe('RealtimeSession connection model', () => {
   );
 });
 
+describe('RealtimeSession out-of-band text guardrails', () => {
+  const text = {
+    id: 'text',
+    conversation_id: null,
+    output_modalities: ['text'],
+  };
+  const voice = { id: 'voice' };
+
+  async function setup() {
+    const transport = new ScriptedRealtimeTransport();
+    const agent = new RealtimeAgent({ name: 'A' });
+    const checks = new Map<string, () => void>();
+    const session = new RealtimeSession(agent, {
+      transport,
+      outputGuardrailSettings: { debounceTextLength: 1 },
+      outputGuardrails: [
+        {
+          name: 'policy',
+          async execute({ agentOutput }) {
+            await new Promise<void>((resolve) =>
+              checks.set(String(agentOutput), resolve),
+            );
+            return { tripwireTriggered: true, outputInfo: null };
+          },
+        },
+      ],
+    });
+    await session.connect({ apiKey: 'test' });
+    const start = (response: { id: string }) =>
+      transport.emit('turn_started', {
+        type: 'response_started',
+        providerData: { response },
+      });
+    const delta = () =>
+      transport.emit('output_text_delta', {
+        type: 'output_text_delta',
+        itemId: 'classifier',
+        responseId: text.id,
+        delta: 'classify',
+      });
+    const finish = (output: string) => checks.get(output)!();
+    async function trip(output: string) {
+      const event = waitForEvent<unknown[]>(session, 'guardrail_tripped');
+      finish(output);
+      return event;
+    }
+    return { session, transport, agent, start, delta, trip, finish };
+  }
+
+  it.each(['classify', 'final'])(
+    'preserves voice interruption when the %s check trips after parallel text finishes',
+    async (output) => {
+      const { session, transport, agent, start, delta, trip, finish } =
+        await setup();
+      const starts = vi.fn();
+      session.on('agent_start', starts);
+      const ends = vi.fn();
+      session.on('agent_end', ends);
+      start(voice);
+      transport.emit('audio_transcript_delta', {
+        type: 'transcript_delta',
+        responseId: voice.id,
+        itemId: 'spoken',
+        delta: 'voice',
+      });
+      const classifier = new RealtimeAgent({ name: 'B' });
+      await session.updateAgent(classifier);
+      start(text);
+      expect(starts.mock.calls.map(([, source]) => source)).toEqual([
+        agent,
+        classifier,
+      ]);
+      delta();
+      transport.emit('usage_update', new Usage({ totalTokens: 7 }));
+      transport.emit('turn_done', {
+        type: 'response_done',
+        response: {
+          id: text.id,
+          output: [fakeModelMessage('final')],
+          usage: new Usage(),
+        },
+      });
+      expect(ends).toHaveBeenCalledWith(session.context, classifier, 'final');
+      expect(session.usage.totalTokens).toBe(7);
+      expect((await trip(output))[1]).toBe(classifier);
+      // Release the other check as well. Only the first trip may have effects.
+      finish(output === 'final' ? 'classify' : 'final');
+      expect(transport.calls.map((c) => c.method)).toEqual([
+        'connect',
+        'updateSessionConfig',
+      ]);
+      const [, source, , details] = await trip('voice');
+      expect(source).toBe(agent);
+      expect(details).toEqual({ itemId: 'spoken' });
+      expect(transport.calls.slice(2).map((c) => c.method)).toEqual([
+        'interrupt',
+        'sendMessage',
+      ]);
+      session.close();
+    },
+  );
+
+  it.each(['voice first', 'text first', 'text alone'])(
+    'targets the text response with %s',
+    async (order) => {
+      const { session, transport, start, delta, trip } = await setup();
+      if (order === 'voice first') start(voice);
+      start(text);
+      delta();
+      if (order === 'text first') start(voice);
+      await trip('classify');
+      expect(transport.calls.slice(1)).toEqual([
+        expect.objectContaining({
+          method: 'sendEvent',
+          event: { type: 'response.cancel', response_id: text.id },
+        }),
+        ...(order === 'text alone'
+          ? [expect.objectContaining({ method: 'sendMessage' })]
+          : []),
+      ]);
+      session.close();
+    },
+  );
+});
+
 describe('RealtimeSession', () => {
   let transport: FakeTransport;
   let session: RealtimeSession;

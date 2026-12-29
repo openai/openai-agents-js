@@ -2161,6 +2161,63 @@ describe('OpenAIRealtimeWebSocket', () => {
     ws.close();
   });
 
+  it('keeps the voice guardrail follow-up pending when parallel text ends last', async () => {
+    // The socket exposes the gap between sending a create and receiving its acknowledgement.
+    const check = createDeferred<boolean>();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'Agent' }), {
+      transport: 'websocket',
+      outputGuardrails: [
+        {
+          name: 'policy',
+          execute: async ({ agentOutput }) => ({
+            tripwireTriggered:
+              agentOutput === 'blocked' && (await check.promise),
+            outputInfo: null,
+          }),
+        },
+      ],
+      outputGuardrailSettings: { debounceTextLength: 1 },
+    });
+    await connectForPlayback(session);
+    const text = {
+      id: 'text',
+      conversation_id: null,
+      output_modalities: ['text'],
+    };
+    emitServerEvent('response.created', { response: { id: 'voice' } });
+    emitAudioDelta('voice', 'spoken');
+    emitServerEvent('response.output_audio_transcript.delta', {
+      response_id: 'voice',
+      item_id: 'spoken',
+      delta: 'blocked',
+    });
+    emitServerEvent('response.created', { response: text });
+    emitServerEvent('response.done', { response: { id: 'voice' } });
+    emitServerEvent('response.output_text.delta', {
+      response_id: 'text',
+      item_id: 'item',
+      delta: 'safe',
+    });
+    check.resolve(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentPayloads().map((event: any) => event.type)).toEqual([
+      'conversation.item.truncate',
+      'conversation.item.create',
+      'response.create',
+    ]);
+    emitServerEvent('response.done', { response: text });
+    session.sendMessage('next');
+    const creates = () =>
+      sentPayloads().filter((event: any) => event.type === 'response.create');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(creates()).toHaveLength(1);
+    emitServerEvent('response.created', { response: { id: 'follow-up' } });
+    emitServerEvent('response.done', { response: { id: 'follow-up' } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(creates()).toHaveLength(2);
+    session.close();
+  });
+
   it('keeps default cancellation independent of an out-of-band response', async () => {
     const ws = new OpenAIRealtimeWebSocket();
     await connectForPlayback(ws);

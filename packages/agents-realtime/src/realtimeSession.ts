@@ -330,6 +330,11 @@ type IssuedRealtimeApproval<TBaseContext> = {
 
 type OutputGuardrailSource = 'audio' | 'text';
 
+type OutputGuardrailTurn = {
+  activeId?: string;
+  outOfBandText?: boolean;
+};
+
 type OutputGuardrailDeltaState = {
   text: string;
   lastRunIndex: number;
@@ -342,15 +347,25 @@ function normalizeRealtimeFunctionCallId(
   return callId === toolCall.callId ? toolCall : { ...toolCall, callId };
 }
 
-function getStartedResponseId(
+function getStartedTurn(
   event: TransportLayerResponseStarted,
-): string | undefined {
+): OutputGuardrailTurn {
   const response = event.providerData?.response;
-  if (typeof response !== 'object' || response === null) {
-    return undefined;
-  }
-  const responseId = (response as { id?: unknown }).id;
-  return typeof responseId === 'string' ? responseId : undefined;
+  if (typeof response !== 'object' || response === null) return {};
+  const { id, conversation_id, output_modalities } = response as {
+    id?: unknown;
+    conversation_id?: unknown;
+    output_modalities?: unknown;
+  };
+  if (typeof id !== 'string') return {};
+  return {
+    activeId: id,
+    outOfBandText:
+      conversation_id === null &&
+      Array.isArray(output_modalities) &&
+      output_modalities.length === 1 &&
+      output_modalities[0] === 'text',
+  };
 }
 
 function toErrorMessage(error: unknown): string {
@@ -432,15 +447,15 @@ export class RealtimeSession<
   #context: RunContext<RealtimeContextData<TBaseContext>>;
   #outputGuardrails: RealtimeOutputGuardrailDefinition[] = [];
   #outputGuardrailSettings: RealtimeOutputGuardrailSettings;
-  #outputGuardrailDeltaState = new Map<
+  #guardrailResponses = new Map<
     string,
-    Map<string, OutputGuardrailDeltaState>
+    { turn: OutputGuardrailTurn; items: Map<string, OutputGuardrailDeltaState> }
   >();
   #history: RealtimeItem[] = [];
   #shouldIncludeAudioData: boolean;
   #interruptedByGuardrail: Record<string, boolean> = {};
-  #activeResponseId: string | undefined;
-  #responseGeneration = 0;
+  // Keep the latest turn's identity after completion for buffered audio and final checks.
+  #latestTurn: OutputGuardrailTurn = {};
   #connectionGeneration = 0;
   // Explicit updates and tool handoffs compete for the same session configuration.
   #agentUpdateId = 0;
@@ -1686,7 +1701,7 @@ export class RealtimeSession<
     itemId: string,
     sourceAgent: SessionRealtimeAgent<TBaseContext>,
     source: OutputGuardrailSource,
-    responseGeneration: number,
+    turn: OutputGuardrailTurn,
     connectionGeneration: number,
   ) {
     if (this.#outputGuardrails.length === 0) {
@@ -1723,23 +1738,22 @@ export class RealtimeSession<
         itemId,
       });
 
-      if (
-        responseGeneration !== this.#responseGeneration ||
-        (this.#activeResponseId !== undefined &&
-          this.#activeResponseId !== responseId)
-      ) {
-        return;
-      }
+      // A text response can become parallel while its check is pending.
+      if (connectionGeneration !== this.#connectionGeneration) return;
+      if (turn !== this.#latestTurn && !turn.outOfBandText) return;
+      if (turn.activeId !== undefined && turn.activeId !== responseId) return;
 
-      if (source === 'text' && this.#activeResponseId === responseId) {
+      if (source === 'text' && turn.activeId === responseId) {
         this.#transport.sendEvent({
           type: 'response.cancel',
           response_id: responseId,
         });
-      } else if (source !== 'text') {
+      } else if (source !== 'text' && turn === this.#latestTurn) {
         this.interrupt();
       }
 
+      // Only the latest turn may add feedback to the default conversation.
+      if (turn !== this.#latestTurn) return;
       const feedbackText = getRealtimeGuardrailFeedbackMessage(
         firstTripwireTriggered,
       );
@@ -1754,7 +1768,7 @@ export class RealtimeSession<
     itemId: string,
     source: OutputGuardrailSource,
     sourceAgent: SessionRealtimeAgent<TBaseContext>,
-    responseGeneration = this.#responseGeneration,
+    turn: OutputGuardrailTurn,
     connectionGeneration = this.#connectionGeneration,
   ) {
     void this.#runOutputGuardrails(
@@ -1763,7 +1777,7 @@ export class RealtimeSession<
       itemId,
       sourceAgent,
       source,
-      responseGeneration,
+      turn,
       connectionGeneration,
     ).catch((error) => {
       this.emit('error', { type: 'error', error });
@@ -1775,22 +1789,22 @@ export class RealtimeSession<
     source: OutputGuardrailSource,
   ) {
     const { delta, itemId, responseId } = event;
-    if (this.#activeResponseId === undefined) {
-      this.#activeResponseId = responseId;
-      this.#captureResponseDispatchSnapshot(responseId);
-    }
-    let responseState = this.#outputGuardrailDeltaState.get(responseId);
+    let responseState = this.#guardrailResponses.get(responseId);
     if (!responseState) {
-      responseState = new Map();
-      this.#outputGuardrailDeltaState.set(responseId, responseState);
+      if (this.#latestTurn.activeId === undefined) {
+        this.#latestTurn.activeId = responseId;
+        this.#captureResponseDispatchSnapshot(responseId);
+      }
+      responseState = { turn: this.#latestTurn, items: new Map() };
+      this.#guardrailResponses.set(responseId, responseState);
     }
 
-    const state = responseState.get(itemId) ?? {
+    const state = responseState.items.get(itemId) ?? {
       text: '',
       lastRunIndex: 0,
     };
     state.text += delta;
-    responseState.set(itemId, state);
+    responseState.items.set(itemId, state);
 
     if (this.#outputGuardrailSettings.debounceTextLength < 0) {
       return;
@@ -1813,6 +1827,7 @@ export class RealtimeSession<
       itemId,
       source,
       sourceAgent,
+      responseState.turn,
     );
   }
 
@@ -1878,12 +1893,19 @@ export class RealtimeSession<
       this.emit('audio', event);
     });
     this.#transport.on('turn_started', (event) => {
-      if (!this.#playingAudio?.part) this.#playingAudio = undefined;
-      const responseId = getStartedResponseId(event);
-      this.#activeResponseId = responseId;
-      this.#responseGeneration += 1;
+      const turn = getStartedTurn(event);
+      const responseId = turn.activeId;
+      if (
+        !turn.outOfBandText ||
+        !this.#latestTurn.activeId ||
+        this.#latestTurn.outOfBandText
+      ) {
+        if (!this.#playingAudio?.part) this.#playingAudio = undefined;
+        this.#latestTurn = turn;
+      }
       this.#pendingResponseDispatchSnapshot = this.#currentDispatchSnapshot;
       if (responseId) {
+        this.#guardrailResponses.set(responseId, { turn, items: new Map() });
         this.#captureResponseDispatchSnapshot(responseId);
       }
       this.emit('agent_start', this.#context, this.#currentAgent);
@@ -1894,11 +1916,11 @@ export class RealtimeSession<
       const sourceAgent =
         this.#captureResponseDispatchSnapshot(responseId)?.agent ??
         this.#currentAgent;
-      const responseGeneration = this.#responseGeneration;
+      const turn =
+        this.#guardrailResponses.get(responseId)?.turn ?? this.#latestTurn;
       const connectionGeneration = this.#connectionGeneration;
-      if (this.#activeResponseId === responseId) {
-        this.#activeResponseId = undefined;
-      }
+      if (turn.activeId === responseId) turn.activeId = undefined;
+      this.#guardrailResponses.delete(responseId);
       const outputItems = event.response.output ?? [];
       let textOutput = '';
       let itemId = '';
@@ -1941,10 +1963,9 @@ export class RealtimeSession<
         itemId,
         source,
         sourceAgent,
-        responseGeneration,
+        turn,
         connectionGeneration,
       );
-      this.#outputGuardrailDeltaState.delete(responseId);
       this.#responseDispatchSnapshots.delete(responseId);
     });
 
@@ -2340,10 +2361,9 @@ export class RealtimeSession<
   #resetConnection() {
     this.#connectionGeneration += 1;
     this.#connectedGeneration = undefined;
-    this.#responseGeneration = 0;
-    this.#activeResponseId = undefined;
+    this.#latestTurn = {};
     this.#playingAudio = undefined;
-    this.#outputGuardrailDeltaState.clear();
+    this.#guardrailResponses.clear();
     this.#interruptedByGuardrail = {};
     this.#pendingResponseDispatchSnapshot = undefined;
     this.#resetToolInvocationState();
