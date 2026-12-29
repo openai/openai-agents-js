@@ -1,0 +1,78 @@
+---
+title: Skills / Plugins
+description: Give agents reusable procedures, load plugin packages, and control access to files, scripts, and MCP servers.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import policyExample from '../../../../../examples/docs/skills/policy.ts?raw';
+import pluginExample from '../../../../../examples/docs/skills/plugin.ts?raw';
+
+A [skill](/openai-agents-js/openai/agents/classes/skill) describes how to complete a task. A [plugin](/openai-agents-js/openai/agents/classes/plugin) packages related skills and can declare MCP servers. For example, a support agent can look up a returns policy only when a customer asks for a refund. A separate [function tool](/openai-agents-js/guides/tools) can issue the refund after approval.
+
+## Give an agent a skill
+
+Start with a Markdown document. The `name` identifies the skill and the `description` helps the model decide when to read it. In this example, the general support agent can look up the policy. The returns specialist receives the full policy in its instructions from the first turn.
+
+<Code
+  lang="typescript"
+  code={policyExample}
+  title="Share one policy between two agents"
+/>
+
+Use [`skillConfig`](/openai-agents-js/openai/agents/classes/skillconfig) to choose how much of the catalog to include in the prompt.
+
+| Goal | Configuration | What the model sees |
+| --- | --- | --- |
+| Let the model choose | `catalog: 'full'` (default) | Names and descriptions. The model calls `read_skill` with the displayed name for the full procedure. |
+| Keep a large catalog short | `catalog: 'compact'` | Names and a `list_skills` tool for browsing descriptions before calling `read_skill`. |
+| Always include a procedure | `skillConfig.selectedSkills` | The selected document in the agent's instructions. |
+| Let only the application select a procedure | Set `manualOnly: true` when loading the skill | The procedure stays hidden until the application selects it. |
+
+Passing a new `skillConfig` to `clone()` resets omitted options. Use `agent.skillConfig.replace({ selectedSkills: ['returns'] })` to retain other settings.
+
+## Load files and resources
+
+Use `await Skill.fromFile(path)` for one document. For a package, put the procedure in `SKILL.md` and pass its parent directory to `Skill.fromDirectory()`. Use `Skill.fromDirectories()` to load the visible child packages in a directory.
+
+A directory snapshot can also contain `references/`, `assets/`, and `scripts/`. Once the agent has selected or read a skill, it can call `read_skill_resource` to page through available text. An empty path lists files. Start at offset zero and follow `next_offset`. Replaying the chat history in a new run does not grant access.
+
+For ZIP packages, use `Skill.fromZip()` with `expectedSha256` to check the archive. For a repository, pass a `GitSource` to `Skill.fromGit()` and pin the commit you reviewed. `Skill.fromOpenAI(id)` downloads the default version of a saved skill. Pass `{ version: '3' }` to select a specific version.
+
+Keep large reference material out of the procedure. The SDK applies a separate 64 KiB UTF-8 limit to each Markdown document, the generated skill instructions, the catalog listing, and each complete `read_skill` result. See the [source examples and package limits](https://github.com/openai/openai-agents-js/tree/main/examples/skills).
+
+## Load a plugin
+
+Copy the [returns plugin](https://github.com/openai/openai-agents-js/tree/main/examples/plugins/assets/returns) into `./plugins/returns`. Its `plugin.json` declares the name `returns` using the Agent Plugins 1.1.0 schema. The folder `skills/policy/` contains a `SKILL.md` with the matching name `policy`.
+
+<Code
+  lang="typescript"
+  code={pluginExample}
+  title="Require the returns policy at startup"
+/>
+
+`Plugin.fromDirectory()`, `Plugin.fromZip()`, and `Plugin.fromGit()` reject an invalid root manifest. An import can still succeed with invalid child skills, unsupported hooks, or unbound servers. Check `plugin.skipped`, `plugin.skills`, and `plugin.servers` for the capabilities your app requires. The example rejects any skipped entry.
+
+Combine `skills` and `plugins` on the same agent. If two skills share a name, use the qualified key, for example `returns:status` or `shipping:status`. Set a standalone skill's `source` or a plugin's `alias` to disambiguate duplicate keys. See [combining skills and plugins](https://github.com/openai/openai-agents-js/blob/main/examples/plugins/skills-and-plugins.ts).
+
+### Bind MCP servers
+
+Importing a plugin never starts a manifest command. To enable a server declared in `mcp.json`, pass a `servers` map to the plugin loader. Each key must match the declaration name and each value must be an application-managed `MCPServerStreamableHttp` client for the exact declared HTTPS URL. Only `streamable-http` declarations are supported. Your app handles authentication, [connection and cleanup](/openai-agents-js/guides/mcp#managing-mcp-server-lifecycle), and tool approvals.
+
+## Control script execution
+
+Scripts start disabled. On a regular `Agent`, granting `allowScripts: true` when loading a local directory can run Node.js or Python on the host with your account's privileges. Review the complete package and treat model arguments as untrusted. Loading the package alone never executes a script.
+
+- For remote sources, agent-wide grants, or a `SandboxAgent`, supply an explicit `scriptRuntime` alongside the grant. Use [`ScriptRuntime.sandbox()`](/openai-agents-js/openai/agents/classes/scriptruntime) with a compatible isolated sandbox or provide a custom runner. A package runtime takes precedence and an explicit package denial wins.
+- Limit entry points with `allowedScripts` on the runtime. This also limits the files under `scripts/` passed to the runner. Put shared modules in `assets/` or `references/`. Disabling the text reader with `allowResources: false` does not isolate files from scripts.
+- A dynamically chosen skill can use `run_skill_script` on a subsequent turn after `read_skill`. Set `needsApproval: true` on the runtime to require [approval](/openai-agents-js/guides/human-in-the-loop). In a custom runner, call `checkAccess()` immediately before external effects.
+
+## Resume and inspect a run
+
+Restore a saved `RunState` with the same agent graph, package contents, sources, and permissions. For `fromFile()` and `fromDirectory()`, use the same resolved absolute paths on each worker. Loading identical files under a different deployment root changes the catalog identity and prevents restoration. Keep the runtime ID stable across workers and change it when the execution target or privileges change. Protect snapshots like conversation history.
+
+Enable `skillConfig.diagnostics` to record `skill_resolution` and `skill_read` spans. To check what reached the model after filtering, inspect `turn.skills.instructions` and `turn.skills.read_skill` on the turn span. With sensitive tracing enabled, tool arguments and results can include skill content. See [Tracing](/openai-agents-js/guides/tracing).
+
+## Other agent types
+
+- [Sandbox agents](/openai-agents-js/guides/sandbox-agents/concepts#load-skills-from-git) can also discover skills in their workspace through the `skills()` capability. Give workspace skills and agent skills distinct names.
+- [Realtime agents](/openai-agents-js/guides/voice-agents/build) support the full catalog and text reads. Omit script execution, compact discovery, and plugin MCP bindings. After switching agents or reconnecting, read dynamically selected skills again.

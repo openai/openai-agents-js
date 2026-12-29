@@ -12,7 +12,7 @@ Guardrails can run alongside your agents or block execution until they complete,
 
 There are three guardrail families:
 
-1. **Input guardrails** run on the initial user input.
+1. **Input guardrails** check the initial input and follow-ups.
 2. **Output guardrails** run on the final agent output.
 3. **Tool guardrails** run around each custom function-tool invocation.
 
@@ -20,8 +20,8 @@ There are three guardrail families:
 
 Guardrails are attached to agents, but they do not necessarily run on every agent in a workflow:
 
-- **Input guardrails** run only for the first agent in the chain.
-- **Output guardrails** run only for the agent that produces the final output.
+- **Input guardrails** check the starting agent's input. The active agent can also check new input, and you can enable [handoff checks](/openai-agents-js/guides/handoffs#input-filters).
+- **Output guardrails** check each candidate final answer using the guardrails of the agent that produced it and the runner.
 - **Tool guardrails** run on every function-tool invocation, with input guardrails before execution and output guardrails after execution.
 
 If you need checks around each custom function-tool call in a workflow that includes managers or handoffs, use **tool guardrails** instead of agent-level input guardrails and output guardrails.
@@ -30,13 +30,17 @@ If you need checks around each custom function-tool call in a workflow that incl
 
 Input guardrails run in three steps:
 
-1. The guardrail receives the same input passed to the agent.
+1. The guardrail receives a string or an array of input items.
 2. The guardrail function executes and returns a [`GuardrailFunctionOutput`](/openai-agents-js/openai/agents/interfaces/guardrailfunctionoutput) wrapped inside an [`InputGuardrailResult`](/openai-agents-js/openai/agents/interfaces/inputguardrailresult).
 3. If `tripwireTriggered` is `true`, an [`InputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents/classes/inputguardrailtripwiretriggered) error is thrown.
 
-> **Note** Input guardrails are intended for user input, so they only run if the agent is the _first_ agent in the workflow. Guardrails are configured on the agent itself because different agents often require different guardrails.
+By default, `Runner` preserves string input (`inputGuardrailInputFormat: 'preserve'`). Set `inputGuardrailInputFormat: 'input_items'` on the runner to receive a one-element array containing a user message instead. This applies to initial strings and [live follow-ups](/openai-agents-js/guides/running-agents#send-input-to-a-running-agent). It leaves prepared arrays, staged `RunState.addInput()` items, handoff history, and the model input unchanged.
+
+The runner checks queued texts in order with the active agent's and runner's input guardrails before accepting the batch. If a check rejects one text, the whole batch stays queued.
 
 ### Execution modes
+
+For the initial input, choose whether checks can overlap the model request.
 
 - `runInParallel: true` (default) lets the agent start while the input guardrail runs. This can reduce latency, but the model request may already have incurred costs or triggered tool calls when the check finishes. In a streaming run, your app can receive text before the guardrail rejects the input or fails to complete.
 - Set `runInParallel: false` if the input guardrail must pass before the runner calls the agent's model. The guardrail itself can still fail.
@@ -49,7 +53,7 @@ Output guardrails run in 3 steps:
 2. The guardrail function executes and returns a [`GuardrailFunctionOutput`](/openai-agents-js/openai/agents/interfaces/guardrailfunctionoutput) wrapped inside an [`OutputGuardrailResult`](/openai-agents-js/openai/agents/interfaces/outputguardrailresult).
 3. If `tripwireTriggered` is `true`, an [`OutputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents/classes/outputguardrailtripwiretriggered) error is thrown.
 
-> **Note** Output guardrails only run if the agent is the _last_ agent in the workflow. For realtime spoken interactions see [the Voice agents guide](/openai-agents-js/guides/voice-agents/build#guardrails).
+With a live input queue, one agent can finish an answer and pass its output checks before a follow-up causes a handoff. The receiving agent's answer then goes through its own checks. For realtime spoken interactions see [the Voice agents guide](/openai-agents-js/guides/voice-agents/build#guardrails).
 
 Output guardrail functions also receive an optional `details` object with the underlying `modelResponse` and the generated output items for the turn. Use this when the final output alone is not enough to decide whether the response should pass, for example when you want to inspect the full generated item list or provider response metadata before tripping the guardrail.
 

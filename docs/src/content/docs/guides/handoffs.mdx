@@ -46,6 +46,10 @@ The `handoff()` helper always transfers control to the specific `agent` you pass
   title="Customized handoffs"
 />
 
+### Restore a custom destination
+
+If a custom `Handoff` can return different agents, set its `targetAgents` property to the additional destinations. Rebuild the same graph before restoring a saved run, including handoffs inside `Agent.asTool()`. This lets the SDK resolve approvals on the receiving agent. The callback still chooses and authorizes the destination. Listing a target neither restricts routing nor exposes another tool.
+
 ## Handoff inputs
 
 Sometimes you want the model to attach a small structured payload when it chooses a handoff. Define `inputType` and `onHandoff` together for that case.
@@ -91,10 +95,13 @@ In the example above, `removeAllTools` hides tool calls and results from the FAQ
 To keep a function tool result in local history, leave the call and result in the handoff. To hide them from the FAQ agent's model, use [`callModelInputFilter`](/openai-agents-js/guides/running-agents/#call-model-input-filter) to omit both items with that `callId` from each request to the FAQ agent. Apply the filter on later runs that reuse the session, too.
 
 <Aside type="note">
-  Handoffs stay within a single run. Input guardrails still apply only to the
-  first agent in the chain, and output guardrails only to the agent that
-  produces the final output. Use tool guardrails when you need checks around
-  each custom function-tool call inside the workflow.
+  Set `runHandoffInputGuardrails: true` on the runner or run to check the
+  filtered input with the destination agent's input guardrails before its first
+  model request. The runner waits even for parallel checks. Source tools and
+  transfer callbacks may already have run. Use local history without
+  `conversationId` or `previousResponseId`, enable the option again on resume,
+  and configure nested agent tools separately. Responses also rejects history
+  references and encrypted compaction items in this mode.
 </Aside>
 
 ## Recommended prompts

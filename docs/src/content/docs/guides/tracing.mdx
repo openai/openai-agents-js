@@ -66,7 +66,7 @@ By default, the SDK traces the following:
 - Each agent loop iteration is wrapped in a `TurnSpan`.
 - LLM generations are wrapped in a `GenerationSpan`.
 - Function tool calls are each wrapped in a `FunctionSpan`.
-- Guardrails are wrapped in a `GuardrailSpan`.
+- Guardrails are wrapped in a `GuardrailSpan`. For a function tool, look under its `FunctionSpan` for input and output guardrail decisions. A rejection sets `triggered` to `true`.
 - Handoffs are wrapped in a `HandoffSpan`.
 
 The default hierarchy is `TaskSpan` → `AgentSpan` → `TurnSpan`, with model and tool work nested under the turn. A task span aggregates request and token usage for the invocation. Each turn span records the turn number, agent name, and input, output, cached-input, and cache-write token counts.
@@ -122,6 +122,8 @@ If you need custom ingest behavior, instantiate [`OpenAITracingExporter`](/opena
 If you replace the default processors and later want to restore the default OpenAI exporter with a batch processor, call [`setDefaultOpenAITracingExporter()`](/openai-agents-js/openai/agents-openai/functions/setdefaultopenaitracingexporter/).
 
 ## Custom tracing processors
+
+For agents with [skills](/openai-agents-js/guides/skills#resume-and-inspect-a-run), compare the skill reads with the procedures delivered on the next turn. A successful read can end the run before the model sees the result.
 
 The high level architecture for tracing is:
 

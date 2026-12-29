@@ -42,7 +42,7 @@ Choose a server type based on your use‑case:
 
 ## MCP SDK v2 and v1 server compatibility
 
-The Agents SDK uses the MCP TypeScript SDK v2 client internally. This does not require your MCP server to migrate to the v2 server package. For stdio and Streamable HTTP connections, the Agents SDK negotiates the protocol automatically and remains compatible with existing servers implemented with the MCP TypeScript SDK v1 when they support a compatible protocol version.
+`@openai/agents-core` now installs the MCP TypeScript SDK v2 client (`@modelcontextprotocol/client`) as a required dependency, even when you omit optional dependencies. Your MCP server can continue to use the v1 server package. For stdio and Streamable HTTP connections, the Agents SDK negotiates the protocol automatically and remains compatible with existing servers implemented with the MCP TypeScript SDK v1 when they support a compatible protocol version.
 
 If your application only uses the Agents SDK's `MCPServerStdio`, `MCPServerStreamableHttp`, or `MCPServerSSE` classes, you do not need to install or bridge MCP v1 and v2 packages for this compatibility. Migrate application-owned MCP SDK objects separately when you want to adopt the v2 MCP SDK APIs; see the MCP TypeScript SDK's [v1 to v2 migration guide](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/upgrade-to-v2.md).
 
@@ -228,6 +228,8 @@ Constructor options:
 In a local MCP server's `customDataExtractor` callback, read `context.toolOutput` (typed as `unknown`) to inspect the output after any output guardrails run. When `useStructuredContent` is enabled and a non-error result includes `structuredContent`, the SDK serializes that object to a JSON string. Otherwise, the SDK uses the first block if `content` has exactly one block, or the full array in all other cases. You can also read the original `structuredContent` object from `context.structuredContent` and the result's `_meta` from `context.resultMeta` when available.
 
 ## Managing MCP server lifecycle
+
+If a [plugin declares MCP servers](/openai-agents-js/guides/skills#bind-mcp-servers), bind your own Streamable HTTP clients and manage their connections just as you would for `agent.mcpServers`.
 
 When you work with multiple MCP servers, you can use `connectMcpServers` to connect them together, track failures, and close them in one place. The helper returns an `MCPServers` instance with `active`, `failed`, and `errors` collections so you can pass only healthy servers to your agent.
 

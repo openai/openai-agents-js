@@ -170,6 +170,10 @@ Keeping VAD enabled while setting both `turnDetection.interruptResponse` and `tu
 
 ## Agent capabilities
 
+### Skills
+
+Give a `RealtimeAgent` a [full skill catalog](/openai-agents-js/guides/skills#other-agent-types) for procedures and text resources. Refreshing the same agent with `session.updateAgent(agent)` keeps the selection. Switching agents or reconnecting clears dynamic selections.
+
 ### Handoffs
 
 Similarly to regular agents, you can use handoffs to break your agent into multiple agents and orchestrate between them to improve performance and better scope the problem.
@@ -255,6 +259,8 @@ By default, function-tool input guardrails run after approval, immediately befor
 
 ### Guardrails
 
+A parallel text response can finish or be cancelled while the voice response is still playing. The voice guardrail can still interrupt that audio.
+
 Guardrails offer a way to monitor whether what the agent has said violated a set of rules and immediately cut off the response. These checks run against the output stream of the agent's response. In text-only sessions, the SDK evaluates output text deltas. In audio sessions, it uses output audio transcripts and transcript deltas, so the important prerequisite is transcript availability rather than a separate text output modality.
 
 The guardrails you provide run asynchronously as a model response is returned, allowing you to cut off the response based on a predefined classification trigger, for example "mentions a specific banned word".
@@ -277,7 +283,7 @@ Set `debounceTextLength: -1` when you only want to evaluate the fully generated 
 
 `RealtimeSession` automatically maintains a local `history` snapshot that tracks user messages, assistant output, tool calls, and truncation state. You can render it in the UI, inspect it inside tools, or update it when you need to correct or remove items.
 
-As the conversation changes the session emits `history_updated`. If you need to request history changes, use `updateHistory()`. It asks the transport to diff the current history and send the necessary delete/create events; the local `session.history` view updates as the corresponding conversation events come back.
+As the conversation changes the session emits `history_updated`. If you need to request history changes, use `updateHistory()`. Give each history item a unique ID. Duplicate IDs are rejected before the history changes. The session asks the transport to diff the current history and send the necessary delete/create events; the local `session.history` view updates as the corresponding conversation events come back.
 
 <Code lang="typescript" code={updateHistoryExample} />
 
