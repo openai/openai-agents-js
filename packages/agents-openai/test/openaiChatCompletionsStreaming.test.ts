@@ -1361,7 +1361,13 @@ describe('convertChatCompletionsStreamToResponses', () => {
     expect(final.response.output[0]).toEqual({
       type: 'reasoning',
       content: [],
-      rawContent: [{ type: 'reasoning_text', text: 'foobar' }],
+      rawContent: [
+        {
+          type: 'reasoning_text',
+          text: 'foobar',
+          providerData: { chatCompletionsStandalone: true },
+        },
+      ],
     });
   });
 

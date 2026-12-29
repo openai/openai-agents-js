@@ -38,6 +38,7 @@ import {
   toolToOpenAI,
   convertHandoffTool,
   itemsToMessages,
+  prependReasoning,
 } from './openaiChatCompletionsConverter';
 
 import { protocol } from '@openai/agents-core';
@@ -357,18 +358,6 @@ export class OpenAIChatCompletionsModel implements Model {
     if (response.choices && response.choices[0]) {
       const message = response.choices[0].message;
 
-      if (hasReasoningContent(message)) {
-        output.push({
-          type: 'reasoning',
-          content: [],
-          rawContent: [
-            {
-              type: 'reasoning_text',
-              text: message.reasoning,
-            },
-          ],
-        });
-      }
       const hasContent =
         message.content !== undefined &&
         message.content !== null &&
@@ -452,6 +441,9 @@ export class OpenAIChatCompletionsModel implements Model {
             }
           }
         }
+      }
+      if (hasReasoningContent(message)) {
+        prependReasoning(output, message.reasoning);
       }
     }
     const modelResponse: ModelResponse = {
