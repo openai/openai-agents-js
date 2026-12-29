@@ -124,6 +124,8 @@ export function getSnakeCasedProviderDataWithoutReservedKeys(
   );
 }
 
+export const leadingToolCallMarker = '__openaiAgentsChatCompletionsLeadingCall';
+
 // A private storage marker pairs the actual pause and its result even when
 // another agent reuses the provider call ID. Preserve the original metadata shape.
 export const compactionApprovalMarker = '__openaiAgentsCompactionApproval';

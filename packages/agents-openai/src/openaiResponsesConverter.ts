@@ -7,6 +7,7 @@ import {
   camelOrSnakeToSnakeCase,
   getSnakeCasedProviderDataWithoutReservedKeys,
   compactionApprovalMarker,
+  leadingToolCallMarker,
 } from './utils/providerData';
 import type { ProviderData } from '@openai/agents-core/types';
 import {
@@ -1069,6 +1070,7 @@ function getInputItems(
           'status',
           'namespace',
           'caller',
+          leadingToolCallMarker,
         ]),
       };
 

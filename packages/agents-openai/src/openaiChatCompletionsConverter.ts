@@ -14,7 +14,10 @@ import {
   protocol,
   UserError,
 } from '@openai/agents-core';
-import { getProviderDataWithoutReservedKeys } from './utils/providerData';
+import {
+  getProviderDataWithoutReservedKeys,
+  leadingToolCallMarker,
+} from './utils/providerData';
 import logger from './logger';
 
 const CHAT_COMPLETIONS_FUNCTION_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
@@ -295,6 +298,20 @@ function isMessageItem(item: protocol.ModelItem): item is protocol.MessageItem {
   return false;
 }
 
+// Record the boundary before flattening responses into history. Chunk order
+// and item IDs cannot reliably distinguish separate assistant turns.
+export function markLeadingToolCalls(output: protocol.OutputModelItem[]): void {
+  for (const item of output) {
+    if (item.type === 'message') break;
+    if (item.type === 'function_call') {
+      item.providerData = {
+        ...item.providerData,
+        [leadingToolCallMarker]: true,
+      };
+    }
+  }
+}
+
 export function itemsToMessages(
   items: ModelRequest['input'],
   options: ItemsToMessagesOptions = {},
@@ -552,20 +569,34 @@ export function itemsToMessages(
           'Namespaced function call history is not supported for chat completions. Please use the Responses API when replaying namespaced tool calls.',
         );
       }
+      // Keep pending reasoning and parallel calls together. Unmarked histories
+      // retain positional grouping, including text followed by calls.
+      if (
+        item.providerData?.[leadingToolCallMarker] === true &&
+        currentAssistantMsg &&
+        currentAssistantMsg.content !== null
+      ) {
+        flushAssistantMessage();
+      }
       const asst = ensureAssistantMessage();
       const toolCalls = asst.tool_calls ?? [];
       const funcCall = item;
       const toolCallProviderData = getProviderDataWithoutReservedKeys(
         funcCall.providerData,
-        ['id', 'type', 'function', 'role', 'content', 'tool_calls', 'audio'],
+        [
+          'id',
+          'type',
+          'function',
+          'role',
+          'content',
+          'tool_calls',
+          'audio',
+          leadingToolCallMarker,
+        ],
       );
       const functionProviderData = getProviderDataWithoutReservedKeys(
         funcCall.providerData?.function,
         ['name', 'arguments'],
-      );
-      const assistantProviderData = getProviderDataWithoutReservedKeys(
-        funcCall.providerData,
-        ['role', 'content', 'tool_calls', 'audio', 'id', 'type', 'function'],
       );
       toolCalls.push({
         id: funcCall.callId,
@@ -580,9 +611,9 @@ export function itemsToMessages(
       asst.tool_calls = toolCalls;
       Object.assign(
         pendingAssistantFunctionCallProviderData,
-        assistantProviderData,
+        toolCallProviderData,
       );
-      Object.assign(asst, assistantProviderData);
+      Object.assign(asst, toolCallProviderData);
     } else if (item.type === 'function_call_result') {
       if (item.caller?.type === 'program') {
         throw new UserError(
