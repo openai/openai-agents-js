@@ -1,6 +1,12 @@
+import { catalogOf } from './skills/catalog';
 import { Agent } from './agent';
-import { getAgentToolSource } from './agentToolSourceRegistry';
-import { getDeclaredHandoffTargets, getHandoff } from './handoff';
+import { getGraphSource } from './agentToolSourceRegistry';
+import {
+  getDeclaredHandoffTargets,
+  getHandoff,
+  isHandoff,
+  type Handoff,
+} from './handoff';
 import type { Tool } from './tool';
 import { getFunctionToolStateKey } from './toolIdentity';
 
@@ -23,9 +29,37 @@ type TraversedAgent = AgentRoute & {
   deferred: boolean;
 };
 
+// Existing snapshots used module-local agent and tool identity. Opt in to
+// cross-module traversal only when a reachable catalog requires a binding.
+export function graphHasSkills(root: Agent<any, any>): boolean {
+  const reachable = new Set([root]);
+  for (const agent of reachable) {
+    if (catalogOf(agent)) return true;
+    for (const entry of agent.handoffs) {
+      if (isHandoff(entry)) {
+        if (entry.agent) reachable.add(entry.agent);
+        for (const target of entry.targetAgents ?? []) reachable.add(target);
+      } else reachable.add(entry);
+    }
+    for (const tool of agent.tools) {
+      const source = getGraphSource(tool, true);
+      if (source) reachable.add(source.agent);
+    }
+  }
+  return false;
+}
+
+function directAgent(
+  entry: Agent<any, any> | Handoff<any, any>,
+  skills: boolean,
+): entry is Agent<any, any> {
+  return skills ? !isHandoff(entry) : entry instanceof Agent;
+}
+
 export function buildAgentIdentityMap(
   initialAgent: Agent<any, any>,
 ): AgentIdentityMap {
+  const skills = graphHasSkills(initialAgent);
   const identities: AgentIdentityMap = {
     byIdentity: new Map(),
     byAgent: new Map(),
@@ -35,11 +69,12 @@ export function buildAgentIdentityMap(
   };
   // Reserve released identities before considering namespaced copies. Even a
   // literal name like "Booking#2" must not renumber a previously reachable agent.
-  const original = collectAgentGraph(initialAgent, 'original');
+  const original = collectAgentGraph(initialAgent, 'original', skills);
   const graph = original.copies.size
-    ? collectAgentGraph(initialAgent, 'copies')
+    ? collectAgentGraph(initialAgent, 'copies', skills)
     : undefined;
   assignAgentIdentities(
+    skills,
     original.agents,
     identities,
     initialAgent,
@@ -49,6 +84,7 @@ export function buildAgentIdentityMap(
     // Canonicalize every level of the path, including handoffs above a
     // completed agent tool whose only remaining state is a saved grant.
     assignAgentIdentities(
+      skills,
       graph.agents.filter(({ agent }) => !identities.byAgent.has(agent)),
       identities,
     );
@@ -58,12 +94,13 @@ export function buildAgentIdentityMap(
   if (
     (graph ?? original).agents.some(({ agent }) =>
       agent.handoffs.some(
-        (entry) => !(entry instanceof Agent) && entry.targetAgents?.length,
+        (entry) => isHandoff(entry) && entry.targetAgents?.length,
       ),
     )
   ) {
-    const expanded = collectAgentGraph(initialAgent, 'targets');
+    const expanded = collectAgentGraph(initialAgent, 'targets', skills);
     assignAgentIdentities(
+      skills,
       expanded.agents.filter(({ agent }) => !identities.byAgent.has(agent)),
       identities,
     );
@@ -72,6 +109,7 @@ export function buildAgentIdentityMap(
 }
 
 function assignAgentIdentities(
+  skills: boolean,
   agents: TraversedAgent[],
   {
     byIdentity,
@@ -102,8 +140,11 @@ function assignAgentIdentities(
             if (left.agent === legacyRoot) return -1;
             if (right.agent === legacyRoot) return 1;
 
-            const leftSignature = getAgentIdentitySignature(left.agent);
-            const rightSignature = getAgentIdentitySignature(right.agent);
+            const leftSignature = getAgentIdentitySignature(left.agent, skills);
+            const rightSignature = getAgentIdentitySignature(
+              right.agent,
+              skills,
+            );
             if (leftSignature !== rightSignature) {
               return leftSignature < rightSignature ? -1 : 1;
             }
@@ -123,7 +164,7 @@ function assignAgentIdentities(
           agent !== legacyRoot &&
           (copies?.has(agent) ||
             agent.tools.some((tool) => {
-              const source = getAgentToolSource(tool);
+              const source = getGraphSource(tool, skills);
               return source && source.tool !== tool;
             })),
       );
@@ -161,12 +202,13 @@ function assignAgentIdentities(
 // Each agent tool starts its own sandbox runtime. Only handoff paths belong
 // to the current runtime, including handoffs below a declared destination.
 export function collectHandoffRoutes(initialAgent: Agent<any, any>) {
-  return collectAgentGraph(initialAgent, 'handoffs').agents;
+  return collectAgentGraph(initialAgent, 'handoffs', false).agents;
 }
 
 function collectAgentGraph(
   initialAgent: Agent<any, any>,
   mode: 'original' | 'copies' | 'targets' | 'handoffs',
+  skills: boolean,
 ) {
   const agents: TraversedAgent[] = [];
   const visitedAgents = new Set<Agent<any, any>>();
@@ -180,11 +222,11 @@ function collectAgentGraph(
     visit: (child: Agent<any, any>) => void,
   ) {
     for (const handoff of agent.handoffs) {
-      const target = handoff instanceof Agent ? handoff : handoff.agent;
+      const target = directAgent(handoff, skills) ? handoff : handoff.agent;
       if (target) visit(target);
     }
     for (const tool of agent.tools) {
-      const source = getAgentToolSource(tool);
+      const source = getGraphSource(tool, skills);
       if (!source) continue;
       if (source.tool === tool) visit(source.agent);
       else copies.add(source.agent);
@@ -204,7 +246,15 @@ function collectAgentGraph(
     });
 
     if (mode !== 'original') {
-      enqueueGraphChildren(currentAgent, path, queue, deferred, copies, mode);
+      enqueueGraphChildren(
+        currentAgent,
+        path,
+        queue,
+        deferred,
+        copies,
+        mode,
+        skills,
+      );
       continue;
     }
     visitOriginalChildren(currentAgent, (child) =>
@@ -229,6 +279,7 @@ function enqueueGraphChildren(
   deferred: AgentRoute[],
   copies: Set<Agent<any, any>>,
   mode: 'copies' | 'targets' | 'handoffs',
+  skills: boolean,
 ) {
   // Current enablement governs future calls. It cannot identify the owner
   // of a completed call when two registrations share the same path.
@@ -255,7 +306,7 @@ function enqueueGraphChildren(
   }
   for (const tool of mode === 'handoffs' ? [] : parent.tools) {
     if (tool.type !== 'function') continue;
-    const source = getAgentToolSource(tool);
+    const source = getGraphSource(tool, skills);
     if (!source) continue;
     if (source.tool !== tool) copies.add(source.agent);
     add(source.agent, 'tool', getFunctionToolStateKey(tool));
@@ -280,8 +331,8 @@ function enqueueGraphChildren(
 // Bound the released signature across all registration orders. Sorting
 // the fixed projections in both directions gives the extrema without
 // enumerating permutations. A mutable field ends both known prefixes.
-function approvalOrderBounds(agent: Agent<any, any>) {
-  const fields = getAgentIdentityFields(agent);
+function approvalOrderBounds(agent: Agent<any, any>, skills: boolean) {
+  const fields = getAgentIdentityFields(agent, skills);
   let low = '';
   let high = '';
   for (const [key, value] of Object.entries(fields).sort(compareIdentityKeys)) {
@@ -323,10 +374,11 @@ function strictlyBefore(high: string, low: string) {
 export function markUnstableApprovalIds(identities: AgentIdentityMap) {
   type Bounds = ReturnType<typeof approvalOrderBounds>;
   const groups = new Map<string, Map<string, Bounds>>();
+  const skills = Array.from(identities.byAgent.keys()).some(catalogOf);
   for (const id of identities.relativeApprovalOwners) {
     const agent = identities.byIdentity.get(id)!;
     const group = groups.get(agent.name) ?? new Map<string, Bounds>();
-    const bounds = approvalOrderBounds(agent);
+    const bounds = approvalOrderBounds(agent, skills);
     for (const [peerId, peer] of group) {
       if (
         !strictlyBefore(bounds.high, peer.low) &&
@@ -341,11 +393,14 @@ export function markUnstableApprovalIds(identities: AgentIdentityMap) {
   }
 }
 
-function getAgentIdentitySignature(agent: Agent<any, any>): string {
-  return stableStringify(getAgentIdentityFields(agent));
+function getAgentIdentitySignature(
+  agent: Agent<any, any>,
+  skills: boolean,
+): string {
+  return stableStringify(getAgentIdentityFields(agent, skills));
 }
 
-function getAgentIdentityFields(agent: Agent<any, any>) {
+function getAgentIdentityFields(agent: Agent<any, any>, skills: boolean) {
   const sandboxAgent = agent as Agent<any, any> & {
     defaultManifest?: unknown;
     baseInstructions?: unknown;
@@ -362,7 +417,7 @@ function getAgentIdentityFields(agent: Agent<any, any>) {
     modelSettings: summarizeIdentityValue(agent.modelSettings),
     tools: agent.tools.map(summarizeToolIdentity),
     handoffs: agent.handoffs.map((entry) =>
-      entry instanceof Agent
+      directAgent(entry, skills)
         ? { type: 'agent', name: entry.name }
         : {
             type: 'handoff',
@@ -371,6 +426,7 @@ function getAgentIdentityFields(agent: Agent<any, any>) {
             targetName: entry.agent?.name,
           },
     ),
+    ...(catalogOf(agent) ? { skillCatalog: catalogOf(agent)?.pin } : {}),
     mcpServers: agent.mcpServers.map(summarizeIdentityValue),
     mcpConfig: summarizeIdentityValue(agent.mcpConfig),
     inputGuardrails: agent.inputGuardrails.map(summarizeIdentityValue),

@@ -1,3 +1,4 @@
+import { sharedRegistry } from './utils/sharedRegistry';
 import {
   checkCancellation,
   joinPreparation,
@@ -534,6 +535,7 @@ export class MCPServerStreamableHttp
   constructor(options: MCPServerStreamableHttpOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerStreamableHttp(options);
+    pluginEndpoints.set(this, { url: options.url, options });
     inheritGeneratedName(
       this,
       MCPServerStreamableHttp.prototype,
@@ -1920,3 +1922,35 @@ export interface InitializeResponse extends JsonRpcResponse {
   };
 }
 export type InitializeResult = InitializeResponse['result'];
+
+const pluginEndpoints = sharedRegistry(
+  'pluginEndpoints',
+  () =>
+    new WeakMap<
+      MCPServerStreamableHttp,
+      { url: string; options: MCPServerStreamableHttpOptions }
+    >(),
+);
+
+/** @internal */
+export function matchesPluginEndpoint(
+  client: MCPServerStreamableHttp,
+  url: string,
+) {
+  const binding = pluginEndpoints.get(client);
+  if (
+    binding?.url !== url ||
+    binding.options.url !== url ||
+    url.includes('#') ||
+    url.includes('${')
+  )
+    return false;
+  try {
+    const endpoint = new URL(url);
+    return (
+      endpoint.protocol === 'https:' && !endpoint.username && !endpoint.password
+    );
+  } catch {
+    return false;
+  }
+}

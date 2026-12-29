@@ -1,0 +1,20 @@
+{
+  "private": true,
+  "name": "plugins",
+  "dependencies": {
+    "@openai/agents": "workspace:*"
+  },
+  "scripts": {
+    "build-check": "tsc --noEmit",
+    "start:basic": "node basic.ts",
+    "start:skills-and-plugins": "node skills-and-plugins.ts",
+    "start:return-quote": "node workflows/return-quote.ts",
+    "start:session-planner": "node workflows/session-planner.ts",
+    "start:venue-handoff": "node workflows/venue-handoff.ts",
+    "start": "node basic.ts"
+  },
+  "engines": {
+    "node": "^22.18.0 || ^24.0.0 || >=26.0.0"
+  },
+  "type": "module"
+}

@@ -124,3 +124,4 @@ class ReactNativeTimeout implements Timeout {
 }
 
 export const timer = new ReactNativeTimer();
+export { skillHost } from './shims-browser';

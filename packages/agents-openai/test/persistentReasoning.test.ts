@@ -1,7 +1,12 @@
 import { z } from 'zod';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import {
   Agent,
+  Skill,
+  getTraceProcessors,
+  setTraceProcessors,
+  setTracingDisabled,
+  type TurnSpanData,
   Runner,
   run,
   RunState,
@@ -129,6 +134,63 @@ it('requires explicit prompt tools before adding the hosted clock', async () => 
     { type: 'clock' },
   ]);
 });
+
+it.each([true, false])(
+  'records skill delivery only after persistent prompt validation, stream=%s',
+  async (stream) => {
+    const { model, requests } = fixture([done]);
+    const agent = new Agent({
+      name: 'Worker',
+      model,
+      modelSettings: { reasoning },
+      prompt: { promptId: 'pmpt_test' },
+      skills: [
+        new Skill({
+          name: 'guide',
+          description: 'Guide',
+          markdown: 'Check the batch.',
+        }),
+      ],
+      skillConfig: { selectedSkills: ['guide'] },
+    });
+    const turns: TurnSpanData[] = [];
+    const previous = getTraceProcessors();
+    onTestFinished(() => {
+      setTracingDisabled(true);
+      setTraceProcessors([...previous]);
+    });
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {},
+        async shutdown() {},
+        async forceFlush() {},
+        async onSpanEnd(span) {
+          if (span.spanData.type === 'turn')
+            turns.push(span.spanData as TurnSpanData);
+        },
+      },
+    ]);
+    setTracingDisabled(false);
+    const runner = new Runner({ traceIncludeSensitiveData: true });
+    const dispatch = async (worker: typeof agent) => {
+      const result = stream
+        ? await runner.run(worker, 'Start', { stream: true })
+        : await runner.run(worker, 'Start');
+      if ('completed' in result) await result.completed;
+    };
+    await expect(dispatch(agent)).rejects.toThrow('explicit tools');
+    expect(requests).toHaveLength(0);
+    await dispatch(agent.clone({ tools: [] }));
+    expect(requests).toHaveLength(1);
+    expect(requests[0].instructions).toContain('Check the batch.');
+    expect(turns.map((turn) => turn.skills)).toEqual([
+      undefined,
+      { instructions: ['standalone:guide'] },
+    ]);
+  },
+);
 
 it.each([true, false])(
   'preserves progress, clock and explicit renewal, stream=%s',

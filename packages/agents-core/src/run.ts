@@ -1,3 +1,4 @@
+import { traceSkills } from './skills/catalog';
 import {
   sessionApi,
   nestedRunners,
@@ -2490,7 +2491,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               continue;
             }
             prepareDispatch(preparedCall.model, modelRequest, state, () => {
+              if (!turnPendingModelRequest) return;
               turnPendingModelRequest = undefined;
+              traceSkills(
+                state,
+                state._currentAgent,
+                modelRequest,
+                currentTurnSpan?.span.spanData,
+              );
             });
             try {
               const pendingModelResponse = getResponseWithRetry(
@@ -3833,7 +3841,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             modelRequest,
             result.state,
             () => {
+              if (!turnPendingModelRequest) return;
               turnPendingModelRequest = undefined;
+              traceSkills(
+                result.state,
+                result.state._currentAgent,
+                modelRequest,
+                currentTurnSpan?.span.spanData,
+              );
               result.currentTurn = result.state._currentTurn;
               if (sessionPersistence?.recordSentInput(result.state)) {
                 streamInputPersisted = false;
