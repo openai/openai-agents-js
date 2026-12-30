@@ -1,5 +1,8 @@
 import { rejectPersistentReasoning } from '@openai/agents-core/utils/internal';
-import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
+import {
+  isOfficialOpenAIEndpoint,
+  requiresChatCompletionFinishReason,
+} from './utils/openaiEndpoint';
 import {
   Model,
   ModelBehaviorError,
@@ -80,6 +83,7 @@ const GPT_56_MODEL_PATTERN =
   /^gpt-5\.6(?:-(?:sol|terra|luna)(?:-\d{4}-\d{2}-\d{2})?)?$/;
 
 type ChatCompletionStreamResult = {
+  requireFinishReason: boolean;
   stream: Stream<OpenAI.Chat.Completions.ChatCompletionChunk>;
   requestId?: string;
 };
@@ -90,6 +94,7 @@ type ChatCompletionStreamWithRequestId = PromiseLike<
   withResponse?: () => Promise<{
     data: Stream<OpenAI.Chat.Completions.ChatCompletionChunk>;
     request_id: string | null;
+    response?: { url?: string };
   }>;
 };
 
@@ -492,11 +497,8 @@ export class OpenAIChatCompletionsModel implements Model {
         span.start();
         setCurrentSpan(span);
       }
-      const { stream, requestId } = await this.#fetchResponse(
-        request,
-        span,
-        true,
-      );
+      const { stream, requestId, requireFinishReason } =
+        await this.#fetchResponse(request, span, true);
 
       response = {
         id: FAKE_ID,
@@ -515,10 +517,7 @@ export class OpenAIChatCompletionsModel implements Model {
         response,
         stream,
         {
-          requireFinishReason: isOfficialOpenAIEndpoint(
-            this.#client.baseURL,
-            'http',
-          ),
+          requireFinishReason,
           signal: request.signal,
           strictFeatureValidation: this.#strictFeatureValidation,
           recognizeExtendedContentFilter: this.#recognizeExtendedContentFilter,
@@ -950,6 +949,9 @@ export class OpenAIChatCompletionsModel implements Model {
       }
     }
 
+    // Snapshot the global fallback before a shared client can change during dispatch.
+    let requireFinishReason =
+      stream && isOfficialOpenAIEndpoint(this.#client.baseURL, 'http');
     const completionPromise = this.#client.chat.completions.create(
       requestData,
       requestOptions,
@@ -966,6 +968,11 @@ export class OpenAIChatCompletionsModel implements Model {
       if (typeof withResponse === 'function') {
         const streamedResponse = await withResponse.call(completionPromise);
         completion = streamedResponse.data;
+        // The final destination can differ after a retry or redirect.
+        const responseURL = streamedResponse.response?.url;
+        if (responseURL) {
+          requireFinishReason = requiresChatCompletionFinishReason(responseURL);
+        }
         requestId = normalizeRequestId(streamedResponse.request_id);
       } else {
         completion =
@@ -990,6 +997,7 @@ export class OpenAIChatCompletionsModel implements Model {
       ? {
           stream:
             completion as Stream<OpenAI.Chat.Completions.ChatCompletionChunk>,
+          requireFinishReason,
           ...(requestId ? { requestId } : {}),
         }
       : (completion as OpenAI.Chat.Completions.ChatCompletion);
