@@ -46,6 +46,7 @@ function user(text: string): AgentInputItem {
 function setup(
   underlyingSession = new MemorySession(),
   compactionMode: 'auto' | 'input' | 'previous_response_id' = 'auto',
+  maxRollbackItems?: number,
 ) {
   const compacted = assistantMessage('compacted history');
   const compact = vi.fn().mockResolvedValue({
@@ -56,6 +57,7 @@ function setup(
   const session = new OpenAIResponsesCompactionSession({
     underlyingSession,
     compactionMode,
+    maxRollbackItems,
     client: { responses: { compact } } as any,
     shouldTriggerCompaction: decision,
   });
@@ -75,6 +77,124 @@ function startRun(
 }
 
 describe('Runner compaction ownership', () => {
+  it('keeps a message from another wrapper until a later turn covers it', async () => {
+    const store = new MemorySession();
+    const { session, runner, compact, compacted, decision } = setup(store);
+    const other = setup(store).session;
+    decision.mockReturnValue(false);
+    const model = new ScriptedModel([
+      [assistantMessage('Booked.')],
+      [assistantMessage('Updated.')],
+    ]);
+    const agent = new Agent({ name: 'Worker', model });
+    await runner.run(agent, 'Dinner for two.', { session });
+    const note = user('No nuts, please.');
+    await other.addItems([note]);
+    const before = await other.getItems();
+
+    await expect(session.runCompaction({ force: true })).resolves.toBeNull();
+    await session.runCompaction();
+    expect(compact).not.toHaveBeenCalled();
+    expect(await other.getItems()).toEqual(before);
+
+    await runner.run(agent, 'Confirm.', { session });
+    expect(model.calls[1].request.input).toContainEqual(note);
+    await session.runCompaction({ force: true });
+    expect(compact).toHaveBeenCalledExactlyOnceWith({
+      model: expect.any(String),
+      previous_response_id: 'scripted-response-2',
+    });
+    expect(await other.getItems()).toEqual([compacted]);
+  });
+
+  it.each([undefined, 2])(
+    'does not revive an uncovered ID after undoing an append (budget %s)',
+    async (budget) => {
+      const store = new MemorySession();
+      const { session, runner, compact, decision } = setup(
+        store,
+        'auto',
+        budget,
+      );
+      const other = setup(store).session;
+      decision.mockReturnValue(false);
+      const model = new ScriptedModel([[assistantMessage('Done.')]]);
+      await runner.run(new Agent({ name: 'Worker', model }), 'Hello.', {
+        session,
+      });
+      const original = await session.getItems();
+      await other.addItems([user('New note.')]);
+      const attempt = session.runCompaction({ force: true });
+      if (budget) {
+        await expect(attempt).rejects.toThrow('exceeds maxRollbackItems');
+      } else {
+        await expect(attempt).resolves.toBeNull();
+      }
+      await other.popItem();
+      await session.runCompaction({ force: true });
+      expect(compact).not.toHaveBeenCalled();
+      expect(await session.getItems()).toEqual(original);
+
+      await session.runCompaction({
+        force: true,
+        compactionMode: 'previous_response_id',
+      });
+      expect(compact).toHaveBeenCalledExactlyOnceWith({
+        model: expect.any(String),
+        previous_response_id: 'scripted-response-1',
+      });
+    },
+  );
+
+  it('reports manual usage without replacing history changed during the request', async () => {
+    const reasoning: AgentInputItem = {
+      type: 'reasoning',
+      id: 'old-reasoning',
+      content: [],
+      providerData: { encrypted_content: 'synthetic' },
+    };
+    const store = new MemorySession({ initialItems: [reasoning] });
+    const { session, runner, compact, decision } = setup(store);
+    const other = setup(store).session;
+    decision.mockReturnValue(false);
+    const model = new ScriptedModel([[assistantMessage('Done.')]]);
+    const resultStream = await runner.run(
+      new Agent({ name: 'Worker', model }),
+      'Hello.',
+      {
+        session,
+        stream: true,
+        reasoningItemIdPolicy: 'omit',
+      },
+    );
+    await resultStream.completed;
+    expect(model.calls[0].request.input[0]).not.toHaveProperty('id');
+    const note = user('Correction.');
+    compact.mockImplementationOnce(async () => {
+      // Keep the row count unchanged while replacing the last message.
+      await other.popItem();
+      await other.addItems([note]);
+      return {
+        output: [assistantMessage('Stale summary.')],
+        usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 },
+      };
+    });
+
+    const result = await session.runCompaction({ force: true });
+    expect(result?.usage).toMatchObject({
+      endpoint: 'responses.compact',
+      totalTokens: 10,
+    });
+    expect(await other.getItems()).toEqual([reasoning, user('Hello.'), note]);
+    await other.clearSession();
+    await expect(session.runCompaction({ force: true })).resolves.toBeNull();
+    expect(compact).toHaveBeenCalledExactlyOnceWith({
+      model: expect.any(String),
+      previous_response_id: 'scripted-response-1',
+    });
+    expect(await other.getItems()).toEqual([]);
+  });
+
   it.each(['typed', 'legacy', 'reference', 'override'])(
     'keeps manual compaction current when skipping %s history',
     async (mode) => {
