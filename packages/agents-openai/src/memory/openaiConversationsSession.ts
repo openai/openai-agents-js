@@ -444,6 +444,7 @@ function normalizeSystemMessageContent(
 }
 
 const CONVERSATION_ITEM_TYPES_WITH_PRESERVED_IDS = new Set([
+  'file_search_call',
   'reasoning',
   'program',
   'program_output',
