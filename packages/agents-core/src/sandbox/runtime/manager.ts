@@ -1171,6 +1171,7 @@ export class SandboxRuntimeManager<TContext> {
                 : {}),
             }),
           tracingParent,
+          this.traceIncludeSensitiveData,
         ),
       );
       if (!session) {
@@ -1710,6 +1711,7 @@ export class SandboxRuntimeManager<TContext> {
           });
         },
         tracingParent,
+        this.traceIncludeSensitiveData,
       );
       return await this.replaceRejectedLiveSession(rejectedLiveEntry, session);
     }
@@ -1772,6 +1774,7 @@ export class SandboxRuntimeManager<TContext> {
               : {}),
           }),
         tracingParent,
+        this.traceIncludeSensitiveData,
       ),
     );
     if (!session) {
@@ -2539,7 +2542,13 @@ export class SandboxRuntimeManager<TContext> {
     if (this.sandboxConfig?.snapshot) {
       return this.sandboxConfig.snapshot;
     }
-    if (!client.supportsDefaultOptions) {
+    // UnixLocal and Docker already default to local storage after merging
+    // client and run options. An explicit create argument overrides both.
+    if (
+      !client.supportsDefaultOptions ||
+      client.backendId === 'unix_local' ||
+      client.backendId === 'docker'
+    ) {
       return undefined;
     }
     return { type: 'local' };
