@@ -109,6 +109,24 @@ function buildEngineeringAgent(model: string, manifest: Manifest) {
   });
 }
 
+async function verifyConversation(
+  team: string,
+  conversation: MemorySession,
+  prompts: string[],
+) {
+  const messages = (await conversation.getItems()).filter(
+    (item) => 'role' in item && item.role === 'user',
+  );
+  if (messages.length !== prompts.length) {
+    throw new Error(`Unexpected number of user messages for ${team}.`);
+  }
+  for (const [index, prompt] of prompts.entries()) {
+    if (messages[index].content !== prompt) {
+      throw new Error(`Unexpected user input for ${team} turn ${index + 1}.`);
+    }
+  }
+}
+
 async function main() {
   requireOpenAIKey();
 
@@ -157,6 +175,11 @@ async function main() {
       sandbox: { session },
       session: engineeringConversation,
     });
+
+    await verifyConversation('GTM', gtmConversation, [GTM_TURN_1, GTM_TURN_2]);
+    await verifyConversation('Engineering', engineeringConversation, [
+      ENGINEERING_TURN,
+    ]);
 
     console.log('Verifying the fix and workspace notes.');
     const verification = await session.exec!({
