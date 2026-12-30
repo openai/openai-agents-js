@@ -54,7 +54,7 @@ test('hosted MCP lists and calls a trusted remote server', async () => {
       hostedMcpTool({
         serverLabel: 'published_deepwiki',
         serverUrl: mcpServerUrl,
-        allowedTools: ['ask_question'],
+        allowedTools: ['ask_wiki_question'],
         requireApproval: 'never',
       }),
     ],
@@ -91,12 +91,12 @@ test('hosted MCP approval survives serialized pause and resume', async () => {
     name: 'Published hosted MCP approval agent',
     model: integrationModel,
     instructions:
-      'Use ask_question from DeepWiki to answer the repository language question.',
+      'Use ask_wiki_question from DeepWiki to answer the repository language question.',
     tools: [
       hostedMcpTool({
         serverLabel: 'published_mcp_approval',
         serverUrl: mcpServerUrl,
-        allowedTools: ['ask_question'],
+        allowedTools: ['ask_wiki_question'],
         requireApproval: 'always',
       }),
     ],
