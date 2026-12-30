@@ -135,7 +135,7 @@
     "debug": "^4.4.3",
     "minimatch": "10.2.6",
     "openai": "^7.79.0",
-    "tar": "8.1.12"
+    "tar": "8.2.0"
   },
   "peerDependencies": {
     "zod": "^4.0.0"
