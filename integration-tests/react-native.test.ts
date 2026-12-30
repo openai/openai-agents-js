@@ -69,12 +69,15 @@ describe('React Native', () => {
     );
 
     console.log('[react-native] Installing published dependencies');
-    await fixtureExeca`npm install --cache .npm-cache --prefer-online`;
+    // Let npm exit before the hook times out and afterAll removes its cache.
+    await fixtureExeca({
+      timeout: 600_000,
+    })`npm install --cache .npm-cache --prefer-online`;
     console.log('[react-native] Type-checking the example');
     await fixtureExeca`npm run build-check`;
     console.log('[react-native] Creating an Android Metro bundle');
     await fixtureExeca`npm run bundle:android`;
-  }, 300_000);
+  }, 900_000);
 
   test('bundles the published packages for Android', async () => {
     const bundleFiles = await findFiles(

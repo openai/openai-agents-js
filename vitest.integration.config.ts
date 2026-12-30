@@ -6,6 +6,8 @@ export default defineConfig({
   test: {
     include: ['./integration-tests/*.test.ts'],
     globalSetup: './integration-tests/_helpers/setup.ts',
-    hookTimeout: 120_000,
+    // Each fixture installs a separate dependency tree against the same registries.
+    maxWorkers: 2,
+    hookTimeout: 300_000,
   },
 });

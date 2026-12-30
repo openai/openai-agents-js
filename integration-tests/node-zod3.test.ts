@@ -19,14 +19,14 @@ describe('Node.js', () => {
 
   test(
     'should be able to run using CommonJS',
-    { timeout: 15_000 },
+    { timeout: 60_000 },
     async () => {
       const { stdout } = await execa`npm run start:cjs`;
       expect(stdout).toContain('[RESPONSE]Hello there![/RESPONSE]');
     },
   );
 
-  test('should be able to run using ESM', { timeout: 15_000 }, async () => {
+  test('should be able to run using ESM', { timeout: 60_000 }, async () => {
     const { stdout } = await execa`npm run start:esm`;
     expect(stdout).toContain('[RESPONSE]Hello there![/RESPONSE]');
   });
