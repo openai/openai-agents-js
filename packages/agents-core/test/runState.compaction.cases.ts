@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
+import { Runner, user } from '../src';
+import { ScriptedModel, assistantMessage } from '../src/testing';
 import { RunState } from '../src/runState';
 import { RunContext } from '../src/runContext';
 import { Agent } from '../src/agent';
@@ -1988,6 +1990,41 @@ export function registerRunStateCompactionTests(): void {
         ).toEqual(['compaction_item']);
       });
 
+      async function expectPendingApprovalOnResume(
+        agent: Agent,
+        session: MemorySession,
+        snapshot: string,
+        call: protocol.FunctionCallItem | protocol.HostedToolCallItem,
+      ) {
+        const runner = new Runner({ tracingDisabled: true });
+        const question = user('peer');
+        const answer = assistantMessage('peer answer');
+        const peer = new Agent({
+          name: 'Peer',
+          model: new ScriptedModel([[answer]]),
+        });
+
+        // Restoring a trailing marker does not establish which history it covers.
+        for (const withPeer of [false, true]) {
+          if (withPeer) await runner.run(peer, [question], { session });
+          const expected = withPeer ? [call, question, answer] : [call];
+          expect(await session.getItems()).toEqual(expected);
+          const restored = await RunState.fromString(agent, snapshot);
+          const resumed = await runner.run(agent, restored, { session });
+          expect(resumed.interruptions).toHaveLength(1);
+          expect(resumed.interruptions[0].rawItem).toMatchObject(
+            call.type === 'function_call'
+              ? { type: call.type, callId: call.callId }
+              : { type: call.type, providerData: call.providerData },
+          );
+          // The write cursor has passed the restored marker at index two.
+          expect(resumed.state._currentTurnPersistedItemCount).toBeGreaterThan(
+            2,
+          );
+          expect(await session.getItems()).toEqual(expected);
+        }
+      }
+
       it('keeps trailing legacy compaction after a function approval wrapper', async () => {
         const approvalTool = tool({
           name: 'legacy_trailing_compaction_tool',
@@ -1997,6 +2034,7 @@ export function registerRunStateCompactionTests(): void {
           execute: async () => 'approved',
         });
         const agent = new Agent({
+          model: new ScriptedModel(),
           name: 'LegacyTrailingCompactionApprovalAgent',
           tools: [approvalTool],
         });
@@ -2041,10 +2079,8 @@ export function registerRunStateCompactionTests(): void {
 
         const serialized = state.toJSON() as any;
         serialized.$schemaVersion = '1.15';
-        const restored = await RunState.fromString(
-          agent,
-          JSON.stringify(serialized),
-        );
+        const snapshot = JSON.stringify(serialized);
+        const restored = await RunState.fromString(agent, snapshot);
 
         expect(restored._generatedItems.map((item) => item.type)).toEqual([
           'tool_call_item',
@@ -2057,12 +2093,12 @@ export function registerRunStateCompactionTests(): void {
         expect(restored._pendingLegacyCompactionSessionItems).toBeUndefined();
         expect(restored._currentTurnPersistedItemCount).toBe(2);
 
-        await saveToSession(session, [], new RunResult(restored as any), {
-          runCompaction: false,
-        });
-        expect((await session.getItems()).map((item) => item.type)).toEqual([
-          'compaction',
-        ]);
+        await expectPendingApprovalOnResume(
+          agent,
+          session,
+          snapshot,
+          functionCall,
+        );
       });
 
       it('rehydrates legacy compaction with a hosted MCP approval', async () => {
@@ -2158,6 +2194,7 @@ export function registerRunStateCompactionTests(): void {
           requireApproval: 'always',
         });
         const agent = new Agent({
+          model: new ScriptedModel(),
           name: 'LegacyTrailingCompactionMcpAgent',
           tools: [mcpTool],
         });
@@ -2212,10 +2249,8 @@ export function registerRunStateCompactionTests(): void {
 
         const serialized = state.toJSON() as any;
         serialized.$schemaVersion = '1.15';
-        const restored = await RunState.fromString(
-          agent,
-          JSON.stringify(serialized),
-        );
+        const snapshot = JSON.stringify(serialized);
+        const restored = await RunState.fromString(agent, snapshot);
 
         expect(restored._generatedItems.map((item) => item.type)).toEqual([
           'tool_call_item',
@@ -2228,12 +2263,12 @@ export function registerRunStateCompactionTests(): void {
         expect(restored._pendingLegacyCompactionSessionItems).toBeUndefined();
         expect(restored._currentTurnPersistedItemCount).toBe(2);
 
-        await saveToSession(session, [], new RunResult(restored as any), {
-          runCompaction: false,
-        });
-        expect((await session.getItems()).map((item) => item.type)).toEqual([
-          'compaction',
-        ]);
+        await expectPendingApprovalOnResume(
+          agent,
+          session,
+          snapshot,
+          approvalCall,
+        );
       });
 
       it('rejects reordered provider output after legacy compaction', async () => {

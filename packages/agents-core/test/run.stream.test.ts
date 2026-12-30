@@ -4122,10 +4122,13 @@ describe('Runner.run (streaming)', () => {
     };
     const replacement = [marker, user('retained')];
 
-    async function failStream(session: Session) {
+    async function failStream(session: Session, onFailure?: () => void) {
       const failure = new Error('model failed');
       const model = new ScriptedModel([
-        modelError(failure),
+        modelStreamResponder(() => {
+          onFailure?.();
+          throw failure;
+        }),
         [assistantMessage('done')],
       ]);
       const agent = new Agent({ name: 'Worker', model });
@@ -4279,11 +4282,12 @@ describe('Runner.run (streaming)', () => {
 
     it('rejects recovery without a snapshot of the history being replaced', async () => {
       const session = new MemorySession({ initialItems: [previous] });
-      const read = session.getItems.bind(session);
-      vi.spyOn(session, 'getItems')
-        .mockImplementationOnce(read)
-        .mockRejectedValueOnce(new Error('read failed'));
-      const { agent, model, state } = await failStream(session);
+      const { agent, model, state } = await failStream(session, () => {
+        // Fail the rollback read during cleanup, after input preparation.
+        vi.spyOn(session, 'getItems').mockRejectedValueOnce(
+          new Error('read failed'),
+        );
+      });
       await expect(run(agent, state, { session })).rejects.toThrow(
         'Cannot verify Session history',
       );

@@ -20,6 +20,8 @@ import {
 } from '../../src/items';
 import { ModelResponse } from '../../src/model';
 import {
+  bindRunSessionState,
+  getSessionCompactionState,
   prepareInputItemsWithSession,
   releaseUnusedSessionHistoryTransactionBinding,
   saveStreamInputToSession,
@@ -3686,6 +3688,21 @@ describe('saveToSession', () => {
     }
   }
 
+  async function prepareCompactingState(session: Session) {
+    const binding = getSessionCompactionState(session);
+    const { preparedInput } = await prepareInputItemsWithSession(
+      'input',
+      session,
+      undefined,
+      undefined,
+      undefined,
+      binding,
+    );
+    const state = new RunState(new RunContext(), preparedInput, TEST_AGENT, 1);
+    bindRunSessionState(state, binding);
+    return state;
+  }
+
   it('uses a session compaction replacement capability without clearing identity', async () => {
     const previousItem = fakeModelMessage('previous history');
     const compaction: protocol.CompactionItem = {
@@ -3711,7 +3728,7 @@ describe('saveToSession', () => {
     }
     const session = new IdentityPreservingSession();
     session.items = [previousItem];
-    const state = new RunState(new RunContext(), 'input', TEST_AGENT, 1);
+    const state = await prepareCompactingState(session);
     state._generatedItems = [
       new CompactionItem(compaction, TEST_AGENT),
       new MessageOutputItem(retainedItem, TEST_AGENT),
@@ -3785,7 +3802,7 @@ describe('saveToSession', () => {
     }
     const session = new AcceptedThenThrowSession();
     session.items = [fakeModelMessage('old history')];
-    const state = new RunState(new RunContext(), 'input', TEST_AGENT, 1);
+    const state = await prepareCompactingState(session);
     state._generatedItems = [
       new CompactionItem(compaction, TEST_AGENT),
       new MessageOutputItem(retainedItem, TEST_AGENT),

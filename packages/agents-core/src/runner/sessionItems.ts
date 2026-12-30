@@ -127,6 +127,10 @@ export function getModelVisibleSessionItems(
   return visible;
 }
 
+// Plain sessions persist neither half of an approval marker. Keep their
+// correlation IDs out of storage even when a wrapper resumes the run.
+export const LOCAL_ONLY_APPROVAL_PREFIX = 'local:';
+
 /** Manual compaction only waits for function results and hosted MCP decisions. */
 export function hasCompleteApprovalGroups(
   items: AgentInputItem[],
@@ -137,7 +141,7 @@ export function hasCompleteApprovalGroups(
     const call = getToolResultCorrelationForCall(item);
     // Conversations history can replay a decision through its provider tag alone.
     const resultItem: AgentInputItem =
-      pairing === 'manual' &&
+      typeof pairing !== 'function' &&
       (item.type === 'unknown' || item.type === 'hosted_tool_call') &&
       item.providerData?.type === 'mcp_approval_response'
         ? {

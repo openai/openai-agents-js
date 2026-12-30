@@ -1,4 +1,7 @@
-import { rebaseSessionHandoff } from './sessionItems';
+import {
+  LOCAL_ONLY_APPROVAL_PREFIX,
+  rebaseSessionHandoff,
+} from './sessionItems';
 import { finishCommittedNativeActions } from './nativeToolBinding';
 import { checkCancellation } from './cooperativeCancellation';
 import { randomUUID } from '@openai/agents-core/_shims';
@@ -321,19 +324,29 @@ export function applyTurnResult<
   // the ID when the new call pauses, before either run loop decides to persist.
   if (
     turnResult.nextStep.type === 'next_step_interruption' &&
-    isOpenAIResponsesCompactionOwnershipAwareSession(options.session) &&
-    options.session.prepareCompactionApprovalForPersistence
+    options.session
   ) {
+    const storesApprovalIds =
+      isOpenAIResponsesCompactionOwnershipAwareSession(options.session) &&
+      options.session.prepareCompactionApprovalForPersistence;
     const pending = new Set<string>();
     for (const interruption of state.getInterruptions()) {
       if (interruption.agent !== agent) continue;
+      // Ordinary sessions also need a local shell identity. A hosted shell
+      // can produce the same call ID without any local decision.
+      if (!storesApprovalIds && interruption.rawItem.type !== 'shell_call')
+        continue;
       const key = getLocalCompactionPairKey(interruption.rawItem);
       if (key) pending.add(key);
     }
     for (const item of turnResult.newStepItems) {
       if (item.type !== 'tool_call_item' || item.agent !== agent) continue;
       const key = getLocalCompactionPairKey(item.rawItem);
-      if (key && pending.has(key)) item._compactionApprovalId ??= randomUUID();
+      if (key && pending.has(key)) {
+        item._compactionApprovalId ??= storesApprovalIds
+          ? randomUUID()
+          : LOCAL_ONLY_APPROVAL_PREFIX + randomUUID();
+      }
     }
   }
 }

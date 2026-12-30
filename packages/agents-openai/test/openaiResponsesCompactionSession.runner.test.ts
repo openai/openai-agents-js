@@ -25,7 +25,11 @@ import {
   modelStreamResponder,
   modelResponder,
 } from '@openai/agents-core/testing';
-import { OpenAIResponsesCompactionSession, OpenAIResponsesModel } from '../src';
+import {
+  OpenAIConversationsSession,
+  OpenAIResponsesCompactionSession,
+  OpenAIResponsesModel,
+} from '../src';
 
 function deferred() {
   let resolve!: () => void;
@@ -1677,7 +1681,179 @@ describe('Runner compaction model visibility', () => {
       modelSettings: { store: false },
     });
 
-  it('keeps a paused shell call after rolling back a failed history replacement', async () => {
+  it.each(['append', 'replace', 'replace with fresh IDs'] as const)(
+    'allows compaction of a hosted call after a same-ID local shell write fails (%s)',
+    async (operation) => {
+      const freshIds = operation === 'replace with fresh IDs';
+      class FailOnce extends MemorySession {
+        fail = false;
+        private messageId = 0;
+        prepareHistoryItemsForPersistenceComparison(items: AgentInputItem[]) {
+          return items.map((item) => {
+            if (item.type !== 'message' || item.role !== 'assistant')
+              return item;
+            const { id: _id, ...message } = item;
+            return message;
+          });
+        }
+        override async addItems(items: AgentInputItem[]) {
+          if (this.fail && items.some((item) => item.type === 'shell_call')) {
+            this.fail = false;
+            throw new Error('write failed');
+          }
+          await super.addItems(
+            items.map((item) =>
+              freshIds && item.type === 'message' && item.role === 'assistant'
+                ? { ...item, id: 'backend-' + ++this.messageId }
+                : item,
+            ),
+          );
+        }
+      }
+      const runner = new Runner({ tracingDisabled: true });
+      const session = new FailOnce();
+      const hosted = new Agent({
+        name: 'Hosted',
+        tools: [shellTool({ environment: { type: 'container_auto' } })],
+        model: new ScriptedModel([
+          [shellCall('same')],
+          [assistantMessage('waiting')],
+        ]),
+      });
+      await runner.run(hosted, 'start', { session });
+      const before = await session.getItems();
+      expect(before).toContainEqual(shellCall('same'));
+      session.fail = true;
+      const call = shellCall('same');
+      const local =
+        operation !== 'append' ? localShell(marker, call) : localShell(call);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(runner.run(local, 'local', { session })).rejects.toThrow(
+          'write failed',
+        );
+        if (operation !== 'append')
+          expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining('Restored session history'),
+            expect.anything(),
+          );
+      } finally {
+        warn.mockRestore();
+      }
+      expect(await session.getItems()).toEqual(
+        freshIds
+          ? [
+              ...before.slice(0, -1),
+              assistantMessage('waiting', { id: 'backend-2' }),
+            ]
+          : before,
+      );
+      const done = assistantMessage('finished');
+      const model = new ScriptedModel([
+        [marker, done],
+        [assistantMessage('next answer')],
+      ]);
+      const agent = new Agent({ name: 'Compacting', model });
+      await runner.run(agent, 'next', { session });
+      const compacted = [
+        marker,
+        freshIds ? { ...done, id: 'backend-3' } : done,
+      ];
+      expect(await session.getItems()).toEqual(compacted);
+      await runner.run(agent, [user('again')], { session });
+      expect(model.calls[1].request.input).toEqual([
+        ...compacted,
+        user('again'),
+      ]);
+    },
+  );
+
+  it.each([true, false])(
+    'checks uncertain Conversations shell calls in SDK history (committed=%s)',
+    async (committed) => {
+      // Exercise the adapter's wire conversion and a lost create acknowledgement.
+      const records: { type: string; id: string }[] = [];
+      const session = new OpenAIConversationsSession({
+        conversationId: 'conv',
+        client: {
+          conversations: {
+            items: {
+              list: (_id: string, query: { order: string }) =>
+                query.order === 'desc'
+                  ? records.slice().reverse()
+                  : records.slice(),
+              create: async (
+                _id: string,
+                body: { items: { type: string }[] },
+              ) => {
+                const pause = body.items.some(
+                  (item) => item.type === 'shell_call',
+                );
+                if (!pause || committed) {
+                  for (const item of body.items)
+                    records.push({ ...item, id: 'item_' + records.length });
+                }
+                if (pause) throw new Error('lost acknowledgement');
+              },
+            },
+          },
+        } as any,
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const paused = await runner.run(
+        localShell(shellCall('pending')),
+        [user('local')],
+        { session, stream: true },
+      );
+      await expect(paused.completed).rejects.toThrow('lost acknowledgement');
+      const model = new ScriptedModel([
+        [marker, assistantMessage('done')],
+        [assistantMessage('next answer')],
+      ]);
+      const other = new Agent({ name: 'Other', model });
+      await runner.run(other, [user('other')], { session });
+      expect(records.some((item) => item.type === 'compaction')).toBe(
+        !committed,
+      );
+      await runner.run(other, [user('next')], { session });
+      expect(model.calls[1].request.input).toContainEqual(
+        expect.objectContaining(
+          committed
+            ? { type: 'shell_call', callId: 'pending' }
+            : { type: 'compaction' },
+        ),
+      );
+    },
+  );
+
+  it('protects a streamed shell pause after its append lost acknowledgement', async () => {
+    class LostAck extends MemorySession {
+      override async addItems(items: AgentInputItem[]) {
+        await super.addItems(items);
+        if (items.some((item) => item.type === 'shell_call'))
+          throw new Error('append failed');
+      }
+    }
+    const runner = new Runner({ tracingDisabled: true });
+    const session = new LostAck();
+    const local = localShell(shellCall('pending'));
+    const paused = await runner.run(local, 'local', { session, stream: true });
+    await expect(paused.completed).rejects.toThrow('append failed');
+    const before = await session.getItems();
+    expect(before).toContainEqual(shellCall('pending'));
+    const waiting = assistantMessage('waiting');
+    const model = new ScriptedModel([[marker, waiting]]);
+    await runner.run(new Agent({ name: 'Compacting', model }), 'other', {
+      session,
+    });
+    expect(await session.getItems()).toEqual([
+      ...before,
+      user('other'),
+      waiting,
+    ]);
+  });
+
+  it('protects a pending shell call and rolls back a failed replacement after approval', async () => {
     class FailReplacement extends MemorySession {
       override async addItems(items: AgentInputItem[]) {
         if (items[0]?.type === 'compaction')
@@ -1685,16 +1861,36 @@ describe('Runner compaction model visibility', () => {
         return super.addItems(items);
       }
     }
-    const { session, runner, compact } = setup(new FailReplacement());
-    const paused = await runner.run(localShell(shellCall('call-1')), 'hello', {
+    const { session, runner, compact, decision } = setup(new FailReplacement());
+    const local = localShell(shellCall('call-1'));
+    const paused = await runner.run(local, 'hello', {
       session,
     });
     expect(paused.interruptions).toHaveLength(1);
-    const before = await session.getItems();
+    const pending = await session.getItems();
     const replace = new Agent({
       name: 'replace',
-      model: new ScriptedModel([[marker, assistantMessage('new')]]),
+      model: new ScriptedModel([
+        [marker, assistantMessage('waiting')],
+        [marker, assistantMessage('new')],
+      ]),
     });
+    await runner.run(replace, 'other', { session });
+    expect(await session.getItems()).toMatchObject([
+      ...pending,
+      { role: 'user', content: 'other' },
+      assistantMessage('waiting'),
+    ]);
+    expect(compact).not.toHaveBeenCalled();
+
+    // Keep the completed pair in storage for the rollback check.
+    decision.mockReturnValue(false);
+    paused.state.approve(paused.interruptions[0]);
+    await runner.run(local, paused.state, { session });
+    const before = await session.getItems();
+    expect(before).toContainEqual(
+      expect.objectContaining({ type: 'shell_call_output' }),
+    );
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       await expect(runner.run(replace, 'replace', { session })).rejects.toThrow(
@@ -1708,8 +1904,6 @@ describe('Runner compaction model visibility', () => {
       warn.mockRestore();
     }
     expect(await session.getItems()).toEqual(before);
-    await runner.run(otherAgent(), 'another turn', { session });
-    expect(compact).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(
@@ -2013,6 +2207,118 @@ describe('Runner compaction model visibility', () => {
     ],
   };
 
+  it.each(['local', 'hosted'] as const)(
+    'keeps a pending shell call when another %s result uses its ID',
+    async (source) => {
+      const runner = new Runner({ tracingDisabled: true });
+      const session = new MemorySession();
+      const other = localShell(shellCall('same'));
+      const first =
+        source === 'local'
+          ? await runner.run(other, 'first', { session })
+          : undefined;
+      const local = localShell(shellCall('same'));
+      const paused = await runner.run(local, 'pending', { session });
+      const saved = paused.state.toString();
+      if (first) {
+        first.state.approve(first.interruptions[0]);
+        await runner.run(other, first.state, { session });
+      } else {
+        await runner.run(
+          localShell(
+            { ...hostedOutput, callId: 'same' },
+            assistantMessage('done'),
+          ),
+          'hosted',
+          { session },
+        );
+      }
+
+      const before = await session.getItems();
+      const waiting = assistantMessage('waiting');
+      const done = assistantMessage('finished');
+      const model = new ScriptedModel([
+        [marker, waiting],
+        [marker, done],
+      ]);
+      const compacting = new Agent({ name: 'Compacting', model });
+      await runner.run(compacting, 'other', { session });
+      expect(await session.getItems()).toEqual([
+        ...before,
+        user('other'),
+        waiting,
+      ]);
+
+      const restored = await RunState.fromString(local, saved);
+      restored.approve(restored.getInterruptions()[0]);
+      await runner.run(local, restored, { session });
+      const history = [
+        ...before,
+        user('other'),
+        waiting,
+        expect.objectContaining({ type: 'shell_call_output', callId: 'same' }),
+        assistantMessage('done'),
+      ];
+      expect(await session.getItems()).toEqual(history);
+      await runner.run(compacting, 'next', { session });
+      // Model replay keeps the latest pair for a reused call ID at the
+      // original call position. Storage retains both occurrences.
+      expect(model.calls[1].request.input).toEqual([
+        user(first ? 'first' : 'pending'),
+        shellCall('same'),
+        user(first ? 'pending' : 'hosted'),
+        assistantMessage('done'),
+        user('other'),
+        waiting,
+        expect.objectContaining({
+          type: 'shell_call_output',
+          callId: 'same',
+          output: [expect.objectContaining({ stdout: 'ok' })],
+        }),
+        assistantMessage('done'),
+        user('next'),
+      ]);
+      expect(await session.getItems()).toEqual([marker, done]);
+    },
+  );
+
+  it.each(['req', 'other'])(
+    'checks the Conversations MCP decision against the pending request (%s)',
+    async (id) => {
+      const records = [
+        {
+          type: 'mcp_approval_request',
+          id: 'req',
+          server_label: 'records',
+          name: 'lookup',
+          arguments: '{}',
+        },
+        {
+          type: 'mcp_approval_response',
+          id: 'decision',
+          approval_request_id: id,
+          approve: true,
+        },
+      ];
+      const source = new OpenAIConversationsSession({
+        conversationId: 'conv',
+        client: { conversations: { items: { list: () => records } } } as any,
+      });
+      const items = await source.getItems();
+      const session = new MemorySession();
+      await session.addItems(items);
+      const answer = assistantMessage('done');
+      const model = new ScriptedModel([[marker, answer]]);
+      const runner = new Runner({ tracingDisabled: true });
+      await runner.run(new Agent({ name: 'Compacting', model }), 'task', {
+        session,
+      });
+      expect(await session.getItems()).toEqual(
+        id === 'req' ? [marker, answer] : [...items, user('task'), answer],
+      );
+    },
+  );
+
   it('does not let a hosted result answer a different local call with the same ID', async () => {
     const { session, runner, compact } = setup();
     const paused = await runner.run(localShell(shellCall('call-1')), 'pause', {
@@ -2065,6 +2371,25 @@ describe('Runner compaction model visibility', () => {
     }
   }
 
+  it('allows inline compaction after a restored shell write reconciles a lost acknowledgement', async () => {
+    const session = new FailFirstShellResult(true);
+    const runner = new Runner({ tracingDisabled: true });
+    const local = localShell(shellCall('call-1'));
+    const paused = await runner.run(local, 'pause', { session });
+    paused.state.approve(paused.interruptions[0]);
+    await expect(runner.run(local, paused.state, { session })).rejects.toThrow(
+      'append failed',
+    );
+    const retry = await RunState.fromString(local, paused.state.toString());
+    await runner.run(local, retry, { session });
+    const done = assistantMessage('finished');
+    const model = new ScriptedModel([[marker, done]]);
+    await runner.run(new Agent({ name: 'Compacting', model }), 'next', {
+      session,
+    });
+    expect(await session.getItems()).toEqual([marker, done]);
+  });
+
   it('rejects an append retry when the saved call was replaced by another identical pause', async () => {
     const { session, runner, compact } = setup(new FailFirstShellResult(false));
     const a = localShell(shellCall('same'));
@@ -2087,31 +2412,36 @@ describe('Runner compaction model visibility', () => {
     expect(compact).not.toHaveBeenCalled();
   });
 
-  it('rejects an append retry when another pause wrote an otherwise identical result', async () => {
-    const { session, runner, compact } = setup(new FailFirstShellResult(false));
-    const a = localShell(shellCall('same'));
-    const b = localShell(shellCall('same'), shellCall('other'));
-    const pauseA = await runner.run(a, 'a', { session });
-    const pauseB = await runner.run(b, 'b', { session });
-    pauseA.state.approve(pauseA.interruptions[0]);
-    await expect(runner.run(a, pauseA.state, { session })).rejects.toThrow(
-      'append failed',
-    );
-    const retryA = await RunState.fromString(a, pauseA.state.toString());
+  it.each([false, true])(
+    'rejects an append retry when another pause wrote an otherwise identical result (wrapper=%s)',
+    async (wrapped) => {
+      const store = new FailFirstShellResult(false);
+      const { session: wrapper, runner, compact } = setup(store);
+      const session = wrapped ? wrapper : store;
+      const a = localShell(shellCall('same'));
+      const b = localShell(shellCall('same'), shellCall('other'));
+      const pauseA = await runner.run(a, 'a', { session });
+      const pauseB = await runner.run(b, 'b', { session });
+      pauseA.state.approve(pauseA.interruptions[0]);
+      await expect(runner.run(a, pauseA.state, { session })).rejects.toThrow(
+        'append failed',
+      );
+      const retryA = await RunState.fromString(a, pauseA.state.toString());
 
-    pauseB.state.approve(pauseB.interruptions[0]);
-    const partialB = await runner.run(b, pauseB.state, { session });
-    expect(partialB.interruptions).toHaveLength(1);
-    const before = await session.getItems();
-    expect(
-      before.filter((item) => item.type === 'shell_call_output'),
-    ).toHaveLength(1);
-    await expect(runner.run(a, retryA, { session })).rejects.toThrow(
-      'Session history changed while a resumed write was unacknowledged',
-    );
-    expect(await session.getItems()).toEqual(before);
-    expect(compact).not.toHaveBeenCalled();
-  });
+      pauseB.state.approve(pauseB.interruptions[0]);
+      const partialB = await runner.run(b, pauseB.state, { session });
+      expect(partialB.interruptions).toHaveLength(1);
+      const before = await session.getItems();
+      expect(
+        before.filter((item) => item.type === 'shell_call_output'),
+      ).toHaveLength(1);
+      await expect(runner.run(a, retryA, { session })).rejects.toThrow(
+        'Session history changed while a resumed write was unacknowledged',
+      );
+      expect(await session.getItems()).toEqual(before);
+      expect(compact).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     'preserves a resumed shell result across serialized append retry (committed=%s)',

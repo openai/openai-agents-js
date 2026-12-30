@@ -8,6 +8,7 @@ import type {
   SessionHistoryTransactionArgs,
   SessionHistoryTransactionAwareSession,
 } from './session';
+import { activeHistoryAppends } from './session';
 import { applySessionHistoryMutations } from './historyMutations';
 import { UserError } from '../errors';
 import { logger, Logger } from '../logger';
@@ -116,6 +117,7 @@ export class MemorySession
     args: SessionHistoryTransactionArgs,
   ): Promise<void> {
     const { operationId, transaction } = snapshotHistoryTransactionArgs(args);
+    const receipt = activeHistoryAppends.get(this)?.get(operationId);
     const existing = this.appliedHistoryTransactions.get(operationId);
     if (existing) {
       if (!structurallyEqual(existing, transaction)) {
@@ -123,6 +125,7 @@ export class MemorySession
           'Session history operation was already applied with a different transaction.',
         );
       }
+      if (receipt) receipt.appended ??= false;
       return;
     }
 
@@ -153,6 +156,7 @@ export class MemorySession
     nextTransactions.set(operationId, transaction);
     this.items = nextItems;
     this.appliedHistoryTransactions = nextTransactions;
+    if (receipt) receipt.appended = true;
   }
 }
 

@@ -1,3 +1,4 @@
+import { sharedRegistry } from '../utils/sharedRegistry';
 import type { AgentInputItem } from '../types';
 import type { RunContext } from '../runContext';
 import type { RequestUsage } from '../usage';
@@ -151,6 +152,13 @@ export type SessionHistoryTransactionArgs = {
   operationId: string;
   transaction: SessionHistoryTransaction;
 };
+
+// Internal, live only during a Runner dispatch. The operation ID survives
+// cloning the transaction arguments. The public transaction still returns void.
+export const activeHistoryAppends = sharedRegistry(
+  'activeHistoryAppends',
+  () => new WeakMap<Session, Map<string, { appended?: boolean }>>(),
+);
 
 /**
  * Optional session capability for atomic, idempotent history changes.
