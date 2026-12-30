@@ -43,6 +43,7 @@ import { Usage } from '../src/usage';
 import { ScriptedModelProvider, fakeModelMessage } from './stubs';
 import {
   ScriptedModel,
+  modelResponder,
   modelResponse,
   scriptedSandboxSession,
 } from '../src/testing';
@@ -1000,8 +1001,150 @@ describe('Sandbox memory generation', () => {
     ).toContain('Serialized memory survives snapshots.');
   });
 
+  it.each([false, true])(
+    'finishes overlapping memory runs on a provided session (first streamed=%s)',
+    async (stream) => {
+      let started!: () => void;
+      const extracting = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let resume!: () => void;
+      const secondFinalizing = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const extract = (id: string) => [
+        fakeModelMessage(
+          JSON.stringify({
+            rollout_summary: id,
+            rollout_slug: id,
+            raw_memory: 'Remember ' + id,
+          }),
+        ),
+      ];
+      const phaseOneModel = new ScriptedModel([
+        modelResponder(async () => {
+          started();
+          await secondFinalizing;
+          return extract('first');
+        }),
+        extract('second'),
+        extract('third'),
+      ]);
+      const phaseTwoModel = new ScriptedModel(
+        Array.from({ length: 3 }, () => [fakeModelMessage('Consolidated.')]),
+      );
+      const session = new MemorySession();
+      let answered = false;
+      const conversation = {
+        // Pause the second run while resolving its transcript ID during cleanup.
+        async getSessionId() {
+          if (answered) {
+            resume();
+            if (stream) await first;
+          }
+          return 'second';
+        },
+        async getItems() {
+          return [];
+        },
+        async addItems() {},
+        async popItem() {
+          return undefined;
+        },
+        async clearSession() {},
+      };
+      const chat = async (id: string) => {
+        const agent = new SandboxAgent({
+          name: 'sandbox',
+          model: new ScriptedModel([
+            modelResponder(() => {
+              if (id === 'second') answered = true;
+              return [fakeModelMessage('done')];
+            }),
+          ]),
+          capabilities: [
+            memory({ read: false, generate: { phaseOneModel, phaseTwoModel } }),
+          ],
+        });
+        const options = {
+          sandbox: { session },
+          ...(id === 'second'
+            ? { session: conversation }
+            : { conversationId: id }),
+        };
+        if (stream && id === 'first') {
+          const result = await run(agent, id, { ...options, stream: true });
+          await result.completed;
+          return result.finalOutput;
+        }
+        return (await run(agent, id, options)).finalOutput;
+      };
+      const first = chat('first');
+      await extracting;
+      expect(await Promise.all([first, chat('second')])).toEqual([
+        'done',
+        'done',
+      ]);
+      expect(session.files.get('memories/raw_memories.md')).toContain(
+        'Remember first',
+      );
+      expect(session.files.get('memories/raw_memories.md')).toContain(
+        'Remember second',
+      );
+      expect(await chat('third')).toBe('done');
+      for (const id of ['first', 'second', 'third']) {
+        expect(session.files.get(`memories/raw_memories/${id}.md`)).toContain(
+          'Remember ' + id,
+        );
+      }
+      expect(phaseTwoModel.calls).toHaveLength(3);
+    },
+  );
+
+  it('continues generation after a provided session flush fails', async () => {
+    const session = new MemorySession();
+    const preStop = vi.fn(async () => {});
+    Object.assign(session, { preStop });
+    const failure = new Error('Failed to prepare memory files');
+    const write = vi
+      .spyOn(session, 'materializeEntry')
+      .mockRejectedValue(failure);
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const generate = createNoopMemoryGenerationConfig();
+    const agent = new SandboxAgent({
+      name: 'sandbox',
+      model: new ScriptedModel([
+        [fakeModelMessage('first')],
+        [fakeModelMessage('second')],
+      ]),
+      capabilities: [memory({ read: false, generate })],
+    });
+    const sandbox = { session };
+    try {
+      await expect(
+        run(agent, 'First', { sandbox, conversationId: 'first' }),
+      ).rejects.toBe(failure);
+      expect(warn).toHaveBeenCalledWith(
+        'Failed to enqueue sandbox memory generation:',
+        expect.anything(),
+      );
+    } finally {
+      write.mockRestore();
+      warn.mockRestore();
+    }
+    expect(preStop).toHaveBeenCalledOnce();
+    const result = await run(agent, 'Second', {
+      sandbox,
+      conversationId: 'second',
+    });
+    expect(result.finalOutput).toBe('second');
+    expect(generate.phaseOneModel.calls).toHaveLength(1);
+  });
+
   it('flushes and continues recording memory on a reused provided session', async () => {
     const session = new MemorySession();
+    const providerHook = vi.fn(async () => {});
+    session.runPreStopHooks = providerHook;
     const phaseOneModel = new ScriptedModel([
       modelResponse({
         output: [
@@ -1082,6 +1225,8 @@ describe('Sandbox memory generation', () => {
     expect(session.files.get('memories/phase_two_selection.json')).toContain(
       'second-resumed-turn',
     );
+    await session.close();
+    expect(providerHook).toHaveBeenCalledOnce();
   });
 
   it('filters non-memory-safe input and reasoning items from rollout payloads', async () => {
