@@ -1,4 +1,24 @@
-import { Agent, run, webSearchTool, withTrace } from '@openai/agents';
+import {
+  Agent,
+  run,
+  type RunItem,
+  webSearchTool,
+  withTrace,
+} from '@openai/agents';
+
+function printWebSearchCalls(items: RunItem[]) {
+  const statuses: string[] = [];
+  for (const item of items) {
+    if (
+      item.type === 'tool_call_item' &&
+      item.rawItem.type === 'hosted_tool_call' &&
+      item.rawItem.name === 'web_search_call'
+    ) {
+      statuses.push(item.rawItem.status ?? 'unknown');
+    }
+  }
+  console.log('Web search calls:', statuses.join(', ') || 'none');
+}
 
 async function main() {
   const agent = new Agent({
@@ -16,6 +36,7 @@ async function main() {
       agent,
       "search the web for 'local sports news' and give me 1 interesting update in a sentence.",
     );
+    printWebSearchCalls(result.newItems);
     console.log(result.finalOutput);
 
     const messages = result.history;
@@ -27,6 +48,8 @@ async function main() {
 
     const result2 = await run(agent, messages);
     console.log();
+    // The history also contains the first run's search calls.
+    printWebSearchCalls(result2.newItems);
     console.log(result2.finalOutput);
   });
 }
