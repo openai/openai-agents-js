@@ -18,6 +18,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CODEX_SANDBOX_AUTO_SKIP,
   DEFAULT_AUTO_SKIP,
+  describeFailure,
   getConditionalAutoSkipReason,
 } from './run-example-starts.mjs';
 
@@ -36,6 +37,24 @@ async function pathExists(filePath) {
 }
 
 describe('repository workflow contracts', () => {
+  it('reports timeouts, signals and exit codes without copying subprocess output', () => {
+    expect(
+      describeFailure({
+        timedOut: true,
+        signal: 'SIGTERM',
+        durationMs: 300000.2,
+        stderr: 'private',
+      }),
+    ).toBe('timed out, SIGTERM, 300000 ms');
+    expect(describeFailure({ signal: 'SIGINT', durationMs: 15 })).toBe(
+      'SIGINT, 15 ms',
+    );
+    expect(describeFailure({ exitCode: 1, durationMs: 10 })).toBe(
+      'exit 1, 10 ms',
+    );
+    expect(describeFailure(new Error('private'))).toBe('exit unknown');
+  });
+
   it('requires manual execution of both host shell aliases without injecting approval', async () => {
     const toolsPackage = JSON.parse(
       await readFile(

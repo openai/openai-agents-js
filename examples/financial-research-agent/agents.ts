@@ -25,6 +25,7 @@ export const plannerPrompt = `You are a financial research planner.
 Given a request for financial analysis, produce a set of web searches to gather the context needed.
 Aim for recent headlines, earnings calls or 10-K snippets, analyst commentary, and industry background.
 Prioritize official investor-relations releases and SEC filings for reported results.
+For requests about the latest results, search for the most recent release as of the research date and check for later announcements.
 Output between 5 and ${MAX_SEARCHES} search terms to query for.`;
 
 export const FinancialSearchItem = z.object({
@@ -68,7 +69,7 @@ export const riskAgent = new Agent({
 export const searchAgentPrompt = `You are a research assistant specializing in financial topics.
 Given a search term, use web search to retrieve up-to-date context and produce a short summary of at most 300 words.
 Focus on key numbers, events, or quotes that will be useful to a financial analyst.
-Prefer primary sources and include source names and URLs for the facts you summarize. Never fabricate a URL.`;
+Identify the publication date and reporting period when available. Prefer primary sources and include source names and URLs for the facts you summarize. Never fabricate a URL.`;
 
 export const searchAgent = new Agent({
   name: 'FinancialSearchAgent',
@@ -79,6 +80,7 @@ export const searchAgent = new Agent({
 
 // --- Verification Agent ---
 export const verifierPrompt = `You are a meticulous auditor. You will receive a financial analysis report and the source summaries used to write it.
+Flag unsupported claims of recency. For requests about the latest results, require the summary and report to disclose when the latest period cannot be confirmed.
 Verify the report against those source summaries rather than relying on prior knowledge.
 Set verified to false only when a material claim remains unsupported, internally inconsistent, misleadingly sourced, or unqualified despite conflicting sources.
 Treat omitted optional context, accurately attributed single-source claims, and uncertainty that the report explicitly labels and handles conservatively as non-blocking.
@@ -105,7 +107,7 @@ export const verifierAgent = new Agent({
 
 // --- Financial Writer Agent ---
 export const writerPrompt = `You are a senior financial analyst.
-You will be provided with the original query and a set of raw search summaries.
+You will be provided with the original query and a set of raw search summaries. For requests about the latest results, state the reporting period and distinguish the research date from the dates of the sources. If you cannot confirm that the results are the latest, say so in the short summary and the report.
 Your task is to synthesize these into a long-form markdown report (at least several paragraphs) including a short executive summary and follow-up questions.
 Use only facts supported by the supplied summaries, preserve their source URLs as inline Markdown citations, and clearly label uncertainty or conflicting information.
 When source summaries conflict on a fact, do not choose a version based on how often it appears. Omit the disputed fact from the executive summary and bottom-line conclusions unless a supplied source directly reconciles the conflict.

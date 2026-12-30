@@ -17,12 +17,12 @@ async function main() {
       "search the web for 'local sports news' and give me 1 interesting update in a sentence.",
     );
     console.log(result.finalOutput);
-    // The New York Giants are reportedly pursuing quarterback Aaron Rodgers after his ...
 
     const messages = result.history;
     messages.push({
       role: 'user',
-      content: 'search the web for more details of the highlighted player.',
+      content:
+        'Search the web for more details about the sports story you just reported.',
     });
 
     const result2 = await run(agent, messages);

@@ -1,3 +1,4 @@
+import { resolveHandoffItem } from '../extensions/handoffFilters';
 import logger from '../logger';
 import {
   RunItemStreamEvent,
@@ -112,7 +113,7 @@ export function addStepToRunResult(
 ): void {
   const skippedItems = options?.skipItems;
   for (const item of step.newStepItems) {
-    if (skippedItems?.has(item)) {
+    if (skippedItems?.has(resolveHandoffItem(item, skippedItems))) {
       continue;
     }
     enqueueRunItemStreamEvent(result, item);

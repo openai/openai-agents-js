@@ -1106,6 +1106,36 @@ it('recovers a live message when cancellation precedes the Session append', asyn
   expect(inputQueue.pendingInput).toEqual([]);
 });
 
+it('preserves saved replies when a filtered handoff removes reasoning and message IDs', async () => {
+  const inputQueue = new RunInputQueue();
+  const session = new MemorySession();
+  const receiver = new ScriptedModel([[assistantMessage('done')]]);
+  const target = new Agent({ name: 'Target', model: receiver });
+  const transfer = handoff(target, { inputFilter: removeAllTools });
+  const model = new ScriptedModel([
+    [
+      { type: 'reasoning', id: 'rs_1', content: [] },
+      assistantMessage('one', { id: 'msg_1' }),
+    ],
+    [functionCall(transfer.toolName, {}, { callId: 'transfer' })],
+  ]);
+  const agent = new Agent({ name: 'Editor', model, handoffs: [transfer] });
+  inputQueue.addInput('detail');
+  await run(agent, 'task', { session, inputQueue });
+  expect(receiver.calls[0].request.input).toEqual([
+    expect.objectContaining({ content: 'task' }),
+    assistantMessage('one'),
+    expect.objectContaining({ content: 'detail' }),
+  ]);
+  expect(await session.getItems()).toMatchObject([
+    { content: 'task' },
+    { type: 'reasoning' },
+    { role: 'assistant', id: 'msg_1' },
+    { content: 'detail' },
+    { role: 'assistant' },
+  ]);
+});
+
 it.each(['normal', 'stream', 'interleaved', 'duplicate'])(
   'keeps saved input ownership when a handoff rebuilds history (%s)',
   async (mode) => {

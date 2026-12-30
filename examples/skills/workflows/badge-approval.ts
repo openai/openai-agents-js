@@ -45,31 +45,38 @@ export async function badges(approve: boolean, model?: Model) {
     instructions: 'Use the badge procedure. Do not retry a rejected request.',
   });
   const runner = new Runner({ tracingDisabled: true });
-  let result = await runner.run(desk, 'Please prepare four event badges.');
-  if (result.interruptions.length) {
-    const state = await RunState.fromString<undefined, typeof desk>(
-      desk,
-      result.state.toString(),
-    );
-    for (const request of state.getInterruptions()) {
-      authorized = false;
-      if (
-        approve &&
-        request.name === 'run_skill_script' &&
-        request.rawItem.type === 'function_call'
-      ) {
-        const input = JSON.parse(request.rawItem.arguments);
-        authorized =
-          input.skill_name === 'badges' &&
-          input.path === 'scripts/render.sql' &&
-          JSON.stringify(input.args) === '["4"]';
-      }
-      if (authorized) state.approve(request);
-      else state.reject(request);
-    }
-    result = await runner.run(desk, state);
+  const result = await runner.run(desk, 'Please prepare four event badges.');
+  const state = await RunState.fromString<undefined, typeof desk>(
+    desk,
+    result.state.toString(),
+  );
+  const requests = state.getInterruptions();
+  if (requests.length !== 1)
+    throw new Error('Expected one badge batch for review.');
+  const [request] = requests;
+  if (
+    approve &&
+    request.name === 'run_skill_script' &&
+    request.rawItem.type === 'function_call'
+  ) {
+    const input = JSON.parse(request.rawItem.arguments);
+    authorized =
+      input.skill_name === 'badges' &&
+      input.path === 'scripts/render.sql' &&
+      JSON.stringify(input.args) === '["4"]';
   }
-  return { authorized, created, answer: result.finalOutput };
+  if (authorized) state.approve(request);
+  else state.reject(request);
+  const resumed = await runner.run(desk, state);
+  // Report the renderer's effect even if the model describes the decision incorrectly.
+  if (resumed.interruptions.length)
+    throw new Error('The badge batch still requires review.');
+  if (!approve)
+    return { authorized, created, answer: 'Badge request rejected.' };
+  if (!created.length) {
+    throw new Error('The badge renderer did not create the approved batch.');
+  }
+  return { authorized, created, answer: `Created badge batch: ${created[0]}` };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
   console.log(await badges(!process.argv.includes('--reject')));

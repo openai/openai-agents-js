@@ -1,5 +1,6 @@
+import assert from 'node:assert/strict';
 import { z } from 'zod';
-import { Agent, run, tool } from '@openai/agents';
+import { Agent, run, tool, type RunItem } from '@openai/agents';
 
 const Weather = z.object({
   city: z.string(),
@@ -22,11 +23,12 @@ const saySomethingTool = tool({
 });
 
 const instructions =
-  'You know everything about the weather. Call get_weather to get the weather first. You must call say_something before final output.';
+  'Call get_weather first. Only after receiving its result, call say_something. Include both results in your final response.';
 
 const agent = new Agent({
   name: 'Data agent',
   instructions,
+  modelSettings: { parallelToolCalls: false },
   toolUseBehavior: { stopAtToolNames: ['get_weather'] },
   outputType: Weather,
   tools: [getWeatherTool, saySomethingTool],
@@ -35,6 +37,7 @@ const agent = new Agent({
 const agent2 = new Agent({
   name: 'Data agent',
   instructions,
+  modelSettings: { parallelToolCalls: false },
   outputType: Weather,
   tools: [getWeatherTool, saySomethingTool],
 });
@@ -42,29 +45,35 @@ const agent2 = new Agent({
 const agent3 = new Agent({
   name: 'Data agent',
   instructions,
+  modelSettings: { parallelToolCalls: false },
   outputType: 'text',
   tools: [getWeatherTool, saySomethingTool],
 });
 
+function showCalls(items: RunItem[], expected: string[]) {
+  const calls = items.flatMap((item) =>
+    item.type === 'tool_call_output_item' &&
+    item.rawItem.type === 'function_call_result'
+      ? [item.rawItem.name]
+      : [],
+  );
+  console.log('Tools called:', calls);
+  assert.deepEqual(calls, expected);
+}
+
 async function main() {
   const input = 'What is the weather in San Francisco?';
   const result = await run(agent, input);
-  const finalOutput = result.finalOutput;
-  // { city: 'San Francisco', result: 'sunny' }
-  console.log(finalOutput);
+  showCalls(result.newItems, ['get_weather']);
+  console.log(result.finalOutput);
 
   const result2 = await run(agent2, input);
-  const finalOutput2 = result2.finalOutput;
-  // {
-  //   city: 'San Francisco',
-  //   result: 'The weather in San Francisco is sunny. Thanks for asking!'
-  // }
-  console.log(finalOutput2);
+  showCalls(result2.newItems, ['get_weather', 'say_something']);
+  console.log(result2.finalOutput);
 
   const result3 = await run(agent3, input);
-  const finalOutput3 = result3.finalOutput;
-  // The weather in San Francisco is sunny. Thanks for asking!
-  console.log(finalOutput3);
+  showCalls(result3.newItems, ['get_weather', 'say_something']);
+  console.log(result3.finalOutput);
 }
 
 main().catch((error) => {
