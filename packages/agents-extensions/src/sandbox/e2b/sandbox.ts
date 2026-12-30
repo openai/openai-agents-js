@@ -210,7 +210,9 @@ export interface E2BSandboxSessionState extends SandboxSessionState {
 
 export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessionState> {
   private sandbox: E2BSandboxInstance;
-  private readonly ptyProcesses = new PtyProcessRegistry();
+  private ptyProcesses = new PtyProcessRegistry();
+  private readonly pendingPtyOperations = new Set<Promise<unknown>>();
+  private ptyStops = 0;
   private readonly activeMountPaths = new Map<string, RcloneMountHandle>();
 
   constructor(args: {
@@ -251,6 +253,31 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
   protected override async execPtyCommand(
     args: ExecCommandArgs,
   ): Promise<string> {
+    const start = Date.now();
+    const registry = this.ptyProcesses;
+    const { sessionId, entry } = await this.trackPtyOperation(
+      this.startPty(args, registry),
+    );
+    return await formatPtyExecUpdate({
+      registry,
+      sessionId,
+      entry,
+      startTime: start,
+      yieldTimeMs: args.yieldTimeMs,
+      maxOutputTokens: args.maxOutputTokens,
+    });
+  }
+
+  private async trackPtyOperation<T>(operation: Promise<T>): Promise<T> {
+    this.pendingPtyOperations.add(operation);
+    try {
+      return await operation;
+    } finally {
+      this.pendingPtyOperations.delete(operation);
+    }
+  }
+
+  private async startPty(args: ExecCommandArgs, registry: PtyProcessRegistry) {
     if (args.runAs) {
       throw new SandboxUnsupportedFeatureError(
         'E2BSandboxClient tty=true does not support runAs because the E2B SDK PTY API does not expose a user option.',
@@ -261,7 +288,18 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
       );
     }
 
-    const pty = this.sandbox.pty;
+    const sandbox = this.sandbox;
+    const assertActive = () => {
+      this.assertSessionUsable();
+      if (this.ptyStops || this.sandbox !== sandbox) {
+        throw new SandboxProviderError(
+          'E2BSandboxClient cannot use a PTY while its sandbox is stopping or has been replaced.',
+          { provider: 'e2b', operation: 'pty' },
+        );
+      }
+    };
+    assertActive();
+    const pty = sandbox.pty;
     if (!pty?.create) {
       throw new SandboxUnsupportedFeatureError(
         'E2BSandboxClient tty=true requires E2B SDK PTY support.',
@@ -272,7 +310,6 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
       );
     }
 
-    const start = Date.now();
     const command = shellCommandForPty(args);
     const entry = createPtyProcessEntry({ tty: true });
     const timeoutMs =
@@ -290,58 +327,59 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
       timeoutMs,
       onData: (data) => appendPtyOutput(entry, data),
     });
-    entry.terminate = async () => {
-      if (handle.kill) {
-        await handle.kill();
-      } else if (pty.kill) {
-        await pty.kill(handle.pid, {
-          requestTimeoutMs: this.state.requestTimeoutMs,
-        });
+    const terminate = async () => {
+      try {
+        if (handle.kill) {
+          await handle.kill();
+        } else if (pty.kill) {
+          await pty.kill(handle.pid, {
+            requestTimeoutMs: this.state.requestTimeoutMs,
+          });
+        }
+      } finally {
+        await handle.disconnect?.();
       }
     };
-    if (!pty.sendInput) {
-      await entry.terminate().catch(() => {});
-      throw new SandboxUnsupportedFeatureError(
-        'E2BSandboxClient tty=true requires E2B SDK PTY stdin support.',
-        {
-          provider: 'e2b',
-          feature: 'tty.stdin',
-        },
-      );
-    }
-    entry.sendInput = async (chars) => {
-      await pty.sendInput!(handle.pid, new TextEncoder().encode(chars), {
-        requestTimeoutMs: this.state.requestTimeoutMs,
-      });
-    };
-    watchPtyOutput(
-      entry,
-      async () => (handle.wait ? await handle.wait() : undefined),
-      (result, error) =>
-        exitCodeFromE2BResult(result) ??
-        exitCodeFromE2BResult(error) ??
-        exitCodeFromE2BResult(handle),
-    );
+    // Output finalization can remove an entry before its kill settles.
+    entry.terminate = () => this.trackPtyOperation(terminate());
     try {
+      if (!pty.sendInput) {
+        throw new SandboxUnsupportedFeatureError(
+          'E2BSandboxClient tty=true requires E2B SDK PTY stdin support.',
+          {
+            provider: 'e2b',
+            feature: 'tty.stdin',
+          },
+        );
+      }
+      entry.sendInput = (chars) => {
+        assertActive();
+        return this.trackPtyOperation(
+          pty.sendInput!(handle.pid, new TextEncoder().encode(chars), {
+            requestTimeoutMs: this.state.requestTimeoutMs,
+          }),
+        );
+      };
+      watchPtyOutput(
+        entry,
+        async () => (handle.wait ? await handle.wait() : undefined),
+        (result, error) =>
+          exitCodeFromE2BResult(result) ??
+          exitCodeFromE2BResult(error) ??
+          exitCodeFromE2BResult(handle),
+      );
       await entry.sendInput(`${command}\n`);
+      assertActive();
     } catch (error) {
       await entry.terminate().catch(() => {});
       throw error;
     }
 
-    const { sessionId, pruned } = this.ptyProcesses.register(entry);
+    const { sessionId, pruned } = registry.register(entry);
     if (pruned) {
       await pruned.terminate?.().catch(() => {});
     }
-
-    return await formatPtyExecUpdate({
-      registry: this.ptyProcesses,
-      sessionId,
-      entry,
-      startTime: start,
-      yieldTimeMs: args.yieldTimeMs,
-      maxOutputTokens: args.maxOutputTokens,
-    });
+    return { sessionId, entry };
   }
 
   protected override exposedPortSource(): string {
@@ -543,59 +581,66 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     delete this.state.exposedPorts;
   }
 
+  private async drainPtys(): Promise<void> {
+    // Include detached cleanups, even if another stop already cleared the registry.
+    while (this.pendingPtyOperations.size) {
+      await Promise.allSettled(this.pendingPtyOperations);
+    }
+    const registry = this.ptyProcesses;
+    // A late output collector must not finalize an ID reused after shutdown.
+    this.ptyProcesses = new PtyProcessRegistry();
+    await registry.terminateAll();
+  }
+
+  private async withPtysStopped(
+    spanName: string,
+    operation: () => Promise<void>,
+  ): Promise<void> {
+    // Block admission before the first async span event and throughout overlapping stops.
+    this.ptyStops++;
+    try {
+      await withSandboxSpan(
+        spanName,
+        { backend_id: 'e2b', sandbox_id: this.state.sandboxId },
+        async () => {
+          await this.drainPtys();
+          await operation();
+        },
+      );
+    } finally {
+      this.ptyStops--;
+    }
+  }
+
   async close(): Promise<void> {
-    await withSandboxSpan(
-      'sandbox.stop',
-      {
-        backend_id: 'e2b',
-        sandbox_id: this.state.sandboxId,
-      },
-      async () => {
-        await this.ptyProcesses.terminateAll();
-        if (this.state.pauseOnExit && canPauseE2BSandbox(this.sandbox)) {
-          await this.pauseOrKillAfterPauseFailure('close');
-          return;
-        }
-        await this.unmountActiveMounts();
-        await this.sandbox.kill();
-      },
-    );
+    await this.withPtysStopped('sandbox.stop', async () => {
+      if (this.state.pauseOnExit && canPauseE2BSandbox(this.sandbox)) {
+        await this.pauseOrKillAfterPauseFailure('close');
+        return;
+      }
+      await this.unmountActiveMounts();
+      await this.sandbox.kill();
+    });
   }
 
   async shutdown(options?: SandboxSessionLifecycleOptions): Promise<void> {
-    await withSandboxSpan(
-      'sandbox.shutdown',
-      {
-        backend_id: 'e2b',
-        sandbox_id: this.state.sandboxId,
-      },
-      async () => {
-        await this.ptyProcesses.terminateAll();
-        if (this.shouldPauseOnCleanup(options)) {
-          return;
-        }
-        await this.unmountActiveMounts();
-      },
-    );
+    await this.withPtysStopped('sandbox.shutdown', async () => {
+      if (this.shouldPauseOnCleanup(options)) {
+        return;
+      }
+      await this.unmountActiveMounts();
+    });
   }
 
   async delete(options?: SandboxSessionLifecycleOptions): Promise<void> {
-    await withSandboxSpan(
-      'sandbox.shutdown',
-      {
-        backend_id: 'e2b',
-        sandbox_id: this.state.sandboxId,
-      },
-      async () => {
-        await this.ptyProcesses.terminateAll();
-        if (this.shouldPauseOnCleanup(options)) {
-          await this.pauseOrKillAfterPauseFailure('cleanup');
-          return;
-        }
-        await this.unmountActiveMounts();
-        await this.sandbox.kill();
-      },
-    );
+    await this.withPtysStopped('sandbox.shutdown', async () => {
+      if (this.shouldPauseOnCleanup(options)) {
+        await this.pauseOrKillAfterPauseFailure('cleanup');
+        return;
+      }
+      await this.unmountActiveMounts();
+      await this.sandbox.kill();
+    });
   }
 
   private shouldPauseOnCleanup(
@@ -657,6 +702,7 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
   }
 
   protected override async forceTerminateAfterFailedPrivilegedManifestTransition(): Promise<void> {
+    // A privileged failure must not wait for pending launches before force termination.
     await this.ptyProcesses.terminateAll().catch(() => {});
     await this.sandbox.kill();
   }
