@@ -1,5 +1,20 @@
 import { UserError } from '../errors';
 import type { RunStreamEvent } from '../events';
+import type { StreamedRunResult } from '../result';
+
+// A cancelled tool stream can still deliver a committed answer or a pending approval.
+export function isUncommittedAgentToolCancellation(
+  result: StreamedRunResult<any, any>,
+): boolean {
+  return (
+    result.cancelled &&
+    !(
+      result.state._currentStep?.type === 'next_step_final_output' &&
+      result.state._currentTurnInProgress === false
+    ) &&
+    !result.interruptions?.length
+  );
+}
 
 export type AgentToolStreamBuffer = {
   maxPendingEvents: number;

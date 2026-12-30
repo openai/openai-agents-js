@@ -7,6 +7,14 @@ export type RunStateSessionTrustedConfig = {
   snapshot?: SnapshotSpec;
 };
 
+// Skip an unreachable save or fork when the caller can resume the failed state.
+export type SnapshotDisposition = () => 'skip' | 'fork' | 'rotate';
+
+// The runner and local provider can load separate ESM and CommonJS copies.
+export const snapshotDispositionKey = Symbol.for(
+  'openai.agents.sandbox.snapshotDisposition',
+);
+
 const runStateSessionTrust = new WeakMap<
   object,
   RunStateSessionTrustedConfig

@@ -1,3 +1,4 @@
+import type { SnapshotDisposition } from '../internal/sessionStateTrust';
 import { cooperativeSignal } from '../../runner/cooperativeCancellation';
 import { refreshPreparedAgentTools } from '../../agentToolConfiguration';
 import type { Agent, AgentOutputType } from '../../agent';
@@ -125,6 +126,11 @@ type SandboxPreparedAgent<TContext> = {
 
 type OwnedSessionCloseTarget = 'all' | ReadonlySet<string>;
 
+type SandboxCleanupOptions = {
+  preserveOwnedSessions: boolean;
+  snapshotDisposition?: SnapshotDisposition;
+};
+
 type SandboxCleanupPlan = {
   ownedSessionCloseTarget?: OwnedSessionCloseTarget;
   afterOwnedSessionClose?: {
@@ -156,8 +162,17 @@ const sandboxAgentIdentitiesByRunState = new WeakMap<
 // A saved entry cannot tell us whether this particular handle has started.
 const pendingAdoptedStarts = new WeakSet<SandboxSessionLike>();
 
+// Inherited agent tools run in a separate runner before the parent outcome is known.
+const inheritedCheckpoint = Symbol.for(
+  'openai.agents.sandbox.inheritedCheckpoint',
+);
+
 export class SandboxRuntimeManager<TContext> {
-  private readonly sandboxConfig?: SandboxRunConfig;
+  private readonly sandboxConfig?: SandboxRunConfig & {
+    [inheritedCheckpoint]?: Array<() => Promise<void>>;
+  };
+  private readonly pausedAgentTools: Array<() => Promise<void>> = [];
+  readonly resumingLocalSandbox: 'current' | 'parent' | undefined;
   private readonly workspaceScope: SandboxWorkspaceScope;
   private readonly traceIncludeSensitiveData: boolean;
   private readonly runState?: RunState<
@@ -217,6 +232,16 @@ export class SandboxRuntimeManager<TContext> {
     this.traceIncludeSensitiveData = args.traceIncludeSensitiveData ?? true;
     this.workspaceScope = new SandboxWorkspaceScope(args.sandboxConfig?.cwd);
     this.runState = args.runState;
+    const backend = args.sandboxConfig?.client?.backendId;
+    if (
+      args.sandboxConfig &&
+      (backend === 'unix_local' || backend === 'docker')
+    ) {
+      if (inheritedCheckpoint in args.sandboxConfig)
+        this.resumingLocalSandbox = 'parent';
+      else if (args.sandboxConfig.sessionState || args.runState)
+        this.resumingLocalSandbox = 'current';
+    }
     const existingIdentityRegistry = args.runState
       ? sandboxAgentIdentitiesByRunState.get(args.runState)
       : undefined;
@@ -331,15 +356,32 @@ export class SandboxRuntimeManager<TContext> {
     );
   }
 
+  agentToolSandboxConfig(): SandboxRunConfig | undefined {
+    if (!this.resumingLocalSandbox) return this.sandboxConfig;
+    const inherited = {
+      ...this.sandboxConfig,
+      [inheritedCheckpoint]: this.pausedAgentTools,
+    };
+    return inherited;
+  }
+
   async cleanup(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
-    options: {
-      preserveOwnedSessions?: boolean;
+    options: Partial<SandboxCleanupOptions> & {
       runFailed?: boolean;
       tracingParent?: Span<any> | Trace;
     } = {},
   ): Promise<void> {
     const preserveOwnedSessions = options.preserveOwnedSessions ?? false;
+    if (
+      preserveOwnedSessions &&
+      state._currentStep?.type === 'next_step_interruption'
+    ) {
+      // The parent forwards only JSON. Keep live teardown with the runner that owns the child.
+      this.sandboxConfig?.[inheritedCheckpoint]?.push(() =>
+        this.releaseUnpublishedSessions(state),
+      );
+    }
     // Cleanup can release the last rejected handle even when it reports an
     // error. Remember the pending retry before changing that registry.
     const failedRetry =
@@ -349,7 +391,16 @@ export class SandboxRuntimeManager<TContext> {
       try {
         const cleanupPlan = await this.planCleanup(
           state,
-          { preserveOwnedSessions },
+          {
+            preserveOwnedSessions,
+            snapshotDisposition:
+              this.resumingLocalSandbox === 'parent'
+                ? () =>
+                    options.snapshotDisposition?.() === 'skip' ? 'skip' : 'fork'
+                : this.resumingLocalSandbox
+                  ? options.snapshotDisposition
+                  : undefined,
+          },
           cleanupSpan,
         );
         await this.executeCleanupPlan(state, cleanupPlan, {
@@ -404,11 +455,20 @@ export class SandboxRuntimeManager<TContext> {
     );
   }
 
+  /** @internal */
+  async releaseUnpublishedSessions(
+    state: RunState<TContext, Agent<TContext, AgentOutputType>>,
+  ): Promise<void> {
+    for (const release of this.pausedAgentTools.splice(0)) await release();
+    const { closeErrors } = await this.closeLivePreservedOwnedSessions(state);
+    if (closeErrors.length) {
+      logger.warn('Failed to release an unpublished sandbox session.');
+    }
+  }
+
   private async planCleanup(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
-    options: {
-      preserveOwnedSessions: boolean;
-    },
+    options: SandboxCleanupOptions,
     tracingParent?: Span<any> | Trace,
   ): Promise<SandboxCleanupPlan> {
     if (this.sessionsByAgentKey.size > 0 || this.failedResumeStart) {
@@ -423,9 +483,7 @@ export class SandboxRuntimeManager<TContext> {
 
   private async planCleanupForActiveSessions(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
-    options: {
-      preserveOwnedSessions: boolean;
-    },
+    options: SandboxCleanupOptions,
   ): Promise<SandboxCleanupPlan> {
     const cleanupPlan: SandboxCleanupPlan = options.preserveOwnedSessions
       ? {}
@@ -457,7 +515,8 @@ export class SandboxRuntimeManager<TContext> {
 
     try {
       await this.runPreStopHooksBeforeRelease();
-      const serializedState = await this.serializeState({
+      let serializedState = await this.serializeState({
+        snapshotDisposition: options.snapshotDisposition,
         preservedOwnedKeys,
         retryKeys,
         releasedKeys:
@@ -465,6 +524,9 @@ export class SandboxRuntimeManager<TContext> {
             ? new Set([...closedAgentKeys, ...this.sessionsByAgentKey.keys()])
             : undefined,
       });
+      // Cancellation during capture can leave no caller to resume a paused workspace.
+      if (options.snapshotDisposition?.() === 'skip')
+        serializedState = undefined;
       state._sandbox = serializedState;
 
       if (options.preserveOwnedSessions && serializedState) {
@@ -2449,6 +2511,7 @@ export class SandboxRuntimeManager<TContext> {
 
   private async serializeState(
     args: {
+      snapshotDisposition?: SnapshotDisposition;
       preservedOwnedKeys?: ReadonlySet<string>;
       retryKeys?: ReadonlySet<string>;
       releasedKeys?: ReadonlySet<string>;
@@ -2517,6 +2580,7 @@ export class SandboxRuntimeManager<TContext> {
           this.sandboxConfig?.options,
         ),
       clientOptions: this.sandboxConfig?.options,
+      snapshotDisposition: args.snapshotDisposition,
       includeOwnedSessions: args.preservedOwnedKeys !== undefined,
       unstartedSessions: pendingAdoptedStarts,
       retryKeys,

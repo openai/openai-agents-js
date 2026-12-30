@@ -1,5 +1,9 @@
 import logger, { logModelAndToolActionWarning } from '../../logger';
 import type { SandboxClient, SandboxClientOptions } from '../client';
+import {
+  snapshotDispositionKey,
+  type SnapshotDisposition,
+} from '../internal/sessionStateTrust';
 import type { Manifest } from '../manifest';
 import {
   assertSandboxSessionStateUsable,
@@ -102,6 +106,7 @@ export async function serializeSandboxRuntimeState(args: {
   trustedManifestForAgentKey?: (agentKey: string) => Manifest | undefined;
   clientOptions?: SandboxClientOptions;
   includeOwnedSessions?: boolean;
+  snapshotDisposition?: SnapshotDisposition;
   unstartedSessions?: WeakSet<SandboxSessionLike>;
   retryKeys?: ReadonlySet<string>;
   releasedKeys?: ReadonlySet<string>;
@@ -180,6 +185,9 @@ export async function serializeSandboxRuntimeState(args: {
       async () =>
         await withExclusiveSandboxStateInspection(session.state, async () => {
           assertSandboxSessionStateUsable(session.state);
+          // Even a provided handoff session can write the resumed agent's named snapshot.
+          const disposition = args.snapshotDisposition;
+          if (disposition?.() === 'skip') return;
           const previous = args.inactiveCheckpoints;
           const persistence =
             !includeOwnedSessions && plans.some((plan) => plan.isOwnedSession)
@@ -270,6 +278,9 @@ export async function serializeSandboxRuntimeState(args: {
               client,
               session.state,
               {
+                ...(disposition
+                  ? { [snapshotDispositionKey]: disposition }
+                  : {}),
                 preserveOwnedSession:
                   plan.isOwnedSession && !!includeOwnedSessions,
                 reuseLiveSession: plan.reuseLiveSession,

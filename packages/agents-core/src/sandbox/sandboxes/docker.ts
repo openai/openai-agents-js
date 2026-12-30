@@ -1677,6 +1677,7 @@ export class DockerSandboxClient implements SandboxClient<
       'DockerSandboxClient',
       state,
       snapshotSpec,
+      options,
     );
     state.snapshotSpec = snapshotSpec;
     if (
