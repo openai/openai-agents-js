@@ -35,6 +35,7 @@ import {
   setDefaultModelProvider,
   Runner,
   RunState,
+  UserError,
   MemorySession,
   defineToolInputGuardrail,
   defineToolOutputGuardrail,
@@ -3753,6 +3754,226 @@ describe('Agent scenarios (examples and docs patterns)', () => {
         .filter((item) => item.rawItem.type === 'hosted_tool_call')
         .map((item) => item.rawItem.id),
     ).toEqual(['parent']);
+  });
+
+  it.each([false, true])(
+    'restores only pending hosted MCP servers after partial approval (nested=%s)',
+    async (nested) => {
+      const server = (serverLabel: string) =>
+        hostedMcpTool({
+          serverLabel,
+          serverUrl: 'https://example.com/mcp',
+          requireApproval: 'always',
+        });
+      const model = new ScriptedModel([
+        [
+          hostedMcpApprovalRequest('request-a', 'first', 'lookup', 'item-a'),
+          hostedMcpApprovalRequest('request-b', 'second', 'lookup', 'item-b'),
+        ],
+        [textMessage('done')],
+      ]);
+      const parent = new ScriptedModel([
+        [functionToolCall('delegate', '{"input":"lookup"}')],
+        [textMessage('done')],
+      ]);
+      function root(...labels: string[]) {
+        const agent = new Agent({
+          name: 'worker',
+          model,
+          tools: labels.map(server),
+        });
+        return nested
+          ? new Agent({
+              name: 'manager',
+              model: parent,
+              tools: [
+                agent.asTool({
+                  toolName: 'delegate',
+                  toolDescription: 'Look up records.',
+                }),
+              ],
+            })
+          : agent;
+      }
+
+      const agent = root('first', 'second');
+      const paused = await run(agent, 'lookup');
+      expect(paused.interruptions).toHaveLength(2);
+      await expect(
+        RunState.fromString(root('renamed', 'second'), paused.state.toString()),
+      ).rejects.toThrow(UserError);
+      paused.state.reject(paused.interruptions[0], { message: 'Declined' });
+      await expect(
+        RunState.fromString(root('second'), paused.state.toString()),
+      ).rejects.toThrow(UserError);
+
+      const partial = await run(agent, paused.state, { stream: true });
+      await partial.completed;
+      expect(partial.interruptions).toHaveLength(1);
+      const saved = partial.state.toString();
+      await expect(RunState.fromString(root('first'), saved)).rejects.toThrow(
+        UserError,
+      );
+      const current = root('second');
+      const restored = await RunState.fromString(current, saved);
+      expect(
+        restored
+          .getInterruptions()
+          .map((item) => item.rawItem.providerData?.id),
+      ).toEqual(['request-b']);
+      expect(model.calls).toHaveLength(1);
+      restored.approve(restored.getInterruptions()[0]);
+      await expect(
+        RunState.fromString(root(), restored.toString()),
+      ).rejects.toThrow(UserError);
+      const result = await run(current, restored);
+      expect(result.finalOutput).toBe('done');
+      expect(parent.calls).toHaveLength(nested ? 2 : 0);
+      expect(model.calls).toHaveLength(2);
+      const input = model.lastCall!.request.input;
+      expect(
+        Array.isArray(input) &&
+          input.flatMap((item) =>
+            item.type === 'hosted_tool_call' &&
+            item.name === 'mcp_approval_response'
+              ? [item.providerData]
+              : [],
+          ),
+      ).toEqual([
+        {
+          approval_request_id: 'request-a',
+          approve: false,
+          reason: 'Declined',
+        },
+        { approval_request_id: 'request-b', approve: true },
+      ]);
+    },
+  );
+
+  it('restores a nested hosted MCP approval supplied by client tool search', async () => {
+    const search = vi.fn(async () =>
+      hostedMcpTool({
+        serverLabel: 'records',
+        serverUrl: 'https://example.com/mcp',
+        requireApproval: 'always',
+      }),
+    );
+    const model = new ScriptedModel([
+      [
+        {
+          type: 'tool_search_call',
+          id: 'search',
+          status: 'completed',
+          arguments: {},
+          providerData: { call_id: 'search', execution: 'client' },
+        },
+      ],
+      [hostedMcpApprovalRequest('request', 'records', 'lookup')],
+      [textMessage('done')],
+    ]);
+    const worker = new Agent({
+      name: 'worker',
+      model,
+      tools: [
+        attachClientToolSearchExecutor(
+          {
+            type: 'hosted_tool',
+            name: 'tool_search',
+            providerData: { type: 'tool_search', execution: 'client' },
+          },
+          search,
+        ),
+      ],
+    });
+    const agent = new Agent({
+      name: 'manager',
+      model: new ScriptedModel([
+        [functionToolCall('delegate', '{"input":"lookup"}')],
+        [textMessage('done')],
+      ]),
+      tools: [
+        worker.asTool({
+          toolName: 'delegate',
+          toolDescription: 'Look up records.',
+        }),
+      ],
+    });
+    const first = await run(agent, 'lookup');
+    expect(first.interruptions).toHaveLength(1);
+    const saved = first.state.toString();
+    search.mockClear();
+    const restored = await RunState.fromString(agent, saved);
+    expect(search).not.toHaveBeenCalled();
+    restored.approve(restored.getInterruptions()[0]);
+    await run(agent, restored);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(model.calls).toHaveLength(3);
+  });
+
+  it('does not restore a removed child server from a superseded search output', async () => {
+    const records = hostedMcpTool({
+      serverLabel: 'records',
+      serverUrl: 'https://example.com/mcp',
+      requireApproval: 'always',
+    });
+    const search = attachClientToolSearchExecutor(
+      {
+        type: 'hosted_tool',
+        name: 'tool_search',
+        providerData: { type: 'tool_search', execution: 'client' },
+      },
+      () => [],
+    );
+    const providerData = { execution: 'client', call_id: 'search' };
+    const model = new ScriptedModel([
+      [
+        {
+          type: 'tool_search_call',
+          id: 'search',
+          status: 'completed',
+          arguments: {},
+          providerData,
+        },
+        {
+          type: 'tool_search_output',
+          id: 'first',
+          status: 'completed',
+          tools: [records.providerData],
+          providerData,
+        },
+        {
+          type: 'tool_search_output',
+          id: 'last',
+          status: 'completed',
+          tools: [],
+          providerData,
+        },
+        hostedMcpApprovalRequest('request', 'records', 'lookup'),
+      ],
+    ]);
+    const worker = new Agent({
+      name: 'worker',
+      model,
+      tools: [search, records],
+    });
+    const parent = new Agent({
+      name: 'manager',
+      model: new ScriptedModel([
+        [functionToolCall('delegate', '{"input":"lookup"}')],
+      ]),
+      tools: [
+        worker.asTool({
+          toolName: 'delegate',
+          toolDescription: 'Look up records.',
+        }),
+      ],
+    });
+    const first = await run(parent, 'lookup');
+    expect(first.interruptions).toHaveLength(1);
+    const saved = first.state.toString();
+    await RunState.fromString(parent, saved);
+    worker.tools = [search];
+    await expect(RunState.fromString(parent, saved)).rejects.toThrow(UserError);
   });
 
   it('keeps hosted MCP approvals server-scoped in nested agent resumes', async () => {

@@ -7664,12 +7664,7 @@ function responseOwners(
   if (!transfers.size) return owners;
 }
 
-function mayHaveSearchedOwner(
-  state: z.infer<typeof approvalHistory>,
-  pendingCallId?: string,
-): boolean {
-  // Empty and unused results cannot have supplied an approval owner.
-  // Missing or conflicting history still requires independent proof.
+function serializedClientSearchHistory(state: z.infer<typeof approvalHistory>) {
   const history = createClientSearchHistory<
     string,
     { rawItem: protocol.ToolSearchOutputItem }
@@ -7683,10 +7678,21 @@ function mayHaveSearchedOwner(
       continue;
     const agent = item.agent.identity ?? item.agent.name;
     if (item.type === 'tool_search_call_item') {
-      if (!getToolSearchMatchKey(item.rawItem)) return true;
+      if (!getToolSearchMatchKey(item.rawItem)) return;
       history.addCall(agent, item.rawItem);
-    } else if (!history.addOutput(agent, item)) return true;
+    } else if (!history.addOutput(agent, item)) return;
   }
+  return history;
+}
+
+function mayHaveSearchedOwner(
+  state: z.infer<typeof approvalHistory>,
+  pendingCallId?: string,
+): boolean {
+  // Empty and unused results cannot have supplied an approval owner.
+  // Missing or conflicting history still requires independent proof.
+  const history = serializedClientSearchHistory(state);
+  if (!history) return true;
   // Generated items include both SDK-generated and model-supplied results.
   // A search can only provide a binding once its output actually appears.
   const effective = new Map<
@@ -8599,6 +8605,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
             interruptions,
           );
           preparedAgentToolResumes.set(run, prepared);
+        } else {
+          validatePendingHostedMcpServers(bound.current, bound.state);
         }
       }
     }
@@ -9933,6 +9941,36 @@ function getPendingAgentToolRunKey(toolName: string, callId: string): string {
   return `${toolName}:${callId}`;
 }
 
+// Check static registrations before a missing server can become a handled
+// agent-tool error. Leave client search and local tool discovery to the child.
+function validatePendingHostedMcpServers(
+  agent: Agent<any, any>,
+  child: z.infer<typeof SerializedRunState>,
+) {
+  const servers = hostedMcpToolsByLabel(agent.tools);
+  const missing = pendingRequests(child).flatMap(({ request }) => {
+    const label = getHostedMcpApprovalRequestIdentity(
+      request.rawItem,
+    )?.serverLabel;
+    return label && !servers.has(label) ? [label] : [];
+  });
+  if (!missing.length) return;
+  const owner = child.currentAgent.identity ?? child.currentAgent.name;
+  const history = serializedClientSearchHistory(child);
+  for (const label of missing) {
+    if (
+      !history?.occurrences.some(
+        ({ pendingCall, output }) =>
+          pendingCall.agent === owner &&
+          output &&
+          getSerializedRuntimeToolKeys(output.rawItem).has(`mcp:${label}`),
+      )
+    ) {
+      throw new UserError(`MCP tool ${label} not found`);
+    }
+  }
+}
+
 // Restore the selected invocation in an isolated context. Execution reuses
 // this exact selection, including call-specific tools supplied by searches.
 async function preparePendingAgentTool<TContext>(
@@ -10667,6 +10705,19 @@ function unresolvedFunctionTool<TContext>(
   };
 }
 
+function hostedMcpToolsByLabel(allTools: Tool<any>[]) {
+  return new Map(
+    allTools
+      .filter(
+        (tool): tool is HostedMCPTool =>
+          tool.type === 'hosted_tool' &&
+          tool.name === 'hosted_mcp' &&
+          tool.providerData?.type === 'mcp',
+      )
+      .map((tool) => [tool.providerData.server_label, tool]),
+  );
+}
+
 async function deserializeProcessedResponse<TContext = UnknownContext>(
   agentMap: Map<string, Agent<any, any>>,
   state: RunState<TContext, Agent<any, any>>,
@@ -10713,16 +10764,7 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
 
     return undefined;
   };
-  const mcpTools = new Map(
-    allTools
-      .filter(
-        (tool): tool is HostedMCPTool =>
-          tool.type === 'hosted_tool' &&
-          tool.name === 'hosted_mcp' &&
-          tool.providerData?.type === 'mcp',
-      )
-      .map((tool) => [tool.providerData.server_label, tool]),
-  );
+  const mcpTools = hostedMcpToolsByLabel(allTools);
   const enabledHandoffs = options.executionHandoffs
     ? options.executionHandoffs
     : await currentAgent.getEnabledHandoffs(state._context);
@@ -10920,7 +10962,7 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
     }),
     mcpApprovalRequests: (
       serializedProcessedResponse.mcpApprovalRequests ?? []
-    ).map((approvalRequest) => {
+    ).flatMap((approvalRequest) => {
       const rawItem = approvalRequest.requestItem
         .rawItem as unknown as protocol.HostedToolCallItem;
       const rawServerLabel = rawItem.providerData?.server_label;
@@ -10938,6 +10980,19 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
 
       const mcpTool = mcpTools.get(serverLabel);
       if (!mcpTool) {
+        // A partial turn keeps answered requests in the plan. A decision alone
+        // cannot replace the server until its response is committed to history.
+        const callId = getToolInvocationCallId(rawItem);
+        if (
+          callId &&
+          state._preflightToolInvocation(
+            currentAgent,
+            callId,
+            getToolInvocationFingerprint(rawItem.name, rawItem),
+          )
+        ) {
+          return [];
+        }
         throw new UserError(`MCP tool ${serverLabel} not found`);
       }
 

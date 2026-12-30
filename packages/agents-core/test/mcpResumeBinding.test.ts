@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   Agent,
   handoff,
+  hostedMcpTool,
   defineToolInputGuardrail,
   ToolGuardrailFunctionOutputFactory,
   RunContext,
@@ -1616,11 +1617,13 @@ describe('local MCP tool approval', () => {
     strict = true,
     deep = false,
     args = raw,
+    siblings = [],
   }: {
     tools?: Agent['tools'];
     strict?: boolean;
     deep?: boolean;
     args?: string;
+    siblings?: protocol.ModelItem[];
   }) {
     const booking = server(
       'streamable-http: https://example.test/mcp?region=east',
@@ -1629,7 +1632,9 @@ describe('local MCP tool approval', () => {
     booking.cacheToolsList = false;
     booking.toolFilter = async ({ runContext }) =>
       (runContext.context as { nested?: boolean })?.nested === true;
-    const child = agent(tools, [[{ ...call(), arguments: args }]]).clone({
+    const child = agent(tools, [
+      [{ ...call(), arguments: args }, ...siblings],
+    ]).clone({
       name: 'Booking',
       mcpServers: [booking],
       mcpConfig: { convertSchemasToStrict: strict, toolNeedsApproval: true },
@@ -1651,6 +1656,52 @@ describe('local MCP tool approval', () => {
     const parent = lookup(target, 'parent', true);
     return { booking, child, parent };
   }
+
+  it('keeps local MCP approval checks live alongside a nested hosted request', async () => {
+    const hosted = hostedMcpTool({
+      serverLabel: 'records',
+      serverUrl: 'https://example.test/mcp',
+      requireApproval: 'always',
+    });
+    const { booking, child, parent } = bookingWithNulls({
+      tools: [hosted],
+      siblings: [
+        {
+          id: 'approval',
+          type: 'hosted_tool_call',
+          name: 'mcp_approval_request',
+          status: 'completed',
+          providerData: {
+            type: 'mcp_approval_request',
+            id: 'approval',
+            server_label: 'records',
+            name: 'lookup',
+            arguments: '{}',
+          },
+        },
+      ],
+    });
+    const first = await execute(parent, 'book', false);
+    expect(first.interruptions).toHaveLength(2);
+    const saved = first.state.toString();
+    const restored = await RunState.fromString(parent, saved);
+    for (const item of restored.getInterruptions()) restored.approve(item);
+    child.mcpConfig.convertSchemasToStrict = false;
+    const blocked = await execute(parent, restored, false);
+    expect(booking.callTool).not.toHaveBeenCalled();
+    expect(blocked.finalOutput).toBe(
+      'An error occurred while running the tool.',
+    );
+
+    child.mcpConfig.convertSchemasToStrict = true;
+    vi.mocked(booking.listTools).mockRejectedValue(new Error('offline'));
+    const offline = await RunState.fromString(parent, saved);
+    const local = offline
+      .getInterruptions()
+      .find((item) => item.rawItem.type === 'function_call')!;
+    expect(() => offline.approve(local)).toThrow(/restore/i);
+    offline.reject(local);
+  });
 
   it.each([false, true])(
     'restores a strict MCP approval discovered in the child context (deep=%s)',
