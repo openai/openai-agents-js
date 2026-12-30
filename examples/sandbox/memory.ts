@@ -6,7 +6,10 @@ import {
   SandboxAgent,
   shell,
 } from '@openai/agents/sandbox';
-import { UnixLocalSandboxClient } from '@openai/agents/sandbox/local';
+import {
+  UnixLocalSandboxClient,
+  type UnixLocalSandboxSession,
+} from '@openai/agents/sandbox/local';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +20,8 @@ import {
   runExampleMain,
 } from './support.ts';
 
+const SUMMARY_PATH = 'memories/memory_summary.md';
+const SUMMARY_HEADING = '# Memory Summary';
 const FIRST_PROMPT =
   'Inspect the workspace, fix the invoice total bug in src/acme_metrics/report.mjs, run node --test, and update the existing memories/MEMORY.md plus memories/memory_summary.md files with the bug, root cause, changed file, and verification command.';
 const SECOND_PROMPT =
@@ -65,12 +70,33 @@ test('formatInvoiceTotal applies the tax rate', () => {
         type: 'file',
         content: '# Workspace Memory\n\n',
       },
-      'memories/memory_summary.md': {
+      [SUMMARY_PATH]: {
         type: 'file',
-        content: '# Memory Summary\n\n',
+        content: `${SUMMARY_HEADING}\n\n`,
       },
     },
   });
+}
+
+async function checkResumedMemory(session: UnixLocalSandboxSession) {
+  let bytes: Uint8Array;
+  try {
+    // Read the same prefix that the memory capability uses for instructions.
+    bytes = await session.readFile({ path: SUMMARY_PATH, maxBytes: 1_000_000 });
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      throw new Error(`${SUMMARY_PATH} is missing after resume.`);
+    }
+    throw new Error(`Could not read ${SUMMARY_PATH} after resume.`);
+  }
+
+  const summary = new TextDecoder().decode(bytes).trim();
+  if (!summary) {
+    throw new Error(`${SUMMARY_PATH} is empty after resume.`);
+  }
+  if (summary === SUMMARY_HEADING) {
+    throw new Error(`${SUMMARY_PATH} contains only the initial heading.`);
+  }
 }
 
 async function main() {
@@ -125,6 +151,7 @@ async function main() {
       await resumableClient.deserializeSessionState(serializedState),
     );
 
+    await checkResumedMemory(resumedSession);
     const second = await run(agent, SECOND_PROMPT, {
       maxTurns: 30,
       sandbox: { session: resumedSession },
