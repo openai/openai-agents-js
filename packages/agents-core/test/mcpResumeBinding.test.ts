@@ -1566,6 +1566,7 @@ describe('local MCP tool approval', () => {
     expect(JSON.parse(item.arguments!)).toStrictEqual({ note: null });
     if (item.rawItem.type !== 'function_call')
       throw new Error('Expected function call');
+    expect(item.getPreparedArguments()).toBeUndefined();
     item.rawItem.arguments += ' ';
     state.approve(item);
     child.tools = [await converted(source, false)];

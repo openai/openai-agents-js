@@ -1,7 +1,8 @@
-import { randomUUID } from '@openai/agents-core/_shims';
+import { isProxy, randomUUID } from '@openai/agents-core/_shims';
 import { Agent } from './agent';
 import { sameToolArguments, stableStringify } from './toolInvocation';
 import type { FunctionTool } from './tool';
+import { snapshotPreparedArguments } from './utils/functionToolApproval';
 import { toSmartString } from './utils/smartString';
 import * as protocol from './types/protocol';
 import {
@@ -390,6 +391,79 @@ export function bindMcpApprovalArguments(
   mcpApprovalArguments.set(item, { raw, normalized });
 }
 
+// Compare the invocation without reading application getters on model output.
+function approvalCallFields(call: protocol.FunctionCallItem) {
+  try {
+    if (isProxy?.(call) !== false) return undefined;
+    const field = (key: string) =>
+      Object.getOwnPropertyDescriptor(call, key)?.value;
+    const namespace = Object.getOwnPropertyDescriptor(call, 'namespace');
+    if (
+      field('type') !== 'function_call' ||
+      (namespace && !('value' in namespace))
+    )
+      return undefined;
+    const fields = [field('arguments'), field('callId'), field('name')];
+    if (!fields.every((field) => typeof field === 'string')) return undefined;
+    return [...fields, namespace?.value];
+  } catch {
+    return undefined;
+  }
+}
+
+// Keep sensitive defaults off the item itself, including enumerable state and JSON.
+const preparedArguments = new WeakMap<
+  RunToolApprovalItem,
+  {
+    call: RunToolApprovalItem['rawItem'];
+    fields: (string | undefined)[];
+    value: Record<string, unknown>;
+  }
+>();
+
+/** @internal Bind the original invocation before the policy or guardrails can yield. */
+export function capturePreparedArguments(
+  call: protocol.FunctionCallItem,
+  input: string,
+  value: unknown,
+  staticApproval: boolean,
+) {
+  const fields = approvalCallFields(call);
+  if (!fields || fields[0] !== input) return undefined;
+  // Sibling calls can reuse a static transform's object. Conditional preparation
+  // already isolated its value, so only copy it if we publish an approval.
+  const captured = staticApproval
+    ? snapshotPreparedArguments(value)
+    : undefined;
+  return (item: RunToolApprovalItem) => {
+    const snapshot = staticApproval
+      ? captured
+      : snapshotPreparedArguments(value);
+    if (snapshot)
+      preparedArguments.set(item, { call, fields, value: snapshot });
+  };
+}
+
+function getPreparedView(item: RunToolApprovalItem) {
+  const view = preparedArguments.get(item);
+  if (!view) return undefined;
+  const call = Object.getOwnPropertyDescriptor(item, 'rawItem')?.value;
+  if (call !== view.call) return undefined;
+  const fields = approvalCallFields(call);
+  return fields?.every((field, i) => field === view.fields[i])
+    ? view
+    : undefined;
+}
+
+/** @internal Preserve the original binding when returning a detached interruption. */
+export function copyPreparedArguments(
+  source: RunToolApprovalItem,
+  target: RunToolApprovalItem,
+) {
+  const view = getPreparedView(source);
+  if (view) preparedArguments.set(target, { ...view, call: target.rawItem });
+}
+
 export class RunToolApprovalItem extends RunItemBase {
   public readonly type = 'tool_approval_item' as const;
 
@@ -438,6 +512,26 @@ export class RunToolApprovalItem extends RunItemBase {
       return args;
     }
     return 'arguments' in this.rawItem ? this.rawItem.arguments : undefined;
+  }
+
+  /**
+   * Returns a fresh copy of the normalized function arguments when the runner
+   * requested approval. Compare with `arguments` only for authorized reviewers:
+   * defaults and transformed values can contain sensitive data.
+   *
+   * This snapshot does not bind execution. Resuming can validate again or select
+   * a different tool. Returns undefined after JSON restoration, for other tool
+   * kinds, or when the input cannot be safely copied as a plain JSON object.
+   * Previewing arguments requires runtime support for detecting proxies (Node.js).
+   */
+  getPreparedArguments(): Record<string, unknown> | undefined {
+    const view = getPreparedView(this);
+    if (!view) return undefined;
+    try {
+      return structuredClone(view.value);
+    } catch {
+      return undefined;
+    }
   }
 
   toJSON() {

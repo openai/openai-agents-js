@@ -40,6 +40,7 @@ import {
   RunInputItem,
   RunItem,
   bindMcpApprovalArguments,
+  copyPreparedArguments,
   containsNullArgument,
   RunToolApprovalItem,
   RunToolCallItem,
@@ -2795,6 +2796,7 @@ function cloneInterruptionSnapshot(
     interruption.functionToolStateKey,
   );
   bindMcpApprovalArguments(snapshot, interruption);
+  copyPreparedArguments(interruption, snapshot);
   return snapshot;
 }
 
