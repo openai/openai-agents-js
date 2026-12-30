@@ -25,7 +25,7 @@ You define the workspace around the data the agent needs. A fresh workspace can 
 - `Manifest` declares the desired starting contents and layout for a fresh sandbox workspace, including files, repos, mounts, and environment.
 - A sandbox session is the live execution environment where commands run and files change.
 - The `sandbox` run option decides how the run gets that sandbox session, for example by injecting one directly, reconnecting from serialized sandbox session state, or creating a fresh sandbox session through a sandbox client.
-- Saved sandbox state and snapshots let later runs reconnect to prior work or seed a fresh sandbox session from saved contents.
+- Saved sandbox session state lets a client resume work. A snapshot can supply the workspace files when the original workspace is gone.
 
 `Manifest` defines the starting contents for a new sandbox workspace. It does not describe the current files in every live sandbox, because reused sessions, serialized session state, and snapshots can all provide or change the workspace at run time.
 
@@ -58,7 +58,7 @@ A sandbox run combines an agent definition with per-run sandbox configuration. T
   <span aria-hidden="true">→</span>
   <div>
     <strong>Saved state</strong>
-    <span>Resume later or seed a fresh workspace</span>
+    <span>Resume work in a later run</span>
   </div>
 </div>
 
@@ -68,7 +68,7 @@ Think about the lifecycle in three phases:
 
 1. Define the agent and starting workspace contents with `SandboxAgent`, `Manifest`, and capabilities.
 2. Execute a run by giving `run()` or `Runner` a `sandbox` run option that injects, resumes, or creates the sandbox session.
-3. Continue later from runner-managed `RunState`, explicit sandbox `sessionState`, or a saved workspace snapshot.
+3. Continue later with runner-managed `RunState` or explicit sandbox `sessionState`.
 
 If shell access is only one occasional tool, start with hosted shell in the [Tools guide](/openai-agents-js/guides/tools). Reach for sandbox agents when workspace management, sandbox client choice, or sandbox-session resume behavior are part of the design.
 
@@ -80,7 +80,7 @@ Sandbox agents are a good fit for workspace-centric workflows, for example:
 - **Document processing and editing**: extract information from a user's financial documents and create a completed tax-form draft.
 - **File-grounded review or analysis**: check onboarding packets, generated reports, or artifact bundles before answering.
 - **Isolated multi-agent patterns**: give each reviewer or coding sub-agent its own workspace.
-- **Multi-step workspace tasks**: fix a bug in one run and add a regression test later, or resume from snapshot or sandbox session state.
+- **Multi-step workspace tasks**: fix a bug in one run and resume the workspace to add a regression test later.
 
 If you do not need access to files or a living filesystem, keep using `Agent`. If shell access is just one occasional capability, add hosted shell; if the workspace boundary itself is part of the feature, use sandbox agents.
 
@@ -96,7 +96,7 @@ In most cases, the `SandboxAgent` definition stays the same while the sandbox cl
 | --- | --- | --- |
 | Agent definition | `SandboxAgent`, `Manifest`, capabilities | What agent will run, and what fresh-session workspace contract should it start from? |
 | Sandbox execution | `sandbox` run option, the sandbox client, and the live sandbox session | How does this run get a live sandbox session, and where does the work execute? |
-| Saved sandbox state | `RunState` sandbox payload, `sessionState`, and snapshots | How does this workflow reconnect to prior sandbox work or seed a fresh sandbox session from saved contents? |
+| Saved sandbox state | `RunState` sandbox payload, `sessionState`, and snapshots | How can a later run recover the workspace? |
 
 The main SDK pieces map onto those layers like this:
 
@@ -107,8 +107,8 @@ The main SDK pieces map onto those layers like this:
 | `Capability` | Sandbox-native behavior | Which tools, instruction fragments, or runtime behavior should attach to this agent? |
 | `sandbox` run option | Per-run sandbox client and sandbox-session source | Should this run inject, resume, or create a sandbox session? |
 | `RunState` | Runner-managed saved sandbox state | Am I resuming a prior runner-managed workflow and carrying its sandbox state forward automatically? |
-| `sandbox.sessionState` | Explicit serialized sandbox session state | Do I want to resume from sandbox state I already serialized outside `RunState`? |
-| `sandbox.snapshot` | Saved workspace contents for fresh sandbox sessions | Should a new sandbox session start from saved files and artifacts? |
+| `sandbox.sessionState` | Session state for the sandbox client | Do I have session state to resume outside `RunState`? |
+| `sandbox.snapshot` | Workspace snapshot settings | Where should the client save workspace files? |
 
 A practical design order is:
 
@@ -141,7 +141,7 @@ These are the sandbox-specific options on top of the usual `Agent` fields:
 | `capabilities` | Sandbox-native tools and behavior that should travel with this agent. |
 | `runAs` | User identity for model-facing sandbox tools such as shell commands, file reads, and patches. |
 
-Sandbox client choice, sandbox-session reuse, manifest override, and snapshot selection belong in the `sandbox` run option, not on the agent.
+Choose the sandbox client, session source, manifest override, and snapshot settings in the `sandbox` run option.
 
 ### `defaultManifest`
 
@@ -240,9 +240,12 @@ If you also need file-level sharing rules, combine users with manifest groups an
 
 ### SnapshotSpec
 
-`SnapshotSpec` tells a fresh sandbox session where saved workspace contents should be restored from and persisted back to. It is the snapshot policy for the sandbox workspace, while `sessionState` is the serialized connection state for resuming a specific sandbox backend.
+For UnixLocal and Docker, the `SnapshotSpec` you pass as `sandbox.snapshot` controls how the client saves workspace files when it serializes session state. A fresh session starts from the manifest by default.
 
-Use local snapshots for local durable snapshots and remote snapshots when your app provides a remote snapshot client. Mounted and ephemeral paths are not copied into snapshots as durable workspace contents. During hydration, the SDK rejects archive members that overlap any protected mounted or ephemeral path before writing the archive into the workspace. If the workspace root itself is ephemeral, only an empty archive can be hydrated.
+- A local snapshot uses a new directory and ID for each save. `baseDir` selects the parent directory.
+- A remote snapshot uses a store supplied by your application. If you specify an `id`, the client passes it to the store when saving. Reusing an ID alone can overwrite saved files without loading them first.
+
+To recover saved files, [resume from session state](#resume-from-session-state). Mounted and ephemeral paths are excluded from snapshots. Keep these paths and their contents out of workspace archives you restore. If the workspace root itself is ephemeral, use only an empty archive.
 
 ### Sandbox lifecycle
 
@@ -356,7 +359,7 @@ These options decide whether the runner should reuse, resume, or create the sand
 | --- | --- | --- |
 | `client` | You want the runner to create, resume, and clean up sandbox sessions for you. | Required unless you provide a live sandbox `session`. |
 | `session` | You already created a live sandbox session yourself. | The caller owns lifecycle; the runner reuses that live sandbox session. |
-| `sessionState` | You have serialized sandbox session state but not a live sandbox session object. | Requires `client`; the runner resumes from that explicit state as an owning session. |
+| `sessionState` | You have session state from the sandbox client. | Requires `client`. The runner manages the resumed session. |
 
 ### Working directory
 
@@ -371,7 +374,7 @@ These options only matter when the runner is creating a fresh sandbox session:
 | Option | Use it when | Notes |
 | --- | --- | --- |
 | `manifest` | You want a one-off fresh-session workspace override. | Accepts a `Manifest` or manifest init object. Falls back to `agent.defaultManifest` when omitted. |
-| `snapshot` | A fresh sandbox session should be seeded from a snapshot. | Useful for resume-like flows or remote snapshot clients. |
+| `snapshot` | You want to configure workspace storage. | For UnixLocal and Docker, reusing the same settings alone does not restore saved files. |
 | `options` | The sandbox client needs creation-time options. | Common for Docker images, provider timeouts, and similar client-specific settings. |
 
 `concurrencyLimits` controls how much sandbox materialization work can run in parallel. Use `manifestEntries` and `localDirFiles` when large manifests or local directory copies need tighter resource control.
@@ -410,11 +413,17 @@ Inject a live sandbox session when you need explicit lifecycle control, post-run
 
 ### Resume from session state
 
-If you already serialized sandbox state outside `RunState`, let the runner reconnect from that state with `sandbox: { client, sessionState }`. Use this when sandbox state lives in your own storage or job system and you want `Runner` to resume from it directly.
+If your application manages a UnixLocal or Docker session, save the result of `await client.serializeSessionState(session.state)` before closing the session. When you need the workspace again, use `await client.deserializeSessionState(savedState)` to reconstruct `sessionState`. Pass `sandbox: { client, sessionState }` to the runner or [resume directly with the client](/openai-agents-js/guides/sandbox-agents/clients#resume-and-snapshots).
 
 ### Start from a snapshot
 
-Seed a new sandbox from saved files and artifacts with `sandbox: { client, snapshot }`. Use this when a fresh run should start from saved workspace contents rather than only `agent.defaultManifest`.
+If you have session state that references a snapshot, [resume from that state](#resume-from-session-state). The client can restore the files even if the original workspace is gone.
+
+To copy just the workspace files into a separate UnixLocal or Docker session, use a workspace archive. Restoring an archive replaces the destination workspace contents, including files staged from the manifest.
+
+1. Before closing the source session, save the bytes returned by `await session.persistWorkspace()` as `archive`.
+2. Create `newSession` with `await client.create({ manifest })`. In a `try` block, call `await newSession.hydrateWorkspace(archive)` before running the agent.
+3. Run the agent with `sandbox: { session: newSession }` in the same block. Call `await newSession.close()` in `finally` so cleanup also runs if restoration or the run fails.
 
 ### Load skills from Git
 

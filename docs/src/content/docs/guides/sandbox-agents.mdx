@@ -52,7 +52,8 @@ Once the basic run works, the choices most people reach for next are:
 - `capabilities`: sandbox-native tools such as filesystem editing/image inspection, shell, skills, memory, and compaction.
 - `runAs`: the sandbox user identity for model-facing tools.
 - `sandbox.client`: the sandbox backend.
-- `sandbox.session`, `sandbox.sessionState`, or `sandbox.snapshot`: how later runs reconnect to prior work.
+- `sandbox.session` reuses a live sandbox. `sandbox.sessionState` lets the client resume prior work.
+- `sandbox.snapshot` configures how the sandbox client saves workspace files.
 
 ## Where to go next
 
