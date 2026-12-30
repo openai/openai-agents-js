@@ -130,10 +130,11 @@ def regular(fd, path):
         raise OSError(errno.EINVAL, "Sandbox path is not a regular file", path)
     return info
 
-def output_file(fd, limit=None):
+def output_file(fd, limit=None, truncate=False):
     count = 0
     while True:
-        data = os.read(fd, 65536)
+        size = min(65536, limit - count) if truncate and limit is not None else 65536
+        data = os.read(fd, size)
         if not data:
             return
         count += len(data)
@@ -399,7 +400,15 @@ def run(request):
             fd = os.open(name, DIRECTORY, dir_fd=directory)
         try:
             with os.scandir(fd) as entries:
-                result = [{"name": entry.name, "type": "dir" if entry.is_dir(follow_symlinks=False) else "file" if entry.is_file(follow_symlinks=False) else "other"} for entry in entries]
+                names = request.get("names")
+                limit = request.get("limit")
+                result = []
+                for entry in entries:
+                    if names is not None and entry.name not in names:
+                        continue
+                    if limit is not None and len(result) >= limit:
+                        raise OSError(errno.EFBIG, "Too many sandbox directory entries", path)
+                    result.append({"name": entry.name, "type": "dir" if entry.is_dir(follow_symlinks=False) else "file" if entry.is_file(follow_symlinks=False) else "other"})
             sys.stdout.write(json.dumps(result))
         finally:
             close(fd)
@@ -410,9 +419,9 @@ def run(request):
         try:
             info = regular(fd, path)
             limit = request.get("limit")
-            if limit is not None and info.st_size > limit:
+            if operation == "image" and limit is not None and info.st_size > limit:
                 raise OSError(errno.EFBIG, "Image file exceeds the 10 MB limit", path)
-            output_file(fd, limit)
+            output_file(fd, limit, operation == "read")
         finally:
             close(fd)
         return

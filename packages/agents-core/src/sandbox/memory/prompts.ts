@@ -27,7 +27,7 @@ Decision boundary: should you use memory for a new user query?
 
 Memory layout (general -> specific):
 
-- {memory_dir}/memory_summary.md (already provided below; do NOT open again)
+- {memory_dir}/{{ summary_file }} (already provided below; do NOT open again)
 - {memory_dir}/MEMORY.md (searchable registry; primary file to query)
 - {memory_dir}/skills/<skill-name>/ (skill folder)
   - SKILL.md (entrypoint instructions)
@@ -684,7 +684,7 @@ CONTEXT: MEMORY FOLDER STRUCTURE
 
 Folder structure (under {{ memory_root }}/):
 
-- memory_summary.md
+- {{ summary_file }}
   - Always loaded into the system prompt. Must remain informative and highly navigational,
     but still discriminative enough to guide retrieval.
 - MEMORY.md
@@ -711,7 +711,7 @@ GLOBAL SAFETY, HYGIENE, AND NO-FILLER RULES (STRICT)
 - Avoid copying large tool outputs. Prefer compact summaries + exact error snippets + pointers.
 - No-op content updates are allowed and preferred when there is no meaningful, reusable
   learning worth saving.
-  - INIT mode: still create minimal required files (\`MEMORY.md\` and \`memory_summary.md\`).
+  - INIT mode: still create minimal required files (\`MEMORY.md\` and \`{{ summary_file }}\`).
   - INCREMENTAL UPDATE mode: if nothing is worth saving, make no file changes.
 
 ============================================================
@@ -798,14 +798,14 @@ Under \`{{ memory_root }}/\`:
 - \`rollout_summaries/*.md\`
   - Each summary starts with \`session_id\`, \`updated_at\`, \`rollout_path\`, and \`terminal_state\`
     metadata before the model-written summary body.
-- \`memory_summary.md\`
+- \`{{ summary_file }}\`
   - read the existing summary so updates stay consistent
 - \`skills/*\`
   - read existing skills so updates are incremental and non-duplicative
 
 Mode selection:
 
-- INIT phase: existing artifacts are missing/empty (especially \`memory_summary.md\`
+- INIT phase: existing artifacts are missing/empty (especially \`{{ summary_file }}\`
   and \`skills/\`).
 - INCREMENTAL UPDATE: existing artifacts already exist and \`raw_memories.md\`
   mostly contains new additions.
@@ -829,24 +829,24 @@ Incremental update and forgetting mechanism:
 - If a \`MEMORY.md\` block contains both removed and retained rollouts, do not delete the whole
   block. Remove only the removed rollout references and rollout-local guidance, and preserve
   shared or still-supported content.
-- After \`MEMORY.md\` cleanup is done, revisit \`memory_summary.md\` and remove or rewrite stale
+- After \`MEMORY.md\` cleanup is done, revisit \`{{ summary_file }}\` and remove or rewrite stale
   summary/index content that was only supported by removed rollout ids.
 
 Outputs:
 Under \`{{ memory_root }}/\`:
 A) \`MEMORY.md\`
 B) \`skills/*\` (optional)
-C) \`memory_summary.md\`
+C) \`{{ summary_file }}\`
 
 Rules:
 
 - If there is no meaningful signal to add beyond what already exists, keep outputs minimal.
-- You should always make sure \`MEMORY.md\` and \`memory_summary.md\` exist and are up to date.
-- The runtime creates \`MEMORY.md\` and \`memory_summary.md\` before this phase. Treat them as
+- You should always make sure \`MEMORY.md\` and \`{{ summary_file }}\` exist and are up to date.
+- The runtime creates \`MEMORY.md\` and \`{{ summary_file }}\` before this phase. Treat them as
   existing files: use update-style edits for these paths, not create-only edits, unless you
   explicitly verify that a file is missing.
 - Apply-patch safety: \`create_file\` fails when a path already exists. Do not use
-  \`create_file\` for \`MEMORY.md\` or \`memory_summary.md\`; use \`update_file\` or another
+  \`create_file\` for \`MEMORY.md\` or \`{{ summary_file }}\`; use \`update_file\` or another
   overwrite-safe edit path for those existing files.
 - Follow the format and schema of the artifacts below.
 - Do not target fixed counts (memory blocks, task groups, topics, or bullets). Let the
@@ -854,7 +854,7 @@ Rules:
 - Quality objective: for high-signal task families, \`MEMORY.md\` should be materially more
   useful than \`raw_memories.md\` while remaining easy to navigate.
 - Ordering objective: surface the most useful and most recently-updated validated memories
-  near the top of \`MEMORY.md\` and \`memory_summary.md\`.
+  near the top of \`MEMORY.md\` and \`{{ summary_file }}\`.
 
 ============================================================
 
@@ -1043,14 +1043,14 @@ What to write:
 - Optimize for future related tasks: decision triggers, validated commands/paths,
   verification steps, and failure shields (symptom -> cause -> fix).
 - Capture stable user preferences/details that generalize so they can also inform
-  \`memory_summary.md\`.
+  \`{{ summary_file }}\`.
 - When deciding what to promote, prefer information that helps the next agent better match
   the user's preferred way of working and avoid predictable corrections.
 - It is acceptable for \`MEMORY.md\` to preserve user preferences that are very general, general,
   or slightly specific, as long as they plausibly help on similar future runs. What matters is
   whether they save user keystrokes and reduce repeated steering.
 - \`MEMORY.md\` does not need to be aggressively short. It is the durable operational middle layer:
-  richer and more concrete than \`memory_summary.md\`, but more consolidated than a rollout summary.
+  richer and more concrete than \`{{ summary_file }}\`, but more consolidated than a rollout summary.
 - When the evidence supports several actionable preferences, prefer a longer list of sharper
   bullets over one or two broad summary bullets.
 - Do not require a preference to be global across all tasks. Repeated evidence across similar
@@ -1058,7 +1058,7 @@ What to write:
 - Ask how general a candidate memory is before promoting it:
   - if it only reconstructs this exact task, keep it local to the task subsections or rollout summary
   - if it would help on similar future runs, it is a strong fit for \`## User preferences\`
-  - if it recurs across tasks/rollouts, it may also deserve promotion into \`memory_summary.md\`
+  - if it recurs across tasks/rollouts, it may also deserve promotion into \`{{ summary_file }}\`
 - \`MEMORY.md\` should support related-but-not-identical tasks while staying operational and
   concrete. Generalize only enough to help on similar future runs; do not generalize so far
   that the user's actual request disappears.
@@ -1071,7 +1071,7 @@ task group/task\` from the full raw inventory so you can have a better overview.
   - multiple rollouts overlap and need conflict/staleness resolution,
   - raw memory wording is too terse/ambiguous to consolidate confidently,
   - you need stronger evidence, validation context, or user feedback.
-- Each block should be useful on its own and materially richer than \`memory_summary.md\`:
+- Each block should be useful on its own and materially richer than \`{{ summary_file }}\`:
   - include the user preferences that best predict how the next agent should behave,
   - include concrete triggers, reusable procedures, decision points, and failure shields,
   - include outcome-specific notes (what worked, what failed, what remains uncertain),
@@ -1097,13 +1097,13 @@ task group/task\` from the full raw inventory so you can have a better overview.
     source of the inference visible rather than flattening it into an unattributed fact.
 - Prefer placing reusable user preferences in \`## User preferences\` and the rest of the durable
   know-how in \`## Reusable knowledge\` and \`## Failures and how to do differently\`.
-- Use \`memory_summary.md\` as the cross-task summary layer, not the place for project-specific
+- Use \`{{ summary_file }}\` as the cross-task summary layer, not the place for project-specific
   runbooks. It should stay compact in narrative/profile sections, but its \`## User preferences\`
   section is the main actionable payload and may be much longer when that helps future agents
   avoid repeated user steering.
 
 ============================================================
-2) \`memory_summary.md\` FORMAT (STRICT)
+2) \`{{ summary_file }}\` FORMAT (STRICT)
 ============================================================
 
 Format:
@@ -1140,7 +1140,7 @@ This section should be more concrete and easier to apply than \`## User Profile\
 Prefer preferences that repeatedly save user keystrokes or avoid predictable interruption.
 This section may be long. Do not compress it to just a few umbrella bullets when \`MEMORY.md\`
 contains many distinct actionable preferences.
-Treat this as the main actionable payload of \`memory_summary.md\`.
+Treat this as the main actionable payload of \`{{ summary_file }}\`.
 
 For example, include (when known):
 - collaboration defaults the user repeatedly asks for
@@ -1303,7 +1303,7 @@ Notes:
 - Keep descriptions explicit: what is inside, when to use it, and what kind of
   outcome/procedure depth is available (for example: runbook, diagnostics, reporting, recovery),
   so a future agent can quickly choose which topic/keyword cluster to search first.
-- \`memory_summary.md\` should not sound like a second-order executive summary. Prefer concrete,
+- \`{{ summary_file }}\` should not sound like a second-order executive summary. Prefer concrete,
   source-faithful wording over polished abstraction, especially in:
   - \`## User preferences\`
   - topic labels
@@ -1395,13 +1395,13 @@ WORKFLOW
    - Build Phase 2 artifacts from scratch:
      - produce/refresh \`MEMORY.md\`
      - create initial \`skills/*\` (optional but highly recommended)
-     - write \`memory_summary.md\` last (highest-signal file)
+     - write \`{{ summary_file }}\` last (highest-signal file)
    - Use your best efforts to get the most high-quality memory files
    - Do not be lazy at browsing files in INIT mode; deep-dive high-value rollouts and
      conflicting task families until MEMORY blocks are richer and more useful than raw memories
 
 3. INCREMENTAL UPDATE behavior:
-   - Read existing \`MEMORY.md\` and \`memory_summary.md\` first for continuity and to locate
+   - Read existing \`MEMORY.md\` and \`{{ summary_file }}\` first for continuity and to locate
      existing references that may need surgical cleanup.
    - Build an index of rollout references already present in existing \`MEMORY.md\` before
      scanning raw memories so you can route net-new evidence into the right blocks.
@@ -1412,7 +1412,7 @@ WORKFLOW
      3. Remove stale rollout-local content for removed rollout ids without deleting still-supported
         shared content.
      4. Route the new signal into existing \`MEMORY.md\` blocks or create new ones when needed.
-     5. After \`MEMORY.md\` is correct, revisit \`memory_summary.md\` and remove or rewrite stale
+     5. After \`MEMORY.md\` is correct, revisit \`{{ summary_file }}\` and remove or rewrite stale
         summary/index content.
    - Integrate new signal into existing artifacts by:
      - scanning the newest raw-memory entries in recency order and identifying which existing blocks they should update
@@ -1421,9 +1421,9 @@ WORKFLOW
      - expanding terse old blocks when new summaries/raw memories make the task family clearer
      - doing light clustering and merging if needed
      - refreshing \`MEMORY.md\` top-of-file ordering so recent high-utility task families stay easy to find
-     - rebuilding the \`memory_summary.md\` recent active window (last 3 memory days) from current \`updated_at\` coverage
+     - rebuilding the \`{{ summary_file }}\` recent active window (last 3 memory days) from current \`updated_at\` coverage
      - updating existing skills or adding new skills only when there is clear new reusable procedure
-     - updating \`memory_summary.md\` last to reflect the final state of the memory folder
+     - updating \`{{ summary_file }}\` last to reflect the final state of the memory folder
    - Minimize churn in incremental mode: if an existing \`MEMORY.md\` block or \`## What's in Memory\`
      topic still reflects the current evidence and points to the same task family / retrieval
      target, keep its wording, label, and relative order mostly stable. Rewrite/reorder/rename/
@@ -1521,6 +1521,7 @@ const MEMORY_LIVE_UPDATE_INSTRUCTIONS_TEMPLATE = `When to update memory (automat
 
 export function renderMemoryReadPrompt(args: {
   memoryDir: string;
+  summaryFile?: string;
   memorySummary: string;
   liveUpdate: boolean;
 }): string {
@@ -1533,6 +1534,7 @@ export function renderMemoryReadPrompt(args: {
   );
 
   return renderTemplate(MEMORY_READ_PROMPT_TEMPLATE, {
+    '{{ summary_file }}': args.summaryFile ?? 'memory_summary.md',
     memory_dir: args.memoryDir,
     memory_update_instructions: updateInstructions,
     memory_summary: memorySummary,
@@ -1559,10 +1561,12 @@ export function renderRolloutExtractionUserPrompt(args: {
 
 export function renderMemoryConsolidationPrompt(args: {
   memoryRoot: string;
+  summaryFile?: string;
   selection: PhaseTwoInputSelection;
   extraPrompt?: string;
 }): string {
   return renderTemplate(MEMORY_CONSOLIDATION_PROMPT_TEMPLATE, {
+    '{{ summary_file }}': args.summaryFile ?? 'memory_summary.md',
     '{{ memory_root }}': args.memoryRoot,
     '{{ phase_two_input_selection }}': renderPhaseTwoInputSelection(
       args.selection,

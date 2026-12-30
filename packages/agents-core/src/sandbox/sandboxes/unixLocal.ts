@@ -1,3 +1,4 @@
+import { listingLimits } from '../internal/directoryListing';
 import { getRunStateSessionTrustedConfig } from '../internal/sessionStateTrust';
 import type {
   ApplyPatchOperation,
@@ -501,6 +502,12 @@ export class UnixLocalSandboxSession<
       {
         operation: 'read',
         path: this.resolveFilesystemPath(args.path),
+        limit:
+          typeof args.maxBytes === 'number' &&
+          Number.isSafeInteger(args.maxBytes) &&
+          args.maxBytes >= 0
+            ? args.maxBytes
+            : undefined,
       },
       { identity },
     );
@@ -524,6 +531,8 @@ export class UnixLocalSandboxSession<
           {
             operation: 'list',
             path: this.resolveFilesystemPath(args.path),
+            limit: listingLimits(args)?.maxEntries,
+            names: listingLimits(args)?.names,
           },
           { identity },
         )

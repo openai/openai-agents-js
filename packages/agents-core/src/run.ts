@@ -1650,6 +1650,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        traceIncludeSensitiveData: this.config.traceIncludeSensitiveData,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
           : undefined,
@@ -2287,6 +2288,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               await this.#resolveSandboxRuntimeModelForAgent(state, selected);
             checkCancellation(state._context);
             const preparedSandboxAgent = await sandboxRuntime.prepareAgent({
+              signal: cooperativeSignal(state._context),
               currentAgent: state._currentAgent,
               turnInput,
               runConfigModel,
@@ -3567,6 +3569,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           const sessionPreparedTurnInput = [...turnInput];
           const preparedSandboxAgent = await sandboxRuntime.prepareAgent({
             currentAgent: result.state._currentAgent,
+            signal: cooperativeSignal(result.state._context),
             turnInput,
             runConfigModel: await this.#resolveSandboxRuntimeModelForAgent(
               result.state,
@@ -4498,6 +4501,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent: agent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        traceIncludeSensitiveData: this.config.traceIncludeSensitiveData,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
           : undefined,

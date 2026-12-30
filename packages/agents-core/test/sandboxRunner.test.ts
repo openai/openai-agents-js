@@ -8746,6 +8746,105 @@ describe('sandbox runner integration', () => {
     );
   });
 
+  it('omits generated skill paths from traces during shell-only memory hydration', async () => {
+    const processor = new RecordingTracingProcessor();
+    setTraceProcessors([processor]);
+    setTracingDisabled(false);
+    const skill = 'memories/skills/private-topic/SKILL.md';
+    const summary = 'memories/memory_summary.md';
+    const store: MemoryStore = {
+      list: async () => [summary, skill],
+      read: async (path) =>
+        new TextEncoder().encode(path === skill ? 'Skill.' : 'Summary.'),
+      write: async () => {},
+    };
+    const session = scriptedSandboxSession([
+      {
+        method: 'execCommand',
+        result: 'Process exited with code 0\nOutput:\npresent',
+      },
+      {
+        method: 'execCommand',
+        result: 'Process exited with code 0\nOutput:\nmissing',
+      },
+      { method: 'materializeEntry', result: undefined },
+    ]);
+    const agent = new SandboxAgent({
+      name: 'Reader',
+      model: new ScriptedModel([[fakeModelMessage('done')]]),
+      capabilities: [
+        shell(),
+        memory({ store, read: { liveUpdate: false }, generate: false }),
+      ],
+    });
+    await new Runner({ traceIncludeSensitiveData: false }).run(
+      agent,
+      'Recall.',
+      { sandbox: { session } },
+    );
+    session.assertComplete();
+    expect(session.calls.at(-1)).toMatchObject({
+      method: 'materializeEntry',
+      args: [{ path: skill }],
+    });
+    expect(processor.spansEnded.length).toBeGreaterThan(0);
+    expect(
+      JSON.stringify(processor.spansEnded.map((span) => span.spanData)),
+    ).not.toContain('private-topic');
+  });
+
+  it.each([false, true])(
+    'honors sensitive tracing on memory restore failure (include=%s)',
+    async (traceIncludeSensitiveData) => {
+      const processor = new RecordingTracingProcessor();
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
+      const skill = 'memories/skills/private-topic/SKILL.md';
+      const store: MemoryStore = {
+        list: async () => [skill],
+        read: async (path) => {
+          throw new Error(`Unable to restore ${path}`);
+        },
+        write: async () => {},
+      };
+      const agent = new SandboxAgent({
+        name: 'Writer',
+        model: new ScriptedModel([[fakeModelMessage('done')]]),
+        capabilities: [memory({ store, read: false })],
+      });
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        await expect(
+          new Runner({ traceIncludeSensitiveData }).run(agent, 'Learn.', {
+            sandbox: {
+              session: {
+                state: { manifest: new Manifest() },
+                pathExists: async () => false,
+                materializeEntry: async () => {},
+              },
+            },
+          }),
+        ).rejects.toThrow('Unable to restore');
+        expect(warn).toHaveBeenCalledWith(
+          'Failed to enqueue sandbox memory generation:',
+          expect.anything(),
+        );
+        const spans = processor.spansEnded.map((span) => span.spanData);
+        expect(spans).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ name: 'sandbox.memory.enqueue_rollout' }),
+            expect.objectContaining({ name: 'sandbox.memory.flush' }),
+          ]),
+        );
+        expect(JSON.stringify(spans).includes('private-topic')).toBe(
+          traceIncludeSensitiveData,
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
   it('keeps parallel sandbox capability spans under their function spans in browser runtimes', async () => {
     setTracingContextStorage(new BrowserAsyncLocalStorage());
     const processor = new RecordingTracingProcessor();

@@ -1,3 +1,4 @@
+import { listingLimits } from '../internal/directoryListing';
 import { UserError } from '../../errors';
 import type {
   ApplyPatchOperation,
@@ -144,7 +145,7 @@ import {
 import { resolveFallbackShellCommand } from './shared/shellCommand';
 import { prepareWorkspaceArchive } from './shared/workspaceArchive';
 import { RESTORE_MOUNTED_WORKSPACE } from './shared/dockerWorkspace';
-import { shellQuote } from '../shared/shell';
+import { boundedFileCommand, shellQuote } from '../shared/shell';
 import {
   probeSandboxDirectoryExists,
   probeSandboxPathExists,
@@ -299,6 +300,25 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
   }
 
   override async readFile(args: ReadFileArgs): Promise<Uint8Array> {
+    if (
+      typeof args.maxBytes === 'number' &&
+      Number.isSafeInteger(args.maxBytes) &&
+      args.maxBytes >= 0
+    ) {
+      const path = await this.validateContainerFilesystemPath(args.path);
+      const output = await this.runReadableDockerFilesystemCommand(
+        boundedFileCommand(path, args.maxBytes),
+        {
+          runAs: args.runAs,
+          maxOutputBytes: Math.ceil(args.maxBytes / 3) * 6 + 4096,
+        },
+        `read file ${path}`,
+        path,
+      );
+      if (output.includes('!'))
+        throw new UserError('Failed to read sandbox file.');
+      return Buffer.from(output, 'base64');
+    }
     const bytes = await this.readDockerFileAs(args.path, args.runAs);
     if (typeof args.maxBytes === 'number' && bytes.byteLength > args.maxBytes) {
       return bytes.subarray(0, args.maxBytes);
@@ -310,11 +330,17 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     args: ListDirectoryArgs,
   ): Promise<SandboxDirectoryEntry[]> {
     const absolutePath = await this.validateContainerFilesystemPath(args.path);
+    const limits = listingLimits(args);
+    // Escape find's glob syntax as well as shell metacharacters.
+    const filter = limits?.names
+      ? `\\( ${limits.names.map((name) => `-name ${shellQuote(name.replace(/[\\*?[]/gu, '\\$&'))}`).join(' -o ')} \\) `
+      : '';
     const output = await this.runReadableDockerFilesystemCommand(
-      [
-        `test -d ${shellQuote(absolutePath)} && find -H ${shellQuote(absolutePath)} -mindepth 1 -maxdepth 1 -printf '%y\\0%f\\0'`,
-      ].join(' && '),
-      { runAs: args.runAs },
+      `test -d ${shellQuote(absolutePath)} && find -H ${shellQuote(absolutePath)} -mindepth 1 -maxdepth 1 ${filter}-printf '%y\\0%f\\0'`,
+      {
+        runAs: args.runAs,
+        maxOutputBytes: limits ? 4096 + 1024 * limits.maxEntries : undefined,
+      },
       `list directory ${absolutePath}`,
       absolutePath,
     );
@@ -324,6 +350,8 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     }).resolve(args.path);
     const logicalPath = resolvedPath.workspaceRelativePath ?? resolvedPath.path;
     const fields = output.split('\0');
+    if (limits && fields.length > 2 * limits.maxEntries + 1)
+      throw new UserError('Too many sandbox directory entries.');
     const entries: SandboxDirectoryEntry[] = [];
     for (let index = 0; index + 1 < fields.length; index += 2) {
       const kind = fields[index];

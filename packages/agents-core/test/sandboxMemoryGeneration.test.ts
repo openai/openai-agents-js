@@ -17,6 +17,8 @@ import type { Model, ModelProvider } from '../src/model';
 import {
   Manifest,
   InMemoryMemoryStore,
+  filesystem,
+  shell,
   memory,
   SandboxAgent,
   type Entry,
@@ -42,6 +44,7 @@ import { SandboxMemoryStorage } from '../src/sandbox/memory/storage';
 import { Usage } from '../src/usage';
 import { ScriptedModelProvider, fakeModelMessage } from './stubs';
 import {
+  functionCall,
   ScriptedModel,
   modelResponder,
   modelResponse,
@@ -1815,6 +1818,307 @@ describe('Sandbox memory generation', () => {
       'Failed to read memory file "memories/raw.txt" from shell output.',
     );
     session.assertComplete();
+  });
+
+  it.each(['local', 'remote', 'store failure', 'unsafe listing'])(
+    'persists consolidated files before recording selection (%s)',
+    async (scenario) => {
+      const fail =
+        scenario === 'store failure' || scenario === 'unsafe listing';
+      const store = new InMemoryMemoryStore();
+      const session = new MemorySession();
+      const runner = new Runner({ tracingDisabled: true });
+      const skill = 'memories/skills/review/SKILL.md';
+      const layout = {
+        summaryFile:
+          scenario === 'remote' ? 'overview.md' : 'memory_summary.md',
+      };
+      if (scenario === 'store failure') {
+        const write = store.write.bind(store);
+        let unavailable = true;
+        vi.spyOn(store, 'write').mockImplementation(async (path, data) => {
+          if (path === skill && unavailable) {
+            unavailable = false;
+            throw new Error('Storage unavailable.');
+          }
+          await write(path, data);
+        });
+      }
+      if (scenario === 'remote' || scenario === 'unsafe listing') {
+        // Remote providers expose execCommand and readFile without listDir.
+        Object.defineProperty(session, 'listDir', { value: undefined });
+      }
+      session.execCommand = async ({ cmd }) => {
+        if (cmd.includes('base64 --')) {
+          const path = [...session.files.keys()].find((key) =>
+            cmd.includes(`'${key}'`),
+          );
+          const payload = path
+            ? Buffer.from(session.files.get(path)!).toString('base64') + '.'
+            : 'missing';
+          return `Process exited with code 0\nOutput:\n${payload}`;
+        }
+        if (cmd.startsWith('{ find ')) {
+          const path =
+            scenario === 'unsafe listing'
+              ? 'memories/skills/../scratch.txt'
+              : skill;
+          const listing = session.files.has(skill) ? `./${path}\0` : '';
+          return `Process exited with code 0\nOutput:\n${listing}.`;
+        }
+        session.files.set('memories/MEMORY.md', 'See skills/review.');
+        session.files.set(
+          `memories/${layout.summaryFile}`,
+          'Prefer small patches.',
+        );
+        session.dirs.add('memories/skills/review');
+        session.files.set(skill, 'Start with tests.');
+        if (scenario === 'store failure')
+          session.files.set(
+            'memories/skills/review/tips.md',
+            'Check coverage.',
+          );
+        session.files.set('memories/scratch.txt', 'Unrelated notes.');
+        return 'ok';
+      };
+      const extraction = () => [
+        fakeModelMessage(
+          JSON.stringify({
+            rollout_summary: 'Review preferences.',
+            rollout_slug: 'review',
+            raw_memory: 'Prefer small patches.',
+          }),
+        ),
+      ];
+      const generate = {
+        phaseOneModel: new ScriptedModel([extraction(), extraction()]),
+        phaseTwoModel: new ScriptedModel([
+          [
+            functionCall(
+              'exec_command',
+              { cmd: 'consolidate' },
+              { callId: 'edit' },
+            ),
+          ],
+          [fakeModelMessage('Done.')],
+          [fakeModelMessage('No further changes.')],
+        ]),
+      };
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        await runner.run(
+          new SandboxAgent({
+            name: 'Writer',
+            model: new ScriptedModel([[fakeModelMessage('Noted.')]]),
+            capabilities: [memory({ read: false, store, generate, layout })],
+          }),
+          'Remember my review preferences.',
+          { sandbox: { session } },
+        );
+        expect(warn).toHaveBeenCalledTimes(fail ? 1 : 0);
+        if (fail)
+          expect(warn.mock.calls[0]?.[0]).toBe(
+            'Sandbox memory phase 2 failed:',
+          );
+      } finally {
+        warn.mockRestore();
+      }
+
+      const prompt = JSON.stringify(
+        generate.phaseTwoModel.calls[0]?.request.input,
+      );
+      expect(prompt).toContain(layout.summaryFile);
+      if (scenario === 'remote')
+        expect(prompt).not.toContain('memory_summary.md');
+      if (fail) {
+        expect(session.files.get(skill)).toBe('Start with tests.');
+        expect(await store.read('memories/scratch.txt')).toBeNull();
+        expect(
+          await store.read('memories/phase_two_selection.json'),
+        ).toBeNull();
+        expect(session.files.has('memories/phase_two_selection.json')).toBe(
+          false,
+        );
+        if (scenario === 'unsafe listing') return;
+
+        expect(await store.read(skill)).toBeNull();
+        // Simulate a newer write to an output that already saved successfully.
+        await store.write(
+          'memories/MEMORY.md',
+          new TextEncoder().encode('Updated handbook.'),
+        );
+        await runner.run(
+          new SandboxAgent({
+            name: 'Retry',
+            model: new ScriptedModel([[fakeModelMessage('Noted.')]]),
+            capabilities: [memory({ read: false, store, generate, layout })],
+          }),
+          'Keep these preferences.',
+          { sandbox: { session } },
+        );
+        expect(generate.phaseTwoModel.calls).toHaveLength(3);
+        expect(
+          await store.read('memories/phase_two_selection.json'),
+        ).not.toBeNull();
+      }
+      const fresh = new MemorySession();
+      const model = new ScriptedModel([[fakeModelMessage('OK.')]]);
+      await runner.run(
+        new SandboxAgent({
+          name: 'Reader',
+          model,
+          capabilities: [
+            shell(),
+            memory({
+              store,
+              layout,
+              generate: false,
+              read: { liveUpdate: false },
+            }),
+          ],
+        }),
+        'Review this.',
+        { sandbox: { session: fresh } },
+      );
+      expect(model.calls[0]?.request.systemInstructions).toContain(
+        'Prefer small patches.',
+      );
+      expect(fresh.files.get('memories/MEMORY.md')).toBe(
+        scenario === 'store failure'
+          ? 'Updated handbook.'
+          : 'See skills/review.',
+      );
+      if (scenario === 'store failure')
+        expect(fresh.files.get('memories/skills/review/tips.md')).toBe(
+          'Check coverage.',
+        );
+      expect(fresh.files.get(skill)).toBe('Start with tests.');
+      expect(fresh.files.has('memories/scratch.txt')).toBe(false);
+      expect(fresh.files.has('memories/phase_two_selection.json')).toBe(true);
+    },
+  );
+
+  it.each(['direct', 'approved', 'cancelled'])(
+    'persists live edits without generation (%s)',
+    async (mode) => {
+      const controller = new AbortController();
+      // A plain, stateful key-value store shares its data across runs and
+      // supports the two configured files without a directory listing.
+      const store =
+        mode === 'direct'
+          ? {
+              files: new Map<string, Uint8Array>(),
+              async read(path: string) {
+                return this.files.get(path) ?? null;
+              },
+              async write(path: string, bytes: Uint8Array) {
+                this.files.set(path, bytes);
+              },
+            }
+          : new InMemoryMemoryStore();
+      const summary = 'notes/summary.md';
+      const handbook = 'notes/MEMORY.md';
+      const encode = (text: string) => new TextEncoder().encode(text);
+      await store.write(summary, encode('Old preference.'));
+      await store.write(handbook, encode('Old details.'));
+      const session = new MemorySession();
+      if (mode === 'direct') {
+        // The session signals missing files via ENOENT on direct reads.
+        Object.defineProperty(session, 'pathExists', { value: undefined });
+      }
+      session.execCommand = async () => {
+        session.files.set(summary, 'Use small patches.');
+        session.files.set(handbook, 'Review the tests first.');
+        if (mode === 'cancelled')
+          controller.abort(new Error('Cancelled during edit'));
+        return 'ok';
+      };
+      const model = new ScriptedModel([
+        [functionCall('exec_command', { cmd: 'update' }, { callId: 'edit' })],
+        [fakeModelMessage('Updated.')],
+        modelResponder(async () => {
+          await store.write(summary, encode('Newer preference.'));
+          return [fakeModelMessage('OK.')];
+        }),
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Reviewer',
+        model,
+        capabilities: [
+          filesystem(),
+          shell({
+            configureTools: (tools) =>
+              tools.map((t) =>
+                mode === 'approved' && t.type === 'function'
+                  ? { ...t, needsApproval: async () => true }
+                  : t,
+              ),
+          }),
+          memory({
+            store,
+            generate: false,
+            layout: { memoriesDir: 'notes', summaryFile: 'summary.md' },
+          }),
+        ],
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const run = runner.run(agent, 'Change preferences.', {
+        sandbox: { session },
+        cooperativeCancellation: true,
+        signal: controller.signal,
+      });
+      if (mode === 'cancelled') {
+        await expect(run).rejects.toThrow('Cancelled during edit');
+        expect(session.files.get(summary)).toBe('Use small patches.');
+        expect(await store.read(summary)).toEqual(encode('Old preference.'));
+        return;
+      }
+      const first = await run;
+      if (mode === 'approved') {
+        expect(first.interruptions).toHaveLength(1);
+        first.state.approve(first.interruptions[0]!);
+        await runner.run(agent, first.state, { sandbox: { session } });
+      }
+      expect(model.calls[1]?.request.systemInstructions).toContain(
+        'Use small patches.',
+      );
+      const fresh = new MemorySession();
+      await runner.run(agent, 'Review this.', { sandbox: { session: fresh } });
+      expect(model.calls[2]?.request.systemInstructions).toContain(
+        'Use small patches.',
+      );
+      expect(fresh.files.get(summary)).toBe('Use small patches.');
+      expect(fresh.files.get(handbook)).toBe('Review the tests first.');
+      expect(await store.read(summary)).toEqual(encode('Newer preference.'));
+    },
+  );
+
+  it('does not publish hydration as an edit when the store advances', async () => {
+    const store = new InMemoryMemoryStore();
+    const path = 'memories/memory_summary.md';
+    const encode = (value: string) => new TextEncoder().encode(value);
+    await store.write(path, encode('Before hydration.'));
+    const list = store.list.bind(store);
+    vi.spyOn(store, 'list').mockImplementationOnce(async (prefix) => {
+      await store.write(path, encode('Hydrated.'));
+      return list(prefix);
+    });
+    const model = new ScriptedModel([
+      modelResponder(async () => {
+        await store.write(path, encode('Newer preference.'));
+        return [fakeModelMessage('OK.')];
+      }),
+    ]);
+    const agent = new SandboxAgent({
+      name: 'Reader',
+      model,
+      capabilities: [filesystem(), shell(), memory({ store, generate: false })],
+    });
+    await new Runner({ tracingDisabled: true }).run(agent, 'Review.', {
+      sandbox: { session: new MemorySession() },
+    });
+    expect(model.calls[0]?.request.systemInstructions).toContain('Hydrated.');
+    expect(await store.read(path)).toEqual(encode('Newer preference.'));
   });
 
   it('hydrates memory from an external store and mirrors writes back', async () => {

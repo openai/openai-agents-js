@@ -8,7 +8,10 @@ import type { AgentInputItem } from '../../types';
 import type { Span, Trace } from '../../tracing';
 import type { SandboxAgent } from '../agent';
 import type { Memory } from '../capabilities/memory';
-import { isMemoryCapability } from '../capabilities/memory';
+import {
+  isMemoryCapability,
+  liveMemoryHydrations,
+} from '../capabilities/memory';
 import type {
   SandboxClient,
   SandboxClientCreateArgs,
@@ -43,6 +46,7 @@ import { type SandboxSessionLike, type SandboxSessionState } from '../session';
 import { isDefaultRemoteMountCommandAllowlist } from '../shared/remoteMountCommandAllowlist';
 import { serializeManifestEnvironment } from '../shared/environment';
 import { stableJsonStringify } from '../shared/stableJson';
+import { SandboxMemoryStorage } from '../memory/storage';
 import type { SnapshotSpec } from '../snapshot';
 import {
   getOrCreateSandboxMemoryGenerationManager,
@@ -155,6 +159,7 @@ const pendingAdoptedStarts = new WeakSet<SandboxSessionLike>();
 export class SandboxRuntimeManager<TContext> {
   private readonly sandboxConfig?: SandboxRunConfig;
   private readonly workspaceScope: SandboxWorkspaceScope;
+  private readonly traceIncludeSensitiveData: boolean;
   private readonly runState?: RunState<
     TContext,
     Agent<TContext, AgentOutputType>
@@ -189,6 +194,11 @@ export class SandboxRuntimeManager<TContext> {
     SandboxSessionLike<SandboxSessionState>,
     Promise<void>
   >();
+  private liveMemory?: {
+    agent: SandboxAgent<TContext, AgentOutputType>;
+    save: (signal?: AbortSignal) => Promise<void>;
+    hydrated: (path: string, bytes: Uint8Array) => void;
+  };
   private activeMemory?: {
     flush?: () => Promise<void>;
     session: SandboxSessionLike<SandboxSessionState>;
@@ -200,9 +210,11 @@ export class SandboxRuntimeManager<TContext> {
   constructor(args: {
     startingAgent: Agent<TContext, AgentOutputType>;
     sandboxConfig?: SandboxRunConfig;
+    traceIncludeSensitiveData?: boolean;
     runState?: RunState<TContext, Agent<TContext, AgentOutputType>>;
   }) {
     this.sandboxConfig = args.sandboxConfig;
+    this.traceIncludeSensitiveData = args.traceIncludeSensitiveData ?? true;
     this.workspaceScope = new SandboxWorkspaceScope(args.sandboxConfig?.cwd);
     this.runState = args.runState;
     const existingIdentityRegistry = args.runState
@@ -231,12 +243,16 @@ export class SandboxRuntimeManager<TContext> {
   }
 
   async prepareAgent(args: {
+    signal?: AbortSignal;
     currentAgent: Agent<TContext, AgentOutputType>;
     turnInput: AgentInputItem[];
     runConfigModel?: SandboxRuntimeModel;
     tracingParent?: Span<any> | Trace;
   }): Promise<SandboxPreparedAgent<TContext>> {
     const { currentAgent, turnInput, runConfigModel, tracingParent } = args;
+    if (this.liveMemory && this.liveMemory.agent !== currentAgent) {
+      await this.saveLiveMemory(args.signal);
+    }
     if (!isSandboxAgent(currentAgent)) {
       this.activeMemory = undefined;
       return {
@@ -273,6 +289,26 @@ export class SandboxRuntimeManager<TContext> {
         );
         const memory = executionAgent.capabilities.find(isMemoryCapability);
         if (memory) {
+          if (memory.store && memory.read?.liveUpdate && !this.liveMemory) {
+            const storage = new SandboxMemoryStorage({
+              session,
+              store: memory.store,
+              runAs: sandboxRunAsName(currentAgent.runAs),
+              tracingParent,
+            });
+            try {
+              const edits = await storage.trackEdits(memory, 'live');
+              if (edits) this.liveMemory = { agent: currentAgent, ...edits };
+            } catch (error) {
+              logModelAndToolActionWarning(
+                logger,
+                'Failed to track live sandbox memory:',
+                error,
+              );
+            }
+          }
+          if (this.liveMemory)
+            liveMemoryHydrations.set(memory, this.liveMemory.hydrated);
           this.activeMemory = {
             session,
             memory,
@@ -363,6 +399,7 @@ export class SandboxRuntimeManager<TContext> {
       {},
       runCleanup,
       options.tracingParent,
+      this.traceIncludeSensitiveData,
     );
   }
 
@@ -879,6 +916,20 @@ export class SandboxRuntimeManager<TContext> {
     }
   }
 
+  private async saveLiveMemory(signal?: AbortSignal): Promise<void> {
+    const live = this.liveMemory;
+    this.liveMemory = undefined;
+    try {
+      if (!signal?.aborted) await live?.save(signal);
+    } catch (error) {
+      logModelAndToolActionWarning(
+        logger,
+        'Failed to save live sandbox memory:',
+        error,
+      );
+    }
+  }
+
   async enqueueMemoryGeneration(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
     args: {
@@ -890,6 +941,8 @@ export class SandboxRuntimeManager<TContext> {
       tracingParent?: Span<any> | Trace;
     },
   ): Promise<void> {
+    if (this.liveMemory)
+      await this.saveLiveMemory(cooperativeSignal(state._context));
     if (!this.activeMemory || this.activeMemory.memory.generate === null) {
       return;
     }
@@ -916,6 +969,7 @@ export class SandboxRuntimeManager<TContext> {
           runAs: active.runAs,
           runAgent: args.runAgent,
           tracingParent: args.tracingParent,
+          traceIncludeSensitiveData: this.traceIncludeSensitiveData,
           providedSession,
         });
       } catch (error) {
@@ -2629,6 +2683,7 @@ export class SandboxRuntimeManager<TContext> {
                 });
               },
               cleanupSessionsSpan,
+              this.traceIncludeSensitiveData,
             );
           }),
         );
@@ -2679,6 +2734,7 @@ export class SandboxRuntimeManager<TContext> {
         }
       },
       options.tracingParent,
+      this.traceIncludeSensitiveData,
     );
     return { closedAgentKeys, closeErrors };
   }
