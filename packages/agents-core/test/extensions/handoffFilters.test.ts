@@ -134,6 +134,31 @@ const hostedMcpApprovalRequest: protocol.HostedToolCallItem = {
 };
 
 describe('removeAllTools', () => {
+  test('replays messages after removed reasoning without mutating the original items', () => {
+    const original = {
+      ...fakeModelMessage('keep me'),
+      id: 'msg_1',
+      phase: 'commentary' as const,
+    };
+    const standalone = { ...fakeModelMessage('standalone'), id: 'msg_2' };
+    const message = new RunMessageOutputItem(original, TEST_AGENT);
+    const reasoning = new RunReasoningItem(reasoningItem, TEST_AGENT);
+    const filtered = removeAllTools({
+      inputHistory: [standalone, reasoningItem, original],
+      preHandoffItems: [reasoning, message],
+      newItems: [reasoning, message],
+    });
+
+    const { id: _id, ...replay } = original;
+    expect(filtered.inputHistory).toStrictEqual([standalone, replay]);
+    for (const items of [filtered.preHandoffItems, filtered.newItems]) {
+      expect(items).toStrictEqual([
+        new RunMessageOutputItem(replay, TEST_AGENT),
+      ]);
+    }
+    expect(message.rawItem.id).toBe('msg_1');
+  });
+
   test('should be available', () => {
     const result = removeAllTools({
       inputHistory: [],

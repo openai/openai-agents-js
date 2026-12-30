@@ -3,6 +3,7 @@ import {
   OpenAIResponsesModel,
   OpenAIResponsesWSModel,
 } from '../src/openaiResponsesModel';
+import { removeAllTools } from '@openai/agents-core/extensions';
 import { HEADERS } from '../src/defaults';
 import { ResponsesWebSocketInternalError } from '../src/responsesWebSocketConnection';
 import OpenAI from 'openai';
@@ -16,6 +17,7 @@ import {
 } from '../src';
 import {
   Agent,
+  handoff,
   tool,
   retryPolicies,
   Runner,
@@ -128,6 +130,83 @@ const serializedHandoff = {
 } satisfies ModelRequest['handoffs'][number];
 
 describe('OpenAIResponsesModel', () => {
+  it('sends fresh assistant content when a handoff removes its reasoning', async () => {
+    const inputs: OpenAI.Responses.ResponseInput[] = [];
+    const client = new OpenAI({
+      apiKey: 'test-key',
+      fetch: async (_, init) => {
+        const request = JSON.parse(String(init?.body));
+        inputs.push(request.input);
+        const turn = inputs.length;
+        const output =
+          turn === 2
+            ? [
+                {
+                  type: 'function_call',
+                  id: 'fc_2',
+                  call_id: 'call_2',
+                  name: request.tools[0].name,
+                  arguments: '{}',
+                  status: 'completed',
+                },
+              ]
+            : [
+                {
+                  type: 'message',
+                  role: 'assistant',
+                  status: 'completed',
+                  id: 'msg_' + turn,
+                  content: [
+                    { type: 'output_text', text: 'Hello', annotations: [] },
+                  ],
+                },
+              ];
+        return Response.json({
+          id: 'resp_' + turn,
+          object: 'response',
+          model: 'gpt-test',
+          status: 'completed',
+          output: [
+            { type: 'reasoning', id: 'rs_' + turn, summary: [] },
+            ...output,
+          ],
+          usage: { input_tokens: 5, output_tokens: 4, total_tokens: 9 },
+        });
+      },
+    });
+    const model = new OpenAIResponsesModel(client, 'gpt-test');
+    const runner = new Runner({ tracingDisabled: true });
+    const target = new Agent({ name: 'Target', model });
+    const triage = new Agent({
+      name: 'Triage',
+      model,
+      handoffs: [handoff(target, { inputFilter: removeAllTools })],
+    });
+    const first = await runner.run(new Agent({ name: 'First', model }), 'Hi');
+    const result = await runner.run(triage, [
+      ...first.history,
+      { role: 'user', content: 'Transfer me' },
+    ]);
+
+    expect(result.lastAgent).toBe(target);
+    expect(inputs[1]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'rs_1' }),
+        expect.objectContaining({ id: 'msg_1' }),
+      ]),
+    );
+    expect(inputs[2]).toEqual([
+      expect.objectContaining({ role: 'user', content: 'Hi' }),
+      {
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'Hello', annotations: [] }],
+      },
+      expect.objectContaining({ role: 'user', content: 'Transfer me' }),
+    ]);
+  });
+
   beforeAll(() => {
     setTracingDisabled(true);
     setDefaultModelProvider({

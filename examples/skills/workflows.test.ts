@@ -26,11 +26,15 @@ it.each([true, false])(
           { callId: 'print' },
         ),
       ],
-      [assistantMessage('Done')],
+      [assistantMessage(approve ? 'Rejected.' : 'Created.')],
     ]);
-    expect((await badges(approve, model)).created).toEqual(
-      approve ? ['Admit 4'] : [],
-    );
+    expect(await badges(approve, model)).toEqual({
+      authorized: approve,
+      created: approve ? ['Admit 4'] : [],
+      answer: approve
+        ? 'Created badge batch: Admit 4'
+        : 'Badge request rejected.',
+    });
   },
 );
 

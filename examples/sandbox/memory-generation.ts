@@ -5,14 +5,8 @@ import {
   memory,
   SandboxAgent,
   shell,
-  type SandboxSession,
 } from '@openai/agents/sandbox';
-import {
-  UnixLocalSandboxClient,
-  type UnixLocalSandboxSessionState,
-} from '@openai/agents/sandbox/local';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { UnixLocalSandboxClient } from '@openai/agents/sandbox/local';
 import {
   DEFAULT_MODEL,
   getStringArg,
@@ -74,8 +68,7 @@ async function main() {
   const phaseTwoModel = getStringArg('--phase-two-model', 'gpt-6.2-sol');
   const manifest = buildManifest();
   const client = new UnixLocalSandboxClient();
-  const session: SandboxSession<UnixLocalSandboxSessionState> =
-    await client.create({ manifest });
+  const session = await client.create({ manifest });
   const agent = new SandboxAgent({
     name: 'Sandbox Memory Generation Demo',
     model,
@@ -99,41 +92,39 @@ async function main() {
 
   try {
     const runner = new Runner({ groupId: 'sandbox-memory-generation-example' });
+    runner.on('agent_end', (_, finished) => {
+      if (finished === agent)
+        console.log('Invoice task finished. Waiting for memory generation.');
+    });
+    console.log('Starting the invoice task.');
     const result = await runner.run(agent, TASK_PROMPT, {
       maxTurns: 30,
       sandbox: { session },
     });
 
-    await session.runPreStopHooks?.();
+    console.log('Checking the generated memory files.');
 
-    // Extraction can legitimately skip a rollout with no durable learning.
-    if (!(await session.pathExists!('memories/raw_memories.md'))) {
-      throw new Error(
-        'No raw memories were generated. Check the phase-one model and its extraction output.',
-      );
+    // This demo intentionally supplies a durable workflow preference.
+    async function readMemory(path: string) {
+      if (!(await session.pathExists(path)))
+        throw new Error(`Missing generated file: ${path}`);
+      const text = new TextDecoder()
+        .decode(await session.readFile({ path }))
+        .trim();
+      if (!text) throw new Error(`Empty generated file: ${path}`);
+      return text;
     }
-    const [rawMemories, memorySummary, handbook] = await Promise.all([
-      readFile(
-        join(session.state.workspaceRootPath, 'memories/raw_memories.md'),
-        'utf8',
-      ),
-      readFile(
-        join(session.state.workspaceRootPath, 'memories/memory_summary.md'),
-        'utf8',
-      ),
-      readFile(join(session.state.workspaceRootPath, 'memories/MEMORY.md'), {
-        encoding: 'utf8',
-      }),
-    ]);
-
+    const rawMemories = await readMemory('memories/raw_memories.md');
+    const memorySummary = await readMemory('memories/memory_summary.md');
+    const handbook = await readMemory('memories/MEMORY.md');
     console.log('[run result]');
     console.log(result.finalOutput);
     console.log('\n[memories/raw_memories.md]');
-    console.log(rawMemories.trim());
+    console.log(rawMemories);
     console.log('\n[memories/memory_summary.md]');
-    console.log(memorySummary.trim());
+    console.log(memorySummary);
     console.log('\n[memories/MEMORY.md]');
-    console.log(handbook.trim());
+    console.log(handbook);
   } finally {
     await session.close?.().catch(() => {});
   }

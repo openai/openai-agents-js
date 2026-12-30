@@ -15,13 +15,17 @@ const WeatherSchema: JsonSchemaDefinition = {
 async function main() {
   const agent = new Agent({
     name: 'Weather reporter',
-    instructions: 'Return the city and a short weather forecast.',
+    instructions:
+      'Extract the city and forecast exactly as provided in the bulletin.',
     outputType: WeatherSchema,
   });
 
-  const result = await run(agent, 'What is the weather in London?');
+  const result = await run(
+    agent,
+    'Weather bulletin for London: Light rain this afternoon.',
+  );
   console.log(result.finalOutput);
-  // { city: 'London', forecast: '...'}
+  // { city: 'London', forecast: 'Light rain this afternoon.' }
 }
 
 main().catch((error) => {

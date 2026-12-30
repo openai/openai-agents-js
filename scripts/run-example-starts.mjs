@@ -563,6 +563,19 @@ const shouldSkip = (tags, overrides) => {
 const formatTags = (tags) =>
   tags.size ? `[tags: ${[...tags].sort().join(', ')}]` : '';
 
+// Keep diagnostics limited to process metadata. Execa errors may include child output.
+export function describeFailure(error) {
+  const details = [];
+  if (error?.timedOut) details.push('timed out');
+  if (error?.signal) details.push(error.signal);
+  if (typeof error?.exitCode === 'number')
+    details.push(`exit ${error.exitCode}`);
+  if (!details.length) details.push('exit unknown');
+  if (typeof error?.durationMs === 'number')
+    details.push(`${Math.round(error.durationMs)} ms`);
+  return details.join(', ');
+}
+
 const runStarts = async (
   starts,
   dryRun,
@@ -572,7 +585,7 @@ const runStarts = async (
   verbose,
   autoSkipSet,
 ) => {
-  let executed = 0;
+  let passed = 0;
   let skipped = 0;
   let failed = 0;
   let unexpected = 0;
@@ -786,7 +799,7 @@ const runStarts = async (
             try {
               await child;
               await flushLogStream();
-              executed += 1;
+              passed += 1;
               const validation = await validateLog({
                 start,
                 logFile,
@@ -812,6 +825,8 @@ const runStarts = async (
                   ? error.exitCode
                   : 'unknown';
               const shouldRetry =
+                !error?.timedOut &&
+                !error?.signal &&
                 attempt < 2 &&
                 (await shouldRetryTransientPnpmFailure({ exitCode, logFile }));
               if (shouldRetry) {
@@ -833,8 +848,8 @@ const runStarts = async (
           const exitCode =
             typeof error?.exitCode === 'number' ? error.exitCode : 'unknown';
           await flushLogStream();
-          if (exitCode === 0) {
-            executed += 1;
+          if (exitCode === 0 && !error?.timedOut && !error?.signal) {
+            passed += 1;
             const validation = await validateLog({
               start,
               logFile,
@@ -861,11 +876,15 @@ const runStarts = async (
             continue;
           }
           failed += 1;
+          const failure = describeFailure(error);
           console.error(
-            `   !! ${start.packageName}:${start.scriptName} exited with ${exitCode}`,
+            `   !! ${start.packageName}:${start.scriptName} failed (${failure})`,
           );
 
-          const validation = await validateLog({ start, logFile, exitCode });
+          const validation =
+            error?.timedOut || error?.signal
+              ? { status: 'unexpected' }
+              : await validateLog({ start, logFile, exitCode });
           if (validation.status === 'expected-failure') {
             expectedFailures += 1;
           } else if (validation.status === 'unexpected') {
@@ -876,7 +895,7 @@ const runStarts = async (
           results.push({
             start,
             status: 'failed',
-            exitCode,
+            failure,
             logFile,
             validation,
             usedAutoInput: Boolean(
@@ -905,7 +924,7 @@ const runStarts = async (
   await Promise.all(workers);
 
   console.log(
-    `\nDone. Ran ${executed} start script(s), skipped ${skipped}, failed ${failed}.`,
+    `\nDone. Attempted ${passed + failed} start script(s), passed ${passed}, failed ${failed}, skipped ${skipped}.`,
   );
 
   const failedList = results.filter((r) => r.status === 'failed');
@@ -921,7 +940,7 @@ const runStarts = async (
               ? ' (validation unavailable)'
               : '';
       console.log(
-        ` - ${item.start.packageName}:${item.start.scriptName} (exit ${item.exitCode})${validationLabel}`,
+        ` - ${item.start.packageName}:${item.start.scriptName} (${item.failure})${validationLabel}`,
       );
     }
   }
@@ -940,9 +959,9 @@ const runStarts = async (
     const status = r.status;
     let info = '';
     if (status === 'failed') {
-      info =
-        r.validation?.reason ??
-        (typeof r.exitCode === 'number' ? `exit ${r.exitCode}` : 'failed');
+      info = r.validation?.reason
+        ? `${r.failure} (${r.validation.reason})`
+        : r.failure;
     } else if (status === 'skipped') {
       info = r.reason ?? 'skipped';
     } else if (r.validation?.status === 'unexpected') {

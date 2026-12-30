@@ -42,10 +42,12 @@ const reportWriterAgent = writerAgent.clone({
 });
 
 export class FinancialResearchManager {
-  async run(query: string): Promise<void> {
+  async run(request: string): Promise<void> {
+    const asOf = new Date().toISOString().slice(0, 10);
+    const query = `${request}\nResearch date (UTC): ${asOf}`;
     console.log(`[start] Starting financial research...`);
     const searchPlan = await this.planSearches(query);
-    const searchResults = (await this.performSearches(searchPlan)).filter(
+    const searchResults = (await this.performSearches(searchPlan, asOf)).filter(
       (result) => result.trim().length > 0,
     );
     if (searchResults.length === 0) {
@@ -54,7 +56,7 @@ export class FinancialResearchManager {
       );
     }
     let report = await this.writeReport(query, searchResults);
-    let verification = await this.verifyReport(report, searchResults);
+    let verification = await this.verifyReport(report, searchResults, query);
     let revisions = 0;
     while (!verification.verified && revisions < MAX_REPORT_REVISIONS) {
       report = await this.reviseReport(
@@ -63,7 +65,7 @@ export class FinancialResearchManager {
         verification,
         searchResults,
       );
-      verification = await this.verifyReport(report, searchResults);
+      verification = await this.verifyReport(report, searchResults, query);
       revisions++;
     }
     if (!verification.verified) {
@@ -90,7 +92,10 @@ export class FinancialResearchManager {
     return result.finalOutput!;
   }
 
-  async performSearches(searchPlan: FinancialSearchPlan): Promise<string[]> {
+  async performSearches(
+    searchPlan: FinancialSearchPlan,
+    asOf: string,
+  ): Promise<string[]> {
     // Enforce the host's search budget before allocating or scheduling work.
     const searches = searchPlan.searches.slice(0, MAX_SEARCHES);
     // Run selected searches in parallel and log progress as each completes.
@@ -99,7 +104,7 @@ export class FinancialResearchManager {
     const results: (string | null)[] = new Array(searches.length);
     await Promise.all(
       searches.map(async (item, i) => {
-        const result = await this.search(item);
+        const result = await this.search(item, asOf);
         results[i] = result;
         numCompleted++;
         console.log(
@@ -112,8 +117,11 @@ export class FinancialResearchManager {
     return results.filter((r): r is string => r !== null);
   }
 
-  async search(item: FinancialSearchItem): Promise<string | null> {
-    const inputData = `Search term: ${item.query}\nReason: ${item.reason}`;
+  async search(
+    item: FinancialSearchItem,
+    asOf: string,
+  ): Promise<string | null> {
+    const inputData = `Research date (UTC): ${asOf}\nSearch term: ${item.query}\nReason: ${item.reason}`;
     try {
       const result = await run(searchAgent, inputData);
       return String(result.finalOutput);
@@ -136,9 +144,10 @@ export class FinancialResearchManager {
   async verifyReport(
     report: FinancialReportData,
     searchResults: string[],
+    query: string,
   ): Promise<VerificationResult> {
     console.log(`[verifying] Verifying report...`);
-    const inputData = `Report:\n${report.markdown_report}\n\nSource summaries:\n${formatSearchResults(searchResults)}`;
+    const inputData = `Original query: ${query}\n\nSummary: ${report.short_summary}\nReport:\n${report.markdown_report}\n\nSource summaries:\n${formatSearchResults(searchResults)}`;
     const result = await run(verifierAgent, inputData);
     console.log(`[verifying] Done verifying report.`);
     return result.finalOutput!;

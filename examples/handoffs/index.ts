@@ -1,12 +1,4 @@
-import {
-  Agent,
-  run,
-  tool,
-  type HandoffInputData,
-  handoff,
-  withTrace,
-  isGpt5Default,
-} from '@openai/agents';
+import { Agent, run, tool, handoff, withTrace } from '@openai/agents';
 import { removeAllTools } from '@openai/agents-core/extensions';
 import { z } from 'zod';
 
@@ -21,18 +13,6 @@ const randomNumberTool = tool({
     return Math.floor(Math.random() * (input.max + 1)).toString();
   },
 });
-
-// Message filter for handoff (removes tool messages and first two history items)
-function spanishHandoffMessageFilter(handoffMessageData: HandoffInputData) {
-  if (isGpt5Default()) {
-    console.log(
-      'GPT-5 models do not work if you remove the tool call results, so this filter does nothing.',
-    );
-    return handoffMessageData;
-  }
-  // Remove all tool-related messages
-  return removeAllTools(handoffMessageData);
-}
 
 const firstAgent = new Agent({
   name: 'First Assistant',
@@ -50,9 +30,7 @@ const secondAgent = new Agent({
   name: 'Second Assistant',
   instructions:
     'Be a helpful assistant. If the user speaks Spanish, handoff to the Spanish assistant.',
-  handoffs: [
-    handoff(spanishAgent, { inputFilter: spanishHandoffMessageFilter }),
-  ],
+  handoffs: [handoff(spanishAgent, { inputFilter: removeAllTools })],
 });
 
 async function main() {
@@ -93,6 +71,9 @@ async function main() {
         role: 'user',
       },
     ]);
+    if (result.lastAgent !== spanishAgent) {
+      throw new Error('Expected a handoff to the Spanish Assistant.');
+    }
     console.log('Step 4 done');
 
     console.log('\n===Final messages===\n');

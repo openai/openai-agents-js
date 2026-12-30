@@ -108,7 +108,7 @@ test.each([
       .mockImplementation(async (item) => `Summary for ${item.query}`);
 
     const returnedPlan = await manager.planSearches('Research query');
-    const results = await manager.performSearches(returnedPlan);
+    const results = await manager.performSearches(returnedPlan, '2026-01-01');
 
     expect(returnedPlan).toBe(plan);
     expect(plan.searches).toHaveLength(planned);
@@ -117,7 +117,7 @@ test.each([
       'Query: Research query',
     );
     expect(search.mock.calls).toEqual(
-      plan.searches.slice(0, expected).map((item) => [item]),
+      plan.searches.slice(0, expected).map((item) => [item, '2026-01-01']),
     );
     expect(results).toEqual(
       Array.from(
@@ -159,7 +159,7 @@ test('preserves plan order and counts failed searches without replacing them', a
       }),
   );
 
-  const pendingResults = manager.performSearches(plan);
+  const pendingResults = manager.performSearches(plan, '2026-01-01');
   expect(search).toHaveBeenCalledTimes(15);
   for (let index = 14; index >= 0; index--) {
     completions[index](index === 1 ? null : `Summary ${index}`);
@@ -170,7 +170,7 @@ test('preserves plan order and counts failed searches without replacing them', a
     ...Array.from({ length: 13 }, (_, index) => `Summary ${index + 2}`),
   ]);
   expect(search.mock.calls).toEqual(
-    plan.searches.slice(0, 15).map((item) => [item]),
+    plan.searches.slice(0, 15).map((item) => [item, '2026-01-01']),
   );
   expect(
     vi
@@ -254,4 +254,37 @@ test('fails closed when the report remains unverified', async () => {
 
   expect(manager.revisionCalls).toBe(2);
   expect(manager.verificationCalls).toBe(3);
+});
+
+test('anchors the full research and revision workflow to the same query date', async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date('2026-05-01T23:59:59Z'));
+    runMock
+      .mockImplementationOnce(async () => {
+        vi.advanceTimersByTime(2000);
+        return {
+          finalOutput: {
+            searches: [{ query: 'earnings', reason: 'Check period' }],
+          },
+        };
+      })
+      .mockResolvedValueOnce({ finalOutput: 'Q1 results' })
+      .mockResolvedValueOnce({ finalOutput: initialReport })
+      .mockResolvedValueOnce({
+        finalOutput: { verified: false, issues: 'Specify the period.' },
+      })
+      .mockResolvedValueOnce({ finalOutput: revisedReport })
+      .mockResolvedValueOnce({ finalOutput: { verified: true, issues: '' } });
+    await new FinancialResearchManager().run('Latest earnings');
+    const prompts = runMock.mock.calls.map(([, prompt]) => prompt);
+    expect(prompts).toHaveLength(6);
+    for (const prompt of prompts)
+      expect(prompt).toContain('Research date (UTC): 2026-05-01');
+    for (const i of [3, 5]) expect(prompts[i]).toContain('Latest earnings');
+    expect(prompts[3]).toContain(initialReport.short_summary);
+    expect(prompts[5]).toContain(revisedReport.short_summary);
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -6,8 +6,6 @@ import {
   shell,
 } from '@openai/agents/sandbox';
 import { UnixLocalSandboxClient } from '@openai/agents/sandbox/local';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import {
   DEFAULT_MODEL,
   getStringArg,
@@ -127,23 +125,40 @@ async function main() {
     sessionId: 'sandbox-engineering-memory-example',
   });
 
+  async function readNotes(path: string, heading: string) {
+    const text = new TextDecoder()
+      .decode(await session.readFile({ path }))
+      .trim();
+    if (!text.replace(heading, '').trim())
+      throw new Error(`Expected notes in ${path}.`);
+    return text;
+  }
+
   try {
+    console.log('Analyzing leads.');
     const gtmFirst = await run(gtmAgent, GTM_TURN_1, {
       maxTurns: 18,
       sandbox: { session },
       session: gtmConversation,
     });
+    const firstNotes = await readNotes('memories/gtm/notes.md', '# GTM Notes');
+    console.log('Writing the outreach hypothesis.');
     const gtmSecond = await run(gtmAgent, GTM_TURN_2, {
       maxTurns: 18,
       sandbox: { session },
       session: gtmConversation,
     });
+    const gtmMemory = await readNotes('memories/gtm/notes.md', '# GTM Notes');
+    if (gtmMemory === firstNotes)
+      throw new Error('Expected updated GTM notes after turn two.');
+    console.log('Fixing the invoice calculation.');
     const engineering = await run(engineeringAgent, ENGINEERING_TURN, {
       maxTurns: 30,
       sandbox: { session },
       session: engineeringConversation,
     });
 
+    console.log('Verifying the fix and workspace notes.');
     const verification = await session.exec!({
       cmd: 'node --test',
       yieldTimeMs: 15_000,
@@ -158,13 +173,17 @@ async function main() {
       );
     }
 
-    const gtmMemory = await readFile(
-      join(session.state.workspaceRootPath, 'memories/gtm/notes.md'),
-      'utf8',
-    );
-    const engineeringMemory = await readFile(
-      join(session.state.workspaceRootPath, 'memories/engineering/notes.md'),
-      'utf8',
+    if (
+      gtmMemory !== (await readNotes('memories/gtm/notes.md', '# GTM Notes'))
+    ) {
+      throw new Error('GTM notes changed during the engineering turn.');
+    }
+    const hypothesis = await session.readFile({ path: 'gtm_hypothesis.md' });
+    if (!new TextDecoder().decode(hypothesis).trim())
+      throw new Error('Expected a nonempty GTM hypothesis.');
+    const engineeringMemory = await readNotes(
+      'memories/engineering/notes.md',
+      '# Engineering Notes',
     );
 
     console.log('\n[gtm turn 1]');
@@ -174,9 +193,9 @@ async function main() {
     console.log('\n[engineering]');
     console.log(engineering.finalOutput);
     console.log('\n[memories/gtm/notes.md]');
-    console.log(gtmMemory.trim());
+    console.log(gtmMemory);
     console.log('\n[memories/engineering/notes.md]');
-    console.log(engineeringMemory.trim());
+    console.log(engineeringMemory);
     console.log('\n[verification]');
     console.log(verification.output);
   } finally {
