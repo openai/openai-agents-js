@@ -1512,6 +1512,45 @@ describe('CloudflareSandboxClient', () => {
     }
   });
 
+  test('keeps the PTY exit status when session cleanup closes the socket during a poll', async () => {
+    vi.useFakeTimers();
+    try {
+      globalThis.WebSocket =
+        TestWebSocket as unknown as typeof globalThis.WebSocket;
+      const client = new CloudflareSandboxClient({ apiKey: '' });
+      const session = await client.create(new Manifest(), {
+        workerUrl: 'https://worker.example.com',
+      });
+      const pending = session.execCommand({
+        cmd: 'exit 7',
+        tty: true,
+        yieldTimeMs: 250,
+      });
+      const socket = await TestWebSocket.nextInstance();
+      const firstSend = socket.nextSend();
+      socket.open();
+      socket.message(JSON.stringify({ type: 'ready' }));
+      await firstSend;
+      await vi.advanceTimersByTimeAsync(250);
+      const sessionId = Number(
+        (await pending).match(/Process running with session ID (\d+)/)?.[1],
+      );
+      const poll = session.writeStdin({ sessionId, chars: '' });
+      socket.message(JSON.stringify({ type: 'exit', code: 7 }));
+      socket.message(new TextEncoder().encode('last output'));
+      await session.close();
+      await vi.advanceTimersByTimeAsync(5_000);
+      const last = await poll;
+      expect(last).toContain('last output');
+      expect(last).toContain('Process exited with code 7');
+      await expect(session.writeStdin({ sessionId })).resolves.toContain(
+        'session not found',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('preserves plain-text PTY websocket frames as output', async () => {
     globalThis.WebSocket =
       TestWebSocket as unknown as typeof globalThis.WebSocket;

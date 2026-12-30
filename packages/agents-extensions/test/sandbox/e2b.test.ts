@@ -106,7 +106,14 @@ function controlledPty(sandboxId = 'sbx_test') {
       return { exitCode: 0 };
     },
   };
-  const create = vi.fn(async () => handle);
+  let onData: ((data: Uint8Array) => void) | undefined;
+  const create = vi.fn(
+    async (options: { onData?: (data: Uint8Array) => void }) => {
+      onData = options.onData;
+      return handle;
+    },
+  );
+  const emit = (text: string) => onData?.(new TextEncoder().encode(text));
   const sendInput = vi.fn(async () => {});
   createMock.mockResolvedValueOnce({
     sandboxId,
@@ -122,7 +129,7 @@ function controlledPty(sandboxId = 'sbx_test') {
     kill: killMock,
     pause: pauseMock,
   });
-  return { create, sendInput, handle, kill, exit };
+  return { create, sendInput, handle, kill, exit, emit };
 }
 
 describe('E2BSandboxClient', () => {
@@ -1098,7 +1105,7 @@ describe('E2BSandboxClient', () => {
     expect(pauseMock).toHaveBeenCalledOnce();
     expect(killMock).not.toHaveBeenCalled();
     pty.exit.open();
-    expect(await writing).not.toContain('Process running');
+    expect(await writing).toContain('Process exited with code 0');
     expect(await session.writeStdin({ sessionId })).toContain(
       'session not found',
     );
@@ -1133,6 +1140,61 @@ describe('E2BSandboxClient', () => {
     expect(killMock).toHaveBeenCalledOnce();
     pty.exit.open();
   });
+
+  test.each(['exec', 'poll'])(
+    'keeps old %s output without reporting a running PTY after native restore',
+    async (operation) => {
+      vi.useFakeTimers();
+      try {
+        const old = controlledPty();
+        const session = await new E2BSandboxClient({
+          workspacePersistence: 'snapshot',
+        }).create(new Manifest());
+        const snapshot = await session.persistWorkspace();
+        const started = session.execCommand({
+          cmd: 'sh',
+          tty: true,
+          yieldTimeMs: 250,
+        });
+        // Let startup register the PTY and enter output collection.
+        await vi.advanceTimersByTimeAsync(operation === 'poll' ? 250 : 0);
+        const current = controlledPty('sbx_restored');
+        await session.hydrateWorkspace(snapshot);
+        const pending =
+          operation === 'poll'
+            ? session.writeStdin({
+                sessionId: Number(
+                  (await started).match(
+                    /Process running with session ID (\d+)/,
+                  )?.[1],
+                ),
+                chars: '',
+              })
+            : started;
+        old.emit('old output');
+        await vi.advanceTimersByTimeAsync(5_000);
+        const result = await pending;
+        expect(result).toContain('old output');
+        expect(result).not.toContain('Process running');
+        expect(result).not.toContain('Process exited');
+        expect(old.sendInput).toHaveBeenCalledOnce();
+
+        const fresh = session.execCommand({
+          cmd: 'new',
+          tty: true,
+          yieldTimeMs: 250,
+        });
+        await vi.advanceTimersByTimeAsync(250);
+        expect(await fresh).toContain('Process running with session ID');
+        expect(current.sendInput).toHaveBeenCalledOnce();
+        old.exit.open();
+        current.exit.open();
+        await session.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   test('rejects late PTY creation on the previous sandbox after restore', async () => {
     const old = controlledPty();
@@ -1643,11 +1705,20 @@ describe('E2BSandboxClient', () => {
   });
 
   test('keeps previous sandbox state when native snapshot restore cannot kill the old sandbox', async () => {
+    const old = controlledPty();
     const client = new E2BSandboxClient({
       workspacePersistence: 'snapshot',
     });
     const session = await client.create(new Manifest());
     const snapshot = await session.persistWorkspace();
+    const started = await session.execCommand({
+      cmd: 'sh',
+      tty: true,
+      yieldTimeMs: 250,
+    });
+    const sessionId = Number(
+      started.match(/Process running with session ID (\d+)/)?.[1],
+    );
     const restoredKillMock = vi.fn().mockResolvedValue(undefined);
     createMock.mockResolvedValueOnce({
       sandboxId: 'sbx_restored',
@@ -1680,6 +1751,16 @@ describe('E2BSandboxClient', () => {
 
     expect(restoredKillMock).toHaveBeenCalledOnce();
     expect(session.state.sandboxId).toBe('sbx_test');
+    const next = session.writeStdin({
+      sessionId,
+      chars: 'continue\n',
+      yieldTimeMs: 250,
+    });
+    expect(await next).toContain(
+      `Process running with session ID ${sessionId}`,
+    );
+    expect(old.sendInput).toHaveBeenCalledTimes(2);
+    old.exit.open();
     await session.execCommand({ cmd: 'ls' });
     expect(runMock).toHaveBeenLastCalledWith('ls', {
       cwd: '/workspace',

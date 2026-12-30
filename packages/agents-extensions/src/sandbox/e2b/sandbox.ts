@@ -296,9 +296,10 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     }
 
     const sandbox = this.sandbox;
+    const isCurrent = () => this.sandbox === sandbox;
     const assertActive = () => {
       this.assertSessionUsable();
-      if (this.ptyStops || this.sandbox !== sandbox) {
+      if (this.ptyStops || !isCurrent()) {
         throw new SandboxProviderError(
           'E2BSandboxClient cannot use a PTY while its sandbox is stopping or has been replaced.',
           { provider: 'e2b', operation: 'pty' },
@@ -319,6 +320,7 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
 
     const command = shellCommandForPty(args);
     const entry = createPtyProcessEntry({ tty: true });
+    entry.isCurrent = isCurrent;
     const timeoutMs =
       typeof this.state.commandTimeoutMs === 'number'
         ? this.state.commandTimeoutMs
