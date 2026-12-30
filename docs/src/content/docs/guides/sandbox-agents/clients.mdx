@@ -80,9 +80,9 @@ When you create a session yourself, close it yourself:
 Sandbox state and conversation state are separate:
 
 - SDK conversation state lives in `result.history`, an SDK `Session`, `conversationId`, or `previousResponseId`.
-- Sandbox state lives in the live sandbox session, serialized `sessionState`, `RunState` sandbox payloads, or snapshots.
+- Sandbox session state identifies the workspace and can reference a snapshot of its files. `RunState` can carry this state for a runner-managed workflow.
 
-Use `sessionState` when you want to reconnect to the same backend session through a sandbox client. Use a snapshot when you want a fresh session seeded from saved workspace contents.
+With UnixLocal and Docker, a fresh session starts from the manifest by default. Reusing a local `baseDir` or a remote snapshot `id` alone does not load saved files. If you manage the session, save the result of `await client.serializeSessionState(session.state)` before closing it. Keep the latest record and its snapshot together.
 
 <Code
   lang="typescript"
@@ -90,7 +90,9 @@ Use `sessionState` when you want to reconnect to the same backend session throug
   title="Serialize and resume sandbox state"
 />
 
-`RunState` can also preserve runner-managed sandbox state when you pause or resume a larger workflow. Use explicit `sessionState` when the sandbox lifecycle is managed outside a serialized run.
+The example calls `client.resume()` directly. To let the runner manage the resumed session, pass the result of `await client.deserializeSessionState(savedState)` as `sandbox.sessionState` alongside `sandbox.client`. For remote snapshots, configure the client with the store that holds the saved files before deserializing. The SDK omits the store from the serialized record.
+
+Resume can reuse an available workspace or restore files from a snapshot. To copy files into a separate session, see [Start from a snapshot](/openai-agents-js/guides/sandbox-agents/concepts#start-from-a-snapshot).
 
 For Docker, resuming the same in-memory `RunState` can reuse the live container only after the SDK verifies its identity and revalidates the current manifest, environment, and path grants. If live reuse is unavailable or rejected, Docker falls back to a restorable snapshot. A `RunState` serialized and reconstructed with `RunState.fromString(...)` does not carry trusted live-container authority, so Docker also restores from a snapshot instead of attaching to the serialized container ID. Resume fails rather than attaching to an unverified container when no restorable snapshot is configured.
 

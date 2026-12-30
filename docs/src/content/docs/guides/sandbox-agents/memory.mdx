@@ -26,7 +26,7 @@ Add `memory()` as a capability to the sandbox agent.
 
 If read is enabled, `memory()` requires `shell()`, which lets the agent read and search memory files when the injected summary is not enough. When live memory update is enabled by default, it also requires `filesystem()`, which lets the agent update `memories/MEMORY.md` if the agent discovers stale memory or the user asks it to update memory.
 
-By default, memory artifacts are stored in the sandbox workspace under `memories/`. To reuse them in a later run, preserve and reuse the whole configured memories directory by keeping the same live sandbox session or resuming from a persisted session state or snapshot; a fresh empty sandbox starts with empty memory.
+By default, memory artifacts are stored in the sandbox workspace under `memories/`. To reuse them in a later run, keep the same live session or [resume from session state](/openai-agents-js/guides/sandbox-agents/concepts#resume-from-session-state). If you start a separate session, restore the entire configured memories directory before the agent runs. A fresh empty workspace starts with empty memory.
 
 `memory()` enables both reading and generating memories. Use `memory({ generate: false })` for agents that should read memory but should not generate new memories: for example, an internal agent, subagent, checker, or one-off tool agent whose run does not add much signal. Use `memory({ read: null })` when the run should generate memory for later, but the user does not want the run to be influenced by existing memory.
 
