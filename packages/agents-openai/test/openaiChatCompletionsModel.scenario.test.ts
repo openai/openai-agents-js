@@ -223,6 +223,132 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
     },
   );
 
+  // A synthetic fetch response needs an explicit URL to model the final HTTP destination.
+  function interruptedResponse(url: string, delta: ChunkDelta) {
+    const chunk = makeChunk(delta, {
+      prompt_tokens: 2,
+      completion_tokens: 1,
+      total_tokens: 3,
+    });
+    const response = new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    return Object.defineProperty(response, 'url', { value: url });
+  }
+
+  it('rejects an unfinished regional tool call even if the client changes before headers arrive', async () => {
+    const execute = vi.fn(async () => 'unexpected');
+    const requests: unknown[] = [];
+    const client = new OpenAI({
+      apiKey: 'test',
+      baseURL: 'https://eu.api.openai.com/v1',
+      fetch: async (url, init) => {
+        requests.push({
+          url: String(url),
+          body: JSON.parse(String(init?.body)),
+        });
+        client.baseURL = 'https://example.test/v1';
+        return interruptedResponse(String(url), toolDelta);
+      },
+    });
+    const agent = new Agent({
+      name: 'Regional stream',
+      modelSettings: { maxTokens: 128 },
+      model: new OpenAIChatCompletionsModel(client, 'gpt-6-luna'),
+      tools: [
+        AgentsCore.tool({
+          name: 'lookup',
+          description: 'Look up a record.',
+          parameters: z.object({}),
+          execute,
+        }),
+      ],
+    });
+    const result = await new Runner().run(agent, 'hello', { stream: true });
+    await expect(result.completed).rejects.toMatchObject({
+      name: 'ModelBehaviorError',
+      message: expect.stringContaining('finish_reason for choice 0'),
+      unsafeToReplay: true,
+    });
+    expect(requests).toMatchObject([
+      {
+        url: 'https://eu.api.openai.com/v1/chat/completions',
+        body: { max_tokens: 128, stream_options: { include_usage: true } },
+      },
+    ]);
+    expect(requests[0]).not.toHaveProperty('body.reasoning_effort');
+    expect(requests[0]).not.toHaveProperty('body.store');
+    expect(result.state.usage).toMatchObject({ requests: 1, totalTokens: 3 });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['https://ca.api.openai.com', true],
+    ['https://eu.api.openai.com.example.test', false],
+    ['https://eu.api.openai.com:8443', false],
+    ['http://eu.api.openai.com', false],
+    ['https://unknown.api.openai.com', false],
+    ['', false],
+  ] as const)(
+    'uses the final response URL for regional EOF checks (%s)',
+    async (origin, strict) => {
+      const client = new OpenAI({
+        apiKey: 'test',
+        baseURL: 'https://jp.api.openai.com/v1',
+        fetch: async () =>
+          interruptedResponse(origin && origin + '/v1/chat/completions', {
+            content: 'partial',
+          }),
+      });
+      const model = new OpenAIChatCompletionsModel(client, 'gpt-stream');
+      const consume = async () => {
+        for await (const event of model.getStreamedResponse(streamedRequest)) {
+          if (event.type === 'response_done') return event.response.output;
+        }
+      };
+      if (strict) {
+        await expect(consume()).rejects.toThrow('finish_reason for choice 0');
+      } else {
+        await expect(consume()).resolves.toMatchObject([{ type: 'message' }]);
+      }
+    },
+  );
+
+  it('preserves compatible EOF after a regional request retries on a different host', async () => {
+    const regional = 'https://eu.api.openai.com/v1';
+    const compatible = 'https://example.test/v1';
+    const requests: string[] = [];
+    const client = new OpenAI({
+      apiKey: 'test',
+      baseURL: regional,
+      maxRetries: 1,
+      fetch: async (url) => {
+        requests.push(String(url));
+        if (requests.length === 1) {
+          client.baseURL = compatible;
+          return new Response(null, {
+            status: 429,
+            headers: { 'retry-after-ms': '1' },
+          });
+        }
+        client.baseURL = regional;
+        return interruptedResponse(String(url), { content: 'done' });
+      },
+    });
+    const model = new OpenAIChatCompletionsModel(client, 'gpt-stream');
+    const result = await new Runner().run(
+      new Agent({ name: 'Retry', model }),
+      'hello',
+      { stream: true },
+    );
+    await result.completed;
+    expect(requests).toEqual([
+      `${regional}/chat/completions`,
+      `${compatible}/chat/completions`,
+    ]);
+    expect(result.finalOutput).toBe('done');
+  });
+
   it('preserves runner cancellation when the provider stream ends quietly', async () => {
     const controller = new AbortController();
     const model = streamedModel(
