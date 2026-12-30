@@ -7,6 +7,7 @@ import {
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
 import {
+  addSandboxEventSink,
   EnvValueReference,
   Manifest,
   registerEnvValueReference,
@@ -561,6 +562,85 @@ describe('E2BSandboxClient', () => {
     expect(killMock).toHaveBeenCalledOnce();
   });
 
+  test('shares a failed kill across concurrent callers and allows a later retry', async () => {
+    const session = await new E2BSandboxClient().create(new Manifest());
+    let rejectKill!: (error: Error) => void;
+    killMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectKill = reject;
+        }),
+    );
+    const failure = new Error('kill failed');
+    const attempts = Promise.allSettled([session.delete(), session.close()]);
+    await vi.waitFor(() => expect(killMock).toHaveBeenCalledOnce());
+    rejectKill(failure);
+    expect(await attempts).toEqual([
+      { status: 'rejected', reason: failure },
+      { status: 'rejected', reason: failure },
+    ]);
+
+    await session.delete();
+    await session.close();
+    expect(killMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('explicit deletion waits for a shared pause and then terminates once', async () => {
+    const client = new E2BSandboxClient({ pauseOnExit: true });
+    const session = await client.create(new Manifest());
+    let finishPause!: (paused: boolean) => void;
+    pauseMock.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finishPause = resolve;
+        }),
+    );
+    const closing = Promise.all([
+      session.close(),
+      session.delete({ reason: 'cleanup', preserveOwnedSessions: true }),
+      session.delete(),
+      session.delete(),
+    ]);
+    await vi.waitFor(() => expect(pauseMock).toHaveBeenCalledOnce());
+    expect(killMock).not.toHaveBeenCalled();
+    finishPause(true);
+    await closing;
+    expect(killMock).toHaveBeenCalledOnce();
+  });
+
+  test('a delete delayed across pause shares the next failed kill', async () => {
+    const session = await new E2BSandboxClient({ pauseOnExit: true }).create(
+      new Manifest(),
+    );
+    const failure = new Error('kill unavailable');
+    killMock.mockRejectedValueOnce(failure);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const remove = addSandboxEventSink((event) => {
+      if (event.name === 'sandbox.shutdown' && event.phase === 'start') {
+        remove();
+        return gate;
+      }
+    });
+    try {
+      const closing = session.close();
+      const delayed = session.delete();
+      await closing;
+      expect(pauseMock).toHaveBeenCalledOnce();
+      await expect(session.delete()).rejects.toBe(failure);
+      release();
+      await expect(delayed).rejects.toBe(failure);
+      expect(killMock).toHaveBeenCalledOnce();
+      await session.delete();
+      expect(killMock).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      remove();
+    }
+  });
+
   test('cleanup lifecycle pauses persistable sessions instead of killing them', async () => {
     const client = new E2BSandboxClient({
       pauseOnExit: true,
@@ -609,6 +689,23 @@ describe('E2BSandboxClient', () => {
     expect(client.canPersistOwnedSessionState(session.state)).toBe(false);
   });
 
+  test('allows explicit deletion after both pause and fallback kill fail', async () => {
+    const session = await new E2BSandboxClient({ pauseOnExit: true }).create(
+      new Manifest(),
+    );
+    pauseMock.mockRejectedValueOnce(new Error('pause unavailable'));
+    killMock.mockRejectedValueOnce(new Error('kill unavailable'));
+    await expect(session.close()).rejects.toMatchObject({
+      details: {
+        pauseCause: 'pause unavailable',
+        killCause: 'kill unavailable',
+      },
+    });
+    await session.delete();
+    expect(pauseMock).toHaveBeenCalledOnce();
+    expect(killMock).toHaveBeenCalledTimes(2);
+  });
+
   test('treats false pause results as already-paused close success', async () => {
     pauseMock.mockResolvedValueOnce(false);
     const client = new E2BSandboxClient({
@@ -621,6 +718,8 @@ describe('E2BSandboxClient', () => {
     expect(pauseMock).toHaveBeenCalledOnce();
     expect(killMock).not.toHaveBeenCalled();
     expect(client.canPersistOwnedSessionState(session.state)).toBe(true);
+    await session.delete();
+    expect(killMock).toHaveBeenCalledOnce();
   });
 
   test('kills the sandbox when cleanup delete cannot pause a persistable session', async () => {
@@ -1098,6 +1197,7 @@ describe('E2BSandboxClient', () => {
     );
 
     const serialized = await client.serializeSessionState(session.state);
+    await session.close();
     const restored = await client.deserializeSessionState(serialized);
     const resumed = await client.resume(restored);
 
@@ -1112,6 +1212,8 @@ describe('E2BSandboxClient', () => {
       CLIENT_ONLY: 'override',
       MANIFEST_FLAG: 'enabled',
     });
+    await resumed.close();
+    expect(pauseMock).toHaveBeenCalledTimes(2);
   });
 
   test('recreates sandboxes when reconnect reports missing sandbox', async () => {
@@ -1120,6 +1222,7 @@ describe('E2BSandboxClient', () => {
       template: 'base',
     });
     const session = await client.create(new Manifest());
+    await session.delete();
     createMock.mockClear();
     connectMock.mockRejectedValueOnce(new Error('not found'));
 
@@ -1128,6 +1231,8 @@ describe('E2BSandboxClient', () => {
     expect(connectMock).toHaveBeenCalledWith('sbx_test', undefined);
     expect(createMock).toHaveBeenCalledWith('base', {});
     expect(recreated.state.sandboxId).toBe('sbx_test');
+    await recreated.delete();
+    expect(killMock).toHaveBeenCalledTimes(2);
   });
 
   test.each([false, true])(
@@ -1848,23 +1953,50 @@ describe('E2BSandboxClient', () => {
     await expect(session.pathExists('missing.txt')).resolves.toBe(false);
   });
 
+  function bucketManifest() {
+    return new Manifest({
+      entries: {
+        data: {
+          type: 's3_mount',
+          bucket: 'agent-logs',
+          accessKeyId: 'access-key',
+          secretAccessKey: 'secret-key',
+          mountPath: 'mounted/logs',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      },
+    }).withInContainerMountCredentialExposureAcknowledged('mounted/logs');
+  }
+
+  test.each([false, true])(
+    'preserves mount failure and retries only a failed forced kill (first kill fails: %s)',
+    async (firstKillFails) => {
+      const run = runMock.getMockImplementation()!;
+      runMock.mockImplementation(async (command: string, ...args: unknown[]) =>
+        command.includes("'rclone' 'mount'")
+          ? { exitCode: 1 }
+          : run(command, ...args),
+      );
+      if (firstKillFails) {
+        killMock.mockRejectedValueOnce(new Error('temporary kill failure'));
+      }
+      killMock
+        .mockResolvedValueOnce(true)
+        .mockRejectedValue(new Error('already killed'));
+
+      const client = new E2BSandboxClient({ pauseOnExit: true });
+      await expect(client.create(bucketManifest())).rejects.toMatchObject({
+        code: 'mount_error',
+        message: expect.stringContaining('rclone mount'),
+      });
+      expect(killMock).toHaveBeenCalledTimes(firstKillFails ? 2 : 1);
+      expect(pauseMock).not.toHaveBeenCalled();
+    },
+  );
+
   test('mounts cloud buckets with the E2B rclone mount strategy', async () => {
     const client = new E2BSandboxClient();
-
-    const session = await client.create(
-      new Manifest({
-        entries: {
-          data: {
-            type: 's3_mount',
-            bucket: 'agent-logs',
-            accessKeyId: 'access-key',
-            secretAccessKey: 'secret-key',
-            mountPath: 'mounted/logs',
-            mountStrategy: new E2BCloudBucketMountStrategy(),
-          },
-        },
-      }).withInContainerMountCredentialExposureAcknowledged('mounted/logs'),
-    );
+    const session = await client.create(bucketManifest());
     await session.close();
 
     expect(
@@ -1883,6 +2015,89 @@ describe('E2BSandboxClient', () => {
       ),
     ).toBe(true);
   });
+
+  test('deletion waits for shutdown to finish unmounting', async () => {
+    const session = await new E2BSandboxClient().create(bucketManifest());
+    runMock.mockClear();
+    let finishUnmount!: () => void;
+    runMock.mockImplementationOnce(() =>
+      new Promise<void>((resolve) => {
+        finishUnmount = resolve;
+      }).then(() => ({ exitCode: 0 })),
+    );
+    const cleanup = Promise.all([session.shutdown(), session.delete()]);
+    await vi.waitFor(() => expect(runMock).toHaveBeenCalledOnce());
+    expect(killMock).not.toHaveBeenCalled();
+    finishUnmount();
+    await cleanup;
+    expect(runMock).toHaveBeenCalledOnce();
+    expect(killMock).toHaveBeenCalledOnce();
+  });
+
+  test('skips unmount when a privileged mount fails during pause', async () => {
+    const client = new E2BSandboxClient({ pauseOnExit: true });
+    const session = await client.create(bucketManifest());
+    const run = runMock.getMockImplementation()!;
+    runMock.mockClear();
+    runMock.mockImplementation(async (command: string, ...args: unknown[]) =>
+      command.includes("'rclone' 'mount'")
+        ? { exitCode: 1 }
+        : run(command, ...args),
+    );
+    let rejectPause!: (error: Error) => void;
+    pauseMock.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((_, reject) => {
+          rejectPause = reject;
+        }),
+    );
+    const closing = session.close();
+    await vi.waitFor(() => expect(pauseMock).toHaveBeenCalledOnce());
+    const mounting = expect(
+      session.materializeEntry({
+        path: 'other',
+        entry: {
+          type: 's3_mount',
+          bucket: 'other',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'mount_error' });
+    await vi.waitFor(() =>
+      expect(client.canPersistOwnedSessionState(session.state)).toBe(false),
+    );
+    rejectPause(new Error('pause unavailable'));
+    await Promise.all([closing, mounting]);
+    expect(runMock).not.toHaveBeenCalledWith(
+      expect.stringContaining('fusermount3 -u'),
+      expect.anything(),
+    );
+    expect(killMock).toHaveBeenCalledOnce();
+  });
+
+  test.each([false, true])(
+    'kills once despite failed unmount (pause fallback: %s)',
+    async (pauseOnExit) => {
+      const client = new E2BSandboxClient({ pauseOnExit });
+      const session = await client.create(bucketManifest());
+      pauseMock.mockRejectedValueOnce(new Error('cannot pause'));
+      runMock.mockClear();
+      if (pauseOnExit) {
+        runMock.mockRejectedValueOnce(new Error('command unavailable'));
+      } else {
+        runMock.mockResolvedValueOnce({ exitCode: 1 });
+      }
+      await session.close();
+      expect(killMock).toHaveBeenCalledOnce();
+      await session.delete();
+      expect(runMock).toHaveBeenCalledWith(
+        expect.stringContaining('fusermount3 -u'),
+        expect.anything(),
+      );
+      expect(pauseMock).toHaveBeenCalledTimes(pauseOnExit ? 1 : 0);
+      expect(killMock).toHaveBeenCalledOnce();
+    },
+  );
 
   test('rejects a retargeted effective path before credentialed mounts', async () => {
     const defaultRun = runMock.getMockImplementation();
