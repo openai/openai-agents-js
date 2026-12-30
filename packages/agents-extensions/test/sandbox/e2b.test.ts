@@ -84,6 +84,46 @@ const processFailure = (stderr: string) => ({
   timedOut: false,
 });
 
+function gate() {
+  let open!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { pending, open };
+}
+
+// The provider double lets us suspend PTY acquisition, input and exit independently.
+function controlledPty(sandboxId = 'sbx_test') {
+  const exit = gate();
+  const kill = vi.fn(async () => true);
+  const handle = {
+    pid: 42,
+    kill,
+    disconnect: vi.fn(async () => {}),
+    wait: async () => {
+      await exit.pending;
+      return { exitCode: 0 };
+    },
+  };
+  const create = vi.fn(async () => handle);
+  const sendInput = vi.fn(async () => {});
+  createMock.mockResolvedValueOnce({
+    sandboxId,
+    commands: { run: runMock },
+    files: {
+      write: writeMock,
+      read: readMock,
+      remove: removeMock,
+      makeDir: makeDirMock,
+    },
+    pty: { create, sendInput },
+    createSnapshot: createSnapshotMock,
+    kill: killMock,
+    pause: pauseMock,
+  });
+  return { create, sendInput, handle, kill, exit };
+}
+
 describe('E2BSandboxClient', () => {
   beforeEach(() => {
     files.clear();
@@ -831,46 +871,19 @@ describe('E2BSandboxClient', () => {
     );
   });
 
-  test('terminates PTY execution when the initial stdin write fails', async () => {
-    let failCleanup!: (error: Error) => void;
-    const handleKillMock = vi.fn(
-      () =>
-        new Promise<boolean>((_resolve, reject) => {
-          failCleanup = reject;
-        }),
-    );
+  test('preserves the initial stdin failure through concurrent PTY cleanup', async () => {
+    const pty = controlledPty();
+    const killing = gate();
+    const finish = gate();
     const failure = new Error('stdin unavailable');
-    const ptyCreateMock = vi.fn(async () => ({
-      pid: 42,
-      wait: async () => ({ exitCode: 1 }),
-      kill: handleKillMock,
-    }));
-    const ptySendInputMock = vi.fn(async () => {
-      throw failure;
+    pty.sendInput.mockRejectedValueOnce(failure);
+    pty.kill.mockImplementationOnce(async () => {
+      killing.open();
+      await finish.pending;
+      throw new Error('kill failed');
     });
-    createMock.mockResolvedValueOnce({
-      sandboxId: 'sbx_test',
-      commands: {
-        run: runMock,
-      },
-      files: {
-        write: writeMock,
-        read: readMock,
-        remove: removeMock,
-        makeDir: makeDirMock,
-      },
-      pty: {
-        create: ptyCreateMock,
-        sendInput: ptySendInputMock,
-      },
-      getHost: getHostMock,
-      createSnapshot: createSnapshotMock,
-      kill: killMock,
-      pause: pauseMock,
-    });
-    const client = new E2BSandboxClient();
-    const session = await client.create(new Manifest());
-
+    pty.handle.disconnect.mockRejectedValueOnce(new Error('disconnect failed'));
+    const session = await new E2BSandboxClient().create(new Manifest());
     let settled = false;
     const result = session
       .execCommand({ cmd: 'echo ready', tty: true })
@@ -878,13 +891,178 @@ describe('E2BSandboxClient', () => {
         settled = true;
         return error;
       });
-    await vi.waitFor(() => expect(handleKillMock).toHaveBeenCalledOnce());
+    await killing.pending;
+    const closing = session.close();
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(settled).toBe(false);
-    failCleanup(new Error('kill failed'));
+    expect(killMock).not.toHaveBeenCalled();
+    finish.open();
     expect(await result).toBe(failure);
+    await closing;
+    expect(pty.sendInput).toHaveBeenCalledOnce();
+    expect(pty.kill).toHaveBeenCalledOnce();
+    expect(pty.handle.disconnect).toHaveBeenCalledBefore(killMock);
+  });
 
-    expect(ptySendInputMock).toHaveBeenCalledOnce();
-    expect(handleKillMock).toHaveBeenCalledOnce();
+  test('close rolls back a pending PTY creation before pausing', async () => {
+    const pty = controlledPty();
+    const creation = gate();
+    pty.create.mockImplementationOnce(async () => {
+      await creation.pending;
+      return pty.handle;
+    });
+    const session = await new E2BSandboxClient({ pauseOnExit: true }).create(
+      new Manifest(),
+    );
+    const starting = session.execCommand({
+      cmd: 'sh',
+      tty: true,
+      yieldTimeMs: 250,
+    });
+    expect(pty.create).toHaveBeenCalledOnce();
+    const closing = session.close();
+    creation.open();
+    await expect(starting).rejects.toBeInstanceOf(SandboxProviderError);
+    await closing;
+    expect(pty.sendInput).not.toHaveBeenCalled();
+    expect(pty.kill).toHaveBeenCalledOnce();
+    expect(pauseMock).toHaveBeenCalledOnce();
+    expect(pty.kill).toHaveBeenCalledBefore(pauseMock);
+    expect(killMock).not.toHaveBeenCalled();
+  });
+
+  test('delete waits for initial PTY input and rolls back the unpublished handle', async () => {
+    const pty = controlledPty();
+    const sending = gate();
+    const input = gate();
+    pty.sendInput.mockImplementationOnce(async () => {
+      sending.open();
+      await input.pending;
+    });
+    const session = await new E2BSandboxClient({ pauseOnExit: true }).create(
+      new Manifest(),
+    );
+    const starting = session.execCommand({
+      cmd: 'sh',
+      tty: true,
+      yieldTimeMs: 250,
+    });
+    await sending.pending;
+    const deleting = session.delete();
+    input.open();
+    await expect(starting).rejects.toBeInstanceOf(SandboxProviderError);
+    await deleting;
+    expect(pty.kill).toHaveBeenCalledOnce();
+    expect(killMock).toHaveBeenCalledOnce();
+    expect(pty.kill).toHaveBeenCalledBefore(killMock);
+    expect(pauseMock).not.toHaveBeenCalled();
+  });
+
+  test('cleanup drains existing PTY input without waiting for output', async () => {
+    const pty = controlledPty();
+    const session = await new E2BSandboxClient({ pauseOnExit: true }).create(
+      new Manifest(),
+    );
+    const started = await session.execCommand({
+      cmd: 'sh',
+      tty: true,
+      yieldTimeMs: 250,
+    });
+    const sessionId = Number(
+      started.match(/Process running with session ID (\d+)/)?.[1],
+    );
+    const input = gate();
+    pty.sendInput.mockImplementationOnce(() => input.pending);
+    const writing = session.writeStdin({
+      sessionId,
+      chars: 'echo next\n',
+      yieldTimeMs: 30_000,
+    });
+    expect(pty.sendInput).toHaveBeenCalledTimes(2);
+    const options = { reason: 'cleanup', preserveOwnedSessions: true };
+    const stopping = session.shutdown(options);
+    await expect(
+      session.writeStdin({ sessionId, chars: 'blocked' }),
+    ).rejects.toBeInstanceOf(SandboxProviderError);
+    await expect(
+      session.execCommand({ cmd: 'blocked', tty: true }),
+    ).rejects.toBeInstanceOf(SandboxProviderError);
+    expect(pty.create).toHaveBeenCalledOnce();
+    expect(pty.sendInput).toHaveBeenCalledTimes(2);
+    expect(pty.kill).not.toHaveBeenCalled();
+    input.open();
+    await stopping;
+    expect(pty.kill).toHaveBeenCalledOnce();
+    expect(pty.handle.disconnect).toHaveBeenCalledOnce();
+    expect(pauseMock).not.toHaveBeenCalled();
+    await session.delete(options);
+    expect(pauseMock).toHaveBeenCalledOnce();
+    expect(killMock).not.toHaveBeenCalled();
+    pty.exit.open();
+    expect(await writing).not.toContain('Process running');
+    expect(await session.writeStdin({ sessionId })).toContain(
+      'session not found',
+    );
+  });
+
+  test('delete waits for PTY termination detached by shutdown', async () => {
+    const pty = controlledPty();
+    const killing = gate();
+    const finish = gate();
+    pty.kill.mockImplementationOnce(async () => {
+      killing.open();
+      await finish.pending;
+      return true;
+    });
+    const session = await new E2BSandboxClient().create(new Manifest());
+    const started = await session.execCommand({
+      cmd: 'sh',
+      tty: true,
+      yieldTimeMs: 250,
+    });
+    expect(started).toContain('Process running');
+    const stopping = session.shutdown();
+    await killing.pending;
+    const deleting = session.delete();
+    // Let both lifecycle calls reach the suspended provider before completing the kill.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(killMock).not.toHaveBeenCalled();
+    finish.open();
+    await Promise.all([stopping, deleting]);
+    expect(pty.kill).toHaveBeenCalledOnce();
+    expect(pty.handle.disconnect).toHaveBeenCalledBefore(killMock);
+    expect(killMock).toHaveBeenCalledOnce();
+    pty.exit.open();
+  });
+
+  test('rejects late PTY creation on the previous sandbox after restore', async () => {
+    const old = controlledPty();
+    const creation = gate();
+    old.create.mockImplementationOnce(async () => {
+      await creation.pending;
+      return old.handle;
+    });
+    const session = await new E2BSandboxClient({
+      workspacePersistence: 'snapshot',
+    }).create(new Manifest());
+    const snapshot = await session.persistWorkspace();
+    const starting = session.execCommand({
+      cmd: 'old',
+      tty: true,
+      yieldTimeMs: 250,
+    });
+    const current = controlledPty('sbx_restored');
+    await session.hydrateWorkspace(snapshot);
+    creation.open();
+    await expect(starting).rejects.toBeInstanceOf(SandboxProviderError);
+    expect(old.sendInput).not.toHaveBeenCalled();
+    expect(old.kill).toHaveBeenCalledOnce();
+    expect(current.kill).not.toHaveBeenCalled();
+    current.exit.open();
+    expect(await session.execCommand({ cmd: 'new', tty: true })).toContain(
+      'Process exited with code 0',
+    );
+    expect(current.sendInput).toHaveBeenCalledOnce();
   });
 
   test('rejects runAs for PTY execution', async () => {
