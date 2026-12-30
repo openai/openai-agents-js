@@ -18,6 +18,12 @@ import {
 } from '../memory/storage';
 import { Capability, requireBoundSession } from './base';
 
+// Scoped to the execution capability clone bound to the active session.
+export const liveMemoryHydrations = new WeakMap<
+  Memory,
+  (path: string, bytes: Uint8Array) => void
+>();
+
 const MEMORY_SUMMARY_FILE = 'memory_summary.md';
 const MEMORY_SUMMARY_MAX_BYTES = 1_000_000;
 const DEFAULT_PHASE_ONE_MODEL = 'gpt-5.4-mini';
@@ -124,7 +130,7 @@ class MemoryCapability extends Capability {
         runAs: this._runAs,
         store: this.store,
         tracingParent: this._tracingParent,
-      }).hydrateFromStore(this.layout.memoriesDir);
+      }).hydrateFromStore(this.layout, liveMemoryHydrations.get(this));
     }
     const memorySummary = await this.readMemorySummary(session);
     if (!memorySummary) {
@@ -133,6 +139,7 @@ class MemoryCapability extends Capability {
 
     return renderMemoryReadPrompt({
       memoryDir: this.modelResourcePath(manifest, this.layout.memoriesDir),
+      summaryFile: this.layout.summaryFile,
       memorySummary,
       liveUpdate: Boolean(this.read.liveUpdate),
     });

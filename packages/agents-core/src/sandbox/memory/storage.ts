@@ -1,9 +1,11 @@
+import { boundedListing } from '../internal/directoryListing';
 import { UserError } from '../../errors';
 import type { Span, Trace } from '../../tracing';
 import { dir, file } from '../entries';
 import { normalizeRelativePath } from '../manifest';
 import { withSandboxSpan } from '../runtime/spans';
-import { shellQuote } from '../shared/shell';
+import { boundedFileCommand, shellQuote } from '../shared/shell';
+import { decodeBase64ToUint8Array } from '../../utils/base64';
 import type {
   ExecCommandArgs,
   ListDirectoryArgs,
@@ -15,6 +17,9 @@ import type {
 } from '../session';
 import type { Memory } from '../capabilities/memory';
 
+// Bound the workspace data retained while comparing tool edits.
+const MEMORY_OUTPUT_MAX_BYTES = 10_000_000;
+const MEMORY_SKILL_MAX_ENTRIES = 1024;
 const MEMORY_TEXT_MAX_BYTES = 1_000_000;
 const MEMORY_READ_BEGIN_MARKER = '__OPENAI_AGENTS_MEMORY_READ_BEGIN__';
 const MEMORY_READ_END_MARKER = '__OPENAI_AGENTS_MEMORY_READ_END__';
@@ -39,6 +44,7 @@ export interface MemoryStore {
   read(path: string): Promise<Uint8Array | null>;
   write(path: string, data: Uint8Array): Promise<void>;
   delete?(path: string): Promise<void>;
+  /** Enables discovery of additional files such as generated skills on restore. */
   list?(prefix: string): Promise<string[]>;
 }
 
@@ -64,6 +70,19 @@ export class InMemoryMemoryStore implements MemoryStore {
     return [...this.files.keys()].filter((path) => path.startsWith(scanPrefix));
   }
 }
+
+function primaryMemoryPaths({ memoriesDir, summaryFile }: Memory['layout']) {
+  return ['MEMORY.md', summaryFile].map((name) =>
+    joinRelativePaths(memoriesDir, name),
+  );
+}
+
+// A reused session gets a new storage instance for each generation. Keep
+// only paths here so retries always use freshly validated workspace bytes.
+const pendingOutputs = new WeakMap<
+  SandboxSessionLike<SandboxSessionState>,
+  WeakMap<MemoryStore, Set<string>>
+>();
 
 export class SandboxMemoryStorage {
   private readonly session: SandboxSessionLike<SandboxSessionState>;
@@ -93,17 +112,15 @@ export class SandboxMemoryStorage {
   }
 
   async ensureLayout(memory: Memory): Promise<void> {
-    await this.hydrateFromStore(memory.layout.memoriesDir);
+    await this.hydrateFromStore(memory.layout);
     const memoriesDir = memory.layout.memoriesDir;
     await this.ensureDir(memoriesDir);
     await this.ensureDir(joinRelativePaths(memoriesDir, 'raw_memories'));
     await this.ensureDir(joinRelativePaths(memoriesDir, 'rollout_summaries'));
     await this.ensureDir(joinRelativePaths(memoriesDir, 'skills'));
     await this.ensureDir(memory.layout.sessionsDir);
-    await this.ensureFile(joinRelativePaths(memoriesDir, 'MEMORY.md'));
-    await this.ensureFile(
-      joinRelativePaths(memoriesDir, memory.layout.summaryFile),
-    );
+    for (const path of primaryMemoryPaths(memory.layout))
+      await this.ensureFile(path);
   }
 
   async appendJsonl(path: string, payload: unknown): Promise<void> {
@@ -309,28 +326,291 @@ export class SandboxMemoryStorage {
     );
   }
 
-  async hydrateFromStore(prefix: string): Promise<void> {
-    if (!this.store?.list || !this.session.materializeEntry) {
+  // Tools edit the workspace directly. Compare with the pre-edit files so a
+  // stale, untouched workspace cannot replace a newer store entry.
+  async trackEdits(memory: Memory, mode: 'live' | 'consolidation') {
+    const store = this.store;
+    if (!store) return;
+
+    const includeSkills = mode === 'consolidation';
+    const before = await this.readOutputs(memory, includeSkills);
+    // Compare against the bytes actually installed during hydration. A
+    // second store read can observe a different writer's version.
+    const primary = primaryMemoryPaths(memory.layout);
+    const hydrated = (path: string, bytes: Uint8Array) => {
+      if (primary.includes(path)) before.set(path, bytes);
+    };
+    const save = async (signal?: AbortSignal) => {
+      const after = await this.readOutputs(memory, includeSkills);
+      if (signal?.aborted) return;
+      const pending = pendingOutputs.get(this.session)?.get(store);
+      if (pending) {
+        const skills =
+          joinRelativePaths(memory.layout.memoriesDir, 'skills') + '/';
+        for (const path of pending) {
+          if (
+            (primary.includes(path) ||
+              (includeSkills && path.startsWith(skills))) &&
+            !after.has(path)
+          )
+            pending.delete(path);
+        }
+      }
+      const changed = [...after].filter(([path, bytes]) => {
+        const prior = before.get(path);
+        return (
+          pending?.has(path) ||
+          prior?.length !== bytes.length ||
+          !prior.every((b, i) => b === bytes[i])
+        );
+      });
+      for (const [index, [path, bytes]] of changed.entries()) {
+        if (signal?.aborted) return;
+        try {
+          await store.write(path, bytes);
+          pending?.delete(path);
+        } catch (error) {
+          // Include files we did not reach. The next consolidation may
+          // leave all of them unchanged and still record a selection.
+          const stores =
+            pendingOutputs.get(this.session) ??
+            new WeakMap<MemoryStore, Set<string>>();
+          const failed = stores.get(store) ?? new Set<string>();
+          for (const [unsaved] of changed.slice(index)) failed.add(unsaved);
+          stores.set(store, failed);
+          pendingOutputs.set(this.session, stores);
+          throw error;
+        }
+      }
+    };
+    return { save, hydrated };
+  }
+
+  private async readOutputs(memory: Memory, includeSkills: boolean) {
+    const { memoriesDir, summaryFile } = memory.layout;
+    const files = new Map<string, Uint8Array>();
+    let remaining = MEMORY_OUTPUT_MAX_BYTES;
+    const read = async (path: string) => {
+      const maxBytes = remaining + 1;
+      let payload: string | Uint8Array;
+      if (
+        this.session.execCommand &&
+        (!this.session.listDir || !this.session.readFile)
+      ) {
+        // Remote file APIs can download the whole file before slicing it.
+        const quoted = shellQuote(path);
+        const body = await this.readOutputCommand(
+          `if [ ! -e ${quoted} ]; then printf missing; exit 0; fi; test ! -L ${quoted} || exit 1; ${boundedFileCommand(path, maxBytes)} && printf '.'`,
+          Math.ceil(maxBytes / 2) + 1024,
+        );
+        if (body === 'missing') return;
+        if (
+          !body.endsWith('.') ||
+          /[^A-Za-z0-9+/=\r\n]/u.test(body.slice(0, -1))
+        )
+          throw new UserError('Failed to read sandbox memory output.');
+        payload = decodeBase64ToUint8Array(
+          body.slice(0, -1).replace(/\s/gu, ''),
+        );
+      } else if (this.session.readFile) {
+        payload = await this.session.readFile({
+          path,
+          runAs: this.runAs,
+          maxBytes,
+        });
+      } else {
+        throw new UserError('Cannot read sandbox memory outputs.');
+      }
+      const bytes =
+        typeof payload === 'string'
+          ? new TextEncoder().encode(payload)
+          : payload;
+      remaining -= bytes.length;
+      if (remaining < 0) {
+        throw new UserError('Sandbox memory outputs exceed the storage limit.');
+      }
+      files.set(path, bytes);
+    };
+
+    // Directory entries distinguish regular files from symlinks and devices.
+    const entries =
+      this.session.listDir &&
+      (!this.session.pathExists ||
+        (await this.session.pathExists(memoriesDir, this.runAs)))
+        ? await this.session.listDir(
+            boundedListing({ path: memoriesDir, runAs: this.runAs }, 3, [
+              'MEMORY.md',
+              summaryFile,
+              'skills',
+            ]),
+          )
+        : undefined;
+    for (const name of ['MEMORY.md', summaryFile]) {
+      if (
+        entries &&
+        !entries.some((entry) => entry.name === name && entry.type === 'file')
+      )
+        continue;
+      const path = joinRelativePaths(memoriesDir, name);
+      try {
+        if (
+          entries ||
+          !this.session.pathExists ||
+          (await this.session.pathExists(path, this.runAs))
+        ) {
+          await read(path);
+        }
+      } catch (error) {
+        if (!isMissingFileError(error)) throw error;
+      }
+    }
+    if (
+      includeSkills &&
+      (!entries ||
+        entries.some(
+          (entry) => entry.name === 'skills' && entry.type === 'dir',
+        ))
+    ) {
+      for (const path of await this.skillFiles(
+        joinRelativePaths(memoriesDir, 'skills'),
+      )) {
+        if (
+          !this.session.listDir &&
+          this.session.pathExists &&
+          !(await this.session.pathExists(path, this.runAs))
+        )
+          continue;
+        await read(path);
+      }
+    }
+    return files;
+  }
+
+  private async readOutputCommand(
+    cmd: string,
+    maxOutputTokens: number,
+  ): Promise<string> {
+    const output = await this.session.execCommand!({
+      cmd,
+      login: false,
+      runAs: this.runAs,
+      yieldTimeMs: 10_000,
+      maxOutputTokens,
+    });
+    const marker = '\nOutput:\n';
+    const start = output.indexOf(marker);
+    if (
+      start < 0 ||
+      !execOutputSucceeded(output.slice(0, start)) ||
+      execOutputWasTruncated(output)
+    ) {
+      throw new UserError('Cannot read sandbox memory outputs.');
+    }
+    return output.slice(start + marker.length);
+  }
+
+  private async skillFiles(root: string): Promise<string[]> {
+    // Only enumerate the live sandbox. listDir() on storage also includes
+    // existing store entries, which are not evidence of workspace files.
+    const paths: string[] = [];
+    if (this.session.listDir) {
+      const dirs = [root];
+      let remaining = MEMORY_SKILL_MAX_ENTRIES;
+      for (const path of dirs) {
+        const entries = await this.session.listDir(
+          boundedListing({ path, runAs: this.runAs }, remaining),
+        );
+        remaining -= entries.length;
+        if (remaining < 0)
+          throw new UserError('Too many sandbox memory skill entries.');
+        for (const entry of entries) {
+          const name = normalizeRelativePath(entry.name);
+          if (!name || name !== entry.name || name.includes('/')) {
+            throw new UserError('Invalid sandbox memory skill entry.');
+          }
+          if (entry.type === 'dir') dirs.push(`${path}/${name}`);
+          if (entry.type === 'file') paths.push(`${path}/${name}`);
+        }
+      }
+    } else if (this.session.execCommand) {
+      // Remote sessions may only support enumeration through the shell.
+      const output = await this.readOutputCommand(
+        `{ find ${shellQuote('./' + root)} -type f -print0 && printf '.'; } | head -c 80001`,
+        20_000,
+      );
+      const body = output.slice(0, -1);
+      if (!output.endsWith('.') || (body && !body.endsWith('\0'))) {
+        throw new UserError('Cannot list sandbox memory skills.');
+      }
+      for (const item of body.split('\0')) {
+        if (!item.trim()) continue;
+        const path = normalizeRelativePath(item);
+        if (
+          !path.startsWith(`${root}/`) ||
+          item !== `./${path}` ||
+          paths.length >= MEMORY_SKILL_MAX_ENTRIES
+        ) {
+          throw new UserError('Invalid sandbox memory skill listing.');
+        }
+        paths.push(path);
+      }
+    }
+    return paths;
+  }
+
+  // A second prompt can follow a tool edit. Check the workspace alone so
+  // restoring a stored copy never replaces the edit before it is saved.
+  private async workspaceReadMisses(path: string): Promise<boolean> {
+    if (this.session.readFile) {
+      try {
+        await this.session.readFile({ path, runAs: this.runAs, maxBytes: 1 });
+        return false;
+      } catch (error) {
+        if (isMissingFileError(error)) return true;
+        throw error;
+      }
+    }
+    if (!this.session.execCommand) return false;
+    // Probe only presence. A traced file read would copy generated skill
+    // names into span metadata before the agent has accessed those files.
+    const target = shellQuote(path);
+    const status = await this.readOutputCommand(
+      `if [ -e ${target} ] || [ -L ${target} ]; then printf present; else printf missing; fi`,
+      128,
+    );
+    return status === 'missing';
+  }
+
+  async hydrateFromStore(
+    layout: Memory['layout'],
+    hydrated?: (path: string, bytes: Uint8Array) => void,
+  ): Promise<void> {
+    if (!this.store || !this.session.materializeEntry) {
       return;
     }
-    const files = await this.store.list(prefix);
+    const files = this.store.list
+      ? await this.store.list(layout.memoriesDir)
+      : primaryMemoryPaths(layout);
     for (const filePath of files.sort()) {
       const normalizedPath = normalizeRelativePath(filePath);
       if (
         this.session.pathExists &&
         (await this.session.pathExists(normalizedPath, this.runAs))
-      ) {
+      )
         continue;
-      }
       const payload = await this.store.read(filePath);
-      if (!payload) {
+      if (!payload) continue;
+      if (
+        !this.session.pathExists &&
+        !(await this.workspaceReadMisses(normalizedPath))
+      )
         continue;
-      }
       await this.session.materializeEntry({
         path: normalizedPath,
         entry: file({ content: payload }),
         runAs: this.runAs,
       });
+      hydrated?.(normalizedPath, payload);
     }
   }
 

@@ -5,6 +5,7 @@ import { rehydrateProcessedResponseTools, type RunState } from '../runState';
 import type { SandboxRuntimeManager } from '../sandbox/runtime';
 import type { SandboxMemoryAgentRunner } from '../sandbox/memory/generation';
 import type { SandboxRuntimeModel } from '../sandbox/runtime/agentPreparation';
+import { isMemoryCapability } from '../sandbox/capabilities/memory';
 import { isSandboxAgent } from '../sandbox/runtime/agentKeys';
 import { processedResponseRequiresExecutionToolRehydration } from '../sandbox/runtime/toolRehydration';
 import { disposeResolvedComputers } from '../tool';
@@ -63,7 +64,17 @@ export async function prepareSandboxInterruptedTurnResume<
   const resumedPreservedSessions =
     await sandboxRuntime.adoptPreservedOwnedSessions(tracingParent);
   const response = state._lastProcessedResponse;
+  // In-memory approvals can resume a bound function before the next model turn.
+  const liveMemory =
+    isSandboxAgent(state._currentAgent) &&
+    state._currentAgent.capabilities.find(isMemoryCapability);
   const force =
+    Boolean(
+      liveMemory &&
+      liveMemory.store &&
+      liveMemory.read?.liveUpdate &&
+      response.functions?.length,
+    ) ||
     resumedPreservedSessions ||
     pendingToolRehydration.has(response) ||
     needsNativeWorkspacePreparation(state);

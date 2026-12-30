@@ -1,3 +1,4 @@
+import { boundedListing } from '../../src/sandbox/internal/directoryListing';
 import * as childProcess from 'node:child_process';
 import {
   mkdtemp,
@@ -64,6 +65,32 @@ describe.skipIf(process.platform === 'win32')(
       ).toBe('before\n');
       expect(await session.pathExists('note.txt')).toBe(true);
       expect(probe).toHaveBeenCalledTimes(calls);
+    });
+
+    it('filters automatic listings and rejects overflow without changing ordinary listings', async () => {
+      const session = await create();
+      await session.materializeEntry({
+        path: 'note2txt',
+        entry: { type: 'file', content: 'other' },
+      });
+      const args = { path: '.' };
+      const files = await session.listDir(args);
+      expect(files.length).toBeGreaterThan(1);
+      expect(
+        await session.listDir(boundedListing(args, 1, ['note.txt'])),
+      ).toEqual([expect.objectContaining({ name: 'note.txt' })]);
+      await expect(session.listDir(boundedListing(args, 1))).rejects.toThrow(
+        'Too many sandbox directory entries',
+      );
+    });
+
+    it('limits bytes transferred from the file worker for prefix reads', async () => {
+      const session = await create();
+      const spawn = vi.spyOn(childProcess, 'spawn');
+      const prefix = await session.readFile({ path: 'note.txt', maxBytes: 3 });
+      expect(Buffer.from(prefix).toString()).toBe('bef');
+      // Inspect the stream before any slicing in the session adapter.
+      expect(spawn.mock.results.at(-1)?.value.stdout.bytesRead).toBe(3);
     });
 
     it.each(['auto', 'required'] as const)(

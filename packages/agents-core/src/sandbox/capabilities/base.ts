@@ -34,7 +34,12 @@ export abstract class Capability {
       ) {
         continue;
       }
-      (cloned as Record<string, unknown>)[key] = cloneCapabilityValue(value);
+      // A caller's memory store is shared across sessions, even when a
+      // plain object owns its data. Cloning its fields would isolate writes.
+      (cloned as Record<string, unknown>)[key] =
+        this.type === 'memory' && key === 'store'
+          ? value
+          : cloneCapabilityValue(value);
     }
 
     return cloned;

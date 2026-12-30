@@ -1,3 +1,4 @@
+import { boundedListing } from '../../src/sandbox/internal/directoryListing';
 import * as childProcess from 'node:child_process';
 import { chmodSync, writeFileSync } from 'node:fs';
 import {
@@ -306,6 +307,22 @@ describe.skipIf(process.platform === 'win32')(
       }
     });
 
+    it('filters automatic listings and rejects overflow without changing ordinary listings', async () => {
+      await session.materializeEntry({
+        path: 'note2txt',
+        entry: { type: 'file', content: 'other' },
+      });
+      const args = { path: '.' };
+      const files = await session.listDir(args);
+      expect(files.length).toBeGreaterThan(1);
+      expect(
+        await session.listDir(boundedListing(args, 1, ['note.txt'])),
+      ).toEqual([expect.objectContaining({ name: 'note.txt' })]);
+      await expect(session.listDir(boundedListing(args, 1))).rejects.toThrow(
+        'Too many sandbox directory entries',
+      );
+    });
+
     it('reads container bytes with the default or explicit user, including after stop', async () => {
       expect(session.fileIOBackend).toBe('docker');
       const bytes = Buffer.from([0, 255, 128, 10, 13, 1]);
@@ -314,6 +331,7 @@ describe.skipIf(process.platform === 'win32')(
         await session.readFile({ path: 'bytes.bin', maxBytes: 4 }),
       ).toEqual(bytes.subarray(0, 4));
       expect(commands).toHaveLength(2);
+      expect(commands[1]?.join(' ')).toContain('head -c 4');
       expect(commands[0]).toEqual(
         expect.arrayContaining(['-u', 'root', '/usr/bin/realpath']),
       );

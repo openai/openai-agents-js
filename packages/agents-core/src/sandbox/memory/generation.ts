@@ -75,6 +75,7 @@ type MemoryManagerOptions = {
   runAs?: string;
   runAgent: SandboxMemoryAgentRunner;
   tracingParent?: Span<any> | Trace;
+  traceIncludeSensitiveData?: boolean;
   providedSession?: boolean;
 };
 
@@ -105,6 +106,7 @@ export function getOrCreateSandboxMemoryGenerationManager(
         runAs: args.runAs,
         runAgent: args.runAgent,
         tracingParent: args.tracingParent,
+        traceIncludeSensitiveData: args.traceIncludeSensitiveData,
       });
       return existing.manager;
     }
@@ -140,6 +142,7 @@ export class SandboxMemoryGenerationManager {
   private runAs?: string;
   private runAgent: SandboxMemoryAgentRunner;
   private tracingParent?: Span<any> | Trace;
+  private traceIncludeSensitiveData: boolean;
   private readonly storage: SandboxMemoryStorage;
   private readonly pendingRolloutIds = new Set<string>();
   private readonly previousGeneration?: Promise<void>;
@@ -156,6 +159,7 @@ export class SandboxMemoryGenerationManager {
     this.runAs = args.runAs;
     this.runAgent = args.runAgent;
     this.tracingParent = args.tracingParent;
+    this.traceIncludeSensitiveData = args.traceIncludeSensitiveData ?? true;
     this.storage = new SandboxMemoryStorage({
       session: args.session,
       runAs: args.runAs,
@@ -182,10 +186,12 @@ export class SandboxMemoryGenerationManager {
     runAs?: string;
     runAgent: SandboxMemoryAgentRunner;
     tracingParent?: Span<any> | Trace;
+    traceIncludeSensitiveData?: boolean;
   }): void {
     this.runAs = args.runAs;
     this.runAgent = args.runAgent;
     this.tracingParent = args.tracingParent;
+    this.traceIncludeSensitiveData = args.traceIncludeSensitiveData ?? true;
     this.storage.updateRuntimeContext({
       runAs: args.runAs,
       tracingParent: args.tracingParent,
@@ -231,6 +237,7 @@ export class SandboxMemoryGenerationManager {
         this.pendingRolloutIds.add(rolloutId);
       },
       this.tracingParent,
+      this.traceIncludeSensitiveData,
     );
   }
 
@@ -301,6 +308,7 @@ export class SandboxMemoryGenerationManager {
           }
         },
         this.tracingParent,
+        this.traceIncludeSensitiveData,
       );
     } finally {
       this.pendingRolloutIds.clear();
@@ -421,6 +429,7 @@ export class SandboxMemoryGenerationManager {
     }
 
     const { SandboxAgent } = await import('../agent');
+    const edits = await this.storage.trackEdits(this.memory, 'consolidation');
     const phaseTwoAgent = new SandboxAgent({
       name: 'sandbox-memory-phase-two',
       model: generate.phaseTwoModel,
@@ -432,6 +441,7 @@ export class SandboxMemoryGenerationManager {
       phaseTwoAgent,
       renderMemoryConsolidationPrompt({
         memoryRoot: this.memory.layout.memoriesDir,
+        summaryFile: this.memory.layout.summaryFile,
         selection,
         extraPrompt: generate.extraPrompt,
       }),
@@ -445,6 +455,7 @@ export class SandboxMemoryGenerationManager {
     );
     if (result.checkpointReason)
       throw new UserError('Sandbox memory cannot resume a model checkpoint.');
+    await edits?.save();
     await this.storage.writePhaseTwoSelection({
       memoriesDir: this.memory.layout.memoriesDir,
       selectedItems: selection.selected,

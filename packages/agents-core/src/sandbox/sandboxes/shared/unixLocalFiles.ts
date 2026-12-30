@@ -50,6 +50,7 @@ type FileRequest = {
   destination?: LocalFilePath;
   unlinkPath?: LocalFilePath;
   limit?: number;
+  names?: string[];
 };
 
 // Resolve from trusted host configuration, never the manifest's command environment.
