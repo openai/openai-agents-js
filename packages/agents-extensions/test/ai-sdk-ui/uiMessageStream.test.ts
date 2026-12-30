@@ -19,7 +19,12 @@ import {
 } from '@openai/agents';
 import type { RunStreamEvent } from '@openai/agents';
 import type { LanguageModelV2StreamPart } from '@ai-sdk/provider';
-import { readUIMessageStream, type UIMessageChunk } from 'ai';
+import {
+  DefaultChatTransport,
+  readUIMessageStream,
+  type UIMessage,
+  type UIMessageChunk,
+} from 'ai';
 import OpenAI from 'openai';
 import { z } from 'zod';
 import { aisdk } from '../../src/ai-sdk';
@@ -117,6 +122,71 @@ function createRunEventStream(
 }
 
 describe('createAiSdkUiMessageStreamResponse', () => {
+  test('continues the same assistant message after tool approval', async () => {
+    const agent = new Agent({
+      name: 'Dispatcher',
+      model: new ScriptedModel([
+        [
+          assistantMessage('Ready.'),
+          functionCall('dispatch', {}, { callId: 'call_1' }),
+        ],
+        [assistantMessage('Sent.')],
+      ]),
+      tools: [
+        tool({
+          name: 'dispatch',
+          description: 'Dispatch the order.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'ok',
+        }),
+      ],
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const first = await runner.run(agent, 'Send it.', { stream: true });
+    let message: UIMessage | undefined;
+    for await (const update of readUIMessageStream({
+      stream: createAiSdkUiMessageStream(first),
+      terminateOnError: true,
+    })) {
+      message = update;
+    }
+    await first.completed;
+    if (!message?.id) throw new Error('Expected a generated assistant ID.');
+    const messageId = message.id;
+    first.state.approve(first.interruptions[0]);
+    const resumed = await runner.run(agent, first.state, { stream: true });
+    const transport = new DefaultChatTransport({
+      fetch: async () =>
+        createAiSdkUiMessageStreamResponse(resumed, { messageId }),
+    });
+    const stream = await transport.sendMessages({
+      trigger: 'submit-message',
+      chatId: 'chat',
+      messages: [message],
+      messageId,
+      abortSignal: undefined,
+    });
+    for await (const update of readUIMessageStream({
+      stream,
+      message,
+      terminateOnError: true,
+    })) {
+      message = update;
+    }
+    expect(message.id).toBe(messageId);
+    expect(
+      message.parts.filter((part) => part.type === 'dynamic-tool'),
+    ).toMatchObject([
+      { toolCallId: 'call_1', state: 'output-available', output: 'ok' },
+    ]);
+    expect(
+      message.parts
+        .filter((part) => part.type === 'text')
+        .map((part) => part.text),
+    ).toEqual(['Ready.', 'Sent.']);
+  });
+
   test('creates a raw UI message chunk stream from toStream sources', async () => {
     const agent = new Agent({ name: 'Test Agent' });
 
@@ -130,15 +200,19 @@ describe('createAiSdkUiMessageStreamResponse', () => {
       agent,
     );
 
-    const stream = createAiSdkUiMessageStream({
-      toStream: () =>
-        createRunEventStream([
-          new RunItemStreamEvent('message_output_created', messageOutput),
-        ]),
-    });
+    const stream = createAiSdkUiMessageStream(
+      {
+        toStream: () =>
+          createRunEventStream([
+            new RunItemStreamEvent('message_output_created', messageOutput),
+          ]),
+      },
+      { messageId: 'assistant-1' },
+    );
 
     const chunks = await readUiMessageStream(stream);
 
+    expect(chunks[0]).toEqual({ type: 'start', messageId: 'assistant-1' });
     expect(chunks.map((chunk) => chunk.type)).toEqual([
       'start',
       'start-step',

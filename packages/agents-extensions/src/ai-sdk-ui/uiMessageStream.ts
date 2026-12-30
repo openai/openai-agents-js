@@ -33,6 +33,11 @@ export type AiSdkUiMessageStreamHeaders =
 
 export type AiSdkUiMessageStreamOptions = {
   /**
+   * Pass the existing assistant message ID to continue it after tool approval.
+   * Omit this option to generate a new ID.
+   */
+  messageId?: string;
+  /**
    * By default, the UI waits for the final reasoning item. Set `before-tool`
    * to show a completed summary before the next function preview, even if the
    * run later stops or fails. Tool input never waits for a summary.
@@ -46,6 +51,11 @@ export type AiSdkUiMessageStreamOptions = {
 };
 
 export type AiSdkUiMessageStreamResponseOptions = {
+  /**
+   * Pass the existing assistant message ID to continue it after tool approval.
+   * Omit this option to generate a new ID.
+   */
+  messageId?: string;
   headers?: AiSdkUiMessageStreamHeaders;
   status?: number;
   statusText?: string;
@@ -348,8 +358,9 @@ function takeQueuedToolSearchResultCallId(
 async function* buildUiMessageStream(
   events: AsyncIterable<RunStreamEvent>,
   showReasoningBeforeTool: boolean,
+  messageId?: string,
 ): AsyncIterable<UIMessageChunk> {
-  let messageId: string | null = null;
+  let messageStarted = false;
   let stepOpen = false;
   let pendingStepClose = false;
   let responseHasText = false;
@@ -374,9 +385,9 @@ async function* buildUiMessageStream(
     void,
     void
   > {
-    if (!messageId) {
-      messageId = createId('message');
-      yield { type: 'start', messageId };
+    if (!messageStarted) {
+      messageStarted = true;
+      yield { type: 'start', messageId: messageId ?? createId('message') };
     }
   };
 
@@ -774,9 +785,11 @@ export function createAiSdkUiMessageStream(
 ): ReadableStream<UIMessageChunk> {
   const showReasoningBeforeTool = options?.reasoningOrder === 'before-tool';
   const { events, cancel } = resolveEventSource(source);
-  const iterator = buildUiMessageStream(events, showReasoningBeforeTool)[
-    Symbol.asyncIterator
-  ]();
+  const iterator = buildUiMessageStream(
+    events,
+    showReasoningBeforeTool,
+    options?.messageId,
+  )[Symbol.asyncIterator]();
   let cancelled = false;
 
   return new ReadableStream<UIMessageChunk>({
@@ -807,7 +820,9 @@ export function createAiSdkUiMessageStreamResponse(
   source: AiSdkUiMessageStreamSource,
   options: AiSdkUiMessageStreamResponseOptions = {},
 ): Response {
-  const stream = createAiSdkUiMessageStream(source);
+  const stream = createAiSdkUiMessageStream(source, {
+    messageId: options.messageId,
+  });
 
   return createUIMessageStreamResponse({
     stream,
