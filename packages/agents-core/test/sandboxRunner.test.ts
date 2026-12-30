@@ -11692,6 +11692,65 @@ describe('sandbox runner integration', () => {
     ]);
   });
 
+  it('preserves a terminal abort when closing the approved tool sandbox fails', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => {
+      warn.mockRestore();
+    });
+    const client = new RecoverableCloseFakeSandboxClient();
+    const model = new ScriptedModel([
+      [functionCall('confirm', {}, { callId: 'confirm-1' })],
+      [fakeModelMessage('done')],
+    ]);
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model,
+      modelSettings: { timeoutMs: 30_000 },
+      tools: [
+        tool({
+          name: 'confirm',
+          description: 'Confirm the request.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'approved',
+        }),
+      ],
+      defaultManifest: new Manifest({ root: '/workspace' }),
+    });
+    const sandbox = { client };
+    const pending = await run(agent, 'hello', {
+      conversationId: 'conv',
+      sandbox,
+    });
+    pending.state.addInput('extra context');
+    pending.state.approve(pending.interruptions[0]!);
+    const controller = new AbortController();
+    const reason = new Error('stop');
+    const stream = await run(agent, pending.state, {
+      sandbox,
+      stream: true,
+      signal: controller.signal,
+    });
+    for await (const event of stream) {
+      if (
+        event.type === 'raw_model_stream_event' &&
+        event.data.type === 'response_done'
+      ) {
+        controller.abort(reason);
+      }
+    }
+    await expect(stream.completed).rejects.toBe(reason);
+    expect(client.closeAttempts).toEqual(['session-1']);
+    expect(warn.mock.calls).toEqual([
+      ['Sandbox cleanup failed after stream cancellation.'],
+    ]);
+    client.shouldFailClose = false;
+    await expect(run(agent, stream.state, { sandbox })).rejects.toThrow(
+      /accepted model response could not be processed/i,
+    );
+    expect(model.calls).toHaveLength(2);
+  });
+
   it('reacquires preserved sessions when host approval completes the run', async () => {
     const client = new NonPersistentFakeSandboxClient();
     const approvalTool = tool({
