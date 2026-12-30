@@ -3108,6 +3108,101 @@ describe('Runner.run (streaming)', () => {
       });
     });
 
+    it.each([
+      { owner: { conversationId: 'conv' }, mode: 'direct' },
+      {
+        owner: { previousResponseId: 'prior' },
+        mode: 'restored',
+      },
+      { owner: { conversationId: 'conv' }, mode: 'custom reason' },
+      { owner: { conversationId: 'conv' }, mode: 'filtered' },
+    ])(
+      'prevents replay of delivered results after cancelling at response_done ($mode)',
+      async ({ owner, mode }) => {
+        const controller = new AbortController();
+        const reason = mode === 'custom reason' ? new Error('stop') : undefined;
+        const filtered = mode === 'filtered';
+        const restore = mode === 'restored' || !!reason;
+        const answer = {
+          responseId: 'answer',
+          output: [assistantMessage('done')],
+          usage: new Usage(),
+        };
+        const model = new ScriptedModel([
+          modelResponse([buildToolCall('call-1', 'foo')]),
+          // A scripted event stream checks for abort again after its last yield.
+          mode === 'restored'
+            ? terminalModelStream(answer, answer.responseId)
+            : modelResponse(answer),
+          modelResponse([assistantMessage('resumed')]),
+        ]);
+        const dispose = vi.fn();
+        const computer = computerTool({
+          computer: { create: () => new FakeComputer(), dispose },
+        });
+        const agent = new Agent({
+          name: 'Worker',
+          model,
+          tools: [serverTool, computer],
+          modelSettings: reason ? { timeoutMs: 30_000 } : {},
+        });
+        const stream = await run(agent, 'hello', {
+          ...owner,
+          stream: true,
+          signal: controller.signal,
+          callModelInputFilter: filtered
+            ? ({ modelData }) => ({
+                input: modelData.input.filter(
+                  (item) => item.type !== 'function_call_result',
+                ),
+              })
+            : undefined,
+        });
+        for await (const event of stream) {
+          if (
+            event.type === 'raw_model_stream_event' &&
+            event.data.type === 'response_done' &&
+            event.data.response.id === 'answer'
+          ) {
+            controller.abort(reason);
+          }
+        }
+        if (reason) await expect(stream.completed).rejects.toBe(reason);
+        else await stream.completed;
+        expect(stream.cancelled).toBe(true);
+        expect(dispose).toHaveBeenCalledTimes(filtered ? 0 : 1);
+        const result = { type: 'function_call_result', callId: 'call-1' };
+        expect(model.calls[1].request.input).toMatchObject(
+          filtered ? [] : [result],
+        );
+        const state = restore
+          ? await RunState.fromString<undefined, typeof agent>(
+              agent,
+              stream.state.toString(),
+            )
+          : stream.state;
+        if (filtered) {
+          expect((await run(agent, state)).finalOutput).toBe('resumed');
+          expect(model.calls[2].request.input).toMatchObject([result]);
+          expect(dispose).toHaveBeenCalledTimes(1);
+          return;
+        }
+        expect(() => state.addInput('follow up')).toThrow(
+          /accepted model response/i,
+        );
+        const resumed = restore
+          ? run(agent, state, { stream: true }).then(
+              (result) => result.completed,
+            )
+          : run(agent, state);
+        await expect(resumed).rejects.toThrow(
+          /accepted model response could not be processed/i,
+        );
+        expect(model.calls).toHaveLength(2);
+        expect(dispose).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it('keeps server tracker aligned with filtered inputs when streaming', async () => {
       const model = new TrackingStreamingModel([
         buildTurn(

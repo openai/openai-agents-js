@@ -2974,6 +2974,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     }
 
     let sentInputToModel = false;
+    let unarchivedFunctionResult = false;
     let streamInputPersisted = false;
     const recordInputFailure = (error: unknown) =>
       result._recordFailure(error, 'input_guardrail');
@@ -3896,6 +3897,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               sentInputToModel = true;
             },
           );
+          const sentFunctionResult =
+            !!serverConversationTracker &&
+            preparedCall.modelInput.input.some(
+              (item) => item.type === 'function_call_result',
+            );
           const completeCompactionExchange = prepareSessionCompactionExchange(
             options.session,
             result.state,
@@ -3981,6 +3987,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   ...(rawUsage !== undefined ? { rawUsage } : {}),
                 };
                 result.state._lastTurnResponse = finalResponse;
+                unarchivedFunctionResult = sentFunctionResult;
                 modelCall.record(finalResponse.usage);
               }
               if (result.cancelled) {
@@ -4084,6 +4091,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             );
           }
           result.state._modelResponses.push(result.state._lastTurnResponse);
+          unarchivedFunctionResult = false;
           if (live?.remote)
             await flushRemoteResponse(live.remote, result.state);
           const processedResponse = await processModelResponseAsync(
@@ -4342,7 +4350,15 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           sessionFailure = { error };
         }
       }
+      // A cancelled stream can return normally or throw the caller's abort
+      // reason. Until the response is archived, resume would resend its input.
+      const cancelledAfterDelivery =
+        unarchivedFunctionResult &&
+        (result.cancelled || !runFailure) &&
+        result.state._currentStep?.type !== 'next_step_final_output';
+      if (cancelledAfterDelivery) checkpointAcceptedInput(result.state);
       const preserveSandboxSessions =
+        !cancelledAfterDelivery &&
         canResumeStreamInput(result.state) &&
         (!!result.state.checkpointReason ||
           result.state._currentStep?.type === 'next_step_interruption' ||
@@ -4375,6 +4391,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             logger.warn(
               'Both streamed session persistence and sandbox cleanup failed.',
             );
+          } else if (cancelledAfterDelivery && runFailure) {
+            logger.warn('Sandbox cleanup failed after stream cancellation.');
           } else {
             setRunnerSpanError(
               taskSpan,
