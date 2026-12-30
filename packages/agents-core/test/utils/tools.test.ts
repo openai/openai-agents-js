@@ -235,7 +235,7 @@ describe('utils/tools', () => {
 
   it('convertAgentOutputTypeToSerializable falls back when helper rejects optional fields', () => {
     const zodSchema = z.object({
-      required: z.string(),
+      required: z.string().min(1),
       optional: z.number().optional(),
     });
     const res = convertAgentOutputTypeToSerializable(zodSchema);
@@ -246,7 +246,7 @@ describe('utils/tools', () => {
       schema: {
         type: 'object',
         properties: {
-          required: { type: 'string' },
+          required: { type: 'string', minLength: 1 },
           optional: { type: 'number' },
         },
         required: ['required'],

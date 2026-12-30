@@ -688,6 +688,112 @@ describe('Tool', () => {
     });
   });
 
+  it('keeps Zod constraints and removes synthetic nulls with an optional field', async () => {
+    const execute = vi.fn((_visit: unknown) => 'booked');
+    const booking = tool({
+      name: 'book',
+      description: 'Book a visit.',
+      parameters: z.object({
+        when: z.iso.datetime({ offset: true }),
+        minutes: z.number().int().min(15).max(120),
+        price: z.number().gt(0).lt(100).multipleOf(0.5),
+        guests: z
+          .array(z.object({ name: z.string().min(2) }))
+          .min(1)
+          .max(4),
+        note: z.string().max(80).optional(),
+      }),
+      execute,
+    });
+
+    expect(serializeTool(booking)).toMatchObject({
+      strict: true,
+      parameters: {
+        properties: {
+          when: {
+            type: 'string',
+            format: 'date-time',
+            pattern: expect.any(String),
+          },
+          minutes: { type: 'integer', minimum: 15, maximum: 120 },
+          price: {
+            exclusiveMinimum: 0,
+            exclusiveMaximum: 100,
+            multipleOf: 0.5,
+          },
+          guests: {
+            minItems: 1,
+            maxItems: 4,
+            items: { properties: { name: { minLength: 2 } } },
+          },
+          note: {
+            anyOf: [{ type: 'string', maxLength: 80 }, { type: 'null' }],
+          },
+        },
+      },
+    });
+    const visit = {
+      when: '2026-12-30T10:00:00Z',
+      minutes: 30,
+      price: 5,
+      guests: [{ name: 'Ali' }],
+    };
+    const invoke = (minutes: number) =>
+      invokeFunctionTool({
+        tool: booking,
+        runContext: new RunContext(),
+        input: JSON.stringify({ ...visit, minutes, note: null }),
+      });
+    expect(await invoke(10)).toBe('An error occurred while running the tool.');
+    expect(execute).not.toHaveBeenCalled();
+    expect(await invoke(30)).toBe('booked');
+    expect(execute.mock.calls[0]?.[0]).toStrictEqual(visit);
+  });
+
+  it('preserves array length without evaluating item defaults again', () => {
+    const defaultName = vi.fn(() => 'guest');
+    const t = tool({
+      name: 'assign',
+      description: 'Assign seats.',
+      parameters: z.object({
+        names: z.array(z.string().default(defaultName)).length(2),
+        note: z.string().optional(),
+      }),
+      execute: () => 'ok',
+    });
+    expect(t.parameters.properties.names).toMatchObject({
+      minItems: 2,
+      maxItems: 2,
+    });
+    expect(defaultName).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves unsupported formats and lossy patterns to the Zod parser', () => {
+    const t = tool({
+      name: 'invite',
+      description: 'Send an invitation.',
+      parameters: z.object({
+        url: z.url(),
+        duration: z.iso.duration(),
+        email: z.email({ pattern: /^[a-z]+@example\.com$/i }),
+        code: z.string().regex(/^abc$/i),
+        seat: z.string().regex(/^[A-Z][0-9]+$/),
+        repeated: z.string().regex(/^(.)\1$/),
+        note: z.string().optional(),
+      }),
+      execute: () => 'ok',
+    });
+    expect(t.parameters.properties).toEqual({
+      url: { type: 'string' },
+      duration: { type: 'string', format: 'duration' },
+      email: { type: 'string', format: 'email' },
+      code: { type: 'string' },
+      seat: { type: 'string', pattern: '^[A-Z][0-9]+$' },
+      repeated: { type: 'string' },
+      note: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    });
+  });
+
   it('runs Zod callbacks once while stripping a synthetic null', async () => {
     let transforms = 0;
     let refinements = 0;
@@ -1414,6 +1520,28 @@ describe('Tool', () => {
 
     await expect(t.invoke(new RunContext(), '{}')).resolves.toEqual({
       value: 'ok',
+    });
+  });
+
+  it('does not promise input constraints on substituted Zod tool results', async () => {
+    const t = tool({
+      name: 'lookup',
+      description: 'Return a count.',
+      parameters: z.object({ count: z.number() }),
+      outputSchema: z.object({
+        count: z.number().min(1).catch(0),
+        note: z.string().optional(),
+      }),
+      execute: ({ count }) => ({ count, note: 'count' }),
+    });
+    expect(t.outputSchema?.properties.count).toEqual({ type: 'number' });
+    await expect(t.invoke(new RunContext(), '{"count":-1}')).resolves.toEqual({
+      count: 0,
+      note: 'count',
+    });
+    await expect(t.invoke(new RunContext(), '{"count":2}')).resolves.toEqual({
+      count: 2,
+      note: 'count',
     });
   });
 

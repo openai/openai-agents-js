@@ -2499,7 +2499,7 @@ export function tool<
   const { parser, schema: parameters } = getSchemaAndParserFromInputType(
     options.parameters,
     name,
-    { strict: strictMode },
+    { strict: strictMode, usage: 'functionParameters' },
   );
   const inputParserToken = {};
   const zodOutputSchema = isZodObject(options.outputSchema)
@@ -2508,6 +2508,7 @@ export function tool<
   const outputSchema: JsonObjectSchema<any> | undefined = zodOutputSchema
     ? getSchemaAndParserFromInputType(zodOutputSchema, `${name}_output`, {
         strict: true,
+        usage: 'parsedValue',
       }).schema
     : (options.outputSchema as JsonObjectSchema<any> | undefined);
 

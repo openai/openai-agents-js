@@ -99,6 +99,20 @@ export function toFunctionToolName(name: string): FunctionToolName {
   return name as FunctionToolName;
 }
 
+// RunState sorts same-name agents by their tools' parameter schemas. Keep the
+// released fallback for that comparison, including across ESM and CJS copies.
+const RUN_STATE_PARAMETERS = Symbol.for(
+  'openai.agents.core.runStateParameters',
+);
+
+export function getRunStateParameters(parameters: unknown): unknown {
+  if (typeof parameters !== 'object' || parameters === null) return parameters;
+  return (
+    Object.getOwnPropertyDescriptor(parameters, RUN_STATE_PARAMETERS)?.value ??
+    parameters
+  );
+}
+
 /**
  * Get the schema and parser from an input type. Supported Standard Schema and Zod values are
  * converted to JSON Schema and retain runtime validation. Plain JSON Schema values use JSON.parse.
@@ -111,6 +125,7 @@ export function getSchemaAndParserFromInputType<T extends ToolInputParameters>(
   name: string,
   options: {
     strict?: boolean;
+    usage?: 'functionParameters' | 'parsedValue';
   } = {},
 ): {
   schema: JsonObjectSchema<any>;
@@ -120,8 +135,13 @@ export function getSchemaAndParserFromInputType<T extends ToolInputParameters>(
 
   if (isZodObject(inputType)) {
     const useFallback = (originalError?: unknown) => {
+      // Tool results and nested agent prompts describe parsed values.
+      // Defaults and catch handlers can bypass input constraints.
       const strictFallback = options.strict
-        ? zodJsonSchemaCompatForOpenAIStrict(inputType)
+        ? zodJsonSchemaCompatForOpenAIStrict(
+            inputType,
+            options.usage !== 'parsedValue',
+          )
         : undefined;
       if (
         strictFallback?.loweredObjectIntersection ||
@@ -133,10 +153,21 @@ export function getSchemaAndParserFromInputType<T extends ToolInputParameters>(
         ? strictFallback?.schema
         : buildJsonSchemaFromZod(inputType);
       if (fallbackSchema) {
+        const schema = options.strict
+          ? toOpenAIStrictToolSchema(fallbackSchema)
+          : fallbackSchema;
+        if (strictFallback && options.usage === 'functionParameters') {
+          // Only the local fallback changed. Preserve existing constraints on
+          // plain JSON Schema and schemas produced by the upstream helper.
+          const previous = zodJsonSchemaCompatForOpenAIStrict(inputType);
+          if (previous) {
+            Object.defineProperty(schema, RUN_STATE_PARAMETERS, {
+              value: toOpenAIStrictToolSchema(previous.schema),
+            });
+          }
+        }
         return {
-          schema: options.strict
-            ? toOpenAIStrictToolSchema(fallbackSchema)
-            : fallbackSchema,
+          schema,
           parser: (rawInput: string) =>
             options.strict
               ? inputType.parse(
