@@ -1,7 +1,8 @@
+import { pathToFileURL } from 'node:url';
 import { Agent, run } from '@openai/agents';
 import { z } from 'zod';
 
-async function main() {
+export async function main() {
   const agent = new Agent({
     name: 'Assistant',
     instructions:
@@ -21,48 +22,56 @@ async function main() {
     outputType: GuardrailOutput,
   });
 
-  async function runGuardrail(text: string) {
-    const result = await run(guardrailAgent, text);
-    return result.finalOutput;
+  async function guardrailTripped(text: string) {
+    const { finalOutput } = await run(guardrailAgent, text);
+    if (finalOutput && !finalOutput.isReadableByTenYearOld) {
+      console.log(`\n\nGuardrail tripped. Reasoning: ${finalOutput.reasoning}`);
+      return true;
+    }
+    return false;
   }
 
   let currentText = '';
-  let nextGuardrailCheckLen = 300;
+  let checkedLength = 0;
   const result = await run(
     agent,
     'What is a black hole, and how does it behave?',
     { stream: true },
   );
+  // Each check pauses consumption while the model can keep generating.
+  // Exiting the loop cancels an active stream. Printed text stays visible.
   for await (const event of result) {
     if (
-      event.type === 'raw_model_stream_event' &&
-      event.data.type === 'output_text_delta'
+      event.type !== 'raw_model_stream_event' ||
+      event.data.type !== 'output_text_delta'
     ) {
-      process.stdout.write(event.data.delta);
-      currentText += event.data.delta;
-      if (currentText.length > nextGuardrailCheckLen) {
-        const guardrailResult = await runGuardrail(currentText);
-        if (guardrailResult && !guardrailResult.isReadableByTenYearOld) {
-          console.log(
-            `\n\nGuardrail tripped. Reasoning: ${guardrailResult.reasoning}`,
-          );
-          return;
-        }
-        nextGuardrailCheckLen += 300;
+      continue;
+    }
+    process.stdout.write(event.data.delta);
+    currentText += event.data.delta;
+    if (currentText.length - checkedLength >= 300) {
+      if (await guardrailTripped(currentText)) {
+        return;
       }
+      checkedLength = currentText.length;
     }
   }
-  const guardrailResult = await runGuardrail(currentText);
-  if (guardrailResult && !guardrailResult.isReadableByTenYearOld) {
-    console.log(
-      `\n\nGuardrail tripped. Reasoning: ${guardrailResult.reasoning}`,
-    );
+
+  if (
+    currentText.length > checkedLength &&
+    (await guardrailTripped(currentText))
+  ) {
     return;
   }
   console.log(`\n\n${result.finalOutput}`);
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
