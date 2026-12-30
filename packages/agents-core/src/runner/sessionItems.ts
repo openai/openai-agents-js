@@ -15,6 +15,7 @@ import {
 } from '../utils/base64';
 import { toUint8ArrayFromBinary } from '../utils/binary';
 import {
+  agentInputSerializationReplacer,
   deduplicateAgentInputItemsPreferringLatest,
   stripReasoningItemIdForPolicy,
 } from './items';
@@ -294,6 +295,14 @@ function canonicalStoredBlock(
     return { ...block, file: { url: block.file } };
   }
   return block;
+}
+
+// Callback copies can reorder object keys and still contain unsanitized binary inputs.
+export function sessionHistoryInputKey(item: AgentInputItem): string {
+  return JSON.stringify(
+    sortSessionReconciliationValue(item),
+    agentInputSerializationReplacer,
+  );
 }
 
 export function sessionReconciliationKey(value: unknown): string {
