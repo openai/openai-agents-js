@@ -51,14 +51,40 @@ it.each([true, false])(
       ],
       [functionCall('lookup_order', { id: 'R7' }, { callId: 'lookup' })],
       [functionCall('issue_refund', {}, { callId: 'issue' })],
-      [assistantMessage('Done')],
+      [assistantMessage('Approval is pending.')],
     ]);
-    const { events, ledger } = await refund(approve, true, model);
+    const result = await refund(approve, true, model);
     expect(JSON.stringify(model.calls[0].request.input)).toContain(
       'A jacket purchase.',
     );
-    expect(ledger.get('R7')).toBe(approve ? 30 : undefined);
-    expect(events).toContain('read_skill');
+    expect(result.ledger.get('R7')).toBe(approve ? 30 : undefined);
+    expect(result.answer).toBe(
+      approve
+        ? 'Simulated refund approved and recorded.'
+        : 'No simulated refund recorded.',
+    );
+    expect(result.pendingApproval).toBe(false);
+    expect(result.events).toContain('read_skill');
+  },
+);
+
+it.each([true, false])(
+  'reports a further refund request without reviewing it again (approval %s)',
+  async (approve) => {
+    const model = new ScriptedModel([
+      [functionCall('issue_refund', {}, { callId: 'first' })],
+      [functionCall('issue_refund', {}, { callId: 'second' })],
+    ]);
+    const result = await refund(approve, true, model);
+    expect(result.pendingApproval).toBe(true);
+    expect(result.ledger.get('R7')).toBe(approve ? 30 : undefined);
+    expect(result.answer).toBe(
+      approve
+        ? 'Simulated refund approved and recorded.'
+        : 'No simulated refund recorded.',
+    );
+    expect(result.events).toEqual(approve ? ['issue_refund'] : []);
+    expect(model.calls).toHaveLength(2);
   },
 );
 

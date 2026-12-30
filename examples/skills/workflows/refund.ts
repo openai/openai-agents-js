@@ -93,7 +93,14 @@ export async function refund(
     }
     result = await runner.run(desk, result.state);
   }
-  return { events, ledger, answer: result.finalOutput };
+  return {
+    events,
+    ledger,
+    answer: ledger.has(order.id)
+      ? 'Simulated refund approved and recorded.'
+      : 'No simulated refund recorded.',
+    pendingApproval: result.interruptions.length > 0,
+  };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
   console.log(await refund(true, true));
