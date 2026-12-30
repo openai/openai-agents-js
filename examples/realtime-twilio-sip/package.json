@@ -5,8 +5,8 @@
     "@openai/agents": "workspace:*",
     "@openai/agents-core": "workspace:*",
     "@openai/agents-realtime": "workspace:*",
-    "dotenv": "^16.5.0",
-    "fastify": "^5.12.9",
+    "dotenv": "^16.6.1",
+    "fastify": "^5.12.10",
     "fastify-raw-body": "^6.0.3",
     "openai": "^7.79.0",
     "zod": "^4.6.7"
