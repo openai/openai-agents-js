@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   afterEach,
   beforeAll,
@@ -59,6 +59,7 @@ import {
   SandboxProviderError,
   SandboxSnapshotNotRestorableError,
 } from '../src/sandbox/errors';
+import * as workspaceArchive from '../src/sandbox/sandboxes/shared/workspaceArchive';
 import { SandboxRuntimeManager } from '../src/sandbox/runtime';
 import * as sandboxAgentKeys from '../src/sandbox/runtime/agentKeys';
 import {
@@ -89,6 +90,7 @@ import {
   runSandboxSessionPreStopHooks,
 } from '../src/sandbox/runtime/sessionLifecycle';
 import {
+  addSandboxEventSink,
   Capability,
   compaction,
   Entry,
@@ -96,6 +98,7 @@ import {
   file,
   filesystem,
   InMemoryRemoteSnapshotStore,
+  InMemoryMemoryStore,
   isEnvValueReference,
   Manifest,
   memory,
@@ -9346,6 +9349,800 @@ describe('sandbox runner integration', () => {
     expect(childModel.calls).toHaveLength(1);
     expect(model.calls).toHaveLength(1);
   });
+
+  function workspaceCommand(callId: string, cmd: string) {
+    return [functionCall('exec_command', { cmd }, { callId })];
+  }
+
+  function checkpointApproval() {
+    return tool({
+      name: 'confirm',
+      description: 'Confirm.',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute: async () => 'confirmed',
+    });
+  }
+
+  async function savedWorkspace(type: 'local' | 'remote' | 'named') {
+    const baseDir = await mkdtemp(join(tmpdir(), 'sandbox-retry-'));
+    onTestFinished(() => rm(baseDir, { recursive: true, force: true }));
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: baseDir,
+      snapshot:
+        type === 'local'
+          ? { type, baseDir }
+          : {
+              type: 'remote',
+              store,
+              id: type === 'named' ? 'report' : undefined,
+            },
+    });
+    const session = await client.create(new Manifest());
+    await session.execCommand({ cmd: 'echo original > report.csv' });
+    const saved = JSON.stringify(
+      await client.serializeSessionState(session.state),
+    );
+    const original = session.state.snapshot!;
+    await session.close();
+    const sandbox = async () => ({
+      client,
+      sessionState: await client.deserializeSessionState(JSON.parse(saved)),
+    });
+    return { sandbox, baseDir, original, store, client };
+  }
+
+  it.each(['local', 'remote', 'named'] as const)(
+    'retries the original %s checkpoint after a model failure and rotates it on success',
+    async (type) => {
+      const { sandbox, baseDir, original, store } = await savedWorkspace(type);
+      const failure = new Error('Model unavailable');
+      const model = new ScriptedModel([
+        workspaceCommand('edit', 'echo changed > report.csv'),
+        modelError(failure),
+        workspaceCommand('read', 'cat report.csv'),
+        [fakeModelMessage('done')],
+      ]);
+      const agent = new SandboxAgent({ name: 'Worker', model });
+      await expect(
+        run(agent, 'Edit', { sandbox: await sandbox() }),
+      ).rejects.toBe(failure);
+      if (original.type === 'local') {
+        // A plain error leaves no RunState to reference another saved workspace.
+        expect(await readdir(baseDir)).toEqual([basename(original.path)]);
+      }
+      const retry = await run(agent, 'Read', { sandbox: await sandbox() });
+      expect(retry.finalOutput).toBe('done');
+      expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+        type: 'function_call_result',
+        output: { text: expect.stringContaining('original') },
+      });
+      if (original.type === 'local') {
+        await expect(stat(original.path)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      } else {
+        expect(await store.exists({ id: original.id })).toBe(type === 'named');
+      }
+    },
+  );
+
+  it.each(['approval write', 'follow-up lookup'] as const)(
+    'retries the original checkpoint after a failed %s',
+    async (stage) => {
+      const { sandbox } = await savedWorkspace('local');
+      const failure = new Error(stage);
+      const session = new MemorySession();
+      const inputQueue = new RunInputQueue();
+      const model = new ScriptedModel([
+        workspaceCommand('edit', 'echo edited > report.csv'),
+        stage === 'approval write'
+          ? [functionCall('confirm', {}, { callId: 'confirm' })]
+          : [fakeModelMessage('answer')],
+        workspaceCommand('read', 'cat report.csv'),
+        [fakeModelMessage('done')],
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model,
+        tools: [checkpointApproval()],
+      });
+      const getModel = vi.fn(async () => model);
+      const runner = new Runner({ modelProvider: { getModel } });
+      if (stage === 'approval write') {
+        vi.spyOn(session, 'addItems').mockRejectedValueOnce(failure);
+      } else {
+        agent.model = 'test';
+        agent.once('agent_end', () => {
+          inputQueue.addInput('one more');
+          getModel.mockRejectedValueOnce(failure);
+        });
+      }
+      await expect(
+        runner.run(agent, 'Edit', {
+          sandbox: await sandbox(),
+          session,
+          inputQueue,
+        }),
+      ).rejects.toBe(failure);
+      await runner.run(agent, 'Read', { sandbox: await sandbox() });
+      expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+        output: { text: expect.stringContaining('original') },
+      });
+    },
+  );
+
+  it('retains the workspace exposed to a maxTurns handler that wraps the error', async () => {
+    const { sandbox, client, baseDir } = await savedWorkspace('local');
+    const model = new ScriptedModel([
+      workspaceCommand('edit', 'echo edited > report.csv'),
+      workspaceCommand('retry', 'cat report.csv'),
+      [fakeModelMessage('retried')],
+      workspaceCommand('continue', 'cat report.csv'),
+      [fakeModelMessage('continued')],
+    ]);
+    const agent = new SandboxAgent({ name: 'Worker', model });
+    const caught = await run(agent, 'Edit', {
+      maxTurns: 1,
+      sandbox: await sandbox(),
+      errorHandlers: {
+        maxTurns: ({ error }) => {
+          throw new Error('Wrapped limit', { cause: error });
+        },
+      },
+    }).catch((error) => error);
+    expect(caught.message).toBe('Wrapped limit');
+    const saved = caught.cause.state.toString();
+    await run(agent, 'Retry', { sandbox: await sandbox() });
+    expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+      output: { text: expect.stringContaining('original') },
+    });
+    await run(agent, await RunState.fromString(agent, saved), {
+      maxTurns: 4,
+      sandbox: { client, snapshot: { type: 'local', baseDir } },
+    });
+    expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+      output: { text: expect.stringContaining('edited') },
+    });
+  });
+
+  it('keeps a rejected Session replacement diagnostic out of sandbox memory', async () => {
+    const { sandbox } = await savedWorkspace('remote');
+    const store = new InMemoryMemoryStore();
+    const failure = new Error('private-session-diagnostic');
+    class RejectingSession extends MemorySession {
+      async replaceHistoryWithCompaction() {
+        throw failure;
+      }
+    }
+    const phaseOneModel = new ScriptedModel([
+      [
+        fakeModelMessage(
+          JSON.stringify({
+            rollout_summary: '',
+            rollout_slug: '',
+            raw_memory: '',
+          }),
+        ),
+      ],
+    ]);
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        modelResponse({
+          output: [
+            {
+              type: 'compaction',
+              id: 'cmp_pause',
+              encrypted_content: 'ciphertext',
+            },
+          ],
+          checkpointReason: 'yield',
+          usage: new Usage(),
+        }),
+      ]),
+      capabilities: [
+        memory({
+          read: false,
+          store,
+          generate: { phaseOneModel, phaseTwoModel: new ScriptedModel([]) },
+        }),
+      ],
+    });
+    await expect(
+      run(agent, 'Go', {
+        session: new RejectingSession(),
+        sandbox: await sandbox(),
+      }),
+    ).rejects.toBe(failure);
+    const [path] = await store.list('sessions/');
+    expect(path).toMatch(/\.jsonl$/);
+    const rollout = new TextDecoder().decode((await store.read(path!))!);
+    expect(rollout).not.toContain(failure.message);
+    expect(phaseOneModel.calls).toHaveLength(1);
+    expect(JSON.stringify(phaseOneModel.lastCall!.request.input)).not.toContain(
+      failure.message,
+    );
+  });
+
+  it('retains edits when a cancelled checkpoint loses its Session acknowledgement', async () => {
+    const { sandbox, client, baseDir } = await savedWorkspace('local');
+    const session = new MemorySession();
+    const append = session.addItems.bind(session);
+    const lost = new Error('Lost acknowledgement');
+    vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+      await append(items);
+      throw lost;
+    });
+    const controller = new AbortController();
+    // Abort after the scripted model's last signal check but before the runner consumes the checkpoint.
+    class CancellingModel extends ScriptedModel {
+      override async getResponse(request: ModelRequest) {
+        const response = await super.getResponse(request);
+        if (response.checkpointReason) {
+          controller.abort();
+        }
+        return response;
+      }
+    }
+    const model = new CancellingModel([
+      workspaceCommand('edit', 'echo edited > report.csv'),
+      modelResponse({
+        output: [],
+        usage: new Usage(),
+        checkpointReason: 'yield',
+      }),
+      workspaceCommand('retry', 'cat report.csv'),
+      [fakeModelMessage('retried')],
+      workspaceCommand('continue', 'cat report.csv'),
+      [fakeModelMessage('continued')],
+    ]);
+    const agent = new SandboxAgent({ name: 'Worker', model });
+    const caught = await run(agent, 'Edit', {
+      sandbox: await sandbox(),
+      session,
+      signal: controller.signal,
+    }).catch((error) => error);
+    expect(caught.cause).toBe(lost);
+    const saved = caught.state.toString();
+    await run(agent, 'Retry', { sandbox: await sandbox() });
+    expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+      output: { text: expect.stringContaining('original') },
+    });
+    await run(agent, await RunState.fromString(agent, saved), {
+      session,
+      sandbox: { client, snapshot: { type: 'local', baseDir } },
+    });
+    expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+      output: { text: expect.stringContaining('edited') },
+    });
+  });
+
+  it('keeps the pending Session checkpoint if snapshot cleanup also fails', async () => {
+    const { sandbox, store } = await savedWorkspace('remote');
+    const session = new MemorySession();
+    const append = session.addItems.bind(session);
+    const lost = new Error('Lost acknowledgement');
+    vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+      await append(items);
+      throw lost;
+    });
+    vi.spyOn(store, 'save').mockRejectedValueOnce(
+      new Error('Storage unavailable'),
+    );
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => {
+      warn.mockRestore();
+    });
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        modelResponse({
+          output: [],
+          usage: new Usage(),
+          checkpointReason: 'yield',
+        }),
+        [fakeModelMessage('Done')],
+      ]),
+    });
+    const error = await run(agent, 'Go', {
+      session,
+      sandbox: await sandbox(),
+    }).catch((error) => error);
+    expect(error.cause).toBe(lost);
+    expect(warn.mock.calls).toContainEqual([
+      'Sandbox cleanup failed after a resumed run error.',
+    ]);
+    const restored = await RunState.fromString(agent, error.state.toString());
+    expect(
+      (await run(agent, restored, { session, sandbox: await sandbox() }))
+        .finalOutput,
+    ).toBe('Done');
+    expect(await session.getItems()).toHaveLength(2);
+  });
+
+  it('skips an unreachable save when cancellation arrives during capture', async () => {
+    const { sandbox, store, baseDir } = await savedWorkspace('remote');
+    const controller = new AbortController();
+    const save = vi.spyOn(store, 'save');
+    // Suspend at the archive boundary after the runner starts serializing.
+    const capture = workspaceArchive.createWorkspaceArchive;
+    const spy = vi
+      .spyOn(workspaceArchive, 'createWorkspaceArchive')
+      .mockImplementationOnce(async (...args) => {
+        const data = await capture(...args);
+        controller.abort();
+        return data;
+      });
+    onTestFinished(() => {
+      spy.mockRestore();
+    });
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      tools: [checkpointApproval()],
+      model: new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'confirm' })],
+        workspaceCommand('read', 'cat report.csv'),
+        [fakeModelMessage('done')],
+      ]),
+    });
+    await expect(
+      run(agent, 'Read', {
+        sandbox: await sandbox(),
+        cooperativeCancellation: true,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(save).not.toHaveBeenCalled();
+    expect(await readdir(baseDir)).toEqual([]);
+    expect(
+      (await run(agent, 'Retry', { sandbox: await sandbox() })).finalOutput,
+    ).toBe('done');
+  });
+
+  it.each([false, true])(
+    'releases a cancelled streaming agent tool without saving its unpublished workspace (parent stream=%s)',
+    async (stream) => {
+      const { sandbox, baseDir, store } = await savedWorkspace('remote');
+      const save = vi.spyOn(store, 'save');
+      const controller = new AbortController();
+      const child = new SandboxAgent({
+        name: 'Child',
+        model: new ScriptedModel([
+          modelStreamResponder((call) =>
+            (async function* () {
+              yield { type: 'response_started' } as const;
+              controller.abort();
+              call.request.signal!.throwIfAborted();
+            })(),
+          ),
+        ]),
+      });
+      const model = new ScriptedModel([
+        [functionCall('consult', { input: 'Read' }, { callId: 'consult' })],
+        workspaceCommand('retry', 'cat report.csv'),
+        [fakeModelMessage('retried')],
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        tools: [
+          child.asTool({
+            toolName: 'consult',
+            toolDescription: 'Consult child.',
+            onStream: () => {},
+          }),
+        ],
+        model,
+      });
+      const options = { sandbox: await sandbox(), signal: controller.signal };
+      if (stream) {
+        const result = await run(agent, 'Read', { ...options, stream: true });
+        await result.completed;
+        expect(result.cancelled).toBe(true);
+      } else {
+        const error = await run(agent, 'Read', {
+          ...options,
+          cooperativeCancellation: true,
+        }).catch((error) => error);
+        expect(controller.signal.aborted).toBe(true);
+        expect(error).toBe(controller.signal.reason);
+      }
+      // Only a directly returned stream can retain a resumable parent workspace.
+      expect(await readdir(baseDir)).toHaveLength(stream ? 1 : 0);
+      expect(save).toHaveBeenCalledTimes(stream ? 1 : 0);
+      await run(agent, 'Retry', { sandbox: await sandbox() });
+      expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+        output: { text: expect.stringContaining('original') },
+      });
+    },
+  );
+
+  it('preserves edits exposed to a cancelled child stream error handler', async () => {
+    const { sandbox, client, baseDir } = await savedWorkspace('local');
+    const controller = new AbortController();
+    const model = new ScriptedModel([
+      workspaceCommand('edit', 'echo edited > report.csv'),
+      workspaceCommand('retry', 'cat report.csv'),
+      [fakeModelMessage('retried')],
+      workspaceCommand('continue', 'cat report.csv'),
+      [fakeModelMessage('continued')],
+    ]);
+    const child = new SandboxAgent({ name: 'Child', model });
+    let retained: RunState<any, any> | undefined;
+    const parent = new Agent({
+      name: 'Parent',
+      model: new ScriptedModel([
+        [functionCall('consult', { input: 'Edit' }, { callId: 'consult' })],
+      ]),
+      tools: [
+        child.asTool({
+          toolName: 'consult',
+          toolDescription: 'Consult child.',
+          onStream: () => {},
+          runOptions: {
+            maxTurns: 1,
+            errorHandlers: {
+              maxTurns: ({ runData }) => {
+                retained = runData.state;
+                controller.abort();
+                throw new Error('Wrapped limit');
+              },
+            },
+          },
+        }),
+      ],
+    });
+    await expect(
+      run(parent, 'Edit', {
+        sandbox: await sandbox(),
+        signal: controller.signal,
+        cooperativeCancellation: true,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    const saved = retained!.toString();
+    await run(child, 'Retry', { sandbox: await sandbox() });
+    expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+      output: { text: expect.stringContaining('original') },
+    });
+    await run(child, await RunState.fromString(child, saved), {
+      maxTurns: 4,
+      sandbox: { client, snapshot: { type: 'local', baseDir } },
+    });
+    expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+      output: { text: expect.stringContaining('edited') },
+    });
+  });
+
+  it.each([false, true])(
+    'skips an unreachable named snapshot after a plain agent tool failure (stream=%s)',
+    async (stream) => {
+      const { sandbox, store, baseDir } = await savedWorkspace('named');
+      const save = vi.spyOn(store, 'save');
+      const model = new ScriptedModel([
+        modelError(new Error('Model unavailable')),
+      ]);
+      const child = new SandboxAgent({ name: 'Child', model });
+      const parent = new Agent({
+        name: 'Parent',
+        model: new ScriptedModel([
+          [functionCall('consult', { input: 'Read' }, { callId: 'consult' })],
+          [fakeModelMessage('Recovered')],
+        ]),
+        tools: [
+          child.asTool({
+            toolName: 'consult',
+            toolDescription: 'Consult child.',
+            onStream: stream ? () => {} : undefined,
+          }),
+        ],
+      });
+      const result = await run(parent, 'Read', { sandbox: await sandbox() });
+      expect(result.finalOutput).toBe('Recovered');
+      expect(model.calls).toHaveLength(1);
+      expect(save).not.toHaveBeenCalled();
+      expect(await readdir(baseDir)).toEqual([]);
+    },
+  );
+
+  it('releases a restored child when its second approval is cancelled before capture', async () => {
+    const { sandbox, store, client, baseDir } = await savedWorkspace('remote');
+    const controller = new AbortController();
+    const child = new SandboxAgent({
+      name: 'Child',
+      tools: [checkpointApproval()],
+      model: new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'first' })],
+        [functionCall('confirm', {}, { callId: 'second' })],
+        [functionCall('confirm', {}, { callId: 'retry' })],
+      ]),
+    });
+    const parent = new Agent({
+      name: 'Parent',
+      tools: [
+        child.asTool({
+          toolName: 'consult',
+          toolDescription: 'Consult child.',
+        }),
+      ],
+      model: new ScriptedModel([
+        [functionCall('consult', { input: 'Read' }, { callId: 'consult' })],
+      ]),
+    });
+    const first = await run(parent, 'Read', { sandbox: await sandbox() });
+    const saved = first.state.toString();
+    const resume = async (signal?: AbortSignal) => {
+      const state = await RunState.fromString(parent, saved);
+      state.approve(state.getInterruptions()[0]!);
+      return run(parent, state, {
+        sandbox: { client, snapshot: { type: 'remote', store } },
+        cooperativeCancellation: true,
+        signal,
+      });
+    };
+    const save = vi.spyOn(store, 'save');
+    const off = addSandboxEventSink((event) => {
+      if (event.name === 'sandbox.cleanup' && event.phase === 'start')
+        controller.abort();
+    });
+    try {
+      await expect(resume(controller.signal)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+    } finally {
+      off();
+    }
+    expect(save).not.toHaveBeenCalled();
+    expect(await readdir(baseDir)).toEqual([]);
+    const next = await resume();
+    expect(next.interruptions[0]?.rawItem).toMatchObject({ callId: 'retry' });
+  });
+
+  it.each(['direct', 'nested'])(
+    'releases an unpublished %s approval workspace on cancellation after cleanup',
+    async (mode) => {
+      const { sandbox, baseDir } = await savedWorkspace('named');
+      const controller = new AbortController();
+      const reason = new Error('Cancelled before delivery');
+      const nested = mode === 'nested';
+      // The child finishes cleanup before the parent can deliver the approval.
+      let remaining = nested ? 2 : 1;
+      const unsubscribe = addSandboxEventSink((event) => {
+        if (
+          event.name === 'sandbox.cleanup' &&
+          event.phase === 'end' &&
+          --remaining === 0
+        ) {
+          controller.abort(reason);
+        }
+      });
+      onTestFinished(unsubscribe);
+      const confirm = functionCall('confirm', {}, { callId: 'confirm' });
+      const child = new SandboxAgent({
+        name: 'Child',
+        tools: [checkpointApproval()],
+        model: new ScriptedModel([[confirm]]),
+      });
+      const model = new ScriptedModel([
+        [
+          nested
+            ? functionCall('consult', { input: 'Read' }, { callId: 'consult' })
+            : confirm,
+        ],
+        workspaceCommand('retry', 'cat report.csv'),
+        [fakeModelMessage('retried')],
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        tools: [
+          nested
+            ? child.asTool({
+                toolName: 'consult',
+                toolDescription: 'Consult child.',
+              })
+            : checkpointApproval(),
+        ],
+        model,
+      });
+      await expect(
+        run(agent, 'Read', {
+          sandbox: await sandbox(),
+          cooperativeCancellation: true,
+          signal: controller.signal,
+        }),
+      ).rejects.toBe(reason);
+      expect(await readdir(baseDir)).toEqual([]);
+      await run(agent, 'Retry', { sandbox: await sandbox() });
+      expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+        output: { text: expect.stringContaining('original') },
+      });
+    },
+  );
+
+  it('retries the original named checkpoint after cancellation during cleanup', async () => {
+    const { client, sandbox } = await savedWorkspace('named');
+    const controller = new AbortController();
+    const resume = client.resume.bind(client);
+    vi.spyOn(client, 'resume').mockImplementationOnce(async (...args) => {
+      const session = await resume(...args);
+      registerSandboxPreStopHook(session, () => controller.abort());
+      return session;
+    });
+    const model = new ScriptedModel([
+      workspaceCommand('edit', 'echo edited > report.csv'),
+      [fakeModelMessage('answer')],
+      workspaceCommand('read', 'cat report.csv'),
+      [fakeModelMessage('done')],
+    ]);
+    const agent = new SandboxAgent({ name: 'Worker', model });
+    const stream = await run(agent, 'Edit', {
+      sandbox: await sandbox(),
+      stream: true,
+      signal: controller.signal,
+    });
+    await stream.completed;
+    expect(stream.cancelled).toBe(true);
+    await run(agent, 'Read', { sandbox: await sandbox() });
+    expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+      output: { text: expect.stringContaining('original') },
+    });
+  });
+
+  it.each(['owned', 'provided', 'agent tool'])(
+    'retries the original approval when a new worker shares its named store (%s)',
+    async (owner) => {
+      const baseDir = await mkdtemp(join(tmpdir(), 'sandbox-handoff-'));
+      onTestFinished(() => rm(baseDir, { recursive: true, force: true }));
+      const sandbox = {
+        client: new UnixLocalSandboxClient({ workspaceBaseDir: baseDir }),
+        snapshot: {
+          type: 'remote',
+          store: new InMemoryRemoteSnapshotStore(),
+          id: 'report',
+        },
+      };
+      const failure = new Error('Model unavailable');
+      const nested = owner === 'agent tool';
+      const workerModel = new ScriptedModel([
+        nested ? [fakeModelMessage('child done')] : modelError(failure),
+      ]);
+      const worker = new SandboxAgent({ name: 'Worker', model: workerModel });
+      const transfer = handoff(worker);
+      const model = new ScriptedModel([
+        workspaceCommand('start', 'echo original > report.csv'),
+        [functionCall('confirm', {}, { callId: 'confirm' })],
+        [
+          functionCall(
+            nested ? 'consult' : transfer.toolName,
+            nested ? { input: 'work' } : {},
+            { callId: 'transfer' },
+          ),
+        ],
+        ...(nested ? [modelError(failure)] : []),
+        workspaceCommand('read', 'cat report.csv'),
+        [fakeModelMessage('retried')],
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Router',
+        model,
+        handoffs: nested ? [] : [transfer],
+        tools: [
+          checkpointApproval(),
+          ...(nested
+            ? [
+                worker.asTool({
+                  toolName: 'consult',
+                  toolDescription: 'Consult the worker.',
+                }),
+              ]
+            : []),
+        ],
+      });
+      const saved = (await run(agent, 'Start', { sandbox })).state.toString();
+      const approve = async () => {
+        const state = await RunState.fromString(agent, saved);
+        state.approve(state.getInterruptions()[0]!);
+        return state;
+      };
+      const session =
+        owner === 'provided'
+          ? await sandbox.client.create({ snapshot: sandbox.snapshot })
+          : undefined;
+      try {
+        await expect(
+          run(agent, await approve(), { sandbox: { ...sandbox, session } }),
+        ).rejects.toBe(failure);
+        expect(workerModel.calls).toHaveLength(1);
+        if (session)
+          expect(await session.execCommand({ cmd: 'echo open' })).toContain(
+            'open',
+          );
+      } finally {
+        await session?.close();
+      }
+      await run(agent, await approve(), { sandbox });
+      expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+        output: { text: expect.stringContaining('original') },
+      });
+    },
+  );
+
+  it.each(['model error', 'stream error', 'model stream abort'] as const)(
+    'keeps both the saved approval and the edited workspace after a %s',
+    async (stop) => {
+      const baseDir = await mkdtemp(join(tmpdir(), 'sandbox-approval-'));
+      onTestFinished(() => rm(baseDir, { recursive: true, force: true }));
+      const client = new UnixLocalSandboxClient({ workspaceBaseDir: baseDir });
+      const store = new InMemoryRemoteSnapshotStore();
+      const sandbox = {
+        client,
+        snapshot:
+          stop === 'model error'
+            ? { type: 'local', baseDir }
+            : { type: 'remote', store, id: 'report' },
+      };
+      const failure = new Error('Model unavailable');
+      const read = workspaceCommand('read', 'cat report.csv');
+      const model = new ScriptedModel([
+        workspaceCommand('start', 'echo original > report.csv'),
+        [functionCall('confirm', {}, { callId: 'confirm' })],
+        workspaceCommand('edit', 'echo edited > report.csv'),
+        stop === 'model stream abort'
+          ? modelStreamResponder(() => {
+              throw new DOMException('stopped', 'AbortError');
+            })
+          : modelError(failure),
+        read,
+        [fakeModelMessage('retried')],
+        read,
+        [fakeModelMessage('continued')],
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model,
+        tools: [checkpointApproval()],
+      });
+      const paused = await run(agent, 'Start', { sandbox });
+      const saved = paused.state.toString();
+      const approve = async () => {
+        const state = await RunState.fromString(agent, saved);
+        state.approve(state.getInterruptions()[0]!);
+        return state;
+      };
+      const state = await approve();
+      if (stop === 'model error') {
+        await expect(run(agent, state, { sandbox })).rejects.toBe(failure);
+      } else {
+        const stream = await run(agent, state, {
+          sandbox,
+          stream: true,
+        });
+        if (stop === 'model stream abort') {
+          await stream.completed;
+          expect(stream.cancelled).toBe(false);
+        } else {
+          await expect(stream.completed).rejects.toBe(failure);
+        }
+      }
+      const afterFailure = state.toString();
+      const retry = await run(agent, await approve(), { sandbox });
+      expect(retry.finalOutput).toBe('retried');
+      expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+        type: 'function_call_result',
+        output: { text: expect.stringContaining('original') },
+      });
+      const continued = await run(
+        agent,
+        await RunState.fromString(agent, afterFailure),
+        { sandbox },
+      );
+      expect(continued.finalOutput).toBe('continued');
+      expect(model.lastCall!.request.input.at(-1)).toMatchObject({
+        type: 'function_call_result',
+        output: { text: expect.stringContaining('edited') },
+      });
+    },
+  );
 
   it.each([false, true])(
     'restores a named snapshot across fresh runs without exists (stream=%s)',

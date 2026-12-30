@@ -1,5 +1,6 @@
+import type { SnapshotDisposition } from '../sandbox/internal/sessionStateTrust';
 import type { Agent, AgentOutputType } from '../agent';
-import { UserError } from '../errors';
+import { AgentsError, UserError } from '../errors';
 import logger, { logToolActionWarning } from '../logger';
 import { rehydrateProcessedResponseTools, type RunState } from '../runState';
 import type { SandboxRuntimeManager } from '../sandbox/runtime';
@@ -16,6 +17,20 @@ import type { AgentInputItem } from '../types';
 import { needsNativeWorkspacePreparation } from './nativeToolBinding';
 import { prepareAgentArtifacts } from './modelPreparation';
 import type { ToolNameCollisionPolicy } from './runConfig';
+
+// A handler can retain runData.state even when it replaces the original error.
+export function failedSandboxSnapshot(args: {
+  state: RunState<any, any>;
+  callerHasState: boolean;
+  attemptedHandlers: ReadonlySet<object>;
+  error: unknown;
+}): 'fork' | 'skip' {
+  return args.callerHasState ||
+    args.attemptedHandlers.size > 0 ||
+    (args.error instanceof AgentsError && args.error.state === args.state)
+    ? 'fork'
+    : 'skip';
+}
 
 export type SandboxMemoryPersistenceContext = {
   sdkSessionId?: () => Promise<string | undefined>;
@@ -99,6 +114,7 @@ export async function finalizeSandboxRuntime<TContext>(args: {
   preserveSessionsForInterruption: boolean;
   finishAgentSpanForInterruption?: boolean;
   runError?: unknown;
+  snapshotDisposition?: SnapshotDisposition;
   groupId?: string;
   memoryContext?: SandboxMemoryPersistenceContext;
   runAgent: SandboxMemoryAgentRunner;
@@ -141,6 +157,7 @@ export async function finalizeSandboxRuntime<TContext>(args: {
     await sandboxRuntime.cleanup(state, {
       preserveOwnedSessions: preserveSessionsForInterruption,
       runFailed: runError !== undefined,
+      snapshotDisposition: args.snapshotDisposition,
       tracingParent,
     });
   } finally {

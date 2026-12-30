@@ -1,6 +1,13 @@
 import { UserError } from '../../../errors';
 import { SandboxConfigError, SandboxSnapshotNotFoundError } from '../../errors';
-import type { SandboxArchiveLimits } from '../../client';
+import type {
+  SandboxArchiveLimits,
+  SandboxSessionSerializationOptions,
+} from '../../client';
+import {
+  snapshotDispositionKey,
+  type SnapshotDisposition,
+} from '../../internal/sessionStateTrust';
 import {
   isNoopSnapshotSpec,
   type RemoteSnapshot,
@@ -123,14 +130,35 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
   providerName: string,
   state: TState,
   spec: SnapshotSpec | null,
+  options: SandboxSessionSerializationOptions & {
+    [snapshotDispositionKey]?: SnapshotDisposition;
+  },
   capture: <T>(
     operation: (source: LocalSnapshotState) => Promise<T>,
   ) => Promise<T> = (operation) => operation(state),
 ): Promise<LocalSandboxSnapshot | null> {
+  const disposition = options[snapshotDispositionKey];
+  // Cancellation can arrive during capture or a generated-ID save. Retire
+  // only the copy the caller cannot use, or keep both for a resumable failure.
+  const commit = async (
+    snapshot: LocalSandboxSnapshot | null,
+    fingerprint: LocalSnapshotFingerprint | null,
+  ) => {
+    const action = disposition?.();
+    const previous = state.snapshot;
+    if (action === 'skip') {
+      await discardSupersededSnapshot(state, snapshot, previous);
+      return previous ?? null;
+    }
+    state.snapshot = snapshot;
+    if (action !== 'fork') {
+      await discardSupersededSnapshot(state, previous, snapshot);
+    }
+    replaceLocalSnapshotFingerprint(state, fingerprint);
+    return snapshot;
+  };
   if (isNoopSnapshotSpec(spec)) {
-    await replaceLocalSnapshot(state, null);
-    replaceLocalSnapshotFingerprint(state, null);
-    return null;
+    return commit(null, null);
   }
   if (isRemoteSnapshotSpec(spec)) {
     const { fingerprint, data } = await capture(async (source) => ({
@@ -140,8 +168,11 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
         localSnapshotExcludedPaths(source),
       ),
     }));
+    // A named save can overwrite the original as soon as it is submitted.
+    const action = disposition?.();
+    if (action === 'skip') return state.snapshot ?? null;
     const saved = await spec.store.save({
-      id: spec.id,
+      id: action === 'fork' && spec.id !== undefined ? randomUUID() : spec.id,
       data,
       metadata: spec.metadata,
     });
@@ -150,9 +181,7 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
       type: 'remote',
       ...(saved.metadata ? { metadata: saved.metadata } : {}),
     };
-    await replaceLocalSnapshot(state, snapshot);
-    replaceLocalSnapshotFingerprint(state, fingerprint);
-    return snapshot;
+    return commit(snapshot, fingerprint);
   }
   if (spec && spec.type !== 'local') {
     throw new UserError(
@@ -167,9 +196,7 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
       (spec as LocalSnapshotSpec | null) ?? undefined,
     ),
   }));
-  await replaceLocalSnapshot(state, snapshot);
-  replaceLocalSnapshotFingerprint(state, fingerprint);
-  return snapshot;
+  return commit(snapshot, fingerprint);
 }
 
 export function serializeLocalSnapshotSpec(
@@ -218,12 +245,11 @@ export function rehydrateLocalSnapshotSpec(
   };
 }
 
-export async function replaceLocalSnapshot<TState extends LocalSnapshotState>(
-  state: TState,
-  snapshot: LocalSandboxSnapshot | null,
+async function discardSupersededSnapshot(
+  state: LocalSnapshotState,
+  previousSnapshot: LocalSnapshotState['snapshot'],
+  snapshot: LocalSnapshotState['snapshot'],
 ): Promise<void> {
-  const previousSnapshot = state.snapshot;
-  state.snapshot = snapshot;
   if (
     previousSnapshot?.type === 'local' &&
     previousSnapshot.path !== snapshot?.path &&
