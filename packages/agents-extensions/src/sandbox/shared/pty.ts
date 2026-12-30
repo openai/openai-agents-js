@@ -22,6 +22,8 @@ export type PtyProcessEntry = {
   exitCode: number | null;
   lastUsed: number;
   waiters: Set<() => void>;
+  /** A provider can replace the sandbox while output is being collected. */
+  isCurrent?: () => boolean;
   sendInput?: (chars: string) => Promise<void>;
   terminate?: () => Promise<void>;
   /** Carries partial UTF-8 sequences across chunk boundaries. */
@@ -230,23 +232,26 @@ export class PtyProcessRegistry {
 
   async finalize(
     sessionId: number,
+    entry: PtyProcessEntry,
     outputClosed: boolean,
   ): Promise<{
     processId?: number;
     exitCode?: number | null;
   }> {
-    const entry = this.processes.get(sessionId);
-    if (!entry) {
-      return { processId: undefined, exitCode: 1 };
-    }
-
+    // A delayed collector can outlive removal and reuse of its numeric ID.
+    const registered = this.processes.get(sessionId) === entry;
     if (!outputClosed) {
-      return { processId: sessionId };
+      // A provider may report an exit code before closing the output stream.
+      return registered && (entry.isCurrent?.() ?? true)
+        ? { processId: sessionId }
+        : { exitCode: entry.exitCode };
     }
 
-    this.processes.delete(sessionId);
-    await terminatePtyEntry(entry);
-    return { processId: undefined, exitCode: entry.exitCode ?? 1 };
+    if (registered) {
+      this.processes.delete(sessionId);
+      await terminatePtyEntry(entry);
+    }
+    return { exitCode: entry.exitCode ?? 1 };
   }
 
   private pruneIfNeeded(): PtyProcessEntry | undefined {
@@ -508,6 +513,7 @@ export async function writePtyStdin(args: {
   entry.lastUsed = Date.now();
   const finalized = await args.registry.finalize(
     args.sessionId,
+    entry,
     output.outputClosed,
   );
 
@@ -535,6 +541,7 @@ export async function formatPtyExecUpdate(args: {
   });
   const finalized = await args.registry.finalize(
     args.sessionId,
+    args.entry,
     output.outputClosed,
   );
 

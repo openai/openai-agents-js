@@ -5334,6 +5334,51 @@ describe('remote sandbox path helpers', () => {
     },
   );
 
+  test('late PTY output preserves the exit code and the process reusing a pruned ID', async () => {
+    const registry = new PtyProcessRegistry();
+    const old = createPtyProcessEntry({});
+    old.lastUsed = 0;
+    const random = vi.spyOn(Math, 'random').mockReturnValueOnce(0.5);
+    const { sessionId } = registry.register(old);
+    for (let i = 1; i < 64; i++) {
+      registry.register(createPtyProcessEntry({}));
+    }
+
+    const pending = formatPtyExecUpdate({
+      registry,
+      sessionId,
+      entry: old,
+      startTime: Date.now(),
+    });
+    appendPtyOutput(old, 'old output');
+    closePtyOutput(old, 7);
+
+    // Reuse the pruned ID before the collector resumes.
+    const terminate = vi.fn(async () => {});
+    const sendInput = vi.fn(async () => {});
+    const current = createPtyProcessEntry({ terminate, sendInput });
+    random.mockReturnValueOnce(0.5);
+    const replacement = registry.register(current);
+    random.mockRestore();
+    expect(replacement.pruned).toBe(old);
+    expect(replacement.sessionId).toBe(sessionId);
+
+    const result = await pending;
+    expect(result).toContain('old output');
+    expect(result).toContain('Process exited with code 7');
+    expect(terminate).not.toHaveBeenCalled();
+    const next = writePtyStdin({
+      providerName: 'TestSandbox',
+      registry,
+      sessionId,
+      chars: 'fresh\n',
+    });
+    closePtyOutput(current, 0);
+    expect(await next).toContain('Process exited with code 0');
+    expect(sendInput).toHaveBeenCalledWith('fresh\n');
+    expect(terminate).toHaveBeenCalledOnce();
+  });
+
   test('retains PTY UTF-8 carry across a truncated yield and flushes once on closure', async () => {
     const entry = createPtyProcessEntry({});
     appendPtyOutput(entry, '0123456789abcdef');
