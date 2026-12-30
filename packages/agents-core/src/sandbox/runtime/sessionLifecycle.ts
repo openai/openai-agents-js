@@ -62,6 +62,7 @@ export async function runSandboxSessionPreStopHooks(
 export async function runSandboxSessionPreStop(
   session: SandboxSessionLike<SandboxSessionState>,
   options?: SandboxSessionLifecycleOptions,
+  beforeHooks?: () => Promise<void>,
 ): Promise<void> {
   const lifecycleOptions = cleanupLifecycleOptions(options);
   let preStopError: unknown;
@@ -73,6 +74,13 @@ export async function runSandboxSessionPreStop(
     }
   };
 
+  if (beforeHooks) {
+    // Keep the original provider hook once-only across nested runs and close.
+    if (session.runPreStopHooks && !session.registerPreStopHook) {
+      installManagedPreStopHooks(session, getManagedHookState(session));
+    }
+    await runPreStop(beforeHooks);
+  }
   if (session.runPreStopHooks || hasManagedPreStopHooks(session)) {
     await runPreStop(async () => {
       await runSandboxSessionPreStopHooks(session);

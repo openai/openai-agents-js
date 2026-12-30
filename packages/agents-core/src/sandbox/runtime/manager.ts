@@ -190,6 +190,7 @@ export class SandboxRuntimeManager<TContext> {
     Promise<void>
   >();
   private activeMemory?: {
+    flush?: () => Promise<void>;
     session: SandboxSessionLike<SandboxSessionState>;
     memory: Memory;
     runAs?: string;
@@ -850,7 +851,13 @@ export class SandboxRuntimeManager<TContext> {
     }
 
     for (const session of sessionsForPreStop) {
-      await runSandboxSessionPreStop(session);
+      await runSandboxSessionPreStop(
+        session,
+        undefined,
+        this.activeMemory?.session === session
+          ? this.activeMemory.flush
+          : undefined,
+      );
     }
     for (const session of sessionsForHooks) {
       // Adoption can reconnect a handoff sibling that this run never prepares.
@@ -887,33 +894,53 @@ export class SandboxRuntimeManager<TContext> {
       return;
     }
 
-    try {
-      const manager = getOrCreateSandboxMemoryGenerationManager({
-        session: this.activeMemory.session,
-        memory: this.activeMemory.memory,
-        runAs: this.activeMemory.runAs,
-        runAgent: args.runAgent,
-        tracingParent: args.tracingParent,
-      });
-      if (cooperativeSignal(state._context)?.aborted) return;
-      const sdkSessionId = await args.sdkSessionId?.();
-      if (cooperativeSignal(state._context)?.aborted) return;
-      await manager.enqueueState(state, {
-        exception: args.exception,
-        inputOverride: args.inputOverride,
-        rolloutIdentity: {
-          conversationId: state._conversationId ?? undefined,
-          sdkSessionId,
-          groupId: args.groupId,
-        },
-      });
-    } catch (error) {
+    const active = this.activeMemory;
+    const providedSession = active.session === this.sandboxConfig?.session;
+    const warn = (error: unknown) => {
       logModelAndToolActionWarning(
         logger,
         'Failed to enqueue sandbox memory generation:',
         error,
       );
-    }
+    };
+    const generate = async () => {
+      let manager: ReturnType<typeof getOrCreateSandboxMemoryGenerationManager>;
+      let sdkSessionId: string | undefined;
+      try {
+        if (cooperativeSignal(state._context)?.aborted) return;
+        sdkSessionId = await args.sdkSessionId?.();
+        if (cooperativeSignal(state._context)?.aborted) return;
+        manager = getOrCreateSandboxMemoryGenerationManager({
+          session: active.session,
+          memory: active.memory,
+          runAs: active.runAs,
+          runAgent: args.runAgent,
+          tracingParent: args.tracingParent,
+          providedSession,
+        });
+      } catch (error) {
+        warn(error);
+        return;
+      }
+      const enqueue = async () => {
+        if (cooperativeSignal(state._context)?.aborted) return;
+        await manager
+          .enqueueState(state, {
+            exception: args.exception,
+            inputOverride: args.inputOverride,
+            rolloutIdentity: {
+              conversationId: state._conversationId ?? undefined,
+              sdkSessionId,
+              groupId: args.groupId,
+            },
+          })
+          .catch(warn);
+      };
+      if (providedSession) await manager.flush(enqueue);
+      else await enqueue();
+    };
+    if (providedSession) active.flush = generate;
+    else await generate();
   }
 
   async adoptPreservedOwnedSessions(
