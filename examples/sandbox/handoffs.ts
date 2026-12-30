@@ -109,6 +109,7 @@ async function main() {
     }
 
     console.log(`[tools used] ${toolNames.join(', ')}`);
+    console.log('Responding agent:', result.lastAgent?.name);
     console.log(result.finalOutput);
   } finally {
     await session.close?.().catch(() => {});

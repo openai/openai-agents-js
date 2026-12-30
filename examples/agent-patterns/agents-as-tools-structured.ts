@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { Agent, run } from '@openai/agents';
 import { z } from 'zod';
 
@@ -5,6 +6,16 @@ const translator = new Agent({
   name: 'translator',
   instructions:
     'Translate the input text into the target language. If the target is not clear, you can ask the user for clarification.',
+});
+
+translator.on('agent_start', ({ toolInput }) => {
+  // Only the nested run receives validated tool input. Keep its values private.
+  if (toolInput) {
+    console.log(
+      'Validated translation fields:',
+      Object.keys(toolInput).join(', '),
+    );
+  }
 });
 
 const orchestrator = new Agent({
@@ -37,7 +48,7 @@ const orchestrator = new Agent({
   modelSettings: { toolChoice: 'required' },
 });
 
-async function main() {
+export async function main() {
   const query = 'Translate "Hola" from Spanish to French.';
 
   const response1 = await run(translator, query);
@@ -47,7 +58,12 @@ async function main() {
   console.log('Translator agent as tool:', response2.finalOutput);
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
