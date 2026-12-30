@@ -57,6 +57,7 @@ import { RunContext } from './runContext';
 import {
   extractOutputItemsFromRunItems,
   getTurnInput,
+  reasoningItemIds,
   toAgentInputList,
   type ReasoningItemIdPolicy,
 } from './runner/items';
@@ -253,6 +254,7 @@ import {
  * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
  * - 1.28: Binds durable local MCP tool approvals to the reviewed arguments.
  * - 1.29: Preserves provider records, turn decisions, local approval continuations, unpublished Session approvals and filter receipts.
+ *   Tracks reasoning IDs from Session history for replay after resume.
  *   Binds skill catalogs and script approvals to the original package and runtime.
  */
 export const CURRENT_SCHEMA_VERSION = '1.29' as const;
@@ -2378,6 +2380,7 @@ export const SerializedRunState = z.object({
   conversationId: z.string().optional(),
   previousResponseId: z.string().optional(),
   reasoningItemIdPolicy: z.enum(['preserve', 'omit']).optional(),
+  sessionReasoningItemIds: z.array(z.string()).nonempty().optional(),
   trace: serializedTraceSchema.nullable(),
   sandbox: sandboxStateSchema.optional(),
 });
@@ -3028,6 +3031,9 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * This value is serialized so resumed runs keep the same turn-input behavior.
    */
   public _reasoningItemIdPolicy: ReasoningItemIdPolicy | undefined;
+
+  /** @internal Reasoning IDs inherited exclusively from Session history. */
+  _sessionReasoningItemIds?: Set<string>;
   /**
    * Effective model settings used for the most recent model call.
    */
@@ -4001,7 +4007,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
-   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.
+   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs, Session reasoning IDs or resumed Session approvals.
    * An unconfirmed write of streamed input or a completed tool turn prevents saving until live reconciliation succeeds.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
@@ -4016,7 +4022,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const snapshot = this.#serialize(options);
     if (schemaVersionSupportsV127State(snapshot.$schemaVersion)) {
       throw new UserError(
-        'Use state.toString() or JSON.stringify(state) to save a run with provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.',
+        'Use state.toString() or JSON.stringify(state) to save a run with provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs, Session reasoning IDs or resumed Session approvals.',
       );
     }
     return snapshot;
@@ -4173,6 +4179,15 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       (this._currentTurnSessionHistoryTransactionSessionId !== undefined ||
         this._currentTurnSessionHistoryTransactionInputItems?.length) &&
       ownsSessionInput(this);
+    // A handoff can replace the original input.
+    const sessionReasoningItemIds = this._sessionReasoningItemIds
+      ? [
+          ...reasoningItemIds(
+            this._originalInput,
+            this._sessionReasoningItemIds,
+          ),
+        ]
+      : undefined;
     const skillCatalog = skillCheckpoint(this, agentIdentity.byIdentity);
     const output = {
       $schemaVersion: CURRENT_SCHEMA_VERSION,
@@ -4326,6 +4341,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       conversationId: this._conversationId,
       previousResponseId: this._previousResponseId,
       reasoningItemIdPolicy: this._reasoningItemIdPolicy,
+      ...(sessionReasoningItemIds?.length ? { sessionReasoningItemIds } : {}),
       trace: this._trace
         ? (this._trace.toJSON({ includeTracingApiKey }) as any)
         : null,
@@ -4358,6 +4374,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     );
     if (
       requiresProviderReader(state) ||
+      state.sessionReasoningItemIds ||
       state.sessionFilterReceipts !== undefined ||
       state.skillCatalog ||
       state.sessionApprovalContinuation ||
@@ -7945,7 +7962,14 @@ function restoreRunContext<TContext>(
       'RunState Session approval continuation requires a pending model turn.',
     );
   }
+  if (stateJson.sessionReasoningItemIds) {
+    const ids = reasoningItemIds(stateJson.originalInput);
+    if (!stateJson.sessionReasoningItemIds.every((id) => ids.has(id))) {
+      throw new UserError('Invalid Session reasoning item IDs in RunState.');
+    }
+  }
   const requiresNewReader =
+    stateJson.sessionReasoningItemIds ||
     stateJson.sessionFilterReceipts !== undefined ||
     stateJson.skillCatalog ||
     stateJson.sessionApprovalContinuation ||
@@ -7957,11 +7981,11 @@ function restoreRunContext<TContext>(
   if (schemaVersion === CURRENT_SCHEMA_VERSION) {
     if (!requiresNewReader && !requiresProviderReader(stateJson))
       throw new UserError(
-        'RunState schema 1.29 requires provider records, turn decisions, a skill catalog, resumed Session approvals or filter receipts in this run or a child.',
+        'RunState schema 1.29 requires provider records, turn decisions, a skill catalog, Session reasoning IDs, resumed Session approvals or filter receipts in this run or a child.',
       );
   } else if (requiresNewReader) {
     throw new UserError(
-      'Resumed Session approvals or filter receipts require RunState schema 1.29.',
+      'Session reasoning IDs, resumed Session approvals or filter receipts require RunState schema 1.29.',
     );
   } else if (schemaVersion === '1.28') {
     if (
@@ -8312,6 +8336,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
 
   if (stateJson.sessionFilterReceipts)
     state._sessionInputReceipt = new Set(stateJson.sessionFilterReceipts);
+  if (stateJson.sessionReasoningItemIds)
+    state._sessionReasoningItemIds = new Set(stateJson.sessionReasoningItemIds);
   state._originalInput = stateJson.originalInput;
   state._pendingInput = structuredClone(stateJson.pendingInput ?? []);
   state._modelResponses = stateJson.modelResponses.map(

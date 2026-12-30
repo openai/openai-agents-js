@@ -46,6 +46,7 @@ import {
   extractOutputItemsFromRunItems,
   toAgentInputList,
   getAgentInputItemKey,
+  reasoningItemIds,
   stripReasoningItemIdForPolicy,
   trimToLatestCompaction,
   type ReasoningItemIdPolicy,
@@ -79,6 +80,7 @@ export { selectRunItemIndexesForBlockedOutput } from './blockedOutputPersistence
 
 export type PreparedInputWithSessionResult = {
   preparedInput: string | AgentInputItem[];
+  sessionReasoningItemIds?: Set<string>;
   sessionItems?: AgentInputItem[];
 };
 
@@ -2776,6 +2778,25 @@ function assertPendingLegacyCompactionItemsMatchState(
   }
 }
 
+// Normalize once so identity-preserving filters see the same items across turns.
+export function prepareSessionReasoningForResume(
+  state: RunState<any, any>,
+): void {
+  const ids = state._sessionReasoningItemIds;
+  if (
+    !ids ||
+    state._reasoningItemIdPolicy !== 'omit' ||
+    !Array.isArray(state._originalInput)
+  )
+    return;
+  state._originalInput = state._originalInput.map((item) =>
+    item.type === 'reasoning' && item.id !== undefined && ids.has(item.id)
+      ? stripReasoningItemIdForPolicy(item, 'omit')
+      : item,
+  );
+  state._sessionReasoningItemIds = undefined;
+}
+
 export async function prepareInputItemsWithSession(
   input: string | AgentInputItem[],
   session?: Session,
@@ -2817,10 +2838,49 @@ export async function prepareInputItemsWithSession(
   }
   const history = trimToLatestCompaction(storedItems);
   assertPersistableCompactionBoundary(history);
-  if (!sessionInputCallback) {
-    const historyForModelInput = history.map((item) =>
-      prepareHistoryItemForModelInput(session, item, reasoningItemIdPolicy),
+  // Track model-facing IDs only at positions classified as Session history.
+  const historyIds =
+    includeHistoryInPreparedInput && reasoningItemIdPolicy !== 'omit'
+      ? new Set<string>()
+      : undefined;
+  const callerIds =
+    sessionInputCallback && historyIds
+      ? reasoningItemIds(newInputItems)
+      : undefined;
+  const prepareHistory = (item: AgentInputItem) => {
+    const prepared = prepareHistoryItemForModelInput(
+      session,
+      item,
+      reasoningItemIdPolicy,
     );
+    if (
+      prepared.type === 'reasoning' &&
+      prepared.id !== undefined &&
+      !callerIds?.has(prepared.id)
+    ) {
+      historyIds?.add(prepared.id);
+    }
+    return prepared;
+  };
+  function preparedResult(
+    preparedInput: AgentInputItem[],
+    sessionItems: AgentInputItem[],
+  ): PreparedInputWithSessionResult {
+    if (historyIds?.size) {
+      // An ID also supplied as new input cannot identify history on resume.
+      for (const id of reasoningItemIds(sessionItems)) historyIds.delete(id);
+      const retained = reasoningItemIds(preparedInput, historyIds);
+      if (retained.size)
+        return {
+          preparedInput,
+          sessionItems,
+          sessionReasoningItemIds: retained,
+        };
+    }
+    return { preparedInput, sessionItems };
+  }
+  if (!sessionInputCallback) {
+    const historyForModelInput = history.map(prepareHistory);
     const preparedInput = includeHistoryInPreparedInput
       ? dropOrphanToolCalls([...historyForModelInput, ...newInputItems], {
           pruningIndexes: new Set(history.map((_, index) => index)),
@@ -2850,10 +2910,7 @@ export async function prepareInputItemsWithSession(
         );
       }
     }
-    return {
-      preparedInput,
-      sessionItems: newInputItems,
-    };
+    return preparedResult(preparedInput, newInputItems);
   }
 
   const historySnapshot = history.slice();
@@ -2932,36 +2989,16 @@ export async function prepareInputItemsWithSession(
 
   const prunedPreparedItems = includeHistoryInPreparedInput
     ? dropOrphanToolCalls(
-        prepareHistoryItemsForModelInput(
-          session,
-          preparedItems,
-          historyIndexes,
-          reasoningItemIdPolicy,
-        ),
+        historyIndexes.size === 0
+          ? preparedItems
+          : preparedItems.map((item, index) =>
+              historyIndexes.has(index) ? prepareHistory(item) : item,
+            ),
         { pruningIndexes: historyIndexes },
       )
     : preparedItems;
 
-  return {
-    preparedInput: prunedPreparedItems,
-    sessionItems: appended,
-  };
-}
-
-function prepareHistoryItemsForModelInput(
-  session: Session,
-  items: AgentInputItem[],
-  historyIndexes: Set<number>,
-  reasoningItemIdPolicy?: ReasoningItemIdPolicy,
-): AgentInputItem[] {
-  if (historyIndexes.size === 0) {
-    return items;
-  }
-  return items.map((item, index) =>
-    historyIndexes.has(index)
-      ? prepareHistoryItemForModelInput(session, item, reasoningItemIdPolicy)
-      : item,
-  );
+  return preparedResult(prunedPreparedItems, appended);
 }
 
 function prepareHistoryItemForModelInput(

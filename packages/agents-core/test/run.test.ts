@@ -6828,6 +6828,216 @@ describe('Runner.run', () => {
         ).toHaveLength(1);
       });
 
+      describe('Session reasoning on approval resume', () => {
+        const reasoning = (id: string): protocol.ReasoningItem => ({
+          type: 'reasoning',
+          id,
+          content: [{ type: 'input_text', text: 'reasoning' }],
+        });
+        const approval = tool({
+          name: 'confirm',
+          description: 'Confirm an order.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'ok',
+        });
+        const ids = (items: AgentInputItem[]) =>
+          items
+            .filter((item) => item.type === 'reasoning')
+            .map((item) => item.id);
+
+        it.each(['history', 'caller', 'legacy', 'preserve', 'shared', 'live'])(
+          'handles %s reasoning in merged input on resume',
+          async (source) => {
+            const model = createReasoningPolicyModel({
+              reasoningId: 'rs_run',
+              functionId: 'fc_confirm',
+              callId: 'call_confirm',
+              toolName: approval.name,
+            });
+            const agent = new Agent({
+              name: 'Order',
+              model,
+              tools: [approval],
+            });
+            const fromCaller = source === 'caller';
+            const session = new MemorySession(
+              fromCaller ? [] : [reasoning('rs_old')],
+            );
+            const caller = reasoning(
+              source === 'shared' ? 'rs_old' : 'rs_caller',
+            );
+            const paused = await run(
+              agent,
+              [
+                caller,
+                ...(fromCaller ? [reasoning('rs_old')] : []),
+                user('order'),
+              ],
+              {
+                session,
+                reasoningItemIdPolicy: 'preserve',
+                sessionInputCallback: (history, input) => [
+                  input[0],
+                  ...structuredClone(history),
+                  ...input.slice(1),
+                ],
+              },
+            );
+            expect(paused.input).toEqual([
+              caller,
+              reasoning('rs_old'),
+              user('order'),
+            ]);
+            const saved = JSON.parse(JSON.stringify(paused.state));
+            if (source === 'legacy') {
+              delete saved.sessionReasoningItemIds;
+              saved.$schemaVersion = '1.26';
+            }
+            const state =
+              source === 'live'
+                ? paused.state
+                : await RunState.fromString<undefined, typeof agent>(
+                    agent,
+                    JSON.stringify(saved),
+                  );
+            state.approve(state.getInterruptions()[0]);
+            const result = await run(agent, state, {
+              session,
+              reasoningItemIdPolicy:
+                source === 'preserve' ? 'preserve' : 'omit',
+            });
+            const expected = [
+              caller.id,
+              source === 'history' || source === 'live' ? undefined : 'rs_old',
+              source === 'preserve' ? 'rs_run' : undefined,
+            ];
+            expect(ids(getRequestInputItems(model.calls[1].request))).toEqual(
+              source === 'shared' ? ['rs_old', undefined] : expected,
+            );
+            expect(ids(result.history)).toEqual(expected);
+            expect(ids(state.history)).toEqual(expected);
+            expect(result.rawResponses[0].output[0]).toHaveProperty(
+              'id',
+              'rs_run',
+            );
+            expect(result.newItems[0].rawItem).toHaveProperty('id', 'rs_run');
+            expect(caller).toHaveProperty(
+              'id',
+              source === 'shared' ? 'rs_old' : 'rs_caller',
+            );
+            if (!fromCaller)
+              expect((await session.getItems())[0]).toEqual(
+                reasoning('rs_old'),
+              );
+          },
+        );
+
+        it('retains Session reasoning through a second approval and filters the resumed stream', async () => {
+          const call = (callId: string) =>
+            modelResponse({
+              output: [
+                {
+                  type: 'function_call',
+                  name: approval.name,
+                  callId,
+                  arguments: '{}',
+                  status: 'completed',
+                },
+              ],
+              usage: new Usage(),
+            });
+          const model = new ScriptedModel([
+            call('first'),
+            call('second'),
+            call('third'),
+            modelResponse({
+              output: [fakeModelMessage('done')],
+              usage: new Usage(),
+            }),
+          ]);
+          const agent = new Agent({ name: 'Order', model, tools: [approval] });
+          class ReplaySession extends CoreMemorySession {
+            prepareHistoryItemForModelInput(
+              item: AgentInputItem,
+            ): AgentInputItem {
+              return item.type === 'reasoning' && item.id === 'storage_id'
+                ? { ...item, id: 'rs_history' }
+                : item;
+            }
+          }
+          const session = new ReplaySession();
+          await session.addItems([reasoning('storage_id')]);
+          const first = await run(agent, 'order', { session, stream: true });
+          await first.completed;
+          first.state.approve(first.interruptions[0]);
+          const second = await run(agent, first.state, { session });
+          expect(ids(getRequestInputItems(model.calls[1].request))).toEqual([
+            'rs_history',
+          ]);
+          const saved = second.state.toString();
+          const snapshot = JSON.parse(saved);
+          expect(snapshot.$schemaVersion).toBe('1.29');
+          expect(snapshot.sessionReasoningItemIds).toEqual(['rs_history']);
+          expect(() => second.state.toJSON()).toThrow(/toString/);
+          await expect(
+            RunState.fromString(
+              agent,
+              JSON.stringify({ ...snapshot, $schemaVersion: '1.26' }),
+            ),
+          ).rejects.toThrow(/1.29/);
+          await expect(
+            RunState.fromString(
+              agent,
+              JSON.stringify({
+                ...snapshot,
+                sessionReasoningItemIds: ['rs_missing'],
+              }),
+            ),
+          ).rejects.toThrow(/Invalid Session reasoning/);
+
+          const restored = await RunState.fromString(agent, saved);
+          restored.setReasoningItemIdPolicy('omit');
+          restored.approve(restored.getInterruptions()[0]);
+          const observed: AgentInputItem[] = [];
+          const filter = ({ modelData }: CallModelInputFilterArgs) => {
+            observed.push(modelData.input[0]);
+            return {
+              ...modelData,
+              input: [
+                { ...modelData.input[0], id: 'rs_filter' },
+                ...modelData.input.slice(1),
+              ],
+            };
+          };
+          filter.preserveInputIdentity = true;
+          const third = await run(agent, restored, {
+            session,
+            stream: true,
+            callModelInputFilter: filter,
+          });
+          await third.completed;
+          expect(observed[0]).not.toHaveProperty('id');
+          expect(ids(getRequestInputItems(model.calls[2].request))).toEqual([
+            'rs_filter',
+          ]);
+          expect(JSON.parse(third.state.toString())).not.toHaveProperty(
+            'sessionReasoningItemIds',
+          );
+          third.state.approve(third.interruptions[0]);
+          const last = await run(agent, third.state, {
+            session,
+            callModelInputFilter: filter,
+          });
+          expect(last.finalOutput).toBe('done');
+          expect(observed[1]).toBe(observed[0]);
+          expect(last.history[0]).not.toHaveProperty('id');
+          expect((await session.getItems())[0]).toEqual(
+            reasoning('storage_id'),
+          );
+        });
+      });
+
       it('applies runner-level reasoningItemIdPolicy to replayed session history', async () => {
         class ReasoningPreservingSession extends MemorySession {
           preserveReasoningItemIdsForPersistence(): boolean {

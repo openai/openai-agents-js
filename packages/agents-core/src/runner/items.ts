@@ -235,6 +235,24 @@ function shouldOmitReasoningItemIds(
   return reasoningItemIdPolicy === 'omit';
 }
 
+export function reasoningItemIds(
+  items: string | AgentInputItem[],
+  onlyIds?: ReadonlySet<string>,
+): Set<string> {
+  const ids = new Set<string>();
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      if (
+        item.type === 'reasoning' &&
+        item.id !== undefined &&
+        (!onlyIds || onlyIds.has(item.id))
+      )
+        ids.add(item.id);
+    }
+  }
+  return ids;
+}
+
 export function stripReasoningItemIdForPolicy(
   item: AgentInputItem,
   reasoningItemIdPolicy?: ReasoningItemIdPolicy,
