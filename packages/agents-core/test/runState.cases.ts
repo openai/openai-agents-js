@@ -1893,6 +1893,44 @@ export function registerRunStateCoreTests(): void {
       expect(restoredFromSchema111._currentAgent).toBe(childB);
     });
 
+    it('preserves released duplicate-name identities when Zod fallback adds constraints', async () => {
+      const child = (count: z.ZodNumber, value: z.ZodNumber | z.ZodString) =>
+        new Agent({
+          name: 'Shared',
+          tools: [
+            tool({
+              name: 'book',
+              description: 'Book a visit.',
+              parameters: z.object({
+                count,
+                note: z.string().optional(),
+                value,
+              }),
+              execute: () => 'booked',
+            }),
+          ],
+        });
+      const first = child(z.number(), z.number());
+      const second = child(z.number().min(1), z.string());
+      const root = new Agent({
+        name: 'Root',
+        handoffs: [
+          new Agent({ name: 'A', handoffs: [first] }),
+          new Agent({ name: 'B', handoffs: [second] }),
+        ],
+      });
+      const state = new RunState(new RunContext(), 'input', root, 2);
+      state.setCurrentAgent(second);
+      // In v0.25.0 the count fields tied and value.type sorted number before string.
+      const currentAgent = { name: 'Shared', identity: 'Shared#2' };
+      const restored = await RunState.fromString(
+        root,
+        JSON.stringify({ ...state.toJSON(), currentAgent }),
+      );
+      expect(restored.currentAgent).toBe(second);
+      expect(state.toJSON().currentAgent).toEqual(currentAgent);
+    });
+
     it('keeps literal identity suffixes from colliding with generated identities', () => {
       const duplicateA = new Agent({
         name: 'SharedSkill',

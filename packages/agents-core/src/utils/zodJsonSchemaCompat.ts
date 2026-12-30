@@ -1,5 +1,9 @@
 import type { JsonObjectSchema, JsonSchemaDefinitionEntry } from '../types';
 import { UserError } from '../errors';
+import {
+  isStandardSchemaWithJSON,
+  standardSchemaToJsonSchema,
+} from './standardSchema';
 import type { ZodObjectLike } from './zodCompat';
 import {
   readZodDefinition,
@@ -41,6 +45,7 @@ type ShapeCandidate = {
 type ConversionContext = {
   objectAncestors: Set<unknown>;
   lowerObjectIntersections: boolean;
+  includeInputConstraints: boolean;
   loweredObjectIntersection: boolean;
   loweredPrimitiveIntersection: boolean;
   losslessForWholeSchemaFallback: boolean;
@@ -103,6 +108,7 @@ export function zodJsonSchemaCompat(
   return convertZodObjectSchema(input, {
     objectAncestors: new Set([input]),
     lowerObjectIntersections: false,
+    includeInputConstraints: true,
     loweredObjectIntersection: false,
     loweredPrimitiveIntersection: false,
     losslessForWholeSchemaFallback: true,
@@ -111,10 +117,12 @@ export function zodJsonSchemaCompat(
 
 export function zodJsonSchemaCompatForOpenAIStrict(
   input: ZodObjectLike,
+  includeInputConstraints = false,
 ): OpenAIStrictZodSchemaConversion | undefined {
   return convertZodObjectSchema(input, {
     objectAncestors: new Set([input]),
     lowerObjectIntersections: true,
+    includeInputConstraints,
     loweredObjectIntersection: false,
     loweredPrimitiveIntersection: false,
     losslessForWholeSchemaFallback: true,
@@ -379,6 +387,12 @@ function convertSchema(
   let schema: JsonSchemaDefinitionEntry | undefined;
   if (type in SIMPLE_TYPE_MAPPING) {
     schema = { ...SIMPLE_TYPE_MAPPING[type] };
+    if (
+      context.includeInputConstraints &&
+      (type === 'number' || type === 'string')
+    ) {
+      addScalarConstraints(schema, unwrapped, def);
+    }
   } else {
     switch (type) {
       case 'object':
@@ -430,6 +444,86 @@ function convertSchema(
 
 // --- JSON Schema builders -------------------------------------------------
 
+const SUPPORTED_STRING_FORMATS = new Set([
+  'date-time',
+  'time',
+  'date',
+  'duration',
+  'email',
+  'hostname',
+  'ipv4',
+  'ipv6',
+  'uuid',
+]);
+
+function addScalarConstraints(
+  schema: JsonSchemaDefinitionEntry,
+  value: unknown,
+  def: Record<string, unknown> | undefined,
+): void {
+  if (
+    !def ||
+    (!def.check && !Array.isArray(def.checks)) ||
+    !isStandardSchemaWithJSON(value)
+  ) {
+    return;
+  }
+  const checks = coerceArray(def.checks).map(readZodDefinition);
+  // A transform can change the raw input.
+  if (checks.some((check) => check?.check === 'overwrite')) {
+    return;
+  }
+  let input: Record<string, unknown>;
+  try {
+    input = standardSchemaToJsonSchema(value, 'input');
+  } catch {
+    // Keep the existing local validator for unrepresentable checks.
+    return;
+  }
+
+  if (schema.type === 'number') {
+    if (input.type === 'integer') {
+      schema.type = 'integer';
+    }
+    for (const key of [
+      'minimum',
+      'maximum',
+      'exclusiveMinimum',
+      'exclusiveMaximum',
+      'multipleOf',
+    ]) {
+      if (typeof input[key] === 'number') {
+        schema[key] = input[key];
+      }
+    }
+    return;
+  }
+
+  for (const key of ['minLength', 'maxLength']) {
+    if (typeof input[key] === 'number') {
+      schema[key] = input[key];
+    }
+  }
+  if (
+    typeof input.format === 'string' &&
+    SUPPORTED_STRING_FORMATS.has(input.format)
+  ) {
+    schema.format = input.format;
+  }
+  // JSON Schema loses RegExp flags. Only reuse a matching, flag-free
+  // pattern and leave lookarounds and backreferences to Zod.
+  const pattern =
+    def.pattern ?? checks.find((check) => check?.pattern)?.pattern;
+  if (
+    pattern instanceof RegExp &&
+    !pattern.flags &&
+    pattern.source === input.pattern &&
+    !/\(\?<?[=!]|\\(?:[1-9]|k<)/.test(pattern.source)
+  ) {
+    schema.pattern = pattern.source;
+  }
+}
+
 function buildArraySchema(
   def: Record<string, unknown> | undefined,
   context: ConversionContext,
@@ -438,7 +532,33 @@ function buildArraySchema(
     extractFirst(def, 'element', 'items', 'type'),
     context,
   );
-  return items ? { type: 'array', items } : undefined;
+  if (!items) {
+    return undefined;
+  }
+  const array: JsonSchemaDefinitionEntry = { type: 'array', items };
+  if (!context.includeInputConstraints) {
+    return array;
+  }
+  // Re-exporting the whole array would evaluate defaults in its items again.
+  for (const check of coerceArray(def?.checks)) {
+    const constraint = readZodDefinition(check);
+    if (constraint?.check === 'overwrite') {
+      return { type: 'array', items };
+    }
+    const length =
+      constraint?.check === 'length_equals' ? constraint.length : undefined;
+    const min =
+      constraint?.check === 'min_length' ? constraint.minimum : length;
+    const max =
+      constraint?.check === 'max_length' ? constraint.maximum : length;
+    if (typeof min === 'number') {
+      array.minItems = Math.max(array.minItems ?? 0, min);
+    }
+    if (typeof max === 'number') {
+      array.maxItems = Math.min(array.maxItems ?? max, max);
+    }
+  }
+  return array;
 }
 
 function buildTupleSchema(

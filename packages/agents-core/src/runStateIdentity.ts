@@ -1,3 +1,4 @@
+import { getRunStateParameters } from './utils/tools';
 import { catalogOf } from './skills/catalog';
 import { Agent } from './agent';
 import { getGraphSource } from './agentToolSourceRegistry';
@@ -448,7 +449,7 @@ function summarizeToolIdentity(tool: Tool<any>): unknown {
     namespace: (tool as { namespace?: unknown }).namespace,
     strict: (tool as { strict?: unknown }).strict,
     parameters: summarizeIdentityValue(
-      (tool as { parameters?: unknown }).parameters,
+      getRunStateParameters((tool as { parameters?: unknown }).parameters),
     ),
   };
 }

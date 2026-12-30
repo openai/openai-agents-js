@@ -113,7 +113,7 @@ describe('sandbox shell tools', () => {
     expect(
       (tools[0] as any).parameters.properties.max_output_tokens,
     ).toMatchObject({
-      anyOf: [{ type: 'number' }, { type: 'null' }],
+      anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }],
     });
 
     const result = await (tools[0] as any).invoke(
@@ -210,7 +210,7 @@ describe('sandbox shell tools', () => {
     expect(
       (tools[1] as any).parameters.properties.max_output_tokens,
     ).toMatchObject({
-      anyOf: [{ type: 'number' }, { type: 'null' }],
+      anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }],
     });
 
     const result = await (tools[1] as any).invoke(

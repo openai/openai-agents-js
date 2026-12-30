@@ -1828,6 +1828,37 @@ describe('Agent', () => {
     expect(calledInput).toContain('"target": "en"');
   });
 
+  it('keeps input bounds on the outer tool when the nested agent receives a default', async () => {
+    const agent = new Agent({ name: 'Counter' });
+    vi.spyOn(Runner.prototype, 'run').mockResolvedValue({
+      rawResponses: [],
+    } as any);
+    const inputBuilder = vi.fn(() => 'Count the results.');
+    const tool = agent.asTool({
+      toolDescription: 'Count the results.',
+      parameters: z.object({
+        count: z.number().min(1).optional().default(0),
+        note: z.string().optional(),
+      }),
+      includeInputSchema: true,
+      inputBuilder,
+    });
+    expect(tool.parameters.properties.count).toMatchObject({
+      anyOf: [{ type: 'number', minimum: 1 }, { type: 'null' }],
+    });
+    await tool.invoke(new RunContext(), '{"count":null,"note":"ok"}');
+    expect(inputBuilder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: { count: 0, note: 'ok' },
+        jsonSchema: expect.objectContaining({
+          properties: expect.objectContaining({
+            count: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+          }),
+        }),
+      }),
+    );
+  });
+
   it('ignores includeInputSchema when parameters are omitted', async () => {
     const agent = new Agent({
       name: 'Default Schema Agent',

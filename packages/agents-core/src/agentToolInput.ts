@@ -159,7 +159,10 @@ export function buildStructuredInputSchemaInfo(
   }
   const summary = buildSchemaSummary(params);
   const jsonSchema = includeJsonSchema
-    ? getSchemaAndParserFromInputType(params, toolName, { strict: true }).schema
+    ? getSchemaAndParserFromInputType(params, toolName, {
+        strict: true,
+        usage: 'parsedValue',
+      }).schema
     : undefined;
   return { summary, jsonSchema };
 }
