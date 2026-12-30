@@ -1,3 +1,4 @@
+import readline from 'node:readline/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -10,11 +11,13 @@ import {
   functionCall,
   ScriptedModel,
 } from '@openai/agents/testing';
+import { main as runTranslation } from './agents-as-tools-structured';
 import { DemoServices, runBooking } from './background-booking';
 import { main as runWeather } from './forcing-tool-use';
 import { main as runLiveInput } from './live-input';
 import { generateOutline } from './llm-as-a-judge';
 import { analyze } from './persistent-reasoning';
+import { main as runRouting } from './routing';
 import { ask, main as runCitations } from './runnable-citations';
 
 const getModel = vi.fn();
@@ -23,6 +26,66 @@ setTracingDisabled(true);
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+it('shows only validated field names for the delegated translation', async () => {
+  const model = new ScriptedModel([
+    [assistantMessage('Direct answer')],
+    [
+      functionCall(
+        'translate_text',
+        {
+          text: 'Private text',
+          source: 'Spanish',
+          target: 'French',
+        },
+        { callId: 'translate' },
+      ),
+    ],
+    [assistantMessage('Nested answer')],
+    [assistantMessage('Delegated answer')],
+  ]);
+  getModel.mockReturnValue(model);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+  await runTranslation();
+
+  model.assertComplete();
+  expect(log.mock.calls).toEqual([
+    ['Translator agent direct run:', 'Direct answer'],
+    ['Validated translation fields:', 'text, source, target'],
+    ['Translator agent as tool:', 'Delegated answer'],
+  ]);
+});
+
+it('shows the handoff once and keeps the routed agent for the next message', async () => {
+  const model = new ScriptedModel([
+    [functionCall('transfer_to_spanish_agent', {}, { callId: 'route' })],
+    [assistantMessage('Hola!')],
+    [assistantMessage('Bien.')],
+  ]);
+  getModel.mockReturnValue(model);
+  vi.spyOn(readline.Interface.prototype, 'question')
+    .mockResolvedValueOnce('Hola')
+    .mockResolvedValueOnce('¿Cómo estás?')
+    .mockResolvedValue('exit');
+  const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+
+  await runRouting();
+
+  model.assertComplete();
+  expect(
+    write.mock.calls
+      .map(([text]) => text)
+      .join('')
+      .trim(),
+  ).toBe('Active agent: spanish_agent\nHola!\nBien.');
+  expect(model.calls[2].request.systemInstructions).toBe(
+    'You only speak Spanish',
+  );
+  expect(model.calls[2].request.input).toContainEqual(
+    expect.objectContaining({ role: 'user', content: 'Hola' }),
+  );
 });
 
 it.each([

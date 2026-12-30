@@ -3,18 +3,17 @@ import type { AgentInputItem } from '@openai/agents';
 import type { StreamedRunResult } from '@openai/agents';
 import readline from 'node:readline/promises';
 import { randomUUID } from 'node:crypto';
-
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout,
-});
+import { pathToFileURL } from 'node:url';
 
 function isExitCommand(input: string): boolean {
   const normalized = input.trim().toLowerCase();
   return normalized === 'exit' || normalized === 'quit';
 }
 
-async function promptUser(question: string): Promise<string | null> {
+async function promptUser(
+  rl: readline.Interface,
+  question: string,
+): Promise<string | null> {
   try {
     return await rl.question(question);
   } catch (error: any) {
@@ -47,11 +46,16 @@ const triageAgent = new Agent({
   handoffs: [frenchAgent, spanishAgent, englishAgent],
 });
 
-async function main() {
+export async function main() {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
   try {
     const conversationId = randomUUID().replace(/-/g, '').slice(0, 16);
 
     let userMsg = await promptUser(
+      rl,
       'Hi! We speak French, Spanish and English. How can I help?\n',
     );
     if (userMsg === null || isExitCommand(userMsg)) {
@@ -68,9 +72,16 @@ async function main() {
         async () => {
           result = await run(agent, inputs, { stream: true });
 
-          result
-            .toTextStream({ compatibleWithNodeStreams: true })
-            .pipe(process.stdout);
+          for await (const event of result) {
+            if (event.type === 'agent_updated_stream_event') {
+              process.stdout.write(`\nActive agent: ${event.agent.name}\n`);
+            } else if (
+              event.type === 'raw_model_stream_event' &&
+              event.data.type === 'output_text_delta'
+            ) {
+              process.stdout.write(event.data.delta);
+            }
+          }
 
           await result.completed;
         },
@@ -84,7 +95,7 @@ async function main() {
       inputs = result.history;
       process.stdout.write('\n');
 
-      userMsg = await promptUser('Enter a message:\n');
+      userMsg = await promptUser(rl, 'Enter a message:\n');
       if (userMsg === null || isExitCommand(userMsg)) {
         return;
       }
@@ -97,7 +108,12 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}

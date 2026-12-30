@@ -26,6 +26,10 @@ async function main() {
         agent,
         'For the repository openai/codex, tell me the primary programming language.',
       );
+      const outputs = result.newItems.filter(
+        (item) => item.type === 'tool_call_output_item',
+      );
+      console.log('MCP tool results:', outputs.length);
       console.log(result.finalOutput);
     });
   } finally {
