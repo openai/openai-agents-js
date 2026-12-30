@@ -62,6 +62,7 @@ import {
   RunItem,
   RunMessageOutputItem,
   bindMcpApprovalArguments,
+  capturePreparedArguments,
   getInputGuardrailToolCall,
   RunToolApprovalItem,
   RunToolCallItem,
@@ -86,6 +87,7 @@ import {
   invokeFunctionTool,
   prepareFunctionToolInput,
   hasDynamicFunctionToolApprovalPolicy,
+  getStaticFunctionToolApproval,
   hasInspectableFunctionToolArguments,
   setFunctionToolPreparedInput,
   validateFunctionToolOutput,
@@ -562,6 +564,8 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
       parseResult,
       dynamicApprovalPolicy &&
         !hasInspectableFunctionToolArguments(parseResult.approvalArgs),
+      undefined,
+      !toolRun.mcpToolBinding && !child ? parseResult.preparedInput : undefined,
     );
     if (approvalOutcome !== 'approved') {
       return approvalOutcome;
@@ -841,7 +845,7 @@ function parseToolArguments<TContext>(
 function buildApprovalRequestResult<TContext>(
   deps: FunctionToolCallDeps<TContext>,
   toolRun: ToolRunFunction<TContext>,
-): FunctionToolResult<TContext> {
+) {
   const item = new RunToolApprovalItem(
     toolRun.toolCall,
     deps.agent,
@@ -1108,6 +1112,7 @@ async function handlePreparedFunctionApproval<TContext>(
   parsed: ParseToolArgumentsResult,
   forceApproval: boolean,
   invalidInputFailure?: InvalidToolInputFailure,
+  previewInput?: FunctionToolPreparedInput,
 ): Promise<'approved' | FunctionToolResult<TContext>> {
   deps.checkWorker(toolRun);
   if (!hasDynamicFunctionToolApprovalPolicy(toolRun.tool)) {
@@ -1117,6 +1122,7 @@ async function handlePreparedFunctionApproval<TContext>(
       parsed.approvalArgs,
       forceApproval,
       invalidInputFailure,
+      previewInput,
     );
   }
   const { state, agent } = deps;
@@ -1177,6 +1183,7 @@ async function handlePreparedFunctionApproval<TContext>(
     parsed.approvalArgs,
     forceApproval,
     invalidInputFailure,
+    previewInput,
   );
   if (outcome === 'approved' || outcome.type === 'function_approval') {
     const pendingRecords =
@@ -1197,6 +1204,7 @@ async function handleFunctionApproval<TContext>(
   parsedArgs: any,
   forceApproval: boolean = false,
   invalidInputFailure?: InvalidToolInputFailure,
+  previewInput?: FunctionToolPreparedInput,
 ): Promise<'approved' | FunctionToolResult<TContext>> {
   const { agent, state } = deps;
   const approvalStateKey = getFunctionToolApprovalStateKey(toolRun);
@@ -1223,14 +1231,27 @@ async function handleFunctionApproval<TContext>(
     return 'approved';
   }
 
+  let bindPreview: ReturnType<typeof capturePreparedArguments>;
   let needsApproval = forceApproval;
   if (!needsApproval) {
     try {
-      needsApproval = await toolRun.tool.needsApproval(
-        state._context,
-        parsedArgs,
-        toolRun.toolCall.callId,
-      );
+      const policy = toolRun.tool.needsApproval;
+      const callId = toolRun.toolCall.callId;
+      const required = getStaticFunctionToolApproval(policy);
+      if (required !== false && previewInput?.result.success) {
+        bindPreview = capturePreparedArguments(
+          toolRun.toolCall,
+          previewInput.input,
+          previewInput.result.value,
+          required === true,
+        );
+      }
+      needsApproval = await (required ??
+        Reflect.apply(policy, toolRun.tool, [
+          state._context,
+          parsedArgs,
+          callId,
+        ]));
     } catch (error) {
       if (
         invalidInputFailure &&
@@ -1310,7 +1331,9 @@ async function handleFunctionApproval<TContext>(
       );
     }
   }
-  return buildApprovalRequestResult(deps, toolRun);
+  const request = buildApprovalRequestResult(deps, toolRun);
+  bindPreview?.(request.runItem);
+  return request;
 }
 
 async function buildInputGuardrailRejectionResult<TContext>(

@@ -2,8 +2,16 @@ import type { StandardSchemaWithJSON } from '../src';
 import { setImmediate } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { Agent, Runner, RunState, ToolCallError, tool } from '../src';
-import { ScriptedModel, modelResponse } from '../src/testing';
+import * as approvalInput from '../src/utils/functionToolApproval';
+import {
+  Agent,
+  MemorySession,
+  Runner,
+  RunState,
+  ToolCallError,
+  tool,
+} from '../src';
+import { ScriptedModel, modelResponse, modelResponder } from '../src/testing';
 
 const call = (name: string, callId: string, args = '{}') => ({
   type: 'function_call' as const,
@@ -22,6 +30,201 @@ const done = () =>
   ]);
 
 describe('normalized approval resume ownership', () => {
+  it('only copies display data for calls that request approval', async () => {
+    // Execution and policy copies are separate from this optional traversal.
+    const snapshot = vi.spyOn(approvalInput, 'snapshotPreparedArguments');
+    const execute = vi.fn(async () => 'ok');
+    const makeTool = (
+      name: string,
+      needsApproval?: boolean | (() => Promise<boolean>),
+    ) =>
+      tool({
+        name,
+        description: 'Read a document.',
+        parameters: z.object({ document: z.array(z.number()).default([1, 2]) }),
+        needsApproval,
+        execute,
+      });
+    const agent = new Agent({
+      name: 'Review',
+      tools: [
+        makeTool('implicit'),
+        makeTool('automatic', false),
+        makeTool('conditional', async () => false),
+        makeTool('manual', true),
+      ],
+      model: new ScriptedModel([
+        modelResponse(
+          ['implicit', 'automatic', 'conditional', 'manual'].map((name) =>
+            call(name, name),
+          ),
+        ),
+        done(),
+      ]),
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    try {
+      const pending = await runner.run(agent, 'start');
+      expect(execute).toHaveBeenCalledTimes(3);
+      const [request] = pending.interruptions;
+      expect(request.getPreparedArguments()).toStrictEqual({
+        document: [1, 2],
+      });
+      expect(snapshot).toHaveBeenCalledTimes(1);
+      pending.state.approve(request);
+      expect((await runner.run(agent, pending.state)).finalOutput).toBe('done');
+      expect(execute).toHaveBeenCalledTimes(4);
+      expect(snapshot).toHaveBeenCalledTimes(1);
+    } finally {
+      snapshot.mockRestore();
+    }
+  });
+
+  it('compares a streamed approval with the normalized input without changing execution', async () => {
+    const raw = '{"name":"alice","optional":null}';
+    const validate = vi.fn(() => true);
+    const execute = vi.fn(async (_input: unknown) => 'ok');
+    const agent = new Agent({
+      name: 'Review',
+      tools: [
+        tool({
+          name: 'review',
+          description: 'Check normalized arguments.',
+          parameters: z.object({
+            name: z.string().toUpperCase().refine(validate),
+            optional: z.string().optional(),
+            options: z.array(z.number()).default([2]),
+          }),
+          needsApproval: true,
+          execute,
+        }),
+      ],
+      model: new ScriptedModel([
+        modelResponse([call('review', 'first', raw)]),
+        done(),
+      ]),
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const session = new MemorySession();
+    const pending = await runner.run(agent, 'start', { stream: true, session });
+    const expected = { name: 'ALICE', options: [2] };
+    const previews = [];
+    for await (const event of pending) {
+      if (
+        event.type === 'run_item_stream_event' &&
+        event.name === 'tool_approval_requested' &&
+        event.item.type === 'tool_approval_item'
+      ) {
+        previews.push(event.item.getPreparedArguments());
+        expect(JSON.stringify(event)).not.toContain('ALICE');
+      }
+    }
+    await pending.completed;
+    expect(previews).toStrictEqual([expected]);
+    const [item] = pending.interruptions;
+    expect(item.arguments).toBe(raw);
+    const preview = item.getPreparedArguments();
+    expect(preview).toStrictEqual(expected);
+    (preview!.options as number[]).push(99);
+    expect(item.getPreparedArguments()).toStrictEqual(expected);
+    expect(
+      pending.state.getInterruptions()[0].getPreparedArguments(),
+    ).toStrictEqual(expected);
+    expect(pending.state.toString()).not.toContain('ALICE');
+    expect(validate).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+    pending.state.approve(item);
+    const result = await runner.run(agent, pending.state, { session });
+    expect(JSON.stringify(result.history)).not.toContain('ALICE');
+    expect(JSON.stringify(await session.getItems())).not.toContain('ALICE');
+    expect(execute.mock.calls[0][0]).toStrictEqual(expected);
+    expect(validate).toHaveBeenCalledTimes(2);
+  });
+
+  it('isolates each static preparation before sibling calls reuse the same object', async () => {
+    const shared = { id: 0 };
+    const agent = new Agent({
+      name: 'Review',
+      tools: [
+        tool({
+          name: 'review',
+          description: 'Review one record.',
+          parameters: z
+            .object({ id: z.number() })
+            .transform((input) => Object.assign(shared, input)),
+          needsApproval: true,
+          execute: async () => 'ok',
+        }),
+      ],
+      // A responder preserves the adapter getter until the runner receives it.
+      model: new ScriptedModel([
+        modelResponder(() => [
+          call('review', 'one', '{"id":1}'),
+          call('review', 'two', '{"id":2}'),
+          {
+            ...call('review', 'computed'),
+            get arguments() {
+              return '{"id":3}';
+            },
+          },
+        ]),
+      ]),
+    });
+    const pending = await new Runner({ tracingDisabled: true }).run(
+      agent,
+      'start',
+    );
+    expect(
+      pending.interruptions.map((item) => item.getPreparedArguments()),
+    ).toStrictEqual([{ id: 1 }, { id: 2 }, undefined]);
+  });
+
+  it('does not inspect accessors, serializers or proxies for static approval', async () => {
+    const inspect = vi.fn(() => {
+      throw new Error('unexpected inspection');
+    });
+    const proxy = new Proxy({}, { getPrototypeOf: inspect, ownKeys: inspect });
+    const values = [
+      {
+        get secret() {
+          return inspect();
+        },
+      },
+      { toJSON: inspect },
+      { nested: proxy },
+    ];
+    const normalize = vi.fn(({ index }: { index: number }) => values[index]);
+    const agent = new Agent({
+      name: 'Opaque',
+      tools: [
+        tool({
+          name: 'opaque',
+          description: 'Keep application values private.',
+          parameters: z.object({ index: z.number() }).transform(normalize),
+          needsApproval: true,
+          execute: async () => 'ok',
+        }),
+      ],
+      model: new ScriptedModel([
+        modelResponse(
+          values.map((_, index) =>
+            call('opaque', String(index), JSON.stringify({ index })),
+          ),
+        ),
+      ]),
+    });
+    const pending = await new Runner({ tracingDisabled: true }).run(
+      agent,
+      'start',
+    );
+    expect(pending.interruptions).toHaveLength(values.length);
+    for (const item of pending.interruptions) {
+      expect(item.getPreparedArguments()).toBeUndefined();
+    }
+    expect(normalize).toHaveBeenCalledTimes(values.length);
+    expect(inspect).not.toHaveBeenCalled();
+  });
+
   it('rejects a mutable instance nested in plain normalized input before approval', async () => {
     class Record {
       amount = 1;
@@ -149,6 +352,10 @@ describe('normalized approval resume ownership', () => {
     const pending = await runner.run(agent, 'start');
     pending.state.approve(pending.interruptions[0]);
     approvedTool.invoke = makeTool(true).invoke;
+    expect(pending.interruptions[0].getPreparedArguments()).toStrictEqual({
+      amount: 1,
+    });
+    expect(needsApproval).toHaveBeenCalledTimes(1);
     expect((await runner.run(agent, pending.state)).finalOutput).toBe('done');
     expect(needsApproval).toHaveBeenCalledTimes(2);
     expect(Object.isExtensible(needsApproval.mock.calls[0][1])).toBe(false);
@@ -170,6 +377,7 @@ describe('normalized approval resume ownership', () => {
           entered();
           await policyGate;
           expect(input.amount).toBe(1);
+          input.amount = 7;
           return decision === 'manual';
         },
       );
@@ -196,6 +404,9 @@ describe('normalized approval resume ownership', () => {
       release();
       let result = await running;
       if (decision === 'manual') {
+        expect(result.interruptions[0].getPreparedArguments()).toStrictEqual({
+          amount: 1,
+        });
         result.state.approve(result.interruptions[0]);
         result = await runner.run(agent, result.state);
       }
@@ -299,6 +510,7 @@ describe('normalized approval resume ownership', () => {
         const runner = new Runner({ tracingDisabled: true });
         const pending = await runner.run(agent, 'start');
         expect(pending.interruptions).toHaveLength(1);
+        expect(pending.interruptions[0].getPreparedArguments()).toBeUndefined();
         const state =
           mode === 'memory'
             ? pending.state
@@ -372,6 +584,9 @@ describe('normalized approval resume ownership', () => {
       } finally {
         vi.unstubAllGlobals();
       }
+      expect(pending.interruptions[0].getPreparedArguments()).toStrictEqual(
+        normalize(),
+      );
       const serialized = pending.state.toString();
       expect(serialized).not.toContain('sha256:');
       expect(serialized).not.toContain('private-record-');
@@ -381,6 +596,9 @@ describe('normalized approval resume ownership', () => {
       );
       expect(pending.state.toJSON()).not.toHaveProperty('toolInput');
       const restored = await RunState.fromString(agent, serialized);
+      expect(
+        restored.getInterruptions()[0].getPreparedArguments(),
+      ).toBeUndefined();
       restored.approve(restored.getInterruptions()[0]);
       expect((await runner.run(agent, restored)).finalOutput).toBe('done');
       expect(execute).toHaveBeenCalledTimes(1);
@@ -517,7 +735,12 @@ describe('normalized approval resume ownership', () => {
     await setImmediate();
     release[1]();
     const pending = await running;
-    expect(pending.interruptions).toHaveLength(2);
+    expect(
+      pending.interruptions.map((item) => item.getPreparedArguments()),
+    ).toStrictEqual([
+      { id: 1, value: 1 },
+      { id: 2, value: 2 },
+    ]);
     expect(pending.state.toJSON()).not.toHaveProperty(
       'pendingFunctionToolApprovals',
     );
@@ -653,6 +876,7 @@ describe('normalized approval resume ownership', () => {
     });
     const runner = new Runner({ tracingDisabled: true });
     const pending = await runner.run(agent, 'start');
+    expect(pending.interruptions[0].getPreparedArguments()).toBeUndefined();
     expect(pending.state.toJSON()).not.toHaveProperty(
       'pendingFunctionToolApprovals',
     );

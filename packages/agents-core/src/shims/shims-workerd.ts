@@ -3,6 +3,7 @@ export { EventEmitter as RuntimeEventEmitter } from 'node:events';
 
 import { Timeout, Timer } from './interface';
 export { EventEmitter, EventEmitterEvents } from './interface';
+export const isProxy = undefined;
 export { isBrowserEnvironment, loadEnv } from './config-workerd';
 
 export { randomUUID } from 'node:crypto';

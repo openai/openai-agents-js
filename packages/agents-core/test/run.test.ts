@@ -332,6 +332,9 @@ describe('Runner.run', () => {
 
       const interrupted = await run(agent, 'start');
 
+      expect(interrupted.interruptions[0].getPreparedArguments()).toStrictEqual(
+        { value: 'default' },
+      );
       expect(validate).toHaveBeenCalledTimes(1);
       expect(execute).not.toHaveBeenCalled();
       expect(interrupted.interruptions).toHaveLength(1);
@@ -806,6 +809,7 @@ describe('Runner.run', () => {
       const [approval] = interrupted.interruptions;
       (approval.rawItem as protocol.FunctionCallItem).arguments =
         '{"value":"changed"}';
+      expect(approval.getPreparedArguments()).toBeUndefined();
 
       interrupted.state.approve(approval);
 
@@ -850,6 +854,10 @@ describe('Runner.run', () => {
       const [approval] = interrupted.interruptions;
       (approval.rawItem as protocol.FunctionCallItem).callId =
         'changed-snapshot-call';
+      expect(approval.getPreparedArguments()).toBeUndefined();
+      expect(interrupted.interruptions[0].getPreparedArguments()).toStrictEqual(
+        {},
+      );
 
       interrupted.state.approve(approval);
       const resumed = await run(agent, interrupted.state);

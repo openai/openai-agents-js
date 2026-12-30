@@ -11,6 +11,7 @@ export {
   ReadableStream,
   ReadableStreamController,
   TransformStream,
+  isProxy,
   isTracingLoopRunningByDefault,
   randomUUID,
   supportsProcessLifecycleEvents,

@@ -10457,6 +10457,7 @@ export function registerRunStateDeserializeTests(): void {
               name: 'fetch_generic_url_content',
               arguments:
                 '{"url":"https://raw.githubusercontent.com/openai/codex/main/README.md"}',
+              getPreparedArguments: () => undefined,
               toJSON: function (): any {
                 throw new Error('Function not implemented.');
               },

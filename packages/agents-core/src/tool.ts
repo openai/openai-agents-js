@@ -134,8 +134,9 @@ export const FUNCTION_TOOL_INVALID_OUTPUT_FAILURE_CALLBACK = Symbol(
 const FUNCTION_TOOL_OUTPUT_VALIDATOR = Symbol(
   'openai.agents.functionToolOutputValidator',
 );
-const STATIC_FUNCTION_TOOL_APPROVAL_POLICIES = new WeakSet<
-  ToolApprovalFunction<any>
+const STATIC_FUNCTION_TOOL_APPROVAL_POLICIES = new WeakMap<
+  ToolApprovalFunction<any>,
+  () => boolean
 >();
 /** @internal */
 export type FunctionToolInputParserRegistration = {
@@ -245,6 +246,13 @@ export function hasDynamicFunctionToolApprovalPolicy(
   tool: Pick<FunctionTool<any, any, any>, 'needsApproval'>,
 ): boolean {
   return !STATIC_FUNCTION_TOOL_APPROVAL_POLICIES.has(tool.needsApproval);
+}
+
+/** @internal Resolve a static policy synchronously, leaving conditional policies to the runner. */
+export function getStaticFunctionToolApproval(
+  policy: ToolApprovalFunction<any>,
+): boolean | undefined {
+  return STATIC_FUNCTION_TOOL_APPROVAL_POLICIES.get(policy)?.();
 }
 
 export function hasInspectableFunctionToolArguments(
@@ -2778,15 +2786,16 @@ export function tool<
     });
   }
 
-  const needsApproval: ToolApprovalFunction<TParameters> =
-    typeof options.needsApproval === 'function'
-      ? options.needsApproval
-      : async () =>
-          typeof options.needsApproval === 'boolean'
-            ? options.needsApproval
-            : false;
-  if (typeof options.needsApproval !== 'function') {
-    STATIC_FUNCTION_TOOL_APPROVAL_POLICIES.add(needsApproval);
+  let needsApproval: ToolApprovalFunction<TParameters>;
+  if (typeof options.needsApproval === 'function') {
+    needsApproval = options.needsApproval;
+  } else {
+    const readApproval = () =>
+      typeof options.needsApproval === 'boolean'
+        ? options.needsApproval
+        : false;
+    needsApproval = async () => readApproval();
+    STATIC_FUNCTION_TOOL_APPROVAL_POLICIES.set(needsApproval, readApproval);
   }
   functionToolInputParsers.set(invoke, {
     parser,

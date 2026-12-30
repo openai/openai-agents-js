@@ -1,4 +1,7 @@
 import { Timeout, Timer } from './interface';
+import { types } from 'node:util';
+
+export const isProxy = types.isProxy;
 
 export { EventEmitter, EventEmitterEvents } from './interface';
 export { EventEmitter as RuntimeEventEmitter } from 'node:events';
