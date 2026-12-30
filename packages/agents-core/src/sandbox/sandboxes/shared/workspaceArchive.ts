@@ -6,7 +6,7 @@ import {
   resolveSandboxArchiveLimits,
   type SandboxArchiveLimits,
 } from '../../client';
-import { SandboxArchiveError } from '../../errors';
+import { SandboxArchiveError, SandboxSnapshotRestoreError } from '../../errors';
 import type { WorkspaceArchiveData } from '../../session';
 import { isHostPathStrictlyWithinRoot } from '../../shared/hostPath';
 import { isRecord } from '../../shared/typeGuards';
@@ -98,6 +98,7 @@ async function appendWorkspaceArchiveEntries(
 }
 
 type ArchivePreparationOptions = {
+  mode?: 'mounted' | 'fresh';
   archiveLimits?: SandboxArchiveLimits | null;
   protectedPaths?: Set<string>;
   mounts?: Set<string>;
@@ -131,8 +132,8 @@ export async function prepareWorkspaceArchive(
     archiveLimits: limits,
     protectedPaths = new Set<string>(),
     mounts = new Set<string>(),
-    noOverwrite,
-  }: ArchivePreparationOptions & { noOverwrite?: boolean },
+    mode,
+  }: ArchivePreparationOptions,
 ): Promise<PreparedWorkspaceArchive> {
   const bytes =
     typeof data === 'string'
@@ -141,10 +142,26 @@ export async function prepareWorkspaceArchive(
   const archiveLimits = resolveSandboxArchiveLimits(limits);
   checkWorkspaceArchiveInputBytes(bytes.byteLength, archiveLimits);
 
+  const fresh = mode === 'fresh';
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(
+      new TextDecoder('utf-8', { fatal: fresh }).decode(bytes),
+    );
+  } catch (error) {
+    if (!fresh) throw error;
+    // A parser error may include a fragment of the stored workspace.
+    throw new SandboxSnapshotRestoreError(
+      error instanceof SyntaxError
+        ? 'Invalid remote snapshot archive JSON.'
+        : 'Invalid remote snapshot archive UTF-8.',
+    );
+  }
   const archive = parseWorkspaceArchive(
-    JSON.parse(new TextDecoder().decode(bytes)),
+    decoded,
     destinationRoot,
     archiveLimits,
+    fresh,
   );
 
   if (protectedPaths.has('')) {
@@ -158,9 +175,10 @@ export async function prepareWorkspaceArchive(
       archive,
       protectedPaths,
       mounts,
+      fresh,
     );
     // The native probe collapses aliases, including host-specific case and Unicode variants.
-    if (noOverwrite && fileCount !== archive.files.length) {
+    if (mode && fileCount !== archive.files.length) {
       throw new UserError('Duplicate workspace archive file destination.');
     }
   }
@@ -197,6 +215,7 @@ function parseWorkspaceArchive(
   archive: unknown,
   destinationRoot: string,
   limits: ReturnType<typeof resolveSandboxArchiveLimits>,
+  fresh: boolean,
 ): ArchiveDestinations {
   if (!isRecord(archive) || archive.version !== 1) {
     throw new UserError('Unsupported remote snapshot archive version.');
@@ -246,6 +265,16 @@ function parseWorkspaceArchive(
       extractedBytes += Buffer.byteLength(file.data, 'base64');
       checkWorkspaceArchiveExtractedBytes(extractedBytes, file.path, limits);
     }
+    // Node silently drops invalid base64 characters. Before a fresh session
+    // can save over its source, require the encoding emitted by the SDK.
+    if (
+      fresh &&
+      Buffer.from(file.data, 'base64').toString('base64') !== file.data
+    ) {
+      throw new SandboxSnapshotRestoreError(
+        'Invalid remote snapshot archive base64.',
+      );
+    }
     return { destination: path, base64: file.data };
   });
   return { directories, files };
@@ -264,6 +293,7 @@ export async function validateWorkspaceArchiveTree(
   archive: { directories: string[]; files: Array<{ destination: string }> },
   protectedPaths: Set<string>,
   mounts: Set<string>,
+  rejectAliases = false,
 ): Promise<number> {
   if (!archive.files.length && !archive.directories.length) return 0;
   // Probe reserved names alongside members so native case and Unicode aliases match.
@@ -304,7 +334,11 @@ export async function validateWorkspaceArchiveTree(
       let entries: ProbedEntry[];
       await assertSafeSnapshotDestinationPath(destinationRoot, destinationRoot);
       try {
-        entries = await probeSiblingNames(scratch ?? destinationRoot, members);
+        entries = await probeSiblingNames(
+          scratch ?? destinationRoot,
+          members,
+          rejectAliases,
+        );
       } catch (error) {
         if (
           !scratch ||
@@ -313,7 +347,11 @@ export async function validateWorkspaceArchiveTree(
           throw error;
         // Even one extra component can exceed PATH_MAX for a top-level name.
         // Use the granted directory itself and remove only markers we created.
-        entries = await probeSiblingNames(destinationRoot, members);
+        entries = await probeSiblingNames(
+          destinationRoot,
+          members,
+          rejectAliases,
+        );
       }
       for (const entry of entries) {
         if (!entry.children) fileCount++;
@@ -340,6 +378,7 @@ export async function validateWorkspaceArchiveTree(
 async function probeSiblingNames(
   root: string,
   members: ArchiveMember[],
+  rejectAliases: boolean,
 ): Promise<ProbedEntry[]> {
   const aliases = new Map<string, ProbedEntry>();
   const names = new Map<string, ProbedEntry>();
@@ -356,7 +395,13 @@ async function probeSiblingNames(
     }
     const key = await snapshotEntryKey(path);
     const existing = aliases.get(key);
-    if (existing) return existing;
+    if (existing) {
+      // A fresh session will save the tree back to the same ID. Even merging
+      // distinct directory names would lose part of the original tree.
+      if (rejectAliases)
+        throw new UserError('Duplicate workspace archive destination.');
+      return existing;
+    }
     const entry = { name: storedName, children: directory ? [] : undefined };
     aliases.set(key, entry);
     return entry;

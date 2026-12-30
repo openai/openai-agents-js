@@ -4838,6 +4838,136 @@ os.listdir = listdir
     await session.close();
   });
 
+  it.each(['ephemeral file', 'mount', 'path grant'])(
+    'applies permissions to missing parents created by a later %s before Docker starts',
+    async (child) => {
+      const store = new InMemoryRemoteSnapshotStore();
+      const snapshot = {
+        type: 'remote' as const,
+        id: 'project',
+        store,
+        restoreOnCreate: true,
+      };
+      const client = new DockerSandboxClient({
+        workspaceBaseDir: rootDir,
+        concurrencyLimits: { manifestEntries: 1 },
+      });
+      processMocks.runSandboxProcess.mockImplementation(
+        async (_command: string, args: string[]) =>
+          args[0] === 'run' ? success('container-1\n') : success(),
+      );
+      const first = await client.create({ snapshot });
+      await client.serializeSessionState(first.state);
+      await first.close();
+      const source = join(rootDir, 'source');
+      await mkdir(source);
+      const originalMode = (await stat(source)).mode;
+      let parentMode: number | undefined;
+      processMocks.runSandboxProcess.mockImplementation(
+        async (_command: string, args: string[]) => {
+          if (args[0] === 'run') {
+            const workspace = (await readdir(rootDir)).find(
+              (name) => name !== 'source',
+            )!;
+            parentMode =
+              (await stat(join(rootDir, workspace, 'private'))).mode & 0o777;
+            return success('container-2\n');
+          }
+          return success();
+        },
+      );
+      const second = await client.create({
+        snapshot,
+        manifest: new Manifest({
+          entries: {
+            private: { type: 'dir', permissions: 0o700 },
+            ...(child === 'path grant'
+              ? {}
+              : {
+                  'private/input':
+                    child === 'mount'
+                      ? {
+                          type: 'mount' as const,
+                          source,
+                          mountStrategy: { type: 'local_bind' as const },
+                        }
+                      : {
+                          type: 'file' as const,
+                          content: 'token',
+                          ephemeral: true,
+                        },
+                }),
+          },
+          extraPathGrants:
+            child === 'path grant'
+              ? [{ path: '/workspace/private/input', hostPath: source }]
+              : [],
+        }),
+      });
+      await second.close();
+      expect(parentMode).toBe(0o700);
+      expect((await stat(source)).mode).toBe(originalMode);
+    },
+  );
+
+  it('restores a named remote workspace before Docker starts and enforces archive limits', async () => {
+    const store = new InMemoryRemoteSnapshotStore();
+    const snapshot = {
+      type: 'remote' as const,
+      store,
+      id: 'project',
+      restoreOnCreate: true,
+    };
+    const client = new DockerSandboxClient({ workspaceBaseDir: rootDir });
+    const startedWith: string[] = [];
+    const manifest = new Manifest({
+      entries: {
+        note: { type: 'file', content: 'initial', permissions: 0o600 },
+        private: {
+          type: 'dir',
+          permissions: 0o700,
+          children: {
+            token: { type: 'file', content: 'current', ephemeral: true },
+          },
+        },
+      },
+    });
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) => {
+        if (args[0] === 'run') {
+          const [workspace] = await readdir(rootDir);
+          const root = join(rootDir, workspace);
+          expect((await stat(join(root, 'private'))).mode & 0o777).toBe(0o700);
+          expect((await stat(join(root, 'note'))).mode & 0o777).toBe(0o600);
+          expect(await readFile(join(root, 'private/token'), 'utf8')).toBe(
+            'current',
+          );
+          startedWith.push(
+            await readFile(join(rootDir, workspace, 'note'), 'utf8'),
+          );
+          return success('container-1\n');
+        }
+        return success();
+      },
+    );
+    const first = await client.create({
+      snapshot,
+      manifest,
+    });
+    await writeFile(join(first.state.workspaceRootPath, 'note'), 'saved');
+    await client.serializeSessionState(first.state);
+    await first.close();
+    await expect(
+      client.create({ snapshot, archiveLimits: { maxExtractedBytes: 1 } }),
+    ).rejects.toMatchObject({
+      details: { reason: 'archive extracted size exceeds limit' },
+    });
+    expect(await readdir(rootDir)).toEqual([]);
+    const second = await client.create({ snapshot, manifest });
+    expect(startedWith).toEqual(['initial', 'saved']);
+    await second.close();
+  });
+
   it('cleans the allocated Docker workspace when the base changes during a failed load', async () => {
     processMocks.runSandboxProcess.mockImplementation(
       async (_command: string, args: string[]) => {

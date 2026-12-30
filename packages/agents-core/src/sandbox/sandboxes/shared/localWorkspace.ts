@@ -1,6 +1,9 @@
 import { UserError } from '../../../errors';
 import { SandboxUnsupportedFeatureError } from '../../errors';
-import type { SandboxConcurrencyLimits } from '../../client';
+import type {
+  SandboxArchiveLimits,
+  SandboxConcurrencyLimits,
+} from '../../client';
 import type {
   Dir,
   Entry,
@@ -53,6 +56,13 @@ import {
   relativeHostPathEscapesRoot,
   sandboxPathGrantHostPath,
 } from '../../shared/hostPath';
+import {
+  localSnapshotExcludedPaths,
+  localSnapshotMountPaths,
+  localSnapshotMountTargets,
+} from './localSnapshots';
+import { isAtOrBelowAnyPath } from './manifestPersistence';
+import { restoreWorkspaceArchive } from './workspaceArchive';
 import { assertSafeSnapshotDestinationPath } from './snapshotFilesystem';
 import { isSandboxPathNotFoundError } from '../../shared/pathProbe';
 
@@ -91,6 +101,7 @@ type MaterializeLocalWorkspaceOptions = {
 
 type MaterializeEntriesOptions = MaterializeLocalWorkspaceOptions & {
   skipMountEntries?: boolean;
+  ephemeralPaths?: ReadonlySet<string>;
 };
 
 type StableLocalDirSource = {
@@ -133,7 +144,12 @@ export async function withNewWorkspace<T>(
 export async function materializeLocalWorkspaceManifest(
   manifest: Manifest,
   workspaceRootPath: string,
-  options: MaterializeLocalWorkspaceOptions = {},
+  options: MaterializeLocalWorkspaceOptions & {
+    initialSnapshot?: { data: Uint8Array };
+    archiveLimits?: SandboxArchiveLimits | null;
+    snapshotExcludedPaths?: Iterable<string>;
+    mountedPaths?: readonly string[];
+  } = {},
 ): Promise<void> {
   validateMountCredentialBoundaries(manifest);
   assertLocalWorkspaceManifestMetadataSupported(
@@ -146,17 +162,66 @@ export async function materializeLocalWorkspaceManifest(
     },
   );
   await mkdir(workspaceRootPath, { recursive: true });
+  const { initialSnapshot } = options;
+  let mounts: Set<string> | undefined;
+  if (initialSnapshot) {
+    const source = {
+      manifest,
+      workspaceRootPath,
+      snapshotExcludedPaths: options.snapshotExcludedPaths,
+      [localSnapshotMountTargets]: options.mountedPaths,
+    };
+    mounts = localSnapshotMountPaths(source);
+    await restoreWorkspaceArchive(initialSnapshot.data, workspaceRootPath, {
+      mode: 'fresh',
+      // Bound automatic restoration by default. An explicit null opts out.
+      archiveLimits:
+        options.archiveLimits === undefined ? {} : options.archiveLimits,
+      protectedPaths: localSnapshotExcludedPaths(source),
+      mounts,
+    });
+  }
   await materializeEntries(workspaceRootPath, manifest.entries, '', {
+    ephemeralPaths: initialSnapshot
+      ? manifest.ephemeralEntryPaths()
+      : undefined,
     ...options,
     manifestRoot: manifest.root,
     localSourceGrants: manifest.extraPathGrants,
     skipMountEntries: true,
   });
+  // Docker installs path grants at container startup. Stage workspace-owned
+  // parents now so they receive manifest modes before the container starts.
+  if (mounts && options.mountedPaths?.length) {
+    for (const target of mounts) {
+      const parent = posix.dirname(target);
+      if (parent === '.' || isAtOrBelowAnyPath(parent, mounts)) continue;
+      await createMaterializationDirectory(
+        workspaceRootPath,
+        resolve(workspaceRootPath, parent),
+        parent,
+      );
+    }
+  }
   await materializeLocalWorkspaceManifestMounts(
     manifest,
     workspaceRootPath,
     options,
   );
+  if (mounts) {
+    const bindLinks: Stats[] = [];
+    if (!options.materializeMount) {
+      for (const target of mounts) {
+        bindLinks.push(await lstat(resolve(workspaceRootPath, target)));
+      }
+    }
+    await applyRestoredEntryPermissions(
+      manifest,
+      workspaceRootPath,
+      mounts,
+      bindLinks,
+    );
+  }
 }
 
 export function assertLocalWorkspaceManifestMetadataSupported(
@@ -189,7 +254,7 @@ export async function materializeLocalWorkspaceManifestEntry(
   workspaceRootPath: string,
   logicalPath: string,
   entry: Entry,
-  options: MaterializeLocalWorkspaceOptions = {},
+  options: MaterializeEntriesOptions = {},
 ): Promise<void> {
   assertLocalWorkspaceEntryMetadataSupported(
     'Local sandbox materialization',
@@ -268,6 +333,7 @@ export async function materializeLocalWorkspaceManifestEntry(
       );
   }
 
+  if (options.ephemeralPaths) return;
   await applyEntryPermissions(
     workspaceRootPath,
     destination,
@@ -308,6 +374,64 @@ export async function materializeLocalWorkspaceManifestMounts(
   }
 }
 
+// Remote archives carry no modes. Ephemeral inputs and mounts can create
+// parents late, so apply effective manifest modes after staging, children first.
+async function applyRestoredEntryPermissions(
+  manifest: Manifest,
+  workspaceRootPath: string,
+  mounts: ReadonlySet<string>,
+  bindLinks: readonly Stats[],
+) {
+  const entries = [...manifest.iterEntries()]
+    // An effective mount target can replace a separately declared directory.
+    .filter(
+      ({ entry, logicalPath }) =>
+        !isMount(entry) && !isAtOrBelowAnyPath(logicalPath, mounts),
+    )
+    .sort((a, b) => b.logicalPath.length - a.logicalPath.length);
+  for (const { entry, logicalPath } of entries) {
+    const destination = resolve(workspaceRootPath, logicalPath);
+    let info: Stats;
+    try {
+      const status = await assertSafeMaterializationPath(
+        workspaceRootPath,
+        destination,
+        logicalPath,
+        bindLinks,
+      );
+      if (status === 'mounted') continue;
+      info = await lstat(destination);
+    } catch (error) {
+      if (isMissingRestoredEntry(error)) continue;
+      throw error;
+    }
+    const matches = info.isDirectory()
+      ? entry.type === 'dir' ||
+        entry.type === 'local_dir' ||
+        entry.type === 'git_repo'
+      : info.isFile() &&
+        (entry.type === 'file' ||
+          entry.type === 'local_file' ||
+          (entry.type === 'git_repo' && entry.subpath));
+    if (matches) {
+      await applyEntryPermissions(
+        workspaceRootPath,
+        destination,
+        entry,
+        logicalPath,
+      );
+    }
+  }
+}
+
+// A snapshot may have removed this entry or replaced an ancestor with a file.
+function isMissingRestoredEntry(error: unknown): boolean {
+  return (
+    isSandboxPathNotFoundError(error) ||
+    (error as NodeJS.ErrnoException).code === 'ENOTDIR'
+  );
+}
+
 /** Reapply manifest sticky intent without replacing snapshot contents or modes. */
 export async function restoreLocalWorkspaceManifestStickyPermissions(
   manifest: Manifest,
@@ -322,13 +446,7 @@ export async function restoreLocalWorkspaceManifestStickyPermissions(
     }
     const destination = resolve(workspaceRootPath, logicalPath);
     const info = await lstat(destination).catch((error: unknown) => {
-      // A snapshot may have replaced a manifest ancestor with a file.
-      if (
-        isSandboxPathNotFoundError(error) ||
-        (error as NodeJS.ErrnoException).code === 'ENOTDIR'
-      ) {
-        return null;
-      }
+      if (isMissingRestoredEntry(error)) return null;
       throw error;
     });
     if (info?.isDirectory()) {
@@ -484,6 +602,22 @@ async function materializeEntries(
       const logicalPath = prefix
         ? `${prefix}/${normalizeRelativePath(path)}`
         : normalizeRelativePath(path);
+      // Traverse durable parents without recreating deleted entries. An ephemeral
+      // directory owns its entire subtree, including ordinary children.
+      if (
+        options.ephemeralPaths &&
+        !isAtOrBelowAnyPath(logicalPath, options.ephemeralPaths)
+      ) {
+        if (entry.type === 'dir' && entry.children) {
+          await materializeEntries(
+            workspaceRootPath,
+            entry.children,
+            logicalPath,
+            options,
+          );
+        }
+        return;
+      }
       await materializeLocalWorkspaceManifestEntry(
         workspaceRootPath,
         logicalPath,
@@ -680,7 +814,8 @@ async function assertSafeMaterializationPath(
   workspaceRootPath: string,
   destination: string,
   logicalPath: string,
-): Promise<void> {
+  bindLinks?: readonly Stats[],
+): Promise<void | 'mounted'> {
   // Check after directory creation and again before writes so a concurrent symlink swap
   // cannot redirect manifest materialization outside the workspace root.
   const workspaceRootRealPath = await realpath(workspaceRootPath).catch(() => {
@@ -710,6 +845,10 @@ async function assertSafeMaterializationPath(
       return;
     }
     if (info.isSymbolicLink()) {
+      // Native case and Unicode aliases can name the same installed bind.
+      // Stop before inspecting its target or any of its children.
+      if (bindLinks?.some((link) => sameFilesystemEntry(link, info)))
+        return 'mounted';
       throw new UserError(
         `Sandbox materialization path "${logicalPath || '.'}" escapes the workspace root through a symbolic link.`,
       );

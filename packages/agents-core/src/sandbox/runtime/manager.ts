@@ -327,6 +327,7 @@ export class SandboxRuntimeManager<TContext> {
         };
       },
       tracingParent,
+      this.traceIncludeSensitiveData,
     );
   }
 
@@ -1327,6 +1328,7 @@ export class SandboxRuntimeManager<TContext> {
         },
         async () => await createSession(createArgs),
         tracingParent,
+        this.traceIncludeSensitiveData,
       );
     }
 

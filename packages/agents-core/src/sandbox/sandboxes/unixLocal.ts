@@ -114,6 +114,7 @@ import {
   canReuseLocalSnapshotWorkspace,
   isRemoteSnapshotSpec,
   localSnapshotIsRestorable,
+  prepareLocalSnapshotOnCreate,
   localSnapshotExcludedPaths,
   localSnapshotMountPaths,
   persistLocalSnapshot,
@@ -1317,6 +1318,8 @@ export class UnixLocalSandboxClient implements SandboxClient<
       manifest,
     );
     const files = new UnixLocalFiles(resolvedOptions.fileIOProtection);
+    const { snapshotSpec, initialSnapshot } =
+      await prepareLocalSnapshotOnCreate(resolvedOptions.snapshot);
     return await withFreshWorkspace(
       resolvedOptions.workspaceBaseDir,
       async (workspaceRootPath, workspaceRootEntry) => {
@@ -1326,13 +1329,15 @@ export class UnixLocalSandboxClient implements SandboxClient<
           workspaceRootEntry,
           workspaceRootOwned: true,
           environment: {},
-          snapshotSpec: resolvedOptions.snapshot ?? null,
+          snapshotSpec,
           snapshot: null,
           configuredExposedPorts: normalizeExposedPorts(
             resolvedOptions.exposedPorts,
           ),
         };
         await materializeLocalWorkspaceManifest(manifest, workspaceRootEntry, {
+          initialSnapshot,
+          archiveLimits: resolvedOptions.archiveLimits,
           concurrencyLimits: resolvedOptions.concurrencyLimits,
           bindRoots: retainedRoots(state),
         });
