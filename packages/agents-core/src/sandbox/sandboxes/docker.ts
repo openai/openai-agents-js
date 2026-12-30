@@ -1395,7 +1395,9 @@ export class DockerSandboxClient implements SandboxClient<
     const defaultUser = getHostDockerUser();
     const sessionIdentity = randomUUID();
     const { snapshotSpec, initialSnapshot } =
-      await prepareLocalSnapshotOnCreate(resolvedOptions.snapshot);
+      await prepareLocalSnapshotOnCreate(
+        resolvedOptions.snapshot ?? this.options.snapshot,
+      );
     const { workspaceRootPath, container } = await withNewWorkspace(
       await dockerWorkspacePrefix(resolvedOptions.workspaceBaseDir),
       async (workspaceRootPath) => {
@@ -1779,6 +1781,7 @@ export class DockerSandboxClient implements SandboxClient<
         snapshotSpec:
           (trustedConfig?.snapshot as LocalSandboxSnapshotSpec | undefined) ??
           resolvedOptions.snapshot ??
+          this.options.snapshot ??
           null,
         defaultUser: getHostDockerUser(),
         configuredExposedPorts,

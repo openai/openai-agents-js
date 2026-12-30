@@ -1319,7 +1319,9 @@ export class UnixLocalSandboxClient implements SandboxClient<
     );
     const files = new UnixLocalFiles(resolvedOptions.fileIOProtection);
     const { snapshotSpec, initialSnapshot } =
-      await prepareLocalSnapshotOnCreate(resolvedOptions.snapshot);
+      await prepareLocalSnapshotOnCreate(
+        resolvedOptions.snapshot ?? this.options.snapshot,
+      );
     return await withFreshWorkspace(
       resolvedOptions.workspaceBaseDir,
       async (workspaceRootPath, workspaceRootEntry) => {

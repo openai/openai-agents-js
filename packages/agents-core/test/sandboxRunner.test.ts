@@ -116,12 +116,14 @@ import {
   type DockerSandboxSessionState,
 } from '../src/sandbox/sandboxes/docker';
 import { UnixLocalSandboxClient } from '../src/sandbox/local';
+import * as sandboxProcess from '../src/sandbox/sandboxes/shared/runProcess';
 import type { Tool } from '../src/tool';
 import { shellTool } from '../src/tool';
 import type {
   SandboxClient,
   SandboxClientCreateArgs,
   SandboxClientOptions,
+  SandboxRunConfig,
   SandboxPreservedSessionReuseOptions,
   SandboxClientResumeOptions,
   SandboxSessionResumeValidationInput,
@@ -5061,6 +5063,118 @@ describe('sandbox runner integration', () => {
     });
   });
 
+  async function sandboxSnapshotRoot() {
+    const root = await mkdtemp(join(tmpdir(), 'sandbox-snapshot-'));
+    vi.stubEnv('OPENAI_AGENTS_SANDBOX_SNAPSHOT_DIR', join(root, 'local'));
+    onTestFinished(async () => {
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    });
+    return root;
+  }
+
+  it.each(['UnixLocal', 'Docker'] as const)(
+    'resumes a %s approval from the client snapshot store without the original workspace',
+    async (backend) => {
+      if (backend === 'Docker') {
+        // Stub container commands while keeping workspace and snapshot I/O real.
+        const dockerProcess = vi
+          .spyOn(sandboxProcess, 'runSandboxProcess')
+          .mockImplementation(async (_command, args) => ({
+            status: 0,
+            signal: null,
+            stdout: args[0] === 'run' ? 'container-123\n' : '',
+            stderr: '',
+            timedOut: false,
+          }));
+        onTestFinished(() => {
+          dockerProcess.mockRestore();
+        });
+      }
+      const Client =
+        backend === 'Docker' ? DockerSandboxClient : UnixLocalSandboxClient;
+      const root = await sandboxSnapshotRoot();
+      const store = new InMemoryRemoteSnapshotStore();
+      const load = vi.spyOn(store, 'load');
+      const sandbox = (workspaceBaseDir: string) => ({
+        client: new Client({
+          workspaceBaseDir,
+          snapshot: { type: 'remote', store },
+        }),
+        // Applications may forward an optional job setting even when it is absent.
+        options: backend === 'Docker' ? { snapshot: undefined } : undefined,
+      });
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model: new ScriptedModel([
+          [functionCall('confirm', {}, { callId: 'approval' })],
+        ]),
+        tools: [
+          tool({
+            name: 'confirm',
+            description: 'Confirm the report.',
+            parameters: z.object({}),
+            needsApproval: true,
+            execute: async () => 'confirmed',
+          }),
+        ],
+        toolUseBehavior: 'stop_on_first_tool',
+      });
+
+      const processor = new RecordingTracingProcessor();
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
+      const runner = new Runner({ traceIncludeSensitiveData: false });
+      const first = await mkdtemp(join(root, 'first-'));
+      const paused = await runner.run(agent, 'Confirm', {
+        sandbox: sandbox(first),
+      });
+      const saved = paused.state.toString();
+      expect(existsSync(join(root, 'local'))).toBe(false);
+      await rm(first, { recursive: true });
+      async function resume() {
+        const state = await RunState.fromString(agent, saved);
+        state.approve(state.getInterruptions()[0]!);
+        return runner.run(agent, state, { sandbox: sandbox(root) });
+      }
+
+      const failure = new Error('private-lookup-marker');
+      load.mockRejectedValueOnce(failure);
+      await expect(resume()).rejects.toBe(failure);
+      const span = processor.spansEnded.find(
+        (s) =>
+          s.spanData.type === 'custom' &&
+          s.spanData.name === 'sandbox.resume_session',
+      );
+      expect(span?.error?.message).toBe('Sandbox operation failed.');
+      expect(JSON.stringify([span?.spanData, span?.error])).not.toContain(
+        failure.message,
+      );
+
+      expect((await resume()).finalOutput).toBe('confirmed');
+      expect(load).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('honors per-run snapshot options over the UnixLocal client default', async () => {
+    const root = await sandboxSnapshotRoot();
+    const store = new InMemoryRemoteSnapshotStore();
+    const save = vi.spyOn(store, 'save');
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: root,
+      snapshot: { type: 'remote', store },
+    });
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([[fakeModelMessage('done')]]),
+    });
+    await run(agent, 'Hello', {
+      sandbox: { client, options: { snapshot: { type: 'noop' } } },
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(existsSync(join(root, 'local'))).toBe(false);
+  });
+
   it('injects a default local snapshot only for clients that opt in', async () => {
     const defaultSnapshotClient = new DefaultSnapshotFakeSandboxClient();
     const plainClient = new FakeSandboxClient();
@@ -9247,10 +9361,9 @@ describe('sandbox runner integration', () => {
         store,
         restoreOnCreate: true,
       };
-      const sandbox = { client: new UnixLocalSandboxClient(), snapshot };
       const runner = new Runner({ tracingDisabled: true });
 
-      async function runCommand(cmd: string) {
+      async function runCommand(cmd: string, sandbox: SandboxRunConfig) {
         const agent = new SandboxAgent({
           name: 'Writer',
           defaultManifest: new Manifest({
@@ -9279,8 +9392,14 @@ describe('sandbox runner integration', () => {
         return result.newItems;
       }
 
-      await runCommand('echo saved-note > note.txt');
-      const items = await runCommand('cat note.txt');
+      await runCommand('echo saved-note > note.txt', {
+        client: new UnixLocalSandboxClient(),
+        snapshot,
+      });
+      const items = await runCommand('cat note.txt', {
+        client: new UnixLocalSandboxClient({ snapshot }),
+        options: { snapshot: undefined },
+      });
       const output = items.find(
         (item) => item.type === 'tool_call_output_item',
       );
