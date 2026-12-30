@@ -110,28 +110,28 @@ jobs:
             core.info(runCi ? `CI will run because relevant files changed: ${relevantFiles.join(', ')}` : 'Only docs/meta files changed. CI will be skipped.');
             core.setOutput('run_ci', runCi ? 'true' : 'false');
 
-  test:
+  # Keep each Node version's result independent while sharing the same two suites.
+  node22:
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
+    env: &node-env
       NODE_OPTIONS: "--max_old_space_size=6144"
     strategy:
       matrix:
-        # https://nodejs.org/en/about/previous-releases
-        # Using 24.3.x due to https://github.com/pnpm/pnpm/issues/9743
-        node-version: ['22', '24.3.x']
-    steps:
+        node-version: ['22']
+        suite: [checks, tests]
+    steps: &node-steps
       - name: Skip CI for docs/meta-only changes
         if: ${{ needs.changes.outputs.run_ci != 'true' }}
-        run: echo "Only docs/meta files changed. Marking test checks as successful without running CI."
+        run: echo "Only docs/meta files changed. Skipping this suite."
       - name: Checkout repository
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Prepare Docker test image
-        if: ${{ needs.changes.outputs.run_ci == 'true' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'tests' }}
         shell: bash
         run: |
           docker pull "$DOCKER_TEST_IMAGE"
@@ -151,34 +151,34 @@ jobs:
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         run: pnpm install
       - name: Check released API against current source
-        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.node-version == '22' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'checks' && matrix.node-version == '22' }}
         run: pnpm api-contract:source
       - name: Build all packages
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         run: pnpm build:ci
       - name: Check generated declarations
-        if: ${{ needs.changes.outputs.run_ci == 'true' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'checks' }}
         run: pnpm -r -F "@openai/*" dist:check
       - name: Check released API against build output
-        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.node-version == '22' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'checks' && matrix.node-version == '22' }}
         run: pnpm api-contract:dist
       - name: Run linter
-        if: ${{ needs.changes.outputs.run_ci == 'true' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'checks' }}
         run: pnpm lint
       - name: Type-check docs scripts
-        if: ${{ needs.changes.outputs.run_ci == 'true' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'checks' }}
         run: pnpm docs:scripts:check
       - name: Compile examples
-        if: ${{ needs.changes.outputs.run_ci == 'true' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'checks' }}
         run: pnpm -r build-check
       - name: Run Prisma memory regression tests
-        if: ${{ needs.changes.outputs.run_ci == 'true' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'checks' }}
         run: pnpm --filter memory test:prisma
       - name: Run tests
-        if: ${{ needs.changes.outputs.run_ci == 'true' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'tests' }}
         run: pnpm test
       - name: Check locally published API contract
-        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.node-version == '22' }}
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.suite == 'tests' && matrix.node-version == '22' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -206,6 +206,37 @@ jobs:
           cleanup
           trap - EXIT
           node -e "const net=require('node:net');const server=net.createServer();server.once('error',()=>process.exit(1));server.listen(4873,'127.0.0.1',()=>server.close());"
+
+  node24:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env: *node-env
+    strategy:
+      matrix:
+        # Using 24.3.x due to https://github.com/pnpm/pnpm/issues/9743
+        node-version: ['24.3.x']
+        suite: [checks, tests]
+    steps: *node-steps
+
+  # Preserve required check names and reject failed, cancelled or skipped matrices.
+  test:
+    name: test (22)
+    needs: node22
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.node22.result }}" = success
+
+  test-24:
+    name: test (24.3.x)
+    needs: node24
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.node24.result }}" = success
 
   windows-sandbox-paths:
     needs: changes
