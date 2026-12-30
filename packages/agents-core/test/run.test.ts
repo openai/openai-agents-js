@@ -22,6 +22,7 @@ import {
   ModelResponse,
   OutputGuardrailTripwireTriggered,
   Session,
+  type SessionInputCallback,
   UserError,
   ModelInputData,
   type OutputGuardrailFunctionArgs,
@@ -97,6 +98,7 @@ import {
 } from '../src/model';
 import {
   ScriptedModel,
+  assistantMessage,
   modelError,
   modelResponder,
   modelResponse,
@@ -7074,6 +7076,93 @@ describe('Runner.run', () => {
           persistedTexts.filter((text) => text === 'Retry me once'),
         ).toHaveLength(1);
         expect(result.state.usage.requests).toBe(2);
+      });
+
+      it.each([false, true])(
+        'saves only new items when history copies have reordered object keys (stream=%s)',
+        async (stream) => {
+          const model = new ScriptedModel(
+            ['A1', 'A2', 'A3'].map((text) => [assistantMessage(text)]),
+          );
+          const agent = new Agent({ name: 'Session', model });
+          const session = new CoreMemorySession();
+          await run(agent, 'Q1', { session });
+
+          const sessionInputCallback: SessionInputCallback = (
+            history,
+            fresh,
+          ) => {
+            // Rebuild the question and the nested reply text with different key order.
+            const copies: AgentInputItem[] = [
+              { role: 'user', type: 'message', content: 'Q1' },
+              {
+                ...assistantMessage('A1'),
+                content: [{ text: 'A1', type: 'output_text' }],
+              },
+            ];
+            expect(copies).toEqual(history);
+            return [...copies, ...fresh];
+          };
+          const options = { session, sessionInputCallback };
+          if (stream) {
+            const result = await run(agent, 'Q2', { ...options, stream: true });
+            await result.completed;
+          } else {
+            await run(agent, 'Q2', options);
+          }
+
+          expect(model.calls[1].request.input).toEqual([
+            { type: 'message', role: 'user', content: 'Q1' },
+            assistantMessage('A1'),
+            { type: 'message', role: 'user', content: 'Q2' },
+          ]);
+          const stored = await session.getItems();
+          await run(agent, 'Q3', { session });
+          expect(stored.map(getFirstTextContent)).toEqual([
+            'Q1',
+            'A1',
+            'Q2',
+            'A2',
+          ]);
+          expect(model.calls[2].request.input).toEqual([
+            ...stored,
+            { type: 'message', role: 'user', content: 'Q3' },
+          ]);
+        },
+      );
+
+      it('keeps a rebuilt repeated question before the original history', async () => {
+        const model = new ScriptedModel([
+          [assistantMessage('A2')],
+          [assistantMessage('A3')],
+        ]);
+        const agent = new Agent({ name: 'Session', model });
+        const session = new CoreMemorySession({
+          initialItems: [user('Q1'), assistantMessage('A1')],
+        });
+        const repeated = {
+          role: 'user',
+          type: 'message',
+          content: user('Q1').content,
+        } as const;
+
+        await run(agent, [repeated], {
+          session,
+          sessionInputCallback: (history, fresh) => [
+            ...structuredClone(fresh),
+            ...history,
+          ],
+        });
+
+        const expected = [
+          user('Q1'),
+          assistantMessage('A1'),
+          repeated,
+          assistantMessage('A2'),
+        ];
+        expect(await session.getItems()).toEqual(expected);
+        await run(agent, [user('Q3')], { session });
+        expect(model.calls[1].request.input).toEqual([...expected, user('Q3')]);
       });
 
       it('does not duplicate history when callback clones entries', async () => {

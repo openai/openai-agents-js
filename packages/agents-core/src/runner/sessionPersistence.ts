@@ -41,13 +41,11 @@ import { ModelItem } from '../types/protocol';
 import { Usage } from '../usage';
 import {
   assertValidCompactionItems,
-  buildAgentInputPool,
   deduplicateAgentInputItemsPreferringLatest,
   dropOrphanToolCalls,
   extractOutputItemsFromRunItems,
   toAgentInputList,
   getAgentInputItemKey,
-  removeAgentInputFromPool,
   stripReasoningItemIdForPolicy,
   trimToLatestCompaction,
   type ReasoningItemIdPolicy,
@@ -71,6 +69,7 @@ import {
   agentItemRangeMatches,
   getRetainedUserMessages,
   normalizeItemsForSessionPersistence,
+  sessionHistoryInputKey,
   sessionItemArraysMatch,
   sessionReconciliationKey,
   storedToolOutputMatches,
@@ -2872,62 +2871,44 @@ export async function prepareInputItemsWithSession(
   }
   assertValidCompactionItems(combined);
 
-  const historyCounts = buildItemFrequencyMap(historySnapshot, {
-    session,
-    prepareForModelInput: true,
-    reasoningItemIdPolicy,
-  });
-  const newInputCounts = buildItemFrequencyMap(newInputSnapshot);
-  const historyRefs = buildAgentInputPool(historySnapshot);
-  const newInputRefs = buildAgentInputPool(newInputSnapshot);
-  const historyIndexes = new Set<number>();
-
-  const appended: AgentInputItem[] = [];
-  for (const [index, item] of combined.entries()) {
-    const historyKey = getHistoryItemModelInputKey(
+  // Reserve original references first so an earlier copy cannot claim the same history entry.
+  const returnedRefs = countItemReferences(combined);
+  const historyCounts = new Map<string, number>();
+  for (const item of historySnapshot) {
+    if (consumeCount(returnedRefs, item)) {
+      continue;
+    }
+    const key = getHistoryItemModelInputKey(
       session,
       item,
       reasoningItemIdPolicy,
     );
-    const newInputKey = getAgentInputItemKey(item);
+    historyCounts.set(key, (historyCounts.get(key) ?? 0) + 1);
+  }
+
+  const newInputRefs = countItemReferences(newInputSnapshot);
+  const historyIndexes = new Set<number>();
+  const appended: AgentInputItem[] = [];
+  for (const [index, item] of combined.entries()) {
     if (originalHistoryItems.has(item)) {
-      if (removeAgentInputFromPool(historyRefs, item)) {
-        decrementCount(historyCounts, historyKey);
-      }
-      if (removeAgentInputFromPool(newInputRefs, item)) {
-        decrementCount(newInputCounts, newInputKey);
-      }
       historyIndexes.add(index);
       continue;
     }
-
-    if (removeAgentInputFromPool(newInputRefs, item)) {
-      decrementCount(newInputCounts, newInputKey);
+    if (consumeCount(newInputRefs, item)) {
       appended.push(item);
       continue;
     }
 
-    if (removeAgentInputFromPool(historyRefs, item)) {
-      decrementCount(historyCounts, historyKey);
+    const key = getHistoryItemModelInputKey(
+      session,
+      item,
+      reasoningItemIdPolicy,
+    );
+    if (consumeCount(historyCounts, key)) {
       historyIndexes.add(index);
-      continue;
-    }
-
-    const historyRemaining = historyCounts.get(historyKey) ?? 0;
-    if (historyRemaining > 0) {
-      historyCounts.set(historyKey, historyRemaining - 1);
-      historyIndexes.add(index);
-      continue;
-    }
-
-    const newRemaining = newInputCounts.get(newInputKey) ?? 0;
-    if (newRemaining > 0) {
-      newInputCounts.set(newInputKey, newRemaining - 1);
+    } else {
       appended.push(item);
-      continue;
     }
-
-    appended.push(item);
   }
 
   const preparedItems = includeHistoryInPreparedInput
@@ -2997,7 +2978,7 @@ function getHistoryItemModelInputKey(
   item: AgentInputItem,
   reasoningItemIdPolicy?: ReasoningItemIdPolicy,
 ): string {
-  return getAgentInputItemKey(
+  return sessionHistoryInputKey(
     prepareHistoryItemForModelInput(session, item, reasoningItemIdPolicy),
   );
 }
@@ -3738,34 +3719,11 @@ async function runCompactionOnSession(
   recordUsage(usageIncrement);
 }
 
-function buildItemFrequencyMap(
-  items: AgentInputItem[],
-  options?: {
-    session?: Session;
-    prepareForModelInput?: boolean;
-    reasoningItemIdPolicy?: ReasoningItemIdPolicy;
-  },
-): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    const key =
-      options?.prepareForModelInput && options.session
-        ? getHistoryItemModelInputKey(
-            options.session,
-            item,
-            options.reasoningItemIdPolicy,
-          )
-        : getAgentInputItemKey(item);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+function consumeCount<T>(counts: Map<T, number>, key: T): boolean {
+  const remaining = counts.get(key);
+  if (!remaining) {
+    return false;
   }
-  return counts;
-}
-
-function decrementCount(map: Map<string, number>, key: string) {
-  const remaining = (map.get(key) ?? 0) - 1;
-  if (remaining <= 0) {
-    map.delete(key);
-  } else {
-    map.set(key, remaining);
-  }
+  counts.set(key, remaining - 1);
+  return true;
 }
