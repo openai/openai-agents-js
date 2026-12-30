@@ -1628,6 +1628,182 @@ describe('E2BSandboxClient', () => {
     ).toBe(true);
   });
 
+  test('finishes a pending snapshot before explicit deletion', async () => {
+    const session = await new E2BSandboxClient({
+      workspacePersistence: 'snapshot',
+      pauseOnExit: true,
+    }).create(new Manifest());
+    const started = gate();
+    const finish = gate();
+    createSnapshotMock.mockImplementationOnce(async () => {
+      started.open();
+      await finish.pending;
+      return { snapshotId: 'saved' };
+    });
+
+    const saving = session.persistWorkspace();
+    await started.pending;
+    const deleting = session.delete();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const releasedEarly = killMock.mock.calls.length;
+    finish.open();
+    expect(decodeNativeSnapshotRef(await saving)?.snapshotId).toBe('saved');
+    await deleting;
+    expect(releasedEarly).toBe(0);
+    expect(killMock).toHaveBeenCalledOnce();
+    expect(pauseMock).not.toHaveBeenCalled();
+  });
+
+  test('waits for tar restore cleanup before pausing a preserved session', async () => {
+    const session = await new E2BSandboxClient({
+      workspacePersistence: 'tar',
+      pauseOnExit: true,
+    }).create(new Manifest());
+    const cleanup = gate();
+    const finish = gate();
+    const run = runMock.getMockImplementation()!;
+    runMock.mockImplementation(async (command: string) => {
+      if (command.includes('rm -f --') && command.includes('/tmp/')) {
+        cleanup.open();
+        await finish.pending;
+      }
+      return run(command);
+    });
+    const restoring = session.hydrateWorkspace(
+      makeTarArchive([{ name: 'file' }]),
+    );
+    await cleanup.pending;
+    const releasing = session.delete({
+      reason: 'cleanup',
+      preserveOwnedSessions: true,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const releasedEarly = pauseMock.mock.calls.length;
+    finish.open();
+    await Promise.all([restoring, releasing]);
+    expect(releasedEarly).toBe(0);
+    expect(pauseMock).toHaveBeenCalledOnce();
+    expect(killMock).not.toHaveBeenCalled();
+  });
+
+  test('shares cleanup of the replacement after a resumed session restores a snapshot', async () => {
+    const client = new E2BSandboxClient({
+      workspacePersistence: 'snapshot',
+      pauseOnExit: true,
+    });
+    const original = await client.create(new Manifest());
+    const archive = await original.persistWorkspace();
+    const saved = await client.serializeSessionState(original.state);
+    await original.close();
+    const resumed = await client.resume(
+      await client.deserializeSessionState(saved),
+    );
+    const started = gate();
+    const finish = gate();
+    const pause = vi.fn(async () => true);
+    const kill = vi.fn(async () => {});
+    createMock.mockImplementationOnce(async () => {
+      started.open();
+      await finish.pending;
+      return { sandboxId: 'replacement', pause, kill };
+    });
+    const restoring = resumed.hydrateWorkspace(archive);
+    await started.pending;
+    const closing = Promise.all([
+      resumed.close(),
+      resumed.delete({ reason: 'cleanup', preserveOwnedSessions: true }),
+    ]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    finish.open();
+    await Promise.all([restoring, closing]);
+    expect(pauseMock).toHaveBeenCalledOnce();
+    expect(killMock).toHaveBeenCalledOnce();
+    expect(resumed.state.sandboxId).toBe('replacement');
+    expect(original.state.sandboxId).toBe('sbx_test');
+    expect(pause).toHaveBeenCalledOnce();
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  test('waits for a queued restore even if creating the replacement fails', async () => {
+    const session = await new E2BSandboxClient({
+      workspacePersistence: 'snapshot',
+    }).create(new Manifest());
+    const archive = await session.persistWorkspace();
+    const started = gate();
+    const finish = gate();
+    createMock.mockImplementationOnce(async () => {
+      started.open();
+      await finish.pending;
+      throw new Error('creation failed');
+    });
+
+    const saving = session.persistWorkspace();
+    const restoring = expect(
+      session.hydrateWorkspace(archive),
+    ).rejects.toMatchObject({
+      details: { cause: expect.stringContaining('creation failed') },
+    });
+    const deleting = session.delete();
+    await Promise.all([saving, started.pending]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const releasedEarly = killMock.mock.calls.length;
+    finish.open();
+    await Promise.all([restoring, deleting]);
+    expect(releasedEarly).toBe(0);
+    expect(session.state.sandboxId).toBe('sbx_test');
+    expect(killMock).toHaveBeenCalledOnce();
+  });
+
+  test('keeps the old deletion target until snapshot rollback settles', async () => {
+    const session = await new E2BSandboxClient({
+      workspacePersistence: 'snapshot',
+    }).create(new Manifest());
+    const archive = await session.persistWorkspace();
+    const started = gate();
+    const finish = gate();
+    const rollback = vi.fn(async () => {
+      started.open();
+      await finish.pending;
+    });
+    createMock.mockResolvedValueOnce({
+      sandboxId: 'replacement',
+      kill: rollback,
+    });
+    killMock.mockRejectedValueOnce(new Error('retirement failed'));
+    const restoring = expect(
+      session.hydrateWorkspace(archive),
+    ).rejects.toMatchObject({
+      details: { cause: 'retirement failed' },
+    });
+    await started.pending;
+    const deleting = session.delete();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const killsDuringRollback = killMock.mock.calls.length;
+    finish.open();
+    await Promise.all([restoring, deleting]);
+    expect(killsDuringRollback).toBe(1);
+    expect(session.state.sandboxId).toBe('sbx_test');
+    expect(rollback).toHaveBeenCalledOnce();
+    expect(killMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('allows archives after shutdown but prevents replacement once deletion starts', async () => {
+    const session = await new E2BSandboxClient({
+      workspacePersistence: 'snapshot',
+    }).create(new Manifest());
+    await session.shutdown();
+    const archive = await session.persistWorkspace();
+    const deleting = session.delete();
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+      /workspace/i,
+    );
+    await deleting;
+    await expect(session.persistWorkspace()).rejects.toThrow(/workspace/i);
+    expect(createMock).toHaveBeenCalledOnce();
+    expect(createSnapshotMock).toHaveBeenCalledOnce();
+    expect(killMock).toHaveBeenCalledOnce();
+  });
+
   test('persists native snapshots and restores them through E2B templates', async () => {
     const client = new E2BSandboxClient({
       workspacePersistence: 'snapshot',

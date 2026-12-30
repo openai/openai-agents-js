@@ -1,4 +1,5 @@
 import { UserError } from '@openai/agents-core';
+import { withExclusiveSandboxStateInspection } from '@openai/agents-core/sandbox/internal';
 import {
   Manifest,
   SandboxProviderError,
@@ -217,6 +218,8 @@ type E2BCleanup = {
 export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessionState> {
   private sandbox: E2BSandboxInstance;
   private cleanup?: E2BCleanup;
+  private pendingWorkspace?: Promise<unknown>;
+  private workspaceClosed = false;
   private ptyProcesses = new PtyProcessRegistry();
   private readonly pendingPtyOperations = new Set<Promise<unknown>>();
   private ptyStops = 0;
@@ -463,41 +466,61 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     }
   }
 
-  async persistWorkspace(): Promise<Uint8Array> {
-    this.assertSessionUsable();
-    if (this.state.workspacePersistence === 'snapshot') {
-      const archive = await this.persistWorkspaceViaNativeSnapshot();
-      if (archive) {
-        return archive;
-      }
-    } else {
-      assertTarWorkspacePersistence(
-        'E2BSandboxClient',
-        this.state.workspacePersistence,
+  private async runWorkspaceOperation<T>(
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    if (this.workspaceClosed) {
+      throw new UserError(
+        'Cannot save or restore a workspace after E2B session release has started.',
       );
     }
+    // State inspection serializes archives, so the latest includes all earlier work.
+    const pending = withExclusiveSandboxStateInspection(this.state, operation);
+    this.pendingWorkspace = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.pendingWorkspace === pending) this.pendingWorkspace = undefined;
+    }
+  }
 
-    return await this.persistWorkspaceTar();
+  async persistWorkspace(): Promise<Uint8Array> {
+    return this.runWorkspaceOperation(async () => {
+      if (this.state.workspacePersistence === 'snapshot') {
+        const archive = await this.persistWorkspaceViaNativeSnapshot();
+        if (archive) {
+          return archive;
+        }
+      } else {
+        assertTarWorkspacePersistence(
+          'E2BSandboxClient',
+          this.state.workspacePersistence,
+        );
+      }
+
+      return await this.persistWorkspaceTar();
+    });
   }
 
   async hydrateWorkspace(
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
-    this.assertSessionUsable();
-    const snapshotRef = decodeNativeSnapshotRef(data);
-    if (snapshotRef?.provider === 'e2b') {
-      await this.replaceSandboxFromSnapshot(snapshotRef.snapshotId);
-      return;
-    }
+    return this.runWorkspaceOperation(async () => {
+      const snapshotRef = decodeNativeSnapshotRef(data);
+      if (snapshotRef?.provider === 'e2b') {
+        await this.replaceSandboxFromSnapshot(snapshotRef.snapshotId);
+        return;
+      }
 
-    if (this.state.workspacePersistence !== 'snapshot') {
-      assertTarWorkspacePersistence(
-        'E2BSandboxClient',
-        this.state.workspacePersistence,
-      );
-    }
-    await this.hydrateWorkspaceTar(data, options);
+      if (this.state.workspacePersistence !== 'snapshot') {
+        assertTarWorkspacePersistence(
+          'E2BSandboxClient',
+          this.state.workspacePersistence,
+        );
+      }
+      await this.hydrateWorkspaceTar(data, options);
+    });
   }
 
   private async persistWorkspaceViaNativeSnapshot(): Promise<
@@ -601,31 +624,8 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     await registry.terminateAll();
   }
 
-  private async withPtysStopped(
-    spanName: string,
-    operation: () => Promise<void>,
-  ): Promise<void> {
-    // Block admission before the first async span event and throughout overlapping stops.
-    this.ptyStops++;
-    try {
-      await withSandboxSpan(
-        spanName,
-        { backend_id: 'e2b', sandbox_id: this.state.sandboxId },
-        async () => {
-          await this.drainPtys();
-          await operation();
-        },
-      );
-    } finally {
-      this.ptyStops--;
-    }
-  }
-
   async close(): Promise<void> {
-    await this.cleanupWithSpan(
-      'close',
-      this.state.pauseOnExit && canPauseE2BSandbox(this.sandbox),
-    );
+    await this.cleanupWithSpan('close', this.state.pauseOnExit);
   }
 
   async shutdown(options?: SandboxSessionLifecycleOptions): Promise<void> {
@@ -645,15 +645,30 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
 
   private async cleanupWithSpan(
     operation: 'close' | 'cleanup' | 'shutdown',
-    preserve: boolean,
+    requestPause: boolean,
   ): Promise<void> {
-    // Bind callers before asynchronous start events. Whichever callback
-    // arrives first can start the work without waiting for another sink.
-    const attempt = this.cleanupAttempt();
-    await this.withPtysStopped(
-      operation === 'close' ? 'sandbox.stop' : 'sandbox.shutdown',
-      () => this.cleanupSandbox(attempt, operation, preserve),
-    );
+    if (operation !== 'shutdown') this.workspaceClosed = true;
+    // Stop PTY admission immediately, including while a restore is replacing the sandbox.
+    this.ptyStops++;
+    try {
+      if (this.pendingWorkspace) {
+        // The archive caller receives any error. Cleanup still owns the surviving sandbox.
+        await this.pendingWorkspace.catch(() => {});
+      }
+      // Bind overlapping callers to the survivor before asynchronous span events.
+      const attempt = this.cleanupAttempt();
+      const preserve = requestPause && canPauseE2BSandbox(attempt.sandbox);
+      await withSandboxSpan(
+        operation === 'close' ? 'sandbox.stop' : 'sandbox.shutdown',
+        { backend_id: 'e2b', sandbox_id: this.state.sandboxId },
+        async () => {
+          await this.drainPtys();
+          await this.cleanupSandbox(attempt, operation, preserve);
+        },
+      );
+    } finally {
+      this.ptyStops--;
+    }
   }
 
   private async cleanupSandbox(
@@ -707,8 +722,7 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     return (
       options?.reason === 'cleanup' &&
       options.preserveOwnedSessions === true &&
-      this.state.pauseOnExit &&
-      canPauseE2BSandbox(this.sandbox)
+      this.state.pauseOnExit
     );
   }
 
