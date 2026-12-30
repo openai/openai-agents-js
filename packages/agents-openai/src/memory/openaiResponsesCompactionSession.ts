@@ -40,6 +40,10 @@ import {
   stripCompactionApprovalMarker,
 } from '../utils/providerData';
 
+type ModelExchange = NonNullable<
+  Parameters<OpenAIResponsesCompactionSessionLike['runCompaction']>[3]
+>;
+
 const DEFAULT_COMPACTION_THRESHOLD = 10;
 const logger = getLogger('openai-agents:openai:compaction');
 
@@ -167,6 +171,9 @@ export type OpenAIResponsesCompactionSessionOptions = {
  * results, local shell approvals and hosted MCP approval responses. When shell, apply_patch or
  * computer pauses, the session stores a private pairing ID in the call and result's providerData.
  * Replay strips it before passing history to the model. Unmarked shell calls keep their previous behavior.
+ * In auto mode, manual compaction rechecks the history covered by a verified
+ * Runner response. A mismatch skips compaction without sending local input and
+ * prevents automatic reuse of that ID on retries, even with force enabled.
  * Manual compaction also waits for function results and hosted MCP approval
  * responses, even with force enabled. Retry after saving the missing results.
  * If a pending request first appears after the API call, the session returns
@@ -189,7 +196,12 @@ export class OpenAIResponsesCompactionSession
   private readonly maxRollbackItems: number | undefined;
   private readonly replayRetainedUserMessages: boolean;
   private retainedWindow?: { prefix: AgentInputItem[]; length: number };
-  private responseId?: string;
+  private response?: {
+    id: string;
+    // Explicit and opaque IDs omit the exchange. Revocation only blocks implicit reuse.
+    exchange?:
+      Pick<ModelExchange, 'items' | 'reasoningItemIdPolicy'> | 'revoked';
+  };
   private lastStore?: boolean;
   private readonly shouldTriggerCompaction: (
     context: OpenAIResponsesCompactionDecisionContext,
@@ -239,9 +251,7 @@ export class OpenAIResponsesCompactionSession
     args: OpenAIResponsesCompactionArgs = {},
     _runContext?: RunContext<any>,
     ownership?: object | null,
-    modelExchange?: Parameters<
-      OpenAIResponsesCompactionSessionLike['runCompaction']
-    >[3],
+    modelExchange?: ModelExchange,
   ): Promise<OpenAIResponsesCompactionResult | null> {
     return this.runMutationOperation(async () => {
       if (ownership !== undefined && !this.ownsCompaction(ownership)) {
@@ -260,7 +270,9 @@ export class OpenAIResponsesCompactionSession
           modelExchange.opaque ||
           modelExchange.items.some(skipsAutomaticCompaction)
         ) {
-          this.responseId = modelExchange.responseId;
+          this.response = modelExchange.responseId
+            ? { id: modelExchange.responseId }
+            : undefined;
           this.lastStore = args.store;
           return null;
         }
@@ -308,8 +320,18 @@ export class OpenAIResponsesCompactionSession
         this.sessionItems = history;
         this.compactionCandidateItems =
           selectCompactionCandidateItems(selected);
-        this.responseId = modelExchange.responseId;
-        args = { ...args, responseId: modelExchange.responseId };
+        // Keep only the covered occurrences, without model-only context or the runner's usage scope.
+        this.response = modelExchange.responseId
+          ? {
+              id: modelExchange.responseId,
+              exchange: {
+                items: automaticInput,
+                reasoningItemIdPolicy: modelExchange.reasoningItemIdPolicy,
+              },
+            }
+          : undefined;
+      } else if (args.responseId !== undefined) {
+        this.response = { id: args.responseId };
       }
       try {
         const result = await this.runCompactionOperation(
@@ -327,7 +349,7 @@ export class OpenAIResponsesCompactionSession
         if (activeWindow) {
           // Manual compaction owns the entire store. Neither this response ID nor
           // the active candidates represent that history.
-          this.responseId = undefined;
+          this.response = undefined;
           this.sessionItems = undefined;
           this.compactionCandidateItems = undefined;
         }
@@ -339,12 +361,10 @@ export class OpenAIResponsesCompactionSession
     args: OpenAIResponsesCompactionArgs,
     automaticInput?: AgentInputItem[],
     completeApprovalGroups = true,
-    modelExchange?: Parameters<
-      OpenAIResponsesCompactionSessionLike['runCompaction']
-    >[3],
+    modelExchange?: ModelExchange,
     activeWindow?: AgentInputItem[],
   ): Promise<OpenAIResponsesCompactionResult | null> {
-    this.responseId = args.responseId ?? this.responseId ?? undefined;
+    const responseId = this.response?.id;
     if (args.store !== undefined) {
       this.lastStore = args.store;
     }
@@ -356,11 +376,11 @@ export class OpenAIResponsesCompactionSession
     const requestedMode = args.compactionMode ?? this.compactionMode;
     const resolvedMode = resolveCompactionMode({
       requestedMode,
-      responseId: this.responseId,
+      responseId,
       store: args.store ?? this.lastStore,
     });
 
-    if (resolvedMode === 'previous_response_id' && !this.responseId) {
+    if (resolvedMode === 'previous_response_id' && !responseId) {
       throw new UserError(
         'OpenAIResponsesCompactionSession.runCompaction requires a responseId from the last completed turn when using previous_response_id compaction.',
       );
@@ -372,20 +392,34 @@ export class OpenAIResponsesCompactionSession
       storedItems = await this.getAllUnderlyingSessionItems();
     }
 
+    const retained =
+      automaticInput === undefined &&
+      requestedMode === 'auto' &&
+      resolvedMode === 'previous_response_id'
+        ? this.response
+        : undefined;
+    const exchange = retained?.exchange;
+    if (exchange === 'revoked') return null;
+    // A shorter prefix can still match the exchange after a pop or expiry.
+    const coversHistory = (items: AgentInputItem[]) =>
+      !exchange ||
+      (items.length === exchange.items.length &&
+        getModelVisibleSessionItems(this, items, exchange) !== undefined);
+
     const { compactionCandidateItems, sessionItems } =
       await this.ensureCompactionCandidates();
     const shouldTriggerCompaction =
       args.force === true
         ? true
         : await this.shouldTriggerCompaction({
-            responseId: this.responseId,
+            responseId,
             compactionMode: resolvedMode,
             compactionCandidateItems: structuredClone(compactionCandidateItems),
             sessionItems: structuredClone(sessionItems),
           });
     if (!shouldTriggerCompaction) {
       logger.debug('skip: decision hook %o', {
-        responseId: this.responseId,
+        responseId,
         compactionMode: resolvedMode,
       });
       return null;
@@ -423,9 +457,11 @@ export class OpenAIResponsesCompactionSession
         );
       }
       if (
+        !coversHistory(storedItems) ||
         !hasCompleteApprovalGroups(sessionItems, 'manual') ||
         !hasCompleteApprovalGroups(storedItems, 'manual')
       ) {
+        if (retained?.exchange) retained.exchange = 'revoked';
         this.compactionCandidateItems = undefined;
         this.sessionItems = undefined;
         return null;
@@ -433,7 +469,7 @@ export class OpenAIResponsesCompactionSession
     }
 
     logger.debug('compact: start %o', {
-      responseId: this.responseId,
+      responseId,
       model: this.model,
       compactionMode: resolvedMode,
     });
@@ -443,7 +479,7 @@ export class OpenAIResponsesCompactionSession
       model: this.model,
     };
     if (resolvedMode === 'previous_response_id') {
-      compactRequest.previous_response_id = this.responseId!;
+      compactRequest.previous_response_id = responseId!;
     } else {
       compactRequest.input = getInputItems(inputItems);
     }
@@ -491,12 +527,15 @@ export class OpenAIResponsesCompactionSession
         (resolvedMode === 'input' &&
           previousItems.length < inputItems.length) ||
         (automaticInput === undefined &&
-          !hasCompleteApprovalGroups(previousItems, 'manual'))
+          (!coversHistory(previousItems) ||
+            !hasCompleteApprovalGroups(previousItems, 'manual')))
       ) {
         // The request incurred usage, but the refreshed history cannot be replaced.
         this.compactionCandidateItems = undefined;
         this.sessionItems = undefined;
-        this.responseId = undefined;
+        // Forgetting a verified ID would incorrectly select local input on retry.
+        if (retained?.exchange) retained.exchange = 'revoked';
+        else this.response = undefined;
         return { usage };
       }
       if (activeWindow) assertValidCompactionItems(outputItems);
@@ -518,11 +557,13 @@ export class OpenAIResponsesCompactionSession
         this.retainedWindow = undefined;
         this.mutationGeneration = {};
       }
+      // Release the original exchange once its history has been replaced.
+      if (this.response?.exchange) this.response.exchange = 'revoked';
       // Only a replacement made entirely from this response can authorize replay.
       if (archived.length === 0) this.retainedWindow = retainedWindow;
 
       logger.debug('compact: done %o', {
-        responseId: this.responseId,
+        responseId,
         compactionMode: resolvedMode,
         outputItemCount: outputItems.length,
         candidateCount: outputCompactionCandidateItems.length,
@@ -638,7 +679,7 @@ export class OpenAIResponsesCompactionSession
       }
       // A write may commit before rejecting, and the store may drop older items on append.
       // The next compaction must use the history the store retained.
-      this.responseId = undefined;
+      this.response = undefined;
       this.compactionCandidateItems = undefined;
       this.sessionItems = undefined;
       try {
@@ -663,7 +704,7 @@ export class OpenAIResponsesCompactionSession
       } catch (error) {
         this.retainedWindow = undefined;
         this.mutationGeneration = {};
-        this.responseId = undefined;
+        this.response = undefined;
         this.lastStore = undefined;
         this.compactionCandidateItems = undefined;
         this.sessionItems = undefined;
@@ -673,7 +714,7 @@ export class OpenAIResponsesCompactionSession
         return popped;
       }
       this.mutationGeneration = {};
-      this.responseId = undefined;
+      this.response = undefined;
       this.lastStore = undefined;
       this.retainedWindow = undefined;
       // A successful destructive mutation makes both cached history views stale.
@@ -697,7 +738,7 @@ export class OpenAIResponsesCompactionSession
         throw error;
       } finally {
         this.mutationGeneration = {};
-        this.responseId = undefined;
+        this.response = undefined;
         this.lastStore = undefined;
       }
       this.compactionCandidateItems = [];
@@ -731,6 +772,14 @@ export class OpenAIResponsesCompactionSession
       this.maxRollbackItems + 1,
     );
     if (items.length > this.maxRollbackItems) {
+      // Even this partial read can prove that the retained exchange is too short.
+      if (
+        this.response?.exchange &&
+        this.response.exchange !== 'revoked' &&
+        items.length > this.response.exchange.items.length
+      ) {
+        this.response.exchange = 'revoked';
+      }
       this.sessionItems = undefined;
       this.compactionCandidateItems = undefined;
       throw new UserError(
