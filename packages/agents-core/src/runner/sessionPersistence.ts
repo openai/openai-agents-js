@@ -1,3 +1,4 @@
+import { sharedRegistry } from '../utils/sharedRegistry';
 import { sha256 } from '../utils/sha256';
 import type { SingleStepResult } from './steps';
 import { hasHistoryOverride } from './providerRecords';
@@ -9,6 +10,7 @@ import {
 } from '../toolIdentity';
 import { UserError } from '../errors';
 import {
+  activeHistoryAppends,
   isOpenAIResponsesCompactionAwareSession,
   isOpenAIResponsesCompactionOwnershipAwareSession,
   isRunContextAwareSession,
@@ -69,6 +71,8 @@ import {
 import {
   agentItemRangeMatches,
   getRetainedUserMessages,
+  hasCompleteApprovalGroups,
+  LOCAL_ONLY_APPROVAL_PREFIX,
   normalizeItemsForSessionPersistence,
   sessionHistoryInputKey,
   sessionItemArraysMatch,
@@ -123,9 +127,44 @@ const SESSION_LIMIT_UNSET = Symbol('sessionLimitUnset');
 // A default read window can hide items that a replacement would clear.
 const FULL_HISTORY_LIMIT = Number.MAX_SAFE_INTEGER;
 
+type SessionSave = {
+  kind: 'shell' | 'other' | 'replace_suffix';
+  items: AgentInputItem[];
+  approvals: Map<string, string>;
+  confirmed: boolean;
+  aloneBeforeRead?: boolean;
+  receipt?: { appended?: boolean };
+  transaction?: SessionTransactionEvidence;
+};
+
+// A run can replace only the history it read plus its own writes. Keep the
+// revision local to one Session instance and out of serialized RunState.
+type SessionWrites = {
+  // The initial session has no observed writes. Each write replaces this
+  // token, invalidating any acknowledgement tied to the previous attempt.
+  revision: { shellApprovals?: Set<string> } | null;
+  pending: number;
+  replacement?: Promise<void>;
+  // Map each outstanding approval to the call visible in ordinary storage.
+  localShellApprovals?: Map<string, string>;
+  // An ordinary append may already be in flight when a shell retry starts.
+  activeSaves?: Set<SessionSave>;
+  // Only live while overlapping saves can account for the same stored call.
+  shellWrites?: {
+    before?: AgentInputItem[] | null;
+    saves: SessionSave[];
+  };
+};
+const sessionWrites = sharedRegistry(
+  'sessionWrites',
+  () => new WeakMap<Session, SessionWrites>(),
+);
+
 export type SessionCompactionState = {
-  session: Session;
+  writes: SessionWrites;
+  revision: SessionWrites['revision'] | undefined;
   ownership: object | null;
+  inputMarkerHistory?: AgentInputItem[];
   retainedUsers?: AgentInputItem[];
   modelExchange?: Parameters<
     OpenAIResponsesCompactionAwareSession['runCompaction']
@@ -142,18 +181,23 @@ export function getSessionCompactionState(
   session: Session | undefined,
   state?: RunState<any, any>,
 ): SessionCompactionState | undefined {
-  if (!isOpenAIResponsesCompactionOwnershipAwareSession(session)) {
-    return undefined;
+  if (!session) return undefined;
+  let writes = sessionWrites.get(session);
+  if (!writes) {
+    writes = { revision: null, pending: 0 };
+    sessionWrites.set(session, writes);
   }
   const existing = state && sessionCompactionStates.get(state);
-  if (existing?.session === session) {
-    return existing;
-  }
-  const binding = { session, ownership: null };
-  if (state) {
-    sessionCompactionStates.set(state, binding);
-  }
-  return binding;
+  if (existing?.writes === writes) return existing;
+  // Only bindRunSessionState can publish a new binding. A rejected resume
+  // must leave any active owner and its original revision intact.
+  return {
+    writes,
+    // Only prepareInputItemsWithSession establishes a revision. A restored
+    // RunState resumes from its snapshot without reading current history.
+    revision: undefined,
+    ownership: null,
+  };
 }
 
 // Bind the local store before model work. An ID lookup can itself fail, so
@@ -190,7 +234,7 @@ export function prepareSessionCompactionExchange(
   replayedRetainedUsers: boolean,
 ): (output: AgentInputItem[], responseId?: string) => void {
   const binding = getSessionCompactionState(session, state);
-  if (!binding) {
+  if (!binding || !isOpenAIResponsesCompactionOwnershipAwareSession(session)) {
     return () => {};
   }
   binding.modelExchange = undefined;
@@ -224,7 +268,103 @@ async function getSessionItems(
     : session.getItems(limit);
 }
 
+// Appends may overlap. An inline replacement needs exclusive access from
+// its rollback read until the replacement or recovery has settled.
+async function withSessionWrite(
+  binding: SessionCompactionState | undefined,
+  operation: 'append' | 'replace',
+  write: (previousRevision?: SessionWrites['revision']) => Promise<void>,
+  replacementInput?: {
+    session: Session;
+    state: RunState<any, any>;
+    items: AgentInputItem[];
+    inputReceipt?: Set<string | number>;
+  },
+): Promise<void> {
+  if (!binding) return write();
+  const { writes } = binding;
+  while (writes.replacement) await writes.replacement;
+  const current = binding.revision === writes.revision;
+  // Reconciliation validates its own stored baseline under the barrier.
+  // An in-flight append prevents that comparison from being conclusive.
+  if (operation === 'replace' && writes.pending) {
+    // No write was dispatched. Retry the input only, so a completed
+    // response still passes through final output guardrails on resume.
+    if (replacementInput) {
+      const { session, state, items, inputReceipt } = replacementInput;
+      await retainUnattemptedStreamInput(
+        session,
+        state,
+        items,
+        inputReceipt,
+        true,
+      );
+    }
+    throw new UserError(
+      'Cannot replace history while a Session write is in progress.',
+    );
+  }
+  const previousRevision = writes.pending ? undefined : writes.revision;
+  writes.revision = {};
+  if (current) binding.revision = writes.revision;
+  writes.pending++;
+  let release: (() => void) | undefined;
+  if (operation === 'replace') {
+    writes.replacement = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+  }
+  try {
+    await write(previousRevision);
+  } catch (error) {
+    // A refused reconciliation or an uncertain replacement must not let a
+    // later retry append the answer alone. Keep any exact write evidence.
+    if (replacementInput && !hasPendingStreamInput(replacementInput.state)) {
+      pendingStreamInputs.set(replacementInput.state, null);
+    }
+    throw error;
+  } finally {
+    writes.pending--;
+    if (release) {
+      writes.replacement = undefined;
+      release();
+    }
+  }
+}
+
 async function addSessionItems(
+  session: Session,
+  items: AgentInputItem[],
+  runContext: RunContext<any> | undefined,
+  compactionState?: SessionCompactionState,
+  journal?: { state: RunState<any, any>; revision?: SessionWrites['revision'] },
+): Promise<void> {
+  return withSessionWrite(
+    compactionState,
+    'append',
+    async (previousRevision) => {
+      checkCancellation(runContext);
+      const append = () =>
+        appendSessionItems(session, items, runContext, compactionState);
+      const pending = journal?.state._pendingSessionWrite;
+      await writeWithShellApprovals(session, runContext, items, append, {
+        runItems: pending
+          ? journal?.state._generatedItems.slice(
+              pending.alreadyPersistedCount,
+              pending.persistedItemCount,
+            )
+          : undefined,
+        attempt:
+          previousRevision !== undefined &&
+          previousRevision === journal?.revision
+            ? compactionState?.writes.revision
+            : undefined,
+      });
+    },
+  );
+}
+
+async function appendSessionItems(
   session: Session,
   items: AgentInputItem[],
   runContext: RunContext<any> | undefined,
@@ -233,7 +373,7 @@ async function addSessionItems(
   if (isOpenAIResponsesCompactionOwnershipAwareSession(session)) {
     await session.addItemsWithCompactionOwnership(
       items,
-      compactionState?.session === session ? compactionState.ownership : null,
+      compactionState?.ownership ?? null,
       runContext,
     );
     return;
@@ -688,6 +828,8 @@ async function appendPreparedResumedSessionWrite(options: {
     );
   }
   checkCancellation(state._context);
+  const binding = getSessionCompactionState(session, state)!;
+  const revision = binding.writes.pending ? undefined : binding.writes.revision;
   const storedItems = await getSessionItems(session, state._context);
   const { appendItems } = promotePreparedSessionWrite(
     session,
@@ -695,12 +837,10 @@ async function appendPreparedResumedSessionWrite(options: {
     storedItems,
   );
   checkCancellation(state._context);
-  await addSessionItems(
-    session,
-    appendItems,
-    state._context,
-    getSessionCompactionState(session, state),
-  );
+  await addSessionItems(session, appendItems, state._context, binding, {
+    state,
+    revision,
+  });
 }
 
 // Compaction can replace the checked Session history before its promise rejects.
@@ -814,6 +954,9 @@ function assertTerminalRange(
   };
 }
 
+const UNACKNOWLEDGED_WRITE_ERROR =
+  'Session history changed while a resumed write was unacknowledged and cannot be reconciled safely.';
+
 function needsSessionAppend(
   currentItems: AgentInputItem[],
   {
@@ -829,9 +972,7 @@ function needsSessionAppend(
     ])
   )
     return false;
-  throw new UserError(
-    'Session history changed while a resumed write was unacknowledged and cannot be reconciled safely.',
-  );
+  throw new UserError(UNACKNOWLEDGED_WRITE_ERROR);
 }
 
 function comparableStoredItems(
@@ -942,6 +1083,25 @@ async function reconcileStreamInput(
   assertPendingWriteSessionCapability(session, state);
   checkCancellation(state._context);
   if (pending.operation === 'prepare') {
+    if (pending.inputOnly) {
+      const binding = getSessionCompactionState(session, state);
+      if (!binding || binding !== sessionCompactionStates.get(state)) {
+        throw new UserError(
+          'A pending input replacement requires the original Session instance.',
+        );
+      }
+      await saveStreamInputToSession(
+        session,
+        pending.items,
+        state._context,
+        binding,
+        state,
+        pending.inputReceipt,
+      );
+      markSessionHistoryTransactionInputPersisted(state);
+      pendingStreamInputs.delete(state);
+      return;
+    }
     await persistSessionRunItemPlan({
       session,
       state,
@@ -962,6 +1122,52 @@ async function reconcileStreamInput(
     pendingStreamInputs.delete(state);
     return;
   }
+  const binding = getSessionCompactionState(session, state)!;
+  await withSessionWrite(
+    binding,
+    pending.operation === 'append' ? 'append' : 'replace',
+    (previous) =>
+      reconcileStoredInput(session, state, pending, binding, previous),
+  );
+  if (pending.admittedRange)
+    commitSessionPersistenceState({ session, state, ...pending.admittedRange });
+  if (pending.inputReceipt) state._sessionInputReceipt = pending.inputReceipt;
+  markSessionHistoryTransactionInputPersisted(state);
+  pendingStreamInputs.delete(state);
+}
+
+// A plain Session cannot distinguish identical shell records from different
+// pauses. Protection against compaction alone does not prove who wrote them.
+function assertShellWriteAcknowledged(
+  items: RunItem[],
+  revision: SessionWrites['revision'] | undefined,
+) {
+  for (const item of items) {
+    if (item.type !== 'tool_call_item' && item.type !== 'tool_call_output_item')
+      continue;
+    const id = item._compactionApprovalId;
+    if (
+      id?.startsWith(LOCAL_ONLY_APPROVAL_PREFIX) &&
+      !revision?.shellApprovals?.has(id)
+    )
+      throw new UserError(UNACKNOWLEDGED_WRITE_ERROR);
+  }
+}
+
+async function reconcileStoredInput(
+  session: Session,
+  state: RunState<any, any>,
+  pending: PendingStreamInput,
+  binding: SessionCompactionState,
+  previous: SessionWrites['revision'] | undefined,
+): Promise<void> {
+  const { writes } = binding;
+  const attempt = previous !== undefined ? writes.revision : undefined;
+  // A failed recovery read has not dispatched another write. Keep the
+  // previous receipt available for another uncontested inspection.
+  if (attempt && previous?.shellApprovals)
+    attempt.shellApprovals = previous.shellApprovals;
+  checkCancellation(state._context);
   const storedItems = await getSessionItems(
     session,
     state._context,
@@ -978,55 +1184,64 @@ async function reconcileStreamInput(
       'Session persistence comparison changed while a write was pending.',
     );
   }
-  const { operation, beforeItems, comparableItems } = pending;
-  if (operation === 'append') {
-    if (
-      needsSessionAppend(currentItems, {
-        beforeItems,
-        comparableAppendItems: comparableItems,
-      })
-    ) {
-      checkCancellation(state._context);
-      await addSessionItems(
-        session,
-        structuredClone(pending.items),
-        state._context,
-        getSessionCompactionState(session, state),
-      );
-    }
-  } else {
-    // A native replacement can keep the old records behind a new replay boundary.
-    const native = operation === 'replaceWithCompaction';
-    const committed =
-      sessionItemArraysMatch(currentItems, comparableItems) ||
-      (native &&
-        sessionItemArraysMatch(currentItems, [
-          ...beforeItems,
-          ...comparableItems,
-        ]));
-    if (!committed) {
-      if (
-        native !== Boolean(session.replaceHistoryWithCompaction) ||
-        !sessionItemArraysMatch(currentItems, beforeItems)
-      ) {
-        throw new UserError(
-          'Session history changed or replacement support differs since the failed Session write.',
-        );
-      }
-      await replaceSessionItemsWithRecovery(
-        session,
-        storedItems,
-        structuredClone(pending.items),
-        state._context,
-        pending.items,
-      );
-    }
+  const { operation, beforeItems, comparableItems, admittedRange } = pending;
+  const runItems = admittedRange
+    ? state._generatedItems.slice(
+        state._currentTurnPersistedItemCount,
+        admittedRange.persistedItemCount,
+      )
+    : [];
+  const native = operation === 'replaceWithCompaction';
+  // A native replacement can keep the old records behind a new replay boundary.
+  const committed =
+    operation === 'append'
+      ? !needsSessionAppend(currentItems, {
+          beforeItems,
+          comparableAppendItems: comparableItems,
+        })
+      : sessionItemArraysMatch(currentItems, comparableItems) ||
+        (native &&
+          sessionItemArraysMatch(currentItems, [
+            ...beforeItems,
+            ...comparableItems,
+          ]));
+  // A peer can finish between the snapshot and our retry. Its records
+  // belong to neither this acknowledgement nor a new append baseline.
+  const current = attempt === writes.revision;
+  if (committed || !current) {
+    assertShellWriteAcknowledged(runItems, current ? previous : undefined);
+    if (committed) return;
   }
-  if (pending.admittedRange)
-    commitSessionPersistenceState({ state, ...pending.admittedRange });
-  if (pending.inputReceipt) state._sessionInputReceipt = pending.inputReceipt;
-  markSessionHistoryTransactionInputPersisted(state);
-  pendingStreamInputs.delete(state);
+  if (
+    operation !== 'append' &&
+    (native !== Boolean(session.replaceHistoryWithCompaction) ||
+      !sessionItemArraysMatch(currentItems, beforeItems))
+  ) {
+    throw new UserError(
+      'Session history changed or replacement support differs since the failed Session write.',
+    );
+  }
+
+  // A streamed pause can first reach storage on this retry. Protect it
+  // before releasing the write barrier and executing the approved tool.
+  checkCancellation(state._context);
+  const input = structuredClone(pending.items);
+  const write = () =>
+    operation === 'append'
+      ? appendSessionItems(session, input, state._context, binding)
+      : replaceSessionItemsWithRecovery(
+          session,
+          storedItems,
+          input,
+          state._context,
+          pending.items,
+        );
+  if (attempt) delete attempt.shellApprovals;
+  await writeWithShellApprovals(session, state._context, input, write, {
+    runItems,
+    attempt,
+    before: current ? storedItems : undefined,
+  });
 }
 
 export async function reconcilePendingSessionWriteBeforeRun(
@@ -1118,11 +1333,24 @@ export async function reconcilePendingSessionWriteBeforeRun(
     }
 
     checkCancellation(state._context);
+    const binding = getSessionCompactionState(session, state)!;
+    const { writes } = binding;
+    const revision = writes.pending ? undefined : writes.revision;
     const storedItems = await getSessionItems(session, state._context);
     const currentItems = comparableStoredItems(session, storedItems);
     const { appendReady, appendItems } =
       prepared ?? promotePreparedSessionWrite(session, state, storedItems);
     const needsAppend = needsSessionAppend(currentItems, appendReady);
+    // A restored journal may be the first observation on a new Session.
+    if (!needsAppend && writes.revision !== null) {
+      assertShellWriteAcknowledged(
+        state._generatedItems.slice(
+          pending.alreadyPersistedCount,
+          pending.persistedItemCount,
+        ),
+        revision === writes.revision ? revision : undefined,
+      );
+    }
     const range = restoredTerminalRange(state, pending);
     let verifiedSelection;
     if (range) {
@@ -1143,15 +1371,14 @@ export async function reconcilePendingSessionWriteBeforeRun(
     }
     if (needsAppend) {
       checkCancellation(state._context);
-      await addSessionItems(
-        session,
-        appendItems,
-        state._context,
-        getSessionCompactionState(session, state),
-      );
+      await addSessionItems(session, appendItems, state._context, binding, {
+        state,
+        revision,
+      });
     }
 
     commitSessionPersistenceState({
+      session,
       state,
       persistedItemCount: pending.persistedItemCount,
       deferredRunItemIndexes: [],
@@ -1316,11 +1543,29 @@ function clearSessionHistoryTransactionBinding(
 }
 
 function commitSessionPersistenceState(options: {
+  session: Session;
   state: RunState<any, any>;
   persistedItemCount: number;
   deferredRunItemIndexes: readonly number[];
 }): void {
   const { state, persistedItemCount, deferredRunItemIndexes } = options;
+  // Reconciliation may commit before a restored RunState has a live binding.
+  // Only a confirmed result for this approval can retire the pause.
+  const approvals = sessionWrites.get(options.session)?.localShellApprovals;
+  if (approvals?.size) {
+    for (const item of state._generatedItems.slice(
+      state._currentTurnPersistedItemCount,
+      persistedItemCount,
+    )) {
+      if (
+        item.type === 'tool_call_output_item' &&
+        item.rawItem.type === 'shell_call_output' &&
+        item._compactionApprovalId &&
+        approvals.get(item._compactionApprovalId) === item.rawItem.callId
+      )
+        approvals.delete(item._compactionApprovalId);
+    }
+  }
   state._currentTurnPersistedItemCount = persistedItemCount;
   if (state._currentTurnSessionWriteCompactedItemCount !== persistedItemCount) {
     state._currentTurnSessionWriteCompactedItemCount = undefined;
@@ -1587,19 +1832,14 @@ async function persistSessionRunItemPlan(options: {
       // A later compaction failure must not replay an acknowledged append.
       state._currentTurnPersistedItemCount ===
         persistencePlan.alreadyPersistedCount &&
-      !persistencePlan.useHistoryTransaction &&
-      !hasPendingStreamInput(state)
+      !persistencePlan.useHistoryTransaction
     ) {
-      try {
-        pendingStreamInputs.set(state, {
-          operation: 'prepare',
-          inputReceipt: persistenceOptions.inputReceipt,
-          sessionId: await session.getSessionId(),
-          items: normalizeItemsForSessionPersistence(sessionInputItems ?? []),
-        });
-      } catch {
-        pendingStreamInputs.set(state, null);
-      }
+      await retainUnattemptedStreamInput(
+        session,
+        state,
+        sessionInputItems ?? [],
+        persistenceOptions.inputReceipt,
+      );
     }
     throw error;
   } finally {
@@ -1666,6 +1906,7 @@ export type SessionPersistenceTracker = {
   recordTurnItems: (
     sourceItems: (AgentInputItem | undefined)[],
     filteredItems?: AgentInputItem[],
+    generatedCount?: number,
   ) => void | Promise<void>;
   getItemsForPersistence: () => AgentInputItem[] | undefined;
   getPendingInput: (
@@ -1705,6 +1946,7 @@ export function createSessionPersistenceTracker(options: {
     private ownedFilteredItems = new Map<number, AgentInputItem>();
     private persistedInputOrder: PersistedInputOccurrence[] = [];
     private processedBySource?: Map<AgentInputItem, AgentInputItem>;
+    private filterGeneratedCount = 0;
     private filterSources: (AgentInputItem | undefined)[] = [];
     private sent?: {
       items: AgentInputItem[];
@@ -1793,9 +2035,50 @@ export function createSessionPersistenceTracker(options: {
       );
     };
 
-    recordTurnItems = (
+    recordTurnItems: SessionPersistenceTracker['recordTurnItems'] = (
+      ...args
+    ) => {
+      const recording = this.recordInputSnapshot(...args);
+      // Either input callback can supply a marker. Only the final persistable
+      // snapshot identifies its owner. The model's default window may omit
+      // part of the prefix that the marker supersedes.
+      const binding = options.compactionState;
+      if (
+        !this.session ||
+        !binding ||
+        binding.inputMarkerHistory ||
+        binding.revision !== binding.writes.revision ||
+        !this.getItemsForPersistence()?.some(
+          (item) => item.type === 'compaction',
+        )
+      ) {
+        return recording;
+      }
+      return this.captureMarkerHistory(this.session, binding, recording);
+    };
+
+    private async captureMarkerHistory(
+      session: Session,
+      binding: SessionCompactionState,
+      recording: void | Promise<void>,
+    ) {
+      if (recording) await recording;
+      checkCancellation(this.runContext);
+      if (binding.revision !== binding.writes.revision) return;
+      const baseline = await readCompactionHistory(
+        session,
+        binding,
+        this.runContext,
+      );
+      if (binding.revision === binding.writes.revision) {
+        binding.inputMarkerHistory = structuredClone(baseline);
+      }
+    }
+
+    private recordInputSnapshot = (
       sourceItems: (AgentInputItem | undefined)[],
       filteredItems?: AgentInputItem[],
+      generatedCount = 0,
     ) => {
       if (filteredItems !== undefined) {
         if (!this.preparedSources) {
@@ -1809,7 +2092,10 @@ export function createSessionPersistenceTracker(options: {
           ownedFilteredItems: this.ownedFilteredItems,
           persistedInputOrder: this.persistedInputOrder,
         });
-        if (this.tracksLiveInput) this.filterSources = sourceItems;
+        if (this.tracksLiveInput) {
+          this.filterSources = sourceItems;
+          this.filterGeneratedCount = generatedCount;
+        }
         this.ownedFilteredItems = next.ownedFilteredItems;
         this.persistedInputOrder = next.persistedInputOrder;
         this.filteredSnapshot = next.filteredSnapshot;
@@ -1845,8 +2131,8 @@ export function createSessionPersistenceTracker(options: {
       return this.originalSnapshot;
     };
 
-    // Compute membership, order and a candidate receipt from one retained
-    // suffix. Only a successful write or reconciliation publishes the receipt.
+    // Keep the unsaved prefix until storage chooses whether to replace it.
+    // Only a successful write or reconciliation publishes the receipt.
     getPendingInput = (
       state: RunState<any, any>,
       pending: RunInputItem[] = [],
@@ -1858,10 +2144,17 @@ export function createSessionPersistenceTracker(options: {
       const generated = state._generatedItems;
       const persisted = state._currentTurnPersistedItemCount;
       const retained = trimToLatestCompaction(generated);
-      const compacted = retained[0]?.rawItem.type === 'compaction';
-      const start = compacted ? generated.length - retained.length : persisted;
+      // An injection from the request that produced a new marker belongs
+      // to the prefix. Keep it until storage decides whether to trim that
+      // prefix. Later requests already count injections in the new window.
+      const marker =
+        retained[0]?.rawItem.type === 'compaction'
+          ? generated.length - retained.length
+          : -1;
+      const compacted = marker >= 0 && marker < this.filterGeneratedCount;
+      const start = compacted ? marker : persisted;
       const inputReceipt = new Set(saved);
-      if (compacted && start >= persisted) {
+      if (marker >= persisted) {
         // Task ownership survives replacement. A discarded injection cannot
         // satisfy an equal addition in the replacement history.
         for (const key of inputReceipt) {
@@ -1909,8 +2202,7 @@ export function createSessionPersistenceTracker(options: {
         (source) => source && bySource.get(source),
       );
       // When only the suffix survives context processing, its leading
-      // additions belong immediately after the hidden marker. If this
-      // response just introduced the marker, no source survives yet.
+      // additions belong immediately after the hidden marker.
       let anchor =
         compacted &&
         !positions.includes(start) &&
@@ -1919,24 +2211,36 @@ export function createSessionPersistenceTracker(options: {
           : undefined;
       let cursor = 0;
       const following = new Map<AgentInputItem, RunItem>();
-      const counts = new Map<string, number>();
+      const prefixCounts = new Map<string, number>();
+      const windowCounts = new Map<string, number>();
       const items = this.filteredSnapshot?.filter((item, index) => {
         const entry = this.persistedInputOrder[index];
         let key: string | number;
+        let beforeMarker = false;
         if (entry.type === 'owned') {
           key = entry.index;
         } else {
           while (cursor < entry.position) {
             anchor = positions[cursor++] ?? anchor;
           }
-          if (compacted && anchor === undefined) return false;
+          // Leading guidance can precede a marker even on a later tool
+          // request. Only a persisted marker has already cut that prefix.
+          beforeMarker = marker >= 0 && (!compacted || anchor === undefined);
+          if (beforeMarker && marker < persisted) return false;
+          const counts = beforeMarker ? prefixCounts : windowCounts;
           const identity = entry.digest!;
           const count = counts.get(identity) ?? 0;
           counts.set(identity, count + 1);
           key = count + ':' + identity;
         }
-        if (inputReceipt.has(key)) return false;
-        inputReceipt.add(key);
+        // The next model window counts its own occurrences, even when
+        // storage keeps the prefix because another run wrote first.
+        if (beforeMarker) {
+          if (saved?.has(key)) return false;
+        } else {
+          if (inputReceipt.has(key)) return false;
+          inputReceipt.add(key);
+        }
         if (
           entry.type === 'injected' &&
           anchor !== undefined &&
@@ -2460,6 +2764,29 @@ export async function saveToSession(
   });
 }
 
+// A replacement can be blocked before writeSessionInput records an attempt.
+// Preserve any stronger evidence from an actual write or failed snapshot.
+async function retainUnattemptedStreamInput(
+  session: Session,
+  state: RunState<any, any>,
+  input: AgentInputItem[],
+  inputReceipt?: Set<string | number>,
+  inputOnly?: true,
+) {
+  if (hasPendingStreamInput(state)) return;
+  try {
+    pendingStreamInputs.set(state, {
+      operation: 'prepare',
+      inputOnly,
+      inputReceipt,
+      sessionId: await session.getSessionId(),
+      items: normalizeItemsForSessionPersistence(input),
+    });
+  } catch {
+    pendingStreamInputs.set(state, null);
+  }
+}
+
 export async function saveStreamInputToSession(
   session: Session | undefined,
   sessionInputItems: AgentInputItem[] | undefined,
@@ -2477,7 +2804,8 @@ export async function saveStreamInputToSession(
   const sanitizedInput = normalizeItemsForSessionPersistence(sessionInputItems);
   const compactedInput = trimToLatestCompaction(sanitizedInput);
   assertPersistableCompactionBoundary(compactedInput);
-  if (compactedInput[0]?.type !== 'compaction') {
+  const replace = compactedInput[0]?.type === 'compaction';
+  if (!replace) {
     if (state?.checkpointReason) {
       // A guarded pause owns its input, never the held output.
       await persistSessionRunItemPlan({
@@ -2506,15 +2834,89 @@ export async function saveStreamInputToSession(
       return;
     }
   }
-  await writeSessionInput(
-    session,
-    compactedInput,
-    state,
-    runContext,
+  await withSessionWrite(
     compactionState,
-    { inputReceipt },
+    replace ? 'replace' : 'append',
+    () =>
+      writeWithShellApprovals(session, runContext, compactedInput, () =>
+        writeSessionInput(
+          session,
+          compactedInput,
+          state,
+          runContext,
+          compactionState,
+          { inputReceipt },
+        ),
+      ),
+    state && replace
+      ? { session, state, items: compactedInput, inputReceipt }
+      : undefined,
   );
   if (state && inputReceipt) state._sessionInputReceipt = inputReceipt;
+}
+
+// The default model window can omit a paused call that a replacement
+// would clear. Inspect every active record, including calls pruned for replay.
+async function readCompactionHistory(
+  session: Session,
+  binding: SessionCompactionState,
+  runContext?: RunContext<any>,
+) {
+  const stored = await getSessionItems(session, runContext, FULL_HISTORY_LIMIT);
+  checkCancellation(runContext);
+  if (!canDiscardSessionHistory(session, trimToLatestCompaction(stored))) {
+    binding.revision = undefined;
+  }
+  return stored;
+}
+
+function canDiscardSessionHistory(
+  session: Session,
+  active: AgentInputItem[],
+): boolean {
+  const local = sessionWrites.get(session)?.localShellApprovals;
+  if (local?.size) {
+    const pending = new Set(local.values());
+    if (
+      active.some(
+        (item) => item.type === 'shell_call' && pending.has(item.callId),
+      )
+    ) {
+      return false;
+    }
+  }
+  return hasCompleteApprovalGroups(active);
+}
+
+// Under the replacement barrier, replay concurrent appends after the
+// supplied marker. Merely appending the marker would hide those turns.
+function reconcileInputMarker(
+  session: Session,
+  binding: SessionCompactionState | undefined,
+  previous: AgentInputItem[],
+  input: AgentInputItem[],
+): AgentInputItem[] {
+  if (!binding || binding.revision === binding.writes.revision) return input;
+  const before = binding.inputMarkerHistory;
+  if (
+    !before ||
+    !agentItemRangeMatches(
+      comparableStoredItems(session, previous),
+      comparableStoredItems(session, before),
+      0,
+    )
+  ) {
+    throw new UserError(
+      'Session history changed before the input compaction marker could be saved.',
+    );
+  }
+  const appended = previous.slice(before.length);
+  if (appended.some((item) => item.type === 'compaction')) {
+    throw new UserError(
+      'Cannot combine independent Session compaction markers.',
+    );
+  }
+  return [input[0], ...appended, ...input.slice(1)];
 }
 
 // Stream cleanup and live admission both need to know whether a rejected
@@ -2550,6 +2952,12 @@ async function writeSessionInput(
   if (replace) {
     try {
       previousItems = await getSessionItems(session, runContext, limit);
+      input = reconcileInputMarker(
+        session,
+        compactionState,
+        previousItems,
+        input,
+      );
     } catch (error) {
       // Without the original history we cannot safely clear the Session.
       if (state && !admission) pendingStreamInputs.set(state, null);
@@ -2612,7 +3020,7 @@ async function writeSessionInput(
       );
     } else {
       if (!admission) checkCancellation(runContext);
-      await addSessionItems(session, input, runContext, compactionState);
+      await appendSessionItems(session, input, runContext, compactionState);
     }
   } catch (error) {
     if (pending && inputReceipt) pending.inputReceipt = inputReceipt;
@@ -2727,10 +3135,15 @@ export async function reconcileLegacyCompactionSessionBeforeResume(
     sanitizedPendingItems,
     reasoningItemIdPolicy,
   );
-  await reconcileLegacyCompactionSessionItems(
-    session,
-    sanitizedPendingItems,
-    state._context,
+  await withSessionWrite(
+    getSessionCompactionState(session, state),
+    'replace',
+    () =>
+      reconcileLegacyCompactionSessionItems(
+        session,
+        sanitizedPendingItems,
+        state,
+      ),
   );
   state._pendingLegacyCompactionSessionItems = undefined;
 }
@@ -2826,8 +3239,15 @@ export async function prepareInputItemsWithSession(
 
   let storedItems: AgentInputItem[];
   let snapshot: { items: AgentInputItem[]; ownership: object } | undefined;
+  if (compactionState) {
+    const { writes } = compactionState;
+    while (writes.replacement) await writes.replacement;
+    // Capture before the read. A write that starts or finishes during the
+    // read may already be missing from the returned snapshot.
+    compactionState.revision = writes.pending ? undefined : writes.revision;
+  }
   if (
-    compactionState?.session === session &&
+    compactionState &&
     isOpenAIResponsesCompactionOwnershipAwareSession(session)
   ) {
     snapshot = await session.getItemsWithCompactionOwnership(runContext);
@@ -3020,6 +3440,289 @@ function getHistoryItemModelInputKey(
   );
 }
 
+// Count the normalized batch, including replayed input and injected items.
+// Only generated RunItems can supply a local approval identity.
+async function writeWithShellApprovals(
+  session: Session,
+  runContext: RunContext<any> | undefined,
+  items: AgentInputItem[],
+  write: () => Promise<void>,
+  options: {
+    runItems?: RunItem[];
+    before?: AgentInputItem[];
+    attempt?: SessionWrites['revision'];
+    transaction?: SessionTransactionEvidence;
+    transactionType?: SessionHistoryTransaction['type'];
+    operationId?: string;
+  } = {},
+) {
+  const writes = sessionWrites.get(session);
+  if (!writes) return write();
+  const calls = new Set<string>();
+  for (const item of items) {
+    if (item.type === 'shell_call') calls.add(item.callId);
+  }
+  const approvals = new Map<string, string>();
+  for (const item of options.runItems ?? []) {
+    if (item.type !== 'tool_call_item' && item.type !== 'tool_call_output_item')
+      continue;
+    const id = item._compactionApprovalId;
+    if (!id) continue;
+    if (item.rawItem.type === 'shell_call') {
+      if (!calls.has(item.rawItem.callId)) continue;
+      approvals.set(id, item.rawItem.callId);
+    }
+    if (options.attempt && id.startsWith(LOCAL_ONLY_APPROVAL_PREFIX))
+      (options.attempt.shellApprovals ??= new Set()).add(id);
+  }
+  // A Session may consume the array passed to addItems.
+  const save: SessionSave = {
+    kind:
+      options.transactionType === 'replace_suffix'
+        ? 'replace_suffix'
+        : calls.size
+          ? 'shell'
+          : 'other',
+    items: items.slice(),
+    approvals,
+    confirmed: false,
+    transaction: options.transaction,
+  };
+  // A context-aware Session can route every run to a different history.
+  // Keep the replacement barrier shared, but reconcile that save only
+  // against its own baseline and RunContext.
+  const scope: Pick<SessionWrites, 'activeSaves' | 'shellWrites'> =
+    isRunContextAwareSession(session) ? {} : writes;
+  const active = (scope.activeSaves ??= new Set());
+  // Only the first active append can have an uninterrupted prefix. A
+  // second ordinary writer may interleave rows even if it finishes before
+  // the first shell save reads its baseline.
+  if (save.kind === 'other' && scope.shellWrites?.before === undefined) {
+    const first = active.values().next().value;
+    if (first) first.aloneBeforeRead = false;
+    else save.aloneBeforeRead = true;
+  }
+  const group =
+    save.kind === 'shell'
+      ? (scope.shellWrites ??= {
+          saves: Array.from(active),
+        })
+      : scope.shellWrites;
+  group?.saves.push(save);
+  active.add(save);
+  try {
+    if (save.kind === 'shell' && group && group.before === undefined) {
+      const before =
+        options.before ??
+        (await getSessionItems(session, runContext, FULL_HISTORY_LIMIT).catch(
+          () => undefined,
+        ));
+      // The first dispatch establishes the shared prefix. Other reads can
+      // finish later and already include one of the overlapping writes.
+      if (group.before === undefined) group.before = before?.slice() ?? null;
+    }
+    checkCancellation(runContext);
+    if (save.kind === 'shell' && options.operationId) {
+      const receipts = activeHistoryAppends.get(session) ?? new Map();
+      activeHistoryAppends.set(session, receipts);
+      save.receipt = {};
+      receipts.set(options.operationId, save.receipt);
+      try {
+        await write();
+      } finally {
+        receipts.delete(options.operationId);
+        if (!receipts.size) activeHistoryAppends.delete(session);
+      }
+    } else {
+      await write();
+    }
+    save.confirmed = true;
+    for (const [id, callId] of approvals)
+      (writes.localShellApprovals ??= new Map()).set(id, callId);
+  } finally {
+    // Calls can become visible before addItems resolves. Only the last
+    // writer knows which successful saves account for those occurrences.
+    active.delete(save);
+    // A shell group may have started while this append was in flight.
+    const current = scope.shellWrites;
+    if (current && !active.size)
+      await settleShellWrites(session, runContext, writes, current);
+  }
+}
+
+// Clearing history can reset operation IDs. Credit an atomic retry only
+// when the other writers cannot account for the observed rows on their own.
+function requiresTransactionAppend(
+  session: Session,
+  added: AgentInputItem[],
+  batch: AgentInputItem[],
+  group: NonNullable<SessionWrites['shellWrites']>,
+  retry: SessionSave,
+) {
+  const candidates: string[][] = [];
+  const keys = new Set(batch.map(sessionReconciliationKey));
+  // Repeated attempts are a single atomic operation, including retries
+  // within this group after an acknowledgement was lost.
+  const seen = new Set([retry.transaction]);
+  const before = comparableStoredItems(session, group.before ?? []);
+  for (const other of group.saves) {
+    if (other.transaction) {
+      if (seen.has(other.transaction)) continue;
+      seen.add(other.transaction);
+    }
+    const items = comparableStoredItems(session, other.items);
+    // An unacknowledged ordinary append may already end the baseline.
+    // To contribute any new row, at most length - 1 rows could precede
+    // the read. The rest may be interleaved with any later append.
+    if (
+      other.aloneBeforeRead &&
+      other.confirmed &&
+      agentItemRangeMatches(before, items, before.length - items.length)
+    ) {
+      const boundary = before.slice(before.length - items.length + 1);
+      let next = 0;
+      for (const row of [...boundary, ...added]) {
+        if (agentItemRangeMatches(items, [row], next)) next++;
+        if (next === items.length) break;
+      }
+      if (next < items.length) continue;
+    }
+    const candidate = items
+      .map(sessionReconciliationKey)
+      .filter((key) => keys.has(key));
+    if (candidate.length) candidates.push(candidate);
+  }
+
+  // A custom store may not report whether the operation was new. To explain
+  // a no-op, each observed row must come from one competing write, in order.
+  // A failed append can leave a subsequence. Taking its earliest matching
+  // copy leaves every possible continuation available.
+  let cursors = [candidates.map(() => 0)];
+  for (const item of added) {
+    const key = sessionReconciliationKey(item);
+    if (!keys.has(key)) continue;
+    const next = new Map<string, number[]>();
+    for (const cursor of cursors) {
+      for (const [writer, candidate] of candidates.entries()) {
+        const index = candidate.indexOf(key, cursor[writer]);
+        if (index < 0) continue;
+        const advanced = cursor.slice();
+        advanced[writer] = index + 1;
+        next.set(advanced.join(','), advanced);
+        // Identical messages across many writers can produce exponentially
+        // many interleavings. Preserve the disputed pause on excess ambiguity.
+        if (next.size > 256) return false;
+      }
+    }
+    if (!next.size) return true;
+    cursors = Array.from(next.values());
+  }
+  return false;
+}
+
+async function settleShellWrites(
+  session: Session,
+  runContext: RunContext<any> | undefined,
+  writes: SessionWrites,
+  group: NonNullable<SessionWrites['shellWrites']>,
+) {
+  const { saves, before } = group;
+  const count = saves.length;
+  const uncertain = new Map<string, string>();
+  const transactions = new Set<SessionTransactionEvidence>();
+  for (const save of saves) {
+    if (save.kind !== 'shell' || save.confirmed) continue;
+    if (save.transaction) transactions.add(save.transaction);
+    for (const [id, callId] of save.approvals) uncertain.set(id, callId);
+  }
+  if (uncertain.size || transactions.size) {
+    const confirmed = saves.filter(
+      (save) =>
+        save.kind === 'shell' && (save.receipt?.appended ?? save.confirmed),
+    );
+    // A retry can finish while an earlier save is still pending.
+    for (const save of confirmed)
+      for (const id of save.approvals.keys()) uncertain.delete(id);
+    try {
+      const stored = await getSessionItems(
+        session,
+        runContext,
+        FULL_HISTORY_LIMIT,
+      );
+      // A rollback may reinsert the original history with fresh backend IDs.
+      if (
+        before &&
+        (agentItemRangeMatches(stored, before, 0) ||
+          sessionItemArraysMatch(
+            comparableStoredItems(session, stored.slice(0, before.length)),
+            comparableStoredItems(session, before),
+          ))
+      ) {
+        const added = stored.slice(before.length);
+        const comparable = comparableStoredItems(session, added);
+        // A short append can be a prefix of a longer one that committed
+        // first. Count confirmed calls without assigning positions to saves.
+        const confirmedCalls = new Map<string, number>();
+        for (const save of confirmed) {
+          const batch = comparableStoredItems(session, save.items);
+          if (
+            !save.receipt?.appended &&
+            save.transaction?.mayHaveCommitted &&
+            (!comparable.some((_, start) =>
+              agentItemRangeMatches(comparable, batch, start),
+            ) ||
+              !requiresTransactionAppend(
+                session,
+                comparable,
+                batch,
+                group,
+                save,
+              ))
+          )
+            continue;
+          for (const [index, item] of save.items.entries()) {
+            if (item.type !== 'shell_call') continue;
+            const key = sessionReconciliationKey([item.callId, batch[index]]);
+            confirmedCalls.set(key, (confirmedCalls.get(key) ?? 0) + 1);
+          }
+        }
+        // A store's comparison can use wire fields. Keep the SDK call ID.
+        const remaining = new Set<string>();
+        for (const [index, item] of added.entries()) {
+          if (item.type !== 'shell_call') continue;
+          const key = sessionReconciliationKey([
+            item.callId,
+            comparable[index],
+          ]);
+          if (!consumeCount(confirmedCalls, key)) remaining.add(item.callId);
+        }
+        for (const [id, callId] of uncertain)
+          if (!remaining.has(callId)) uncertain.delete(id);
+        // Settle failed transactions before releasing the write barrier.
+        // A later replacement can erase a batch but keep its operation ID.
+        for (const save of saves) {
+          if (
+            save.transaction &&
+            !save.items.some(
+              (item) =>
+                item.type === 'shell_call' && remaining.has(item.callId),
+            )
+          )
+            transactions.delete(save.transaction);
+        }
+      }
+    } catch {
+      // Preserve uncertain calls without masking the original write error.
+    }
+    // A later admission owns settlement, even if it already finished.
+    if (saves.length !== count) return;
+    for (const transaction of transactions) transaction.mayHaveCommitted = true;
+    for (const [id, callId] of uncertain)
+      (writes.localShellApprovals ??= new Map()).set(id, callId);
+  }
+  if (writes.shellWrites === group) writes.shellWrites = undefined;
+}
+
 // Keep the canonical RunState append marker-free. Project local approval evidence
 // only onto the items handed to the compaction session for storage.
 function prepareCompactionApprovalsForStorage(
@@ -3043,9 +3746,10 @@ function prepareCompactionApprovalsForStorage(
   for (const item of runItems) {
     if (item.type !== 'tool_call_item' && item.type !== 'tool_call_output_item')
       continue;
+    if (!item._compactionApprovalId) continue;
     const key = getLocalCompactionPairKey(item.rawItem);
     if (!key) continue;
-    if (item._compactionApprovalId)
+    if (!item._compactionApprovalId.startsWith(LOCAL_ONLY_APPROVAL_PREFIX))
       ids.set(item.rawItem.type + key, item._compactionApprovalId);
   }
   if (!ids.size) return items;
@@ -3266,6 +3970,7 @@ async function persistRunItemsToSession(options: {
   const commitPersistenceState = () => {
     if (options.inputReceipt) state._sessionInputReceipt = options.inputReceipt;
     commitSessionPersistenceState({
+      session,
       state,
       persistedItemCount,
       deferredRunItemIndexes,
@@ -3296,6 +4001,27 @@ async function persistRunItemsToSession(options: {
     return;
   }
 
+  // An inline marker represents only the history seen by this run. Even a
+  // suffix transaction would hide a competing turn on the next replay.
+  // Select the storage range here so retries keep the same transaction.
+  const binding = getSessionCompactionState(session, state);
+  const generatedMarker = newRunItems.some(
+    (item) => item.type === 'compaction_item',
+  );
+  const previous =
+    generatedMarker && binding && binding.revision === binding.writes.revision
+      ? await readCompactionHistory(session, binding, state._context)
+      : undefined;
+  // Revalidate after the full read. A competing write invalidates both
+  // the generated marker and the rollback snapshot.
+  const stale =
+    generatedMarker &&
+    binding &&
+    (binding.writes.pending > 0 ||
+      binding.writes.revision !== binding.revision);
+  const storageRunItems = stale
+    ? newRunItems.filter((item) => item.type !== 'compaction_item')
+    : newRunItems;
   if (useHistoryTransaction) {
     if (
       !isSessionHistoryTransactionAwareSession(session) ||
@@ -3338,7 +4064,7 @@ async function persistRunItemsToSession(options: {
       transactionKind,
       runItemIndexes: getRunItemIndexesForPendingTransaction(
         state,
-        newRunItems,
+        storageRunItems,
       ),
       replaceRunItemIndexes: getRunItemIndexesForPendingTransaction(
         state,
@@ -3348,6 +4074,13 @@ async function persistRunItemsToSession(options: {
       persistedItemCount,
       deferredItemIndexes: deferredRunItemIndexes,
     });
+    if (transactionKind === 'accepted_replace' && previous && !stale) {
+      // Capture the history that authorized this generated marker before
+      // the session ID lookup or a retry can admit another writer.
+      transactionEvidence.set(state._pendingSessionHistoryTransaction, {
+        before: previous.slice(),
+      });
+    }
     await flushPendingSessionHistoryTransaction(session, state);
     if (options.inputReceipt) state._sessionInputReceipt = options.inputReceipt;
     if (runCompaction) {
@@ -3361,7 +4094,19 @@ async function persistRunItemsToSession(options: {
     return;
   }
   assertPersistableCompactionBoundary(compactedItems);
-  const replace = compactedItems[0]?.type === 'compaction';
+  // Select the caller's markers before normalization clones and deduplicates
+  // the items. Retain injections interleaved with the generated output.
+  const items = stale
+    ? trimToLatestCompaction(
+        normalizeItemsForSessionPersistence(
+          itemsToSave.filter(
+            (item) =>
+              item.type !== 'compaction' || extraInputItems.includes(item),
+          ),
+        ),
+      )
+    : compactedItems;
+  const replace = items[0]?.type === 'compaction';
   if (!replace && resumedSessionWritePreparation) {
     await appendPreparedResumedSessionWrite({
       session,
@@ -3369,42 +4114,77 @@ async function persistRunItemsToSession(options: {
       preparation: resumedSessionWritePreparation,
     });
   } else {
-    checkCancellation(state._context);
-    const input = prepareCompactionApprovalsForStorage(
-      session,
-      state,
-      replace ? compactedItems : sanitizedItems,
-      newRunItems,
+    await withSessionWrite(
+      binding,
+      replace ? 'replace' : 'append',
+      async (previousRevision) => {
+        checkCancellation(state._context);
+        const input = prepareCompactionApprovalsForStorage(
+          session,
+          state,
+          items,
+          storageRunItems,
+        );
+        await writeWithShellApprovals(
+          session,
+          state._context,
+          input,
+          async () => {
+            if (options.liveAdmission || options.recoverStoppedWrite) {
+              await writeSessionInput(
+                session,
+                input,
+                state,
+                state._context,
+                binding,
+                {
+                  inputReceipt: options.inputReceipt,
+                  admittedRange: { persistedItemCount, deferredRunItemIndexes },
+                },
+                options.liveAdmission,
+              );
+            } else if (replace) {
+              const previousItems =
+                previous && !stale
+                  ? previous
+                  : await getSessionItems(
+                      session,
+                      state._context,
+                      FULL_HISTORY_LIMIT,
+                    );
+              await replaceSessionItemsWithRecovery(
+                session,
+                previousItems,
+                reconcileInputMarker(session, binding, previousItems, input),
+                state._context,
+              );
+            } else if (input.length) {
+              await appendSessionItems(session, input, state._context, binding);
+            }
+          },
+          {
+            runItems: storageRunItems,
+            before: previous && !stale ? previous : undefined,
+            attempt:
+              previousRevision !== undefined
+                ? binding?.writes.revision
+                : undefined,
+          },
+        );
+      },
+      // Queue admission and stopped turns already own their retry ranges.
+      replace &&
+        !options.liveAdmission &&
+        !options.recoverStoppedWrite &&
+        extraInputItems.some((item) => item.type === 'compaction')
+        ? {
+            session,
+            state,
+            items: extraInputItems,
+            inputReceipt: options.inputReceipt,
+          }
+        : undefined,
     );
-    if (options.liveAdmission || options.recoverStoppedWrite) {
-      await writeSessionInput(
-        session,
-        input,
-        state,
-        state._context,
-        getSessionCompactionState(session, state),
-        {
-          inputReceipt: options.inputReceipt,
-          admittedRange: { persistedItemCount, deferredRunItemIndexes },
-        },
-        options.liveAdmission,
-      );
-    } else if (replace) {
-      const previousItems = await getSessionItems(session, state._context);
-      await replaceSessionItemsWithRecovery(
-        session,
-        previousItems,
-        input,
-        state._context,
-      );
-    } else {
-      await addSessionItems(
-        session,
-        input,
-        state._context,
-        getSessionCompactionState(session, state),
-      );
-    }
   }
   if (resumedSessionWritePreparation) {
     commitPersistenceState();
@@ -3427,6 +4207,15 @@ async function persistRunItemsToSession(options: {
     );
   }
 }
+
+// A replacement rollback can restore records without restoring operation
+// IDs. Keep the expected result of this live write until it is acknowledged.
+type SessionTransactionEvidence = {
+  before?: AgentInputItem[];
+  result?: AgentInputItem[];
+  mayHaveCommitted?: boolean;
+};
+const transactionEvidence = new WeakMap<object, SessionTransactionEvidence>();
 
 async function flushPendingSessionHistoryTransaction(
   session: Session | undefined,
@@ -3463,17 +4252,121 @@ async function flushPendingSessionHistoryTransaction(
       'A pending session history transaction is missing its accepted-output replacement authority.',
     );
   }
-  const transactionArgs = {
-    operationId: pending.operationId,
-    transaction: buildPendingSessionHistoryTransaction(state),
-  };
-  if (isRunContextAwareSession(session)) {
-    checkCancellation(state._context);
-    await session.applyHistoryTransaction(transactionArgs, state._context);
-  } else {
-    checkCancellation(state._context);
-    await session.applyHistoryTransaction(transactionArgs);
-  }
+  const binding = getSessionCompactionState(session, state);
+  const markerInput =
+    state._currentTurnSessionHistoryTransactionInputItems?.some(
+      (item) => item.type === 'compaction',
+    );
+  const evidence = transactionEvidence.get(pending) ?? {};
+  transactionEvidence.set(pending, evidence);
+  await withSessionWrite(
+    binding,
+    markerInput || evidence.before ? 'replace' : 'append',
+    async () => {
+      checkCancellation(state._context);
+      let transaction = buildPendingSessionHistoryTransaction(state);
+      if (evidence.before && transaction.type === 'replace_suffix') {
+        // Matching suffixes can belong to distinct runs. After an intervening
+        // write, require the original history or our already committed result.
+        if (binding && binding.revision !== binding.writes.revision) {
+          const stored = await getSessionItems(
+            session,
+            state._context,
+            FULL_HISTORY_LIMIT,
+          );
+          checkCancellation(state._context);
+          const current = comparableStoredItems(session, stored);
+          if (
+            evidence.result &&
+            agentItemRangeMatches(
+              current,
+              comparableStoredItems(session, evidence.result),
+              0,
+            )
+          )
+            return;
+          if (
+            !sessionItemArraysMatch(
+              current,
+              comparableStoredItems(session, evidence.before),
+            )
+          )
+            throw new UserError(UNACKNOWLEDGED_WRITE_ERROR);
+        }
+        evidence.result = [
+          ...evidence.before.slice(
+            0,
+            evidence.before.length - transaction.expectedSuffix.length,
+          ),
+          ...structuredClone(transaction.replacement),
+        ];
+      }
+      if (
+        markerInput &&
+        transaction.type === 'append_items' &&
+        binding &&
+        binding.revision !== binding.writes.revision
+      ) {
+        // Even an earlier append attempt may have failed before commit.
+        // Recheck the stored history under the barrier on every retry.
+        const previous = await getSessionItems(
+          session,
+          state._context,
+          FULL_HISTORY_LIMIT,
+        );
+        checkCancellation(state._context);
+        const expected = evidence.result;
+        if (
+          expected &&
+          sessionItemArraysMatch(
+            comparableStoredItems(session, previous),
+            comparableStoredItems(session, expected),
+          )
+        ) {
+          // Settle the pending range below without dispatching a second write.
+          return;
+        }
+        transaction = {
+          type: 'replace_suffix',
+          expectedSuffix: previous,
+          replacement: reconcileInputMarker(
+            session,
+            binding,
+            previous,
+            trimToLatestCompaction(transaction.items),
+          ),
+        };
+      }
+      checkCancellation(state._context);
+      if (markerInput && !evidence.before && binding?.inputMarkerHistory) {
+        const expected =
+          transaction.type === 'replace_suffix'
+            ? transaction.replacement
+            : [...binding.inputMarkerHistory, ...transaction.items];
+        evidence.result = structuredClone(expected);
+      }
+      const transactionArgs = { operationId: pending.operationId, transaction };
+      const apply = async () =>
+        isRunContextAwareSession(session)
+          ? session.applyHistoryTransaction(transactionArgs, state._context)
+          : session.applyHistoryTransaction(transactionArgs);
+      // Only dispatched writes can contribute rows. A rejected recovery
+      // read holds the same barrier but cannot account for another save.
+      await writeWithShellApprovals(
+        session,
+        state._context,
+        transaction.type === 'append_items'
+          ? transaction.items
+          : transaction.replacement,
+        apply,
+        {
+          transaction: evidence,
+          transactionType: transaction.type,
+          operationId: pending.operationId,
+        },
+      );
+    },
+  );
   state._currentTurnPersistedItemCount = pending.persistedItemCount;
   state._currentTurnDeferredSessionItemIndexes = new Set(
     pending.deferredItemIndexes,
@@ -3493,44 +4386,71 @@ async function flushPendingSessionHistoryTransaction(
 async function reconcileLegacyCompactionSessionItems(
   session: Session,
   pendingItems: AgentInputItem[],
-  runContext: RunContext<any>,
+  state: RunState<any, any>,
 ): Promise<void> {
   if (pendingItems.length === 0 || pendingItems[0]?.type !== 'compaction') {
     throwLegacyCompactionReconciliationError();
   }
   assertPersistableCompactionBoundary(pendingItems);
 
-  const previousItems = await getSessionItems(session, runContext);
-  assertValidCompactionItems(trimToLatestCompaction(previousItems));
-  const comparablePreviousItems =
-    session.prepareHistoryItemsForPersistenceComparison?.(previousItems) ??
-    previousItems;
-  const comparablePendingItems =
-    session.prepareHistoryItemsForPersistenceComparison?.(pendingItems) ??
-    pendingItems;
-  const compactedComparablePreviousItems = trimToLatestCompaction(
-    comparablePreviousItems,
+  const runContext = state._context;
+  const previousItems = await getSessionItems(
+    session,
+    runContext,
+    FULL_HISTORY_LIMIT,
   );
+  const active = trimToLatestCompaction(previousItems);
+  assertValidCompactionItems(active);
+  const stored = getComparableSessionItems(session, active);
+  const expected = getComparableSessionItems(session, pendingItems);
+  if (sessionItemArraysMatch(stored, expected)) return;
   if (
-    compactedComparablePreviousItems.length === comparablePendingItems.length &&
-    agentItemRangeMatches(
-      compactedComparablePreviousItems,
-      comparablePendingItems,
-      0,
-    )
-  ) {
-    return;
-  }
-
-  const previouslyPersistedSuffix = comparablePendingItems.slice(1);
-  if (
-    !agentItemRangeMatches(
-      comparablePreviousItems,
-      previouslyPersistedSuffix,
-      comparablePreviousItems.length - previouslyPersistedSuffix.length,
-    )
+    stored.length !== active.length ||
+    expected.length !== pendingItems.length
   ) {
     throwLegacyCompactionReconciliationError();
+  }
+
+  const suffix = expected.slice(1);
+  // A legacy snapshot has no write revision. If an earlier occurrence also
+  // matches, the last one could belong to a different interrupted run.
+  const suffixStart = stored.length - suffix.length;
+  if (
+    suffixStart < 0 ||
+    stored.findIndex((_, index) =>
+      agentItemRangeMatches(stored, suffix, index),
+    ) !== suffixStart
+  ) {
+    throwLegacyCompactionReconciliationError();
+  }
+
+  const prefix = active.slice(0, suffixStart);
+  if (!canDiscardSessionHistory(session, prefix)) {
+    throwLegacyCompactionReconciliationError();
+  }
+
+  // A full rollback read can expose a suffix beyond the default window.
+  // Only extend legacy repair to that suffix if the checkpoint accounts
+  // for every record the replacement would discard.
+  if (
+    prefix.length &&
+    !sessionItemArraysMatch(
+      stored.slice(0, suffixStart),
+      getComparableSessionItems(
+        session,
+        normalizeItemsForSessionPersistence(
+          toAgentInputList(state._originalInput),
+        ),
+      ),
+    )
+  ) {
+    const window = getComparableSessionItems(
+      session,
+      await getSessionItems(session, runContext),
+    );
+    if (!agentItemRangeMatches(window, suffix, window.length - suffix.length)) {
+      throwLegacyCompactionReconciliationError();
+    }
   }
 
   await replaceSessionItemsWithRecovery(
@@ -3594,9 +4514,7 @@ async function replaceSessionItemsWithRecovery(
 
   // A Session may clear the array returned by getItems in place. Keep the
   // raw records for rollback, including metadata omitted during comparison.
-  const rollbackItems = streamInputSnapshot
-    ? previousItems.slice()
-    : previousItems;
+  const rollbackItems = previousItems.slice();
 
   // A failed clear can only account for an empty store. Once the add starts,
   // only a partial prefix of the original input can be rolled back. A Session
@@ -3608,7 +4526,7 @@ async function replaceSessionItemsWithRecovery(
     await clearSession(session, runContext);
     if (replacementItems.length > 0) {
       attemptedInput = streamInputSnapshot;
-      await addSessionItems(session, replacementItems, runContext);
+      await appendSessionItems(session, replacementItems, runContext);
     }
   } catch (error) {
     await restoreSessionItemsAfterFailedReplacement(
@@ -3634,7 +4552,7 @@ async function restoreSessionItemsAfterFailedReplacement(
     const currentItems = await getSessionItems(
       session,
       runContext,
-      attemptedInput ? FULL_HISTORY_LIMIT : SESSION_LIMIT_UNSET,
+      FULL_HISTORY_LIMIT,
     );
     if (sessionItemArraysMatch(currentItems, previousItems)) return;
     if (attemptedInput) {
@@ -3666,7 +4584,7 @@ async function restoreSessionItemsAfterFailedReplacement(
   try {
     if (needsClear) await clearSession(session, runContext);
     if (previousItems.length > 0) {
-      await addSessionItems(session, previousItems, runContext);
+      await appendSessionItems(session, previousItems, runContext);
     }
   } catch (restoreError) {
     logModelAndToolActionWarning(
@@ -3713,7 +4631,9 @@ async function runCompactionOnSession(
     state._context.usage.add(usage);
     getRunStateUsageRecorder(state)?.(usage);
   };
-  const binding = getSessionCompactionState(session, state);
+  const binding = isOpenAIResponsesCompactionOwnershipAwareSession(session)
+    ? getSessionCompactionState(session, state)
+    : undefined;
   // The runner and session can load separate copies of core.
   const usageScope = binding?.modelExchange
     ? createModelFailureUsageScope(

@@ -4768,6 +4768,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const recording = sessionPersistence?.recordTurnItems(
       sourceItems,
       persistedItems,
+      state._generatedItems.length,
     );
     if (recording) {
       await recording;

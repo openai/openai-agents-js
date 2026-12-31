@@ -526,6 +526,8 @@ export const pendingStreamInputs = new WeakMap<
   | PendingStreamInput
   | (Pick<PendingStreamInput, 'sessionId' | 'items' | 'inputReceipt'> & {
       operation: 'prepare';
+      // Stream cleanup can owe just the input, without generated items.
+      inputOnly?: true;
     })
   | null
 >();
