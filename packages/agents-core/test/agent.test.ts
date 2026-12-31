@@ -2,7 +2,12 @@ import { describe, it, expect, expectTypeOf, vi, afterEach } from 'vitest';
 import { Agent } from '../src/agent';
 import { RunContext } from '../src/runContext';
 import { Handoff, handoff } from '../src/handoff';
-import { tool } from '../src/tool';
+import {
+  type FunctionTool,
+  getToolSearchRuntimeToolKey,
+  tool,
+  toolNamespace,
+} from '../src/tool';
 import { z } from 'zod';
 import {
   JsonSchemaDefinition,
@@ -2425,6 +2430,37 @@ describe('Agent', () => {
       new RunContext({ allowed: true }),
     );
     expect(enabledTools.map((t) => t.name)).toEqual(['conditional']);
+  });
+
+  it('evaluates enablement on each configured function tool and its namespace copy', async () => {
+    const original: FunctionTool = {
+      type: 'function',
+      name: 'delete_item',
+      description: 'Delete an item.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+        required: [],
+      },
+      strict: true,
+      needsApproval: async () => false,
+      invoke: async () => 'deleted',
+      async isEnabled() {
+        return getToolSearchRuntimeToolKey(this) !== 'readonly.delete_item';
+      },
+    };
+    const [readonlyTool] = toolNamespace({
+      name: 'readonly',
+      description: 'Read-only tools.',
+      tools: [original] as const,
+    });
+    const agent = new Agent({ name: 'Items', tools: [original, readonlyTool] });
+
+    const enabled = await agent.getAllTools(new RunContext());
+
+    expect(enabled).toHaveLength(1);
+    expect(enabled[0]).toBe(original);
   });
 
   it('keeps tool candidates stable during asynchronous enablement and refreshes the next call', async () => {

@@ -933,6 +933,33 @@ describe('model-visible tool name validation', () => {
     ]);
   });
 
+  it('omits a disabled namespace copy from the model request', async () => {
+    const original = {
+      ...functionTool('lookup'),
+      enabled: true,
+      async isEnabled() {
+        return this?.enabled ?? true;
+      },
+    };
+    const [copy] = toolNamespace({
+      name: 'crm',
+      description: 'CRM tools.',
+      tools: [original] as const,
+    });
+    copy.enabled = false;
+    const model = new RecordingModel([
+      modelResponse(TEST_MODEL_RESPONSE_BASIC),
+    ]);
+    const agent = new Agent({ name: 'Lookup', model, tools: [original, copy] });
+
+    await run(agent, 'hello');
+
+    expect(model.requests[0]?.tools).toEqual([
+      expect.objectContaining({ name: 'lookup' }),
+    ]);
+    expect(model.requests[0]?.tools[0]).not.toHaveProperty('namespace');
+  });
+
   it('filters disabled runtime-loaded function tools before validation', async () => {
     const configured = functionTool('lookup');
     const disabledRuntime = functionTool('lookup', false);
