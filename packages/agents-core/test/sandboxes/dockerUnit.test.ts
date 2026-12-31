@@ -17,6 +17,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { Runner, RunState, tool } from '../../src';
+import { ScriptedModel, functionCall } from '../../src/testing';
 import type { SandboxProcessResult } from '../../src/sandbox/sandboxes/shared/runProcess';
 import { rebindPersistedPathGrants } from '../../src/sandbox/sandboxes/shared/manifestPersistence';
 import {
@@ -66,6 +69,7 @@ import {
   InMemoryRemoteSnapshotStore,
   Manifest,
   NoopSnapshotSpec,
+  SandboxAgent,
   registerEnvValueReference,
   s3Mount,
   skills,
@@ -5287,6 +5291,82 @@ os.listdir = listdir
         process.env.OPENAI_AGENTS_SANDBOX_SNAPSHOT_DIR = originalSnapshotDir;
       }
     }
+  });
+
+  it('resumes a Docker approval only from the live RunState with a noop client', async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv(
+      'OPENAI_AGENTS_SANDBOX_SNAPSHOT_DIR',
+      join(rootDir, 'snapshots'),
+    );
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    // Simulate a running container with its original labels, mounts and network.
+    const inspections = new Map<string, DockerContainerInspection>();
+    processMocks.runSandboxProcess.mockImplementation(
+      async (_command: string, args: string[]) => {
+        if (args[0] === 'run') {
+          inspections.set('worker', dockerRunInspection(args));
+          return success('worker\n');
+        }
+        if (args[0] === 'inspect') {
+          return (
+            dockerInspectionResult(inspections, args) ?? runningContainer()
+          );
+        }
+        if (args[0] === 'version' || args[0] === 'rm') return success();
+        return failure('unexpected docker command');
+      },
+    );
+    const client = new DockerSandboxClient({
+      workspaceBaseDir: rootDir,
+      snapshot: new NoopSnapshotSpec(),
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const confirm = vi.fn(async () => 'confirmed');
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'approval' })],
+      ]),
+      tools: [
+        tool({
+          name: 'confirm',
+          description: 'Confirm the report.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: confirm,
+        }),
+      ],
+      toolUseBehavior: 'stop_on_first_tool',
+    });
+    const sandbox = { client };
+    const paused = await runner.run(agent, 'Confirm', { sandbox });
+    expect(await readdir(rootDir)).not.toContain('snapshots');
+    processMocks.runSandboxProcess.mockClear();
+    const restored = await RunState.fromString(agent, paused.state.toString());
+    restored.approve(restored.getInterruptions()[0]!);
+    await expect(runner.run(agent, restored, { sandbox })).rejects.toThrow(
+      'Docker sandbox resources are unavailable and no local snapshot could be restored.',
+    );
+    expect(confirm).not.toHaveBeenCalled();
+    expect(processMocks.runSandboxProcess).not.toHaveBeenCalledWith(
+      'docker',
+      expect.arrayContaining(['rm', 'worker']),
+      expect.anything(),
+    );
+
+    paused.state.approve(paused.interruptions[0]!);
+    const resumed = await runner.run(agent, paused.state, { sandbox });
+    expect(resumed.finalOutput).toBe('confirmed');
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(processMocks.runSandboxProcess).not.toHaveBeenCalledWith(
+      'docker',
+      expect.arrayContaining(['run']),
+      expect.anything(),
+    );
   });
 
   it('skips snapshots for noop snapshot specs', async () => {

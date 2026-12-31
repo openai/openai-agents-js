@@ -5156,6 +5156,44 @@ describe('sandbox runner integration', () => {
     },
   );
 
+  it('replaces a named client snapshot without loading it on a fresh run', async () => {
+    const root = await sandboxSnapshotRoot();
+    const store = new InMemoryRemoteSnapshotStore();
+    const load = vi.spyOn(store, 'load');
+    const snapshot = { type: 'remote' as const, store, id: 'project' };
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: root,
+      snapshot,
+    });
+    const runner = new Runner({ tracingDisabled: true });
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        [fakeModelMessage('done')],
+        [fakeModelMessage('done')],
+      ]),
+    });
+
+    for (const name of ['old.txt', 'new.txt']) {
+      const manifest = new Manifest({
+        entries: { [name]: file({ content: name }) },
+      });
+      await runner.run(agent, 'Hello', { sandbox: { client, manifest } });
+      expect(await store.exists({ id: snapshot.id })).toBe(true);
+    }
+    expect(load).not.toHaveBeenCalled();
+
+    const restored = await client.create({
+      snapshot: { ...snapshot, restoreOnCreate: true },
+    });
+    try {
+      expect(await restored.pathExists('old.txt')).toBe(false);
+      expect(await restored.pathExists('new.txt')).toBe(true);
+    } finally {
+      await restored.close();
+    }
+  });
+
   it('honors per-run snapshot options over the UnixLocal client default', async () => {
     const root = await sandboxSnapshotRoot();
     const store = new InMemoryRemoteSnapshotStore();
