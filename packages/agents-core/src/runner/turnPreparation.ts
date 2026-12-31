@@ -399,25 +399,23 @@ export async function checkHandoffInput(
   }
   state._checkingHandoffInput = true;
   try {
-    // A mutating check must not change a sibling's view of the request.
-    const checks = buildInputGuardrailDefinitions(
-      state,
-      [],
-    ).map<InputGuardrailDefinition>((check) => ({
-      ...check,
-      run: (args) => check.run({ ...args, input: structuredClone(input) }),
-    }));
-    await runInputGuardrails(state, checks, { input, onErrorObserved });
+    await runInputGuardrails(state, buildInputGuardrailDefinitions(state, []), {
+      getInput: () => structuredClone(input),
+      onErrorObserved,
+    });
   } finally {
     state._checkingHandoffInput = false;
   }
 }
 
-export function formatGuardrailText(
-  text: string,
+// Convert each string at invocation so sibling checks cannot edit the same message.
+export function formatGuardrailInput(
+  input: string | AgentInputItem[],
   format: RunConfig['inputGuardrailInputFormat'],
 ): string | AgentInputItem[] {
-  return format === 'input_items' ? toAgentInputList(text) : text;
+  return format === 'input_items' && typeof input === 'string'
+    ? toAgentInputList(input)
+    : input;
 }
 
 async function runInputGuardrailsForTurn<
@@ -466,12 +464,9 @@ async function runInputGuardrailsForTurn<
       ? structuredClone(input.slice(0, retainedUsers.length + 1))
       : undefined;
   const runGroup = (group: InputGuardrailDefinition[], parallel = false) => {
+    const source = input ?? state._originalInput;
     const options = {
-      input:
-        input ??
-        (typeof state._originalInput === 'string'
-          ? formatGuardrailText(state._originalInput, inputGuardrailInputFormat)
-          : undefined),
+      getInput: () => formatGuardrailInput(source, inputGuardrailInputFormat),
       onErrorObserved: parallel
         ? handlers.onParallelError
         : handlers.onBlockingError,

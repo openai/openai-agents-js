@@ -183,7 +183,7 @@ async function runGuardrailsWithTripwire<
 >(options: {
   state: RunState<TContext, TAgent>;
   guardrails: { name: string; run: (args: TArgs) => Promise<TResult> }[];
-  guardrailArgs: TArgs;
+  getGuardrailArgs: () => TArgs;
   resultsTarget: TResult[];
   onTripwire: (result: TResult) => never;
   isTripwireError: (error: unknown) => boolean;
@@ -195,7 +195,7 @@ async function runGuardrailsWithTripwire<
   const {
     state,
     guardrails,
-    guardrailArgs,
+    getGuardrailArgs,
     resultsTarget,
     onTripwire,
     isTripwireError,
@@ -209,7 +209,7 @@ async function runGuardrailsWithTripwire<
       async (span) => {
         let result: TResult;
         try {
-          result = await guardrail.run(guardrailArgs);
+          result = await guardrail.run(getGuardrailArgs());
         } catch (error) {
           // A guardrail exception can contain the very input it rejected.
           span.setError({ message: 'Guardrail execution failed' });
@@ -308,21 +308,18 @@ export async function runInputGuardrails<
   options: {
     onErrorObserved?: (error: unknown) => void;
     onTripwireObserved?: () => void;
-    input?: string | AgentInputItem[];
-  } = {},
+    getInput: () => string | AgentInputItem[];
+  },
 ): Promise<InputGuardrailResult[]> {
   if (guardrails.length === 0) {
     return [];
   }
-  const guardrailArgs = {
-    agent: state._currentAgent,
-    input: options.input ?? state._originalInput,
-    context: state._context,
-  };
+  const agent = state._currentAgent;
+  const context = state._context;
   return await runGuardrailsWithTripwire({
     state,
     guardrails,
-    guardrailArgs,
+    getGuardrailArgs: () => ({ agent, input: options.getInput(), context }),
     resultsTarget: state._inputGuardrailResults,
     onTripwire: (result) => {
       throw new InputGuardrailTripwireTriggered(
@@ -395,7 +392,7 @@ export async function runOutputGuardrails<
   await runGuardrailsWithTripwire({
     state,
     guardrails,
-    guardrailArgs,
+    getGuardrailArgs: () => guardrailArgs,
     resultsTarget: state._outputGuardrailResults,
     onTripwire: (result) => {
       throw new OutputGuardrailTripwireTriggered(

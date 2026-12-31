@@ -10,7 +10,7 @@ import {
   runInputGuardrails,
 } from '../runner/guardrails';
 import {
-  formatGuardrailText,
+  formatGuardrailInput,
   getPreparedPendingInputItem,
 } from '../runner/turnPreparation';
 import { getAgentInputItemKey, toAgentInputList } from '../runner/items';
@@ -157,7 +157,10 @@ export class LiveInput {
         await batch.checkStaged();
       } else if (checks.length) {
         const check = (input: string | AgentInputItem[]) =>
-          runInputGuardrails(state, checks, { input, onErrorObserved });
+          runInputGuardrails(state, checks, {
+            getInput: () => formatGuardrailInput(input, format),
+            onErrorObserved,
+          });
         // A filter can leave a live occurrence pending for the next agent.
         // Only ordinary or restored RunState input is checked as an array.
         let start = 0;
@@ -168,7 +171,7 @@ export class LiveInput {
           if (start < index)
             await check(structuredClone(staged.slice(start, index)));
           if (signal?.aborted) return false;
-          await check(formatGuardrailText(text, format));
+          await check(text);
           start = index + 1;
         }
         if (signal?.aborted) return false;
@@ -176,7 +179,7 @@ export class LiveInput {
           await check(structuredClone(staged.slice(start)));
         for (const text of batch.messages) {
           if (signal?.aborted) return false;
-          await check(formatGuardrailText(text, format));
+          await check(text);
         }
       }
       if (signal?.aborted) return false;
