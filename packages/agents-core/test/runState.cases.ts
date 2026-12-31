@@ -1897,6 +1897,8 @@ export function registerRunStateCoreTests(): void {
       const child = (count: z.ZodNumber, value: z.ZodNumber | z.ZodString) =>
         new Agent({
           name: 'Shared',
+          // Pin the model so only the released tool schemas decide the order.
+          model: 'gpt-6-luna',
           tools: [
             tool({
               name: 'book',
