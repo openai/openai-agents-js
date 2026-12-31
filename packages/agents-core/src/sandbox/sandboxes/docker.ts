@@ -1,3 +1,4 @@
+import { snapshotSpecForSave } from '../internal/snapshotPersistence';
 import { listingLimits } from '../internal/directoryListing';
 import { UserError } from '../../errors';
 import type {
@@ -1659,6 +1660,10 @@ export class DockerSandboxClient implements SandboxClient<
     return inspection.reusable;
   }
 
+  [snapshotSpecForSave](state: DockerSandboxSessionState) {
+    return state.snapshotSpec ?? this.options.snapshot ?? null;
+  }
+
   async serializeSessionState(
     state: DockerSandboxSessionState,
     options: SandboxSessionSerializationOptions = {},
@@ -1673,7 +1678,7 @@ export class DockerSandboxClient implements SandboxClient<
       state.environment,
     );
     const stateGeneration = captureSandboxStateGeneration(state);
-    const snapshotSpec = state.snapshotSpec ?? this.options.snapshot ?? null;
+    const snapshotSpec = this[snapshotSpecForSave](state);
     attachDockerSnapshotExcludedPaths(state);
     const snapshot = await persistLocalSnapshot(
       'DockerSandboxClient',

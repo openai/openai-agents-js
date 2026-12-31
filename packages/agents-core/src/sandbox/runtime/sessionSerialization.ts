@@ -1,5 +1,6 @@
 import logger, { logModelAndToolActionWarning } from '../../logger';
 import type { SandboxClient, SandboxClientOptions } from '../client';
+import { assertDistinctSnapshotIds } from '../internal/snapshotPersistence';
 import type { Manifest } from '../manifest';
 import {
   assertSandboxSessionStateUsable,
@@ -167,6 +168,17 @@ export async function serializeSandboxRuntimeState(args: {
     if (!unstartedSessions?.has(session)) {
       delete sessionsByAgent[currentAgentKey];
     }
+  }
+
+  // A caller-provided session is one workspace, even when an inactive
+  // handoff alias still references its previous checkpoint.
+  if (ownedSessionAgentKeys.size > 0) {
+    assertDistinctSnapshotIds(
+      client,
+      plansBySession.keys(),
+      sessionsByAgent,
+      unstartedSessions,
+    );
   }
 
   for (const plans of plansBySession.values()) {
