@@ -20,6 +20,7 @@ import {
   DEFAULT_AUTO_SKIP,
   describeFailure,
   getConditionalAutoSkipReason,
+  getExampleTimeoutMs,
 } from './run-example-starts.mjs';
 
 const repositoryRoot = path.resolve(
@@ -37,6 +38,25 @@ async function pathExists(filePath) {
 }
 
 describe('repository workflow contracts', () => {
+  it('allows longer sandbox memory runs while honoring explicit timeouts', () => {
+    for (const scriptName of [
+      'start:memory-generation',
+      'start:memory-multi-agent-multiturn',
+    ]) {
+      const start = { packageName: 'sandbox', scriptName };
+      expect(getExampleTimeoutMs(start, {})).toBe(600_000);
+      expect(
+        getExampleTimeoutMs(start, { EXAMPLES_EXECA_TIMEOUT_MS: '300000' }),
+      ).toBe(300_000);
+    }
+    expect(
+      getExampleTimeoutMs(
+        { packageName: 'sandbox', scriptName: 'start:memory' },
+        {},
+      ),
+    ).toBe(300_000);
+  });
+
   it('reports timeouts, signals and exit codes without copying subprocess output', () => {
     expect(
       describeFailure({
@@ -75,6 +95,7 @@ describe('repository workflow contracts', () => {
 
   it('skips unsupported provider and process examples in automatic runs', () => {
     expect(DEFAULT_AUTO_SKIP).toContain('sandbox:start:cloudflare');
+    expect(DEFAULT_AUTO_SKIP).toContain('sandbox:start:daytona');
 
     expect([...CODEX_SANDBOX_AUTO_SKIP.keys()].sort()).toEqual([
       'agent-patterns:start:hosted-multi-agent',

@@ -126,6 +126,8 @@ export const DEFAULT_AUTO_SKIP = [
   'mcp:start:hosted-mcp-on-approval',
   // This remote worker can return an HTML provider restriction instead of the API response.
   'sandbox:start:cloudflare',
+  // Run Daytona manually with an active organization and available credits.
+  'sandbox:start:daytona',
   // Temporarily disabled due to the credential issues.
   'sandbox:start:vercel',
   // Depends on a local Codex binary that macOS may quarantine or remove.
@@ -576,6 +578,25 @@ export function describeFailure(error) {
   return details.join(', ');
 }
 
+export function getExampleTimeoutMs(start, environment = process.env) {
+  if (
+    start.packageName === 'financial-research-agent' ||
+    start.scriptName.includes('computer-use')
+  ) {
+    return 600_000;
+  }
+
+  const configured = Number(environment.EXAMPLES_EXECA_TIMEOUT_MS);
+  if (configured) return configured;
+
+  // Allow time for memory consolidation or multiple agents to finish their turns.
+  const name = getStartName(start);
+  return name === 'sandbox:start:memory-generation' ||
+    name === 'sandbox:start:memory-multi-agent-multiturn'
+    ? 600_000
+    : 300_000;
+}
+
 const runStarts = async (
   starts,
   dryRun,
@@ -591,8 +612,6 @@ const runStarts = async (
   let unexpected = 0;
   let expectedFailures = 0;
   let validationUnknown = 0;
-  const baseTimeoutMs =
-    Number(process.env.EXAMPLES_EXECA_TIMEOUT_MS) || 300_000;
   const concurrency = Math.max(
     1,
     Number(process.env.EXAMPLES_CONCURRENCY) || 4,
@@ -749,13 +768,6 @@ const runStarts = async (
             console.log(`   ${label}`);
           }
 
-          const timeout =
-            start.packageName === 'financial-research-agent'
-              ? 600_000
-              : start.scriptName.includes('computer-use')
-                ? 600_000
-                : baseTimeoutMs;
-
           const childEnv = { ...process.env };
           if (interactiveMode === 'auto' && start.tags.has('interactive')) {
             childEnv.AUTO_APPROVE_HITL ??= '1';
@@ -786,7 +798,7 @@ const runStarts = async (
                 stdio: 'pipe',
                 input: autoInput,
                 env: childEnv,
-                timeout,
+                timeout: getExampleTimeoutMs(start),
               },
             );
             if (child.stdout) {
