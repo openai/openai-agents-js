@@ -1,7 +1,15 @@
+import { pathToFileURL } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright';
-import type { Computer } from '@openai/agents';
+import {
+  type Computer,
+  getDefaultOpenAIClient,
+  ModelTimeoutError,
+  OpenAIResponsesModel,
+} from '@openai/agents';
+import OpenAI from 'openai';
 
 const HEADLESS = process.env.COMPUTER_USE_HEADLESS !== '0';
+// If you change the task or page, update WEATHER_PROMPT and checkForecastTarget together.
 const START_URL = process.env.COMPUTER_USE_START_URL;
 const DEMO_PAGE_HTML = `<!doctype html>
 <html>
@@ -55,6 +63,37 @@ export const AGENT_INSTRUCTIONS =
   'You are a helpful agent. Use the browser computer tool to inspect web pages.';
 export const WEATHER_PROMPT =
   'Use the browser computer tool to click the Refresh forecast button, then summarize the Tokyo weather shown on the page.';
+
+export function isComputerUseCli(moduleUrl: string): boolean {
+  return !!process.argv[1] && moduleUrl === pathToFileURL(process.argv[1]).href;
+}
+
+export function weatherModelOptions(isCli: boolean) {
+  // An explicit Responses model bypasses the caller's model provider.
+  const configured = getDefaultOpenAIClient();
+  if (!configured && !isCli) {
+    throw new Error(
+      'Call setDefaultOpenAIClient() with the intended screenshot destination before running an imported computer use example.',
+    );
+  }
+  // A client or runner retry could resend a screenshot after the page changes.
+  const client =
+    configured?.withOptions({ maxRetries: 0 }) ?? new OpenAI({ maxRetries: 0 });
+  return {
+    model: new OpenAIResponsesModel(client, 'gpt-6.1-terra'),
+    modelSettings: {
+      toolChoice: 'required',
+      timeoutMs: 30_000,
+      retry: { maxRetries: 0 },
+    },
+  };
+}
+
+export function handleComputerUseError(error: unknown): never {
+  // Model timeouts carry the run state, which can include screenshots.
+  console.error(error instanceof ModelTimeoutError ? error.message : error);
+  process.exit(1);
+}
 
 const CUA_KEY_TO_PLAYWRIGHT_KEY: Record<string, string> = {
   '/': 'Divide',
@@ -158,7 +197,6 @@ export class LocalPlaywrightComputer implements Computer {
         console.warn('networkidle wait timed out; retrying with load state');
         await this._page.waitForLoadState('load', { timeout: 15000 });
       }
-      // One retry of the screenshot to reduce transient failures.
       const buf = await this._page.screenshot({ fullPage: false });
       return Buffer.from(buf).toString('base64');
     } catch (err) {
@@ -167,21 +205,40 @@ export class LocalPlaywrightComputer implements Computer {
     }
   }
 
+  private async checkForecastTarget(x: number, y: number): Promise<void> {
+    // The page can change while the model decides or a person reviews the action.
+    const target = this.page.getByRole('button', {
+      name: 'Refresh forecast',
+      exact: true,
+    });
+    const matches = await target.evaluateAll(
+      (buttons, point) =>
+        buttons.length === 1 &&
+        buttons[0].contains(document.elementFromPoint(point.x, point.y)),
+      { x, y },
+    );
+    if (!matches) {
+      throw new Error('The click does not target the Refresh forecast button.');
+    }
+  }
+
   async click(
     x: number,
     y: number,
     button: 'left' | 'right' | 'wheel' | 'back' | 'forward' = 'left',
   ): Promise<void> {
-    console.log(`Clicking at (${x}, ${y})`);
     if (button === 'back' || button === 'forward') {
       throw new Error(`Unsupported Playwright mouse button: ${button}`);
     }
+    await this.checkForecastTarget(x, y);
+    console.log(`Clicking at (${x}, ${y})`);
     await this.page.mouse.click(x, y, {
       button: button === 'wheel' ? 'middle' : button,
     });
   }
 
   async doubleClick(x: number, y: number): Promise<void> {
+    await this.checkForecastTarget(x, y);
     console.log('doubleClick');
     await this.page.mouse.dblclick(x, y);
   }

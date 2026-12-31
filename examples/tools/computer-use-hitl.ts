@@ -1,11 +1,15 @@
 import {
   AGENT_INSTRUCTIONS,
   WEATHER_PROMPT,
+  handleComputerUseError,
+  isComputerUseCli,
   LocalPlaywrightComputer,
+  weatherModelOptions,
 } from './playwrightComputer';
 import { createInterface } from 'node:readline/promises';
-import { pathToFileURL } from 'node:url';
 import { Agent, run, withTrace, computerTool } from '@openai/agents';
+
+const isCli = isComputerUseCli(import.meta.url);
 
 const AUTO_APPROVE_HITL = process.env.AUTO_APPROVE_HITL === '1';
 async function confirm(question: string): Promise<boolean> {
@@ -38,13 +42,13 @@ function describe(value: unknown): string {
 export async function singletonComputer() {
   // If your app never runs multiple computer using agents at the same time,
   // you can create a singleton computer and use it in all your agents.
+  const modelOptions = weatherModelOptions(isCli);
   const computer = await new LocalPlaywrightComputer().init();
   try {
     const agent = new Agent({
       name: 'Browser user',
-      model: 'gpt-6.1-terra',
+      ...modelOptions,
       instructions: AGENT_INSTRUCTIONS,
-      modelSettings: { toolChoice: 'required' },
       tools: [
         computerTool({
           computer,
@@ -73,9 +77,8 @@ export async function computerPerRequest() {
   // you can create a computer per request.
   const agent = new Agent({
     name: 'Browser user',
-    model: 'gpt-6.1-terra',
+    ...weatherModelOptions(isCli),
     instructions: AGENT_INSTRUCTIONS,
-    modelSettings: { toolChoice: 'required' },
     tools: [
       computerTool({
         // initialize a new computer for each run and dispose it after the run is complete
@@ -129,23 +132,14 @@ async function runWithHitl(agent: Agent<unknown, any>, input: string) {
   return result;
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isCli) {
   const mode = (process.argv[2] ?? '').toLowerCase();
 
   if (mode === 'singleton') {
     // Choose singleton mode for cases where concurrent runs are not expected.
-    singletonComputer().catch((error) => {
-      console.error(error);
-      process.exit(1);
-    });
+    singletonComputer().catch(handleComputerUseError);
   } else {
     // Default to per-request mode to avoid sharing state across runs.
-    computerPerRequest().catch((error) => {
-      console.error(error);
-      process.exit(1);
-    });
+    computerPerRequest().catch(handleComputerUseError);
   }
 }

@@ -103,6 +103,16 @@ GA computer calls can contain batched `actions[]` in a single `computer_call`. T
 
 Use `needsApproval` when high-impact computer actions should pause for user review, and `onSafetyCheck` when you want to acknowledge or reject the pending safety checks reported for a computer call. For model-side guidance and migration details, see the official [OpenAI computer use guide](https://developers.openai.com/api/docs/guides/tools-computer-use/) and its [migration note](https://developers.openai.com/api/docs/guides/tools-computer-use/#migration-from-computer-use-preview).
 
+##### Check the current click target
+
+The page can change while the model considers a screenshot, while a person reviews an action, or between actions in a batch. Even after approval and any safety checks, verify the current target in your `Computer` implementation immediately before acting.
+
+The [Playwright examples](https://github.com/openai/openai-agents-js/blob/main/examples/tools/playwrightComputer.ts) allow a click or double-click only when exactly one button has the accessible name "Refresh forecast" and the requested coordinates hit that button or one of its descendants. If you set `COMPUTER_USE_START_URL` or change the task, adapt both the prompt and the check to your page. For example, if rows can change order, verify the record ID as well as the button label. The page can still change between the check and the click.
+
+A retry can resend the same screenshot. The examples set `modelSettings.timeoutMs` to `30_000` to [limit each model request attempt](/openai-agents-js/guides/models#model-call-timeouts). They disable [runner retries](/openai-agents-js/guides/models#model-retries) with `modelSettings.retry.maxRetries` set to `0` and ordinary HTTP retries with `maxRetries: 0` on the OpenAI client. Authentication can still cause a resend. For example, with legacy subject-token workload identity, the client can refresh the token and send the request again once after an HTTP 401 response.
+
+When you import the human-in-the-loop example, call `setDefaultOpenAIClient()` with the client you want to use for screenshot requests before calling `singletonComputer()` or `computerPerRequest()`. Without a default client, both functions stop before opening the browser. The examples use an explicit HTTP Responses model, so the client takes precedence over any model provider. Calling `setDefaultModelProvider()` or `setDefaultOpenAIKey()` alone is insufficient. Both examples set `maxRetries: 0` on a copy of the configured client. Only direct CLI runs use the environment when no client is configured.
+
 ##### Pending computer safety checks
 
 The Responses API can include `pending_safety_checks` in a `computer_call` to flag concerns for your application to review. Each check has an `id` and optional `code` and `message` fields that describe the type of concern and provide details. These checks come from the API. See the [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create) for `pending_safety_checks` and `acknowledged_safety_checks`, and the [computer-use safety guidance](https://developers.openai.com/api/docs/guides/tools-computer-use#run-safely) for application-level precautions.
