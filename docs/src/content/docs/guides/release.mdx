@@ -22,6 +22,10 @@ We will increment `Z` for non-breaking changes:
 - Changes to private interfaces
 - Updates to beta features
 
+## Default model updates
+
+The SDK may update the [built-in default model for agents](/openai-agents-js/guides/models/#default-model) in a patch or minor release when the new model offers equivalent capabilities and the SDK honors existing settings. Model outputs, cost, and latency can vary. To control when your application switches models, set `model` on each agent or set `OPENAI_DEFAULT_MODEL` before starting your application.
+
 ## Versioning sub-packages
 
 The main `@openai/agents` package is comprised of multiple sub-packages that can be used independently. At the moment the versions of the packages are linked, meaning if one package receives a version increase, so do the others. We might change this strategy as we move to `1.0.0`.
