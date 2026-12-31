@@ -1128,7 +1128,7 @@ export function stripStrictNullsForZodSchema(
     return undefined;
   }
   if (value === null) {
-    if (optional && !nullable && !zodSchemaAccepts(inner, null)) {
+    if (optional && !nullable && !zodSchemaAllowsNull(inner)) {
       return undefined;
     }
     return value;
@@ -1332,6 +1332,85 @@ function readZodUnionOptions(
   }
 
   return [];
+}
+
+// Inspect declarations in order without parsing individual branches. If a
+// visited branch needs runtime validation, let Zod evaluate the whole field once.
+function zodSchemaAllowsNull(schema: unknown): boolean {
+  let needsValidation = false;
+
+  function declaresNull(node: unknown): boolean {
+    const type = readZodType(node);
+    const def = readZodDefinition(node);
+    if (def?.coerce === true) return false;
+    if (
+      type &&
+      [
+        'number',
+        'string',
+        'boolean',
+        'object',
+        'array',
+        'tuple',
+        'record',
+        'enum',
+        'nativeenum',
+      ].includes(type)
+    ) {
+      return false;
+    }
+
+    if (Array.isArray(def?.checks) && def.checks.length > 0) {
+      needsValidation = true;
+    }
+    if (type === 'union' || type === 'discriminatedunion') {
+      // An exclusive union requires exactly one matching branch.
+      if (def?.inclusive === false) needsValidation = true;
+      return readZodUnionOptions(def).some(declaresNull);
+    }
+    if (type === 'intersection') {
+      // Merging coerced outputs can throw before a later union branch runs,
+      // even if neither operand explicitly declares null.
+      needsValidation = true;
+      return declaresNull(def?.left) && declaresNull(def?.right);
+    }
+    if (type === 'literal') {
+      return (
+        def?.value === null ||
+        (Array.isArray(def?.values) && def.values.includes(null))
+      );
+    }
+    if (
+      type === 'nullable' ||
+      type === 'null' ||
+      type === 'any' ||
+      type === 'unknown'
+    ) {
+      return true;
+    }
+    if (type === 'branded') {
+      // Zod v3 stores the branded input in type instead of innerType.
+      return declaresNull(def?.type);
+    }
+    if (def?.innerType && type !== 'catch') {
+      return declaresNull(def.innerType);
+    }
+    // Zod v3 refinements can reject null but cannot make an input nullable.
+    // Other opaque nodes, such as preprocessors, may accept it dynamically.
+    if (
+      type === 'effects' &&
+      isRecord(def?.effect) &&
+      def.effect.type === 'refinement'
+    ) {
+      if (!declaresNull(def.schema)) return false;
+    }
+    needsValidation = true;
+    return true;
+  }
+
+  return (
+    declaresNull(schema) && (!needsValidation || zodSchemaAccepts(schema, null))
+  );
 }
 
 function zodSchemaAccepts(schema: unknown, value: unknown): boolean {

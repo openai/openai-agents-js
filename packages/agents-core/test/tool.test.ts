@@ -750,6 +750,208 @@ describe('Tool', () => {
     expect(execute.mock.calls[0]?.[0]).toStrictEqual(visit);
   });
 
+  it('omits synthetic nulls before coercing optional Zod parameters', async () => {
+    const execute = vi.fn((_input: unknown) => 'ok');
+    const search = tool({
+      name: 'search',
+      description: 'Search with optional filters.',
+      parameters: z.object({
+        limit: z.coerce.number().optional(),
+        query: z.coerce.string().optional(),
+        archived: z.coerce.boolean().optional(),
+        offset: z.coerce.number().nullable().optional(),
+      }),
+      execute,
+    });
+
+    expect(search.parameters).toMatchObject({
+      properties: {
+        limit: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+      },
+      required: ['limit', 'query', 'archived', 'offset'],
+    });
+    const invoke = (input: unknown) =>
+      search.invoke(new RunContext(), JSON.stringify(input));
+    await invoke({ limit: null, query: null, archived: null, offset: null });
+    expect(execute.mock.calls[0]?.[0]).toStrictEqual({ offset: null });
+
+    const supplied = { limit: 0, query: '', archived: false, offset: 1 };
+    await invoke(supplied);
+    expect(execute.mock.calls[1]?.[0]).toStrictEqual(supplied);
+  });
+
+  const coercedOrNull = z.union([z.coerce.number(), z.null()]);
+  const conflictingIntersection = z.intersection(
+    coercedOrNull,
+    z.union([z.number(), z.null()]),
+  );
+
+  it.each([
+    ['union', z.union([z.coerce.number(), z.boolean()]), {}],
+    [
+      'union with a prefault applied on omission',
+      z.union([z.coerce.number().prefault(10), z.boolean()]),
+      { x: 10 },
+    ],
+    [
+      'nested union',
+      z.union([z.union([z.coerce.number(), z.boolean()]), z.string()]),
+      {},
+    ],
+    ['intersection', z.intersection(z.coerce.number(), z.coerce.number()), {}],
+    ['intersection with conflicting outputs', conflictingIntersection, {}],
+    [
+      'intersection with matching outputs',
+      z.intersection(coercedOrNull, coercedOrNull),
+      { x: 0 },
+    ],
+    ['exclusive union', z.xor([z.coerce.number(), z.literal(null)]), {}],
+    [
+      'conflicting coercions before null',
+      z.union([
+        z.intersection(
+          z.union([z.coerce.number(), z.boolean()]),
+          z.union([z.number(), z.coerce.boolean()]),
+        ),
+        z.string().nullable(),
+      ]),
+      {},
+    ],
+    [
+      'conflicting intersection before null',
+      z.union([conflictingIntersection, z.string().nullable()]),
+      {},
+    ],
+    [
+      'conflicting intersection after null',
+      z.union([z.string().nullable(), conflictingIntersection]),
+      { x: null },
+    ],
+    [
+      'nullable intersection',
+      z.intersection(z.number().nullable(), z.number().nullable()),
+      { x: null },
+    ],
+    [
+      'nested refinement',
+      z.union([
+        z.union([z.string(), z.null()]).refine((value) => value !== null),
+        z.boolean(),
+      ]),
+      {},
+    ],
+    [
+      'union with a preprocessor',
+      z.union([
+        z.preprocess(
+          (value) => (typeof value === 'string' ? value.trim() : value),
+          z.string().nullable(),
+        ),
+        z.boolean(),
+      ]),
+      { x: null },
+    ],
+    ['null first', z.union([z.null(), z.coerce.number()]), { x: null }],
+    ['null last', coercedOrNull, { x: 0 }],
+    [
+      'refined nullable member',
+      z.union([
+        z
+          .string()
+          .nullable()
+          .refine((v) => v !== null),
+        z.boolean(),
+      ]),
+      {},
+    ],
+    [
+      'member with a fallback',
+      z.union([z.string().catch('none'), z.boolean()]),
+      { x: 'none' },
+    ],
+  ] as const)(
+    'respects declared nullability for an optional Zod %s',
+    async (_, field, expected) => {
+      const execute = vi.fn((_input: unknown) => 'ok');
+      const probe = tool({
+        name: 'probe',
+        description: 'Check optional fields.',
+        parameters: z.object({ x: field.optional() }),
+        execute,
+      });
+
+      await probe.invoke(new RunContext(), '{"x":null}');
+      expect(execute.mock.calls[0]?.[0]).toStrictEqual(expected);
+    },
+  );
+
+  it('distinguishes omitted and explicitly nullable Zod v3 unions with a brand', async () => {
+    const number = zod3.coerce.number().brand<'Limit'>();
+    const execute = vi.fn((_input: unknown) => 'ok');
+    const probe = tool({
+      name: 'probe',
+      description: 'Check optional fields.',
+      parameters: zod3.object({
+        omitted: zod3.union([number, zod3.boolean()]).optional(),
+        declared: zod3.union([zod3.literal(null), number]).optional(),
+        rejected: zod3
+          .union([zod3.literal(null).refine(() => false), zod3.boolean()])
+          .optional(),
+      }) as any,
+      execute,
+    });
+
+    await probe.invoke(
+      new RunContext(),
+      '{"omitted":null,"declared":null,"rejected":null}',
+    );
+    expect(execute.mock.calls[0]?.[0]).toStrictEqual({ declared: null });
+  });
+
+  it('avoids probing refinements when union nullability is known', async () => {
+    const checkNumber = vi.fn(() => true);
+    const checkString = vi.fn(() => true);
+    const number = z.coerce.number().refine(checkNumber);
+    const string = z.coerce.string().refine(checkString);
+    const execute = vi.fn((_input: unknown) => 'ok');
+    const probe = tool({
+      name: 'probe',
+      description: 'Check optional fields.',
+      parameters: z.object({
+        omitted: z.union([number, string]).optional(),
+        declared: z.union([number, string, z.literal(null)]).optional(),
+      }),
+      execute,
+    });
+
+    await probe.invoke(new RunContext(), '{"omitted":null,"declared":null}');
+    expect(execute.mock.calls[0]?.[0]).toStrictEqual({ declared: 0 });
+    expect(checkNumber).toHaveBeenCalledTimes(1);
+    expect(checkString).not.toHaveBeenCalled();
+  });
+
+  it('leaves lazy union branches that Zod skips unevaluated during normalization', async () => {
+    const checkNull = vi.fn(() => true);
+    const execute = vi.fn((_input: unknown) => 'ok');
+    const probe = tool({
+      name: 'probe',
+      description: 'Check optional fields.',
+      parameters: z.object({
+        x: z
+          .union([
+            z.coerce.number(),
+            z.lazy(() => z.literal(null).refine(checkNull)),
+          ])
+          .optional(),
+      }),
+      execute,
+    });
+
+    await probe.invoke(new RunContext(), '{"x":null}');
+    expect(execute.mock.calls[0]?.[0]).toStrictEqual({ x: 0 });
+    expect(checkNull).not.toHaveBeenCalled();
+  });
+
   it('preserves array length without evaluating item defaults again', () => {
     const defaultName = vi.fn(() => 'guest');
     const t = tool({
