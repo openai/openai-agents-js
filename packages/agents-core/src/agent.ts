@@ -20,7 +20,9 @@ import {
   type MCPToolErrorFunction,
 } from './mcp';
 import type { Model, ModelSettings, Prompt } from './model';
+import { sharedRegistry } from './utils/sharedRegistry';
 import {
+  getDefaultModelSelection,
   getDefaultModelSettings,
   isGpt5OrNewerReasoningModel,
   isGpt5OrNewerDefault,
@@ -520,17 +522,17 @@ export type AgentOptions<
     Partial<AgentConfiguration<TContext, TOutput>>
 >;
 
-function getInitialModelSettingsForAgentModel(
-  model: string | Model | undefined,
-): ModelSettings {
-  if (model === undefined || model === Agent.DEFAULT_MODEL_PLACEHOLDER) {
-    return getDefaultModelSettings();
-  }
-  if (typeof model === 'string' && model !== Agent.DEFAULT_MODEL_PLACEHOLDER) {
-    return getDefaultModelSettings(model);
-  }
-  return {};
-}
+// Capture selection at construction. A settings helper or a later change
+// to the environment cannot establish which defaults the agent used.
+/** @internal */
+export const configuredModelSettings = sharedRegistry(
+  'configuredModelSettings',
+  () =>
+    new WeakMap<
+      Agent<any, any>,
+      'environment' | { settings: ModelSettings; text: ModelSettings['text'] }
+    >(),
+);
 
 /**
  * An agent is an AI model configured with instructions, tools, guardrails, handoffs and more.
@@ -649,9 +651,14 @@ export class Agent<
     this.model = config.model ?? '';
     this._modelSettingsExplicitlyConfigured =
       config.modelSettings !== undefined;
+    const selection = getDefaultModelSelection();
+    const explicitModel =
+      config.model !== undefined &&
+      config.model !== Agent.DEFAULT_MODEL_PLACEHOLDER;
+    const model = explicitModel ? config.model : selection.model;
     this.modelSettings =
       config.modelSettings ??
-      getInitialModelSettingsForAgentModel(config.model);
+      (typeof model === 'string' ? getDefaultModelSettings(model) : {});
     this.tools = config.tools ?? [];
     this._toolsExplicitlyConfigured = config.tools !== undefined;
     this.mcpServers = config.mcpServers ?? [];
@@ -700,6 +707,15 @@ export class Agent<
     ) {
       // Avoid applying reasoning-family defaults to an unrelated model.
       this.modelSettings = {};
+    }
+
+    if (selection.configured) {
+      configuredModelSettings.set(this, 'environment');
+    } else if (explicitModel && !this._modelSettingsExplicitlyConfigured) {
+      configuredModelSettings.set(this, {
+        settings: this.modelSettings,
+        text: this.modelSettings.text,
+      });
     }
 
     // --- Runtime warning for handoff output type compatibility ---

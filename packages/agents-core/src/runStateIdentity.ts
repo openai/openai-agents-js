@@ -1,6 +1,6 @@
 import { getRunStateParameters } from './utils/tools';
 import { catalogOf } from './skills/catalog';
-import { Agent } from './agent';
+import { Agent, configuredModelSettings } from './agent';
 import { getGraphSource } from './agentToolSourceRegistry';
 import {
   getDeclaredHandoffTargets,
@@ -332,8 +332,10 @@ function enqueueGraphChildren(
 // Bound the released signature across all registration orders. Sorting
 // the fixed projections in both directions gives the extrema without
 // enumerating permutations. A mutable field ends both known prefixes.
-function approvalOrderBounds(agent: Agent<any, any>, skills: boolean) {
-  const fields = getAgentIdentityFields(agent, skills);
+function approvalOrderBounds(
+  fields: ReturnType<typeof getAgentIdentityFields>,
+  unknownReasoning = false,
+) {
   let low = '';
   let high = '';
   for (const [key, value] of Object.entries(fields).sort(compareIdentityKeys)) {
@@ -341,6 +343,20 @@ function approvalOrderBounds(agent: Agent<any, any>, skills: boolean) {
     const field = JSON.stringify(key) + ':';
     low += field;
     high += field;
+    if (key === 'modelSettings' && unknownReasoning) {
+      // v0.25.0 included reasoning. Conditional defaults can add or omit
+      // the entire suffix, so only settings before reasoning prove order.
+      const prefix = stableStringify(
+        Object.fromEntries(
+          Object.entries(value as object).filter(
+            ([name]) => name.localeCompare('reasoning') < 0,
+          ),
+        ),
+      );
+      // The suffix can start at reasoning or the object can end here.
+      const start = prefix === '{}' ? '{' : prefix.slice(0, -1) + ',';
+      return { low: low + start + '"reasoning":', high: high + prefix };
+    }
     if (Array.isArray(value) && value.length) {
       if (key === 'handoffs' || key === 'tools') {
         const entries = value.map(stableStringify).sort();
@@ -372,18 +388,52 @@ function strictlyBefore(high: string, low: string) {
   return high < low && !low.startsWith(high);
 }
 
-export function markUnstableApprovalIds(identities: AgentIdentityMap) {
-  type Bounds = ReturnType<typeof approvalOrderBounds>;
+function ownerBounds(agent: Agent<any, any>, skills: boolean) {
+  const fields = getAgentIdentityFields(agent, skills);
+  const current = approvalOrderBounds(fields);
+  const configured = configuredModelSettings.get(agent);
+  // Replacing the settings or overwriting them with a full defaults copy
+  // breaks the association with the explicitly selected model.
+  if (
+    configured === 'environment' ||
+    (configured?.settings === agent.modelSettings &&
+      configured.text === agent.modelSettings.text)
+  )
+    return { current, ...current, unknownReasoning: false };
+
+  return {
+    current,
+    ...approvalOrderBounds(fields, true),
+    unknownReasoning: true,
+  };
+}
+
+export function markUnstableApprovalIds(
+  identities: AgentIdentityMap,
+  checkApprovals = true,
+) {
+  type Bounds = ReturnType<typeof ownerBounds>;
   const groups = new Map<string, Map<string, Bounds>>();
+  const uncertain = new Set<string>();
   const skills = Array.from(identities.byAgent.keys()).some(catalogOf);
+  // Relative IDs are allocated in current signature order, excluding the root.
   for (const id of identities.relativeApprovalOwners) {
     const agent = identities.byIdentity.get(id)!;
     const group = groups.get(agent.name) ?? new Map<string, Bounds>();
-    const bounds = approvalOrderBounds(agent, skills);
+    const bounds = ownerBounds(agent, skills);
     for (const [peerId, peer] of group) {
+      // Even clones sharing settings today could have had different summaries.
+      const maySwap =
+        (peer.unknownReasoning || bounds.unknownReasoning) &&
+        !strictlyBefore(peer.high, bounds.low);
+      if (maySwap) {
+        uncertain.add(peerId);
+        uncertain.add(id);
+      }
       if (
-        !strictlyBefore(bounds.high, peer.low) &&
-        !strictlyBefore(peer.high, bounds.low)
+        maySwap ||
+        (checkApprovals &&
+          !strictlyBefore(peer.current.high, bounds.current.low))
       ) {
         identities.unresolvedApprovalIds.add(peerId);
         identities.unresolvedApprovalIds.add(id);
@@ -392,6 +442,7 @@ export function markUnstableApprovalIds(identities: AgentIdentityMap) {
     group.set(id, bounds);
     groups.set(agent.name, group);
   }
+  return uncertain;
 }
 
 function getAgentIdentitySignature(

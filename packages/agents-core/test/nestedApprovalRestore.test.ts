@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { removeAllTools } from '../src/extensions';
 import { FakeShell } from './stubs';
+import { UncertainAppendSession } from './fixtures/sessionWriteRecovery';
 import {
   Agent,
   attachClientToolSearchExecutor,
+  getDefaultModelSettings,
   handoff,
   type ClientToolSearchExecutor,
   type ModelRequest,
@@ -122,6 +124,354 @@ describe('nested approval restoration', () => {
     });
     return { manager, model, east, west };
   }
+
+  it.each([
+    'shared',
+    'fixed',
+    'configured',
+    'configured effort',
+    'pinned',
+    'pinned override',
+    'pinned replacement',
+    'replaced',
+    'summary',
+    'guarded summary',
+    'fallback',
+    'in-place fallback',
+    'guarded fallback',
+    'literal fallback',
+    'stable',
+  ] as const)(
+    'checks v0.25.0 approval ownership without changing new keys (%s)',
+    async (route) => {
+      const fallback = route.endsWith('fallback');
+      function graph() {
+        function desk(settings?: { store: boolean } | { maxTokens: number }) {
+          const execute = vi.fn(async () => 'checked');
+          const agent = new Agent({
+            name: 'desk',
+            model: route.startsWith('pinned') ? 'gpt-6-luna' : undefined,
+            modelSettings: settings,
+            tools: [
+              tool({
+                name: 'check_status',
+                description: 'Check status',
+                parameters: z.object({}),
+                needsApproval: true,
+                execute,
+              }),
+            ],
+          });
+          return { agent, execute };
+        }
+        const a = desk();
+        const keepDefaults =
+          route === 'pinned' || route === 'pinned replacement';
+        const b = keepDefaults
+          ? desk()
+          : desk(route === 'stable' ? { maxTokens: 512 } : { store: false });
+        if (keepDefaults) b.agent.modelSettings.store = false;
+        if (route === 'replaced') {
+          a.agent.model = b.agent.model = 'scripted';
+          a.agent.modelSettings = { ...a.agent.modelSettings };
+        } else if (route === 'pinned replacement') {
+          a.agent.modelSettings = getDefaultModelSettings();
+        } else if (fallback) {
+          const base =
+            route === 'literal fallback'
+              ? { reasoning: { effort: 'low' as const } }
+              : getDefaultModelSettings('gpt-6-astra');
+          const defaults = a.agent.modelSettings;
+          if (route === 'fallback') {
+            a.agent.modelSettings = { ...base, ...defaults };
+          } else {
+            if (route === 'in-place fallback' || defaults.reasoning)
+              Object.assign(base, defaults);
+            a.agent.modelSettings = base;
+          }
+        } else if (route === 'summary' || route === 'guarded summary') {
+          const settings = a.agent.modelSettings;
+          if (route === 'summary') settings.reasoning ??= {};
+          if (settings.reasoning) settings.reasoning.summary = 'auto';
+          b.agent.modelSettings = {
+            reasoning: { effort: 'none', summary: 'detailed' },
+          };
+        }
+        if (fallback || route === 'configured effort') {
+          b.agent.modelSettings = { reasoning: { effort: 'medium' } };
+        }
+        const root = new Agent({
+          name: 'root',
+          handoffs: [
+            handoff(a.agent, { toolNameOverride: 'select' }),
+            handoff(b.agent, {
+              toolNameOverride: route === 'fixed' ? 'other' : 'select',
+              isEnabled: false,
+            }),
+          ],
+        });
+        return { root, a, b };
+      }
+      const model = new ScriptedModel([
+        [call('select', 'go')],
+        [call('check_status', 'pending')],
+        [message('Done')],
+      ]);
+      const runner = new Runner({
+        tracingDisabled: true,
+        modelProvider: { getModel: async () => model },
+      });
+      try {
+        const configured =
+          route === 'configured'
+            ? 'gpt-6-luna'
+            : route === 'configured effort'
+              ? 'gpt-6-astra'
+              : undefined;
+        // Recreate the released settings and assert the key observed on v0.25.0.
+        vi.stubEnv('OPENAI_DEFAULT_MODEL', configured ?? 'gpt-5.6-luna');
+        const released = graph();
+        const paused = await runner.run(released.root, 'Start');
+        const saved = paused.state.toString();
+        expect(JSON.parse(saved).currentAgent.identity ?? 'desk').toBe(
+          route === 'configured' ||
+            route === 'stable' ||
+            route === 'pinned' ||
+            route === 'pinned override' ||
+            fallback
+            ? 'desk#2'
+            : 'desk',
+        );
+        vi.stubEnv('OPENAI_DEFAULT_MODEL', configured);
+        const { root, a, b } = graph();
+        const direct = new RunState(new RunContext(), 'Start', root, 3);
+        direct.setCurrentAgent(a.agent);
+        expect(JSON.parse(direct.toString()).currentAgent.identity).toBe(
+          fallback || route === 'configured effort' ? undefined : 'desk#2',
+        );
+        // The restore environment need not match the construction environment.
+        vi.stubEnv(
+          'OPENAI_DEFAULT_MODEL',
+          configured ? undefined : 'gpt-6-luna',
+        );
+        const restore = RunState.fromString(root, saved);
+        if (
+          route === 'shared' ||
+          route === 'replaced' ||
+          route === 'pinned replacement' ||
+          route === 'pinned override' ||
+          route === 'summary' ||
+          route === 'guarded summary' ||
+          fallback
+        ) {
+          await expect(restore).rejects.toThrow(/ambiguous nested handoff/i);
+          await expect(
+            RunState.fromString(root, direct.toString()),
+          ).rejects.toThrow(/ambiguous nested handoff/i);
+          return;
+        }
+        const state = await restore;
+        if (configured) {
+          const restored = await RunState.fromString(root, direct.toString());
+          expect(restored.currentAgent).toBe(a.agent);
+        }
+        expect(state.currentAgent).toBe(a.agent);
+        const [request] = state.getInterruptions();
+        expect(request.agent).toBe(a.agent);
+        expect(state._toolUseTracker.hasUsedTools(a.agent)).toBe(true);
+        expect(state._toolUseTracker.hasUsedTools(b.agent)).toBe(false);
+        state.approve(request);
+        await runner.run(root, state);
+        expect(a.execute).toHaveBeenCalledOnce();
+        expect(b.execute).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('refuses an ordinal when only the new worker needs fallback settings', async () => {
+    function graph() {
+      const a = new Agent({
+        name: 'desk',
+        modelSettings: getDefaultModelSettings().reasoning
+          ? {}
+          : getDefaultModelSettings('gpt-5.6-luna'),
+      });
+      a.model = 'gpt-6-luna';
+      const b = new Agent({ name: 'desk', model: 'gpt-6-luna' });
+      const root = new Agent({ name: 'root', handoffs: [a, b] });
+      const state = new RunState(new RunContext(), 'Start', root, 3);
+      state.setCurrentAgent(a);
+      return { root, saved: state.toString() };
+    }
+    try {
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-5.6-luna');
+      const { saved } = graph();
+      expect(JSON.parse(saved).currentAgent.identity).toBe('desk#2');
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+      const current = graph();
+      expect(JSON.parse(current.saved).currentAgent.identity).toBeUndefined();
+      await expect(RunState.fromString(current.root, saved)).rejects.toThrow(
+        /ambiguous nested handoff/i,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not infer historical sharing from a clone with a conditional summary', async () => {
+    function graph() {
+      const settings = getDefaultModelSettings();
+      const a = new Agent({
+        name: 'desk',
+        modelSettings: settings,
+        resetToolChoice: false,
+      });
+      const b = a.clone({
+        resetToolChoice: true,
+        ...(settings.reasoning && {
+          modelSettings: {
+            ...settings,
+            reasoning: { ...settings.reasoning, summary: 'auto' },
+          },
+        }),
+      });
+      return { root: new Agent({ name: 'root', handoffs: [a, b] }), a };
+    }
+    try {
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-5.6-luna');
+      const { root, a } = graph();
+      const state = new RunState(new RunContext(), 'Start', root, 3);
+      state.setCurrentAgent(a);
+      const saved = state.toString();
+      expect(JSON.parse(saved).currentAgent.identity).toBe('desk#2');
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+      await expect(RunState.fromString(graph().root, saved)).rejects.toThrow(
+        /ambiguous nested handoff/i,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['fixed', 'shared'])(
+    'checks the saved recipient after cancellation filters out the %s handoff',
+    async (route) => {
+      const controller = new AbortController();
+      function graph(saving: boolean) {
+        const a = new Agent({ name: 'desk' });
+        const b = new Agent({ name: 'desk', modelSettings: { store: false } });
+        const root = new Agent({
+          name: 'root',
+          handoffs: [
+            handoff(a, {
+              toolNameOverride: 'select',
+              isEnabled: route === 'fixed' || saving,
+              inputFilter(data) {
+                controller.abort(new Error('stop'));
+                return { ...data, newItems: [] };
+              },
+            }),
+            handoff(b, {
+              toolNameOverride: route === 'fixed' ? 'other' : 'select',
+              isEnabled: route === 'fixed' || !saving,
+            }),
+          ],
+        });
+        return { root, a };
+      }
+      const runner = new Runner({
+        tracingDisabled: true,
+        model: new ScriptedModel([[call('select', 'go')], [message('Done')]]),
+      });
+      try {
+        vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-5.6-luna');
+        const released = graph(true);
+        const state = new RunState(new RunContext(), 'Start', released.root, 4);
+        await expect(
+          runner.run(released.root, state, { signal: controller.signal }),
+        ).rejects.toThrow('stop');
+        const saved = state.toString();
+        expect(JSON.parse(saved).currentStep.type).toBe('next_step_handoff');
+        vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+        const { root, a } = graph(false);
+        const restore = RunState.fromString(root, saved);
+        if (route === 'shared') {
+          await expect(restore).rejects.toThrow(/ambiguous nested handoff/i);
+        } else {
+          expect((await runner.run(root, await restore)).lastAgent).toBe(a);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('retains a fixed handoff owner through a filtered Session retry after an upgrade', async () => {
+    function graph() {
+      const owner = new Agent({ name: 'desk' });
+      const other = new Agent({
+        name: 'desk',
+        modelSettings: { store: false },
+      });
+      const root = new Agent({
+        name: 'root',
+        tools: [
+          tool({
+            name: 'confirm',
+            description: 'Confirm',
+            parameters: z.object({}),
+            needsApproval: true,
+            execute: async () => 'ok',
+          }),
+        ],
+        handoffs: [
+          handoff(owner, {
+            toolNameOverride: 'select',
+            inputFilter: (data) => data,
+          }),
+          handoff(other, { toolNameOverride: 'other' }),
+        ],
+      });
+      return { owner, root };
+    }
+    const session = new UncertainAppendSession();
+    const runner = new Runner({
+      tracingDisabled: true,
+      model: new ScriptedModel([
+        [call('confirm', 'approval'), call('select', 'go')],
+        [message('Done')],
+      ]),
+    });
+    try {
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', 'gpt-5.6-luna');
+      const released = graph();
+      const paused = await runner.run(released.root, 'Start', { session });
+      const pending = paused.state.toString();
+      paused.state.approve(paused.interruptions[0]);
+      session.failNextAppend('before');
+      await expect(
+        runner.run(released.root, paused.state, { session }),
+      ).rejects.toThrow();
+      const saved = paused.state.toString();
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+      const { owner, root } = graph();
+      // A fixed name alone does not prove the owner before the transfer runs.
+      await expect(RunState.fromString(root, pending)).rejects.toThrow(
+        /ambiguous nested handoff/i,
+      );
+      const state = await RunState.fromString(root, saved);
+      const result = await runner.run(root, state, { session });
+      expect(result.lastAgent).toBe(owner);
+      const transfer = result.newItems.find(
+        (item) => item.type === 'handoff_output_item',
+      );
+      expect(transfer?.targetAgent).toBe(owner);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it.each(['east', 'west'] as const)(
     'restores the pending %s tool by its fixed key after registration order changes',
@@ -3083,9 +3433,8 @@ describe('nested approval restoration', () => {
                 if (reverse) agent.tools.reverse();
               }
             } else {
-              agent.modelSettings = {
-                temperature: name === 'east' ? 0.2 : 0.8,
-              };
+              // Keep the configured model's settings while varying their order.
+              agent.modelSettings.temperature = name === 'east' ? 0.2 : 0.8;
             }
             return agent.asTool({
               toolName: name,

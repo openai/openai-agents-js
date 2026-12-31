@@ -7922,18 +7922,17 @@ function restoreRunContext<TContext>(
   const invocations = stateJson.context.approvalInvocations ?? [];
   // Prove both pending and retained owners at the importing boundary.
   // An unresolved parent request cannot become evidence inside a wrapper.
-  if (
-    identities?.relativeApprovalOwners.size &&
-    !(options.parentRequests && options.contextOverride)
-  ) {
-    if (mayHaveSearchedOwner(stateJson)) {
+  if (identities) {
+    const checkApprovals = !(options.parentRequests && options.contextOverride);
+    const uncertain = markUnstableApprovalIds(identities, checkApprovals);
+    if (
+      checkApprovals &&
+      identities.relativeApprovalOwners.size &&
+      mayHaveSearchedOwner(stateJson)
+    ) {
       for (const id of identities.relativeApprovalOwners)
         identities.unresolvedApprovalIds.add(id);
-    } else {
-      markUnstableApprovalIds(identities);
     }
-  }
-  if (identities) {
     bindApprovalOwners(
       initialAgent,
       stateJson,
@@ -7943,6 +7942,42 @@ function restoreRunContext<TContext>(
         ? options.contextOverride
         : undefined,
     );
+    // A direct setCurrentAgent checkpoint or tool history may have no pending
+    // approval. Only a proven saved route can clear an uncertain ordinal.
+    for (const id of uncertain) {
+      if (!identities.unresolvedApprovalIds.has(id)) uncertain.delete(id);
+    }
+    if (uncertain.size) {
+      const checkOwner = (ref: SerializedAgentReference) => {
+        if (uncertain.has(ref.identity ?? ref.name))
+          throwCurrentResponseOwnershipError('ambiguous nested handoff');
+      };
+      checkOwner(stateJson.currentAgent);
+      // Cancellation can leave a filtered transfer only in the next step.
+      if (stateJson.currentStep?.type === 'next_step_handoff')
+        checkOwner(stateJson.currentStep.newAgent);
+      // An interrupted turn records a registration, not a completed transfer.
+      // Its name and current enablement cannot prove the saved recipient.
+      if (stateJson.currentStep?.type === 'next_step_interruption') {
+        for (const { targetAgent } of stateJson.lastProcessedResponse
+          ?.handoffs ?? []) {
+          if (targetAgent) checkOwner(targetAgent);
+        }
+      }
+      for (const name of Object.keys(stateJson.toolUseTracker))
+        checkOwner({ name });
+      for (const items of [
+        stateJson.generatedItems,
+        stateJson.pendingSessionWrite?.handoffInput?.generatedItems,
+      ]) {
+        for (const item of items ?? []) {
+          if (item.type === 'handoff_output_item') {
+            checkOwner(item.sourceAgent);
+            checkOwner(item.targetAgent);
+          } else checkOwner(item.agent);
+        }
+      }
+    }
   }
   if (identities?.unresolvedApprovalIds.size) {
     // Both function defaults and exact per-call decisions carry an owner.
@@ -8396,6 +8431,20 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
   state._pendingSessionWrite = stateJson.pendingSessionWrite
     ? structuredClone(stateJson.pendingSessionWrite)
     : undefined;
+  // Filtered handoff input is decoded separately on Session retry. Carry the
+  // proven route into that snapshot using the live graph's ordinary keys.
+  const handoffInput = state._pendingSessionWrite?.handoffInput;
+  if (handoffInput && identities) {
+    const keys = buildAgentIdentityMap(initialAgent).byAgent;
+    const rebind = (ref: SerializedAgentReference) =>
+      serializeAgentReference(resolveSerializedAgent(ref, agentMap), keys);
+    for (const item of handoffInput.generatedItems) {
+      if (item.type === 'handoff_output_item') {
+        item.sourceAgent = rebind(item.sourceAgent);
+        item.targetAgent = rebind(item.targetAgent);
+      } else item.agent = rebind(item.agent);
+    }
+  }
   state._resumedSessionWriteInProgress = false;
   state._pendingLegacyCompactionSessionItems =
     stateJson.pendingLegacyCompactionSessionItems;

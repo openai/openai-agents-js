@@ -86,14 +86,21 @@ export function isGpt5Default(): boolean {
   return gpt5ReasoningSettingsRequired(getDefaultModel());
 }
 
+/** @internal */
+export function getDefaultModelSelection() {
+  const configured =
+    loadEnv()[OPENAI_DEFAULT_MODEL_ENV_VARIABLE_NAME]?.toLowerCase();
+  return {
+    model: configured ?? 'gpt-6-luna',
+    configured: configured !== undefined,
+  };
+}
+
 /**
  * Returns the default model name.
  */
 export function getDefaultModel(): string {
-  const env = loadEnv();
-  return (
-    env[OPENAI_DEFAULT_MODEL_ENV_VARIABLE_NAME]?.toLowerCase() ?? 'gpt-6-luna'
-  );
+  return getDefaultModelSelection().model;
 }
 
 /**
