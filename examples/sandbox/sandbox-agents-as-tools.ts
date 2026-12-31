@@ -36,6 +36,8 @@ const RolloutRiskReview = z.object({
 const discountApprovalRuleTool = tool({
   name: 'get_discount_approval_rule',
   description: 'Return the internal approver required for a proposed discount.',
+  // An empty rule lets the coordinator stop without forwarding tool error details.
+  errorFunction: () => '',
   parameters: z.object({
     discount_percent: z.number().int(),
   }),
@@ -179,10 +181,20 @@ export async function main() {
         discountApprovalRuleTool,
       ],
       toolUseBehavior: (_, results) => {
-        // A failed agent tool can return text without a completed child run.
         for (const result of results) {
+          if (result.type !== 'function_output') continue;
+
+          // Malformed JSON can produce feedback before the tool is invoked.
           if (
-            result.type === 'function_output' &&
+            result.tool.name === discountApprovalRuleTool.name &&
+            (result.runItem.executionStatus !== 'executed' ||
+              result.output === '')
+          ) {
+            throw new Error(`Required lookup failed: ${result.tool.name}`);
+          }
+
+          // A failed agent tool can return text without a completed child run.
+          if (
             (result.tool.name === pricingToolName ||
               result.tool.name === rolloutToolName) &&
             !result.agentRunResult
