@@ -22,7 +22,10 @@ export async function getEnabledAgentTools<TContext>(
 
       const enabled =
         typeof maybeIsEnabled === 'function'
-          ? await maybeIsEnabled(runContext, getPublicAgent(agent))
+          ? await Reflect.apply(maybeIsEnabled, candidate, [
+              runContext,
+              getPublicAgent(agent),
+            ])
           : typeof maybeIsEnabled === 'boolean'
             ? maybeIsEnabled
             : true;
