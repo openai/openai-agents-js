@@ -81,6 +81,7 @@ import {
   applyManifestToProvidedSession,
   withExclusiveProvidedSessionManifestMutation,
 } from './providedSessionManifest';
+import { SnapshotIdConflictError } from '../internal/snapshotPersistence';
 import {
   canRetainCheckpointAfterClose,
   detachedSessionCheckpoint,
@@ -360,7 +361,11 @@ export class SandboxRuntimeManager<TContext> {
           tracingParent: cleanupSpan,
         });
       } catch (error) {
-        if (options.runFailed && failedSandboxSaves.has(state)) {
+        if (
+          options.runFailed &&
+          (failedSandboxSaves.has(state) ||
+            error instanceof SnapshotIdConflictError)
+        ) {
           logger.warn('Sandbox save failed after an earlier run error.');
           return;
         }

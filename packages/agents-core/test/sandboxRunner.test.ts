@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -16,7 +16,11 @@ import { z } from 'zod';
 import { Agent, type AgentOutputType } from '../src/agent';
 import { handoff } from '../src/handoff';
 import type { MCPServer } from '../src/mcp';
-import { MaxTurnsExceededError, UserError } from '../src/errors';
+import {
+  MaxTurnsExceededError,
+  OutputGuardrailTripwireTriggered,
+  UserError,
+} from '../src/errors';
 import logger from '../src/logger';
 import type {
   ApplyPatchOperation,
@@ -5073,26 +5077,29 @@ describe('sandbox runner integration', () => {
     return root;
   }
 
+  function snapshotClientFor(backend: 'UnixLocal' | 'Docker') {
+    if (backend === 'Docker') {
+      // Stub container commands while keeping workspace and snapshot I/O real.
+      const dockerProcess = vi
+        .spyOn(sandboxProcess, 'runSandboxProcess')
+        .mockImplementation(async (_command, args) => ({
+          status: 0,
+          signal: null,
+          stdout: args[0] === 'run' ? 'container-123\n' : '',
+          stderr: '',
+          timedOut: false,
+        }));
+      onTestFinished(() => {
+        dockerProcess.mockRestore();
+      });
+    }
+    return backend === 'Docker' ? DockerSandboxClient : UnixLocalSandboxClient;
+  }
+
   it.each(['UnixLocal', 'Docker'] as const)(
     'resumes a %s approval from the client snapshot store without the original workspace',
     async (backend) => {
-      if (backend === 'Docker') {
-        // Stub container commands while keeping workspace and snapshot I/O real.
-        const dockerProcess = vi
-          .spyOn(sandboxProcess, 'runSandboxProcess')
-          .mockImplementation(async (_command, args) => ({
-            status: 0,
-            signal: null,
-            stdout: args[0] === 'run' ? 'container-123\n' : '',
-            stderr: '',
-            timedOut: false,
-          }));
-        onTestFinished(() => {
-          dockerProcess.mockRestore();
-        });
-      }
-      const Client =
-        backend === 'Docker' ? DockerSandboxClient : UnixLocalSandboxClient;
+      const Client = snapshotClientFor(backend);
       const root = await sandboxSnapshotRoot();
       const store = new InMemoryRemoteSnapshotStore();
       const load = vi.spyOn(store, 'load');
@@ -5155,6 +5162,139 @@ describe('sandbox runner integration', () => {
       expect(load).toHaveBeenCalledTimes(2);
     },
   );
+
+  it.each(['UnixLocal', 'Docker'] as const)(
+    'rejects a shared remote snapshot ID before saving either %s handoff workspace',
+    async (backend) => {
+      const Client = snapshotClientFor(backend);
+      const root = await sandboxSnapshotRoot();
+      const store = new InMemoryRemoteSnapshotStore();
+      const save = vi.spyOn(store, 'save');
+      const client = new Client({
+        workspaceBaseDir: root,
+        snapshot: { type: 'remote', store, id: 'project' },
+      });
+      const { agent } = approvalHandoff('stop_on_first_tool');
+
+      await expect(
+        run(agent, 'Hello', { sandbox: { client } }),
+      ).rejects.toThrow(/omit the remote snapshot ID/i);
+      expect(save).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a shared remote snapshot ID when resuming local handoff workspaces', async () => {
+    const root = await sandboxSnapshotRoot();
+    const { agent } = approvalHandoff('run_llm_again', true);
+    const paused = await run(agent, 'Hello', {
+      sandbox: {
+        client: new UnixLocalSandboxClient({ workspaceBaseDir: root }),
+      },
+    });
+    const state = await RunState.fromString(agent, paused.state.toString());
+    state.approve(state.getInterruptions()[0]!);
+    const store = new InMemoryRemoteSnapshotStore();
+    const save = vi.spyOn(store, 'save');
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: root,
+      snapshot: { type: 'remote', store, id: 'project' },
+    });
+    await expect(run(agent, state, { sandbox: { client } })).rejects.toThrow(
+      /omit the remote snapshot ID/i,
+    );
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('keeps a named snapshot for one provided session across a handoff approval', async () => {
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: await sandboxSnapshotRoot(),
+      snapshot: { type: 'remote', store, id: 'project' },
+    });
+    const session = await client.create();
+    try {
+      const { agent } = approvalHandoff('run_llm_again');
+      const sandbox = { client, session };
+      const paused = await run(agent, 'Hello', { sandbox });
+      paused.state.approve(paused.interruptions[0]!);
+      const resumed = await run(agent, paused.state, { sandbox });
+      expect(resumed.finalOutput).toBe('approved');
+      expect(session.state.snapshot?.id).toBe('project');
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('preserves an output guardrail failure when handoff snapshot IDs conflict', async () => {
+    const root = await sandboxSnapshotRoot();
+    const store = new InMemoryRemoteSnapshotStore();
+    const save = vi.spyOn(store, 'save');
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: root,
+      snapshot: { type: 'remote', store, id: 'project' },
+    });
+    const { agent, worker } = approvalHandoff('run_llm_again');
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => {
+      warn.mockRestore();
+    });
+    worker.model = new ScriptedModel([[fakeModelMessage('blocked')]]);
+    worker.outputGuardrails = [
+      {
+        name: 'block',
+        execute: async () => ({
+          tripwireTriggered: true,
+          outputInfo: undefined,
+        }),
+      },
+    ];
+    await expect(
+      run(agent, 'Hello', { sandbox: { client } }),
+    ).rejects.toBeInstanceOf(OutputGuardrailTripwireTriggered);
+    expect(save).not.toHaveBeenCalled();
+    expect(await readdir(root)).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(
+      'Sandbox save failed after an earlier run error.',
+    );
+  });
+
+  it('allows handoff workspaces restored from one source to save with new IDs', async () => {
+    const store = new InMemoryRemoteSnapshotStore();
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir: await sandboxSnapshotRoot(),
+      snapshot: { type: 'remote', store },
+    });
+    const source = await client.create({
+      manifest: new Manifest({
+        entries: { seed: file({ content: 'original' }) },
+      }),
+    });
+    const saved = await client
+      .serializeSessionState(source.state)
+      .finally(() => source.close());
+    const sessionState = await client.deserializeSessionState(saved);
+    const { agent } = approvalHandoff('stop_on_first_tool');
+    const paused = await run(agent, 'Hello', {
+      sandbox: { client, sessionState },
+    });
+    const { Router, Worker } = JSON.parse(paused.state.toString()).sandbox
+      .sessionsByAgent;
+    const ids = [
+      Router.sessionState.snapshot.id,
+      Worker.sessionState.snapshot.id,
+    ];
+    expect(new Set(ids).size).toBe(2);
+    for (const id of ids) {
+      const restored = await client.create({
+        snapshot: { type: 'remote', store, id, restoreOnCreate: true },
+      });
+      try {
+        expect(await restored.pathExists('seed')).toBe(true);
+      } finally {
+        await restored.close();
+      }
+    }
+  });
 
   it('replaces a named client snapshot without loading it on a fresh run', async () => {
     const root = await sandboxSnapshotRoot();

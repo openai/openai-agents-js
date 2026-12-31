@@ -1,3 +1,4 @@
+import { snapshotSpecForSave } from '../internal/snapshotPersistence';
 import { listingLimits } from '../internal/directoryListing';
 import { getRunStateSessionTrustedConfig } from '../internal/sessionStateTrust';
 import type {
@@ -1445,6 +1446,10 @@ export class UnixLocalSandboxClient implements SandboxClient<
     );
   }
 
+  [snapshotSpecForSave](state: UnixLocalSandboxSessionState) {
+    return state.snapshotSpec ?? this.options.snapshot ?? null;
+  }
+
   async serializeSessionState(
     state: UnixLocalSandboxSessionState,
   ): Promise<Record<string, unknown>> {
@@ -1452,7 +1457,7 @@ export class UnixLocalSandboxClient implements SandboxClient<
     const stateGeneration = captureSandboxStateGeneration(state);
     assertUnixLocalHostPathGrantsUnsupported(state.manifest);
     const workspaceRootEntry = checkedWorkspaceRoot(state);
-    const snapshotSpec = state.snapshotSpec ?? this.options.snapshot ?? null;
+    const snapshotSpec = this[snapshotSpecForSave](state);
     const snapshot = await persistLocalSnapshot(
       'UnixLocalSandboxClient',
       state,
