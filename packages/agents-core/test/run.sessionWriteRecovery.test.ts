@@ -15,6 +15,7 @@ import {
   UserError,
   run,
   setTracingDisabled,
+  shellTool,
   tool,
   toolNamespace,
   user,
@@ -38,7 +39,7 @@ import {
   functionToolCall,
   UncertainAppendSession,
 } from './fixtures/sessionWriteRecovery';
-import { FakeComputer, fakeModelMessage } from './stubs';
+import { FakeComputer, FakeShell, fakeModelMessage } from './stubs';
 
 type RunMode = 'non_streamed' | 'streamed';
 
@@ -727,6 +728,78 @@ describe('resumed Session write recovery', () => {
       expect(model.calls).toHaveLength(2);
     },
   );
+
+  it('recovers a mixed pause after a peer saves during the shell history read', async () => {
+    const session = new UncertainAppendSession();
+    const peerRead = session.blockNextRead();
+    const peer = new Agent({
+      name: 'Peer',
+      model: new ScriptedModel([[fakeModelMessage('Peer answer')]]),
+    });
+    const publisher = run(peer, [user('peer')], { session });
+    await peerRead.started;
+    const { agent, execute } = createApprovalRun();
+    const shell = new FakeShell();
+    const charge = vi.fn(async () => 'receipt');
+    const model = new ScriptedModel([
+      [functionToolCall('first')],
+      [
+        chargeCall(),
+        {
+          type: 'shell_call',
+          callId: 'pending',
+          status: 'in_progress',
+          action: { commands: ['pwd'] },
+        },
+      ],
+      [fakeModelMessage('done')],
+    ]);
+    const payment = agent.clone({
+      model,
+      tools: [
+        ...agent.tools,
+        chargeTool(charge),
+        shellTool({ shell, needsApproval: true }),
+      ],
+    });
+    const first = await run(payment, 'go', { session });
+    first.state.approve(first.interruptions[0]!);
+    const read = session.getItems.bind(session);
+    const history = vi
+      .spyOn(session, 'getItems')
+      .mockImplementation(async (limit) => {
+        const snapshot = await read(limit);
+        if (limit === Number.MAX_SAFE_INTEGER) {
+          history.mockRestore();
+          peerRead.release();
+          await publisher;
+          session.failNextAppend('before');
+        }
+        return snapshot;
+      });
+    await expect(run(payment, first.state, { session })).rejects.toThrow(
+      'before commit',
+    );
+    expect(first.state.getInterruptions()).toEqual([]);
+    const recovered = await run(payment, first.state, { session });
+    expect(recovered.interruptions.map((item) => item.rawItem)).toMatchObject([
+      { callId: 'pending' },
+    ]);
+    expect(shell.calls).toHaveLength(0);
+    recovered.state.approve(recovered.interruptions[0]!);
+    const done = await run(payment, recovered.state, { session });
+    expect(done.finalOutput).toBe('done');
+    expect(execute).toHaveBeenCalledOnce();
+    expect(charge).toHaveBeenCalledOnce();
+    expect(shell.calls).toHaveLength(1);
+    const stored = await session.getItems();
+    expect(stored).toContainEqual(user('peer'));
+    expect(
+      stored
+        .filter((item) => 'callId' in item && item.callId === 'pending')
+        .map((item) => item.type),
+    ).toEqual(['shell_call', 'shell_call_output']);
+  });
 
   it.each(['nested', 'turn limit', 'filtered input'] as const)(
     'restores a mixed pause across a %s continuation',
