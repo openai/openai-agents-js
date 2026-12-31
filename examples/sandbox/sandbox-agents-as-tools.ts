@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { Agent, run, tool, type RunItem } from '@openai/agents';
 import { Manifest, SandboxAgent, shell } from '@openai/agents/sandbox';
 import { UnixLocalSandboxClient } from '@openai/agents/sandbox/local';
@@ -11,6 +12,9 @@ import {
 
 const DEFAULT_QUESTION =
   'Review the Acme renewal materials and give me a short recommendation for the deal desk. Include pricing risk, rollout risk, and the most important next step.';
+
+const pricingToolName = 'review_pricing_packet';
+const rolloutToolName = 'review_rollout_risk';
 
 const PricingPacketReview = z.object({
   requested_discount_percent: z.number().int(),
@@ -57,7 +61,7 @@ function getToolNames(items: RunItem[]): string[] {
   });
 }
 
-async function main() {
+export async function main() {
   requireOpenAIKey();
 
   const model = getStringArg('--model', DEFAULT_MODEL);
@@ -141,7 +145,7 @@ async function main() {
         'You coordinate renewal reviews. Before answering, you must use all three tools: review_pricing_packet, review_rollout_risk, and get_discount_approval_rule. Use the exact requested_discount_percent field from review_pricing_packet when calling get_discount_approval_rule, and keep the final recommendation grounded in the tool outputs.',
       tools: [
         pricingAgent.asTool({
-          toolName: 'review_pricing_packet',
+          toolName: pricingToolName,
           toolDescription:
             'Inspect the pricing packet and summarize commercial risk.',
           customOutputExtractor(result: { finalOutput?: unknown }) {
@@ -157,7 +161,7 @@ async function main() {
           },
         }),
         rolloutAgent.asTool({
-          toolName: 'review_rollout_risk',
+          toolName: rolloutToolName,
           toolDescription:
             'Inspect the rollout packet and summarize implementation risk.',
           customOutputExtractor(result: { finalOutput?: unknown }) {
@@ -174,15 +178,29 @@ async function main() {
         }),
         discountApprovalRuleTool,
       ],
+      toolUseBehavior: (_, results) => {
+        // A failed agent tool can return text without a completed child run.
+        for (const result of results) {
+          if (
+            result.type === 'function_output' &&
+            (result.tool.name === pricingToolName ||
+              result.tool.name === rolloutToolName) &&
+            !result.agentRunResult
+          ) {
+            throw new Error(`Required review failed: ${result.tool.name}`);
+          }
+        }
+        return { isFinalOutput: false, isInterrupted: undefined };
+      },
     });
 
     const result = await run(orchestrator, question, {});
 
     const toolNames = getToolNames(result.newItems);
     for (const expectedTool of [
-      'review_pricing_packet',
-      'review_rollout_risk',
-      'get_discount_approval_rule',
+      pricingToolName,
+      rolloutToolName,
+      discountApprovalRuleTool.name,
     ]) {
       if (!toolNames.includes(expectedTool)) {
         throw new Error(
@@ -199,4 +217,9 @@ async function main() {
   }
 }
 
-await runExampleMain(main);
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  await runExampleMain(main);
+}
