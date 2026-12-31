@@ -64,7 +64,6 @@ start_runner() {
   export APPLY_PATCH_AUTO_APPROVE="${APPLY_PATCH_AUTO_APPROVE:-1}"
   export AUTO_APPROVE_HITL="${AUTO_APPROVE_HITL:-1}"
   export EXAMPLES_CONCURRENCY="${EXAMPLES_CONCURRENCY:-4}"
-  export EXAMPLES_EXECA_TIMEOUT_MS="${EXAMPLES_EXECA_TIMEOUT_MS:-300000}"
   export EXAMPLES_INCLUDE_INTERACTIVE="${EXAMPLES_INCLUDE_INTERACTIVE:-1}"
   export EXAMPLES_INCLUDE_SERVER="${EXAMPLES_INCLUDE_SERVER:-0}"
   export EXAMPLES_INCLUDE_AUDIO="${EXAMPLES_INCLUDE_AUDIO:-0}"
@@ -243,7 +242,8 @@ Commands:
 
 Environment overrides:
   EXAMPLES_CONCURRENCY (default 4)
-  EXAMPLES_EXECA_TIMEOUT_MS (default 300000)
+  EXAMPLES_EXECA_TIMEOUT_MS (default 300000, or 600000 for sandbox memory-generation and memory-multi-agent-multiturn)
+  Financial research and computer-use examples always use 600000 ms.
   EXAMPLES_INCLUDE_SERVER/INTERACTIVE/AUDIO/EXTERNAL (defaults: 0/1/0/0)
   EXAMPLES_AUTO_SKIP (comma/space separated list; overrides built-in defaults)
 EOF
