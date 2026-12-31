@@ -43,6 +43,13 @@ describe.each([false, true])(
           inputGuardrailInputFormat: format,
           inputGuardrails: [
             { name: 'blocking', runInParallel: false, execute: reportInput },
+            {
+              name: 'consume local copy',
+              execute: async ({ input }) => {
+                if (Array.isArray(input)) input.pop();
+                return { tripwireTriggered: false, outputInfo: input };
+              },
+            },
           ],
         });
         const result = await (stream
@@ -52,9 +59,71 @@ describe.each([false, true])(
 
         expect(
           result.inputGuardrailResults.map((r) => r.output.outputInfo),
-        ).toEqual([expected, expected]);
+        ).toEqual([
+          expected,
+          format === 'input_items' ? [] : expected,
+          expected,
+        ]);
         expect(result.input).toBe('hello');
         expect(model.calls[0].request.input).toEqual(items);
+      },
+    );
+
+    it.each([false, true])(
+      'isolates converted messages across guardrails (parallel=%s)',
+      async (runInParallel) => {
+        let edited!: () => void;
+        const editComplete = new Promise<void>((resolve) => {
+          edited = resolve;
+        });
+        const model = new ScriptedModel([[assistantMessage('done')]]);
+        const runner = new Runner({
+          inputGuardrailInputFormat: 'input_items',
+          inputGuardrails: [
+            {
+              name: 'redact for local inspection',
+              runInParallel,
+              execute: async ({ input }) => {
+                const item = Array.isArray(input) ? input[0] : undefined;
+                if (item?.type === 'message' && item.role === 'user') {
+                  item.content = 'redacted';
+                }
+                edited();
+                return { tripwireTriggered: false, outputInfo: null };
+              },
+            },
+          ],
+        });
+        const agent = new Agent({
+          name: 'Agent',
+          model,
+          inputGuardrails: [
+            {
+              name: 'reject restricted content',
+              runInParallel,
+              execute: async ({ input }) => {
+                await editComplete;
+                const item = Array.isArray(input) ? input[0] : undefined;
+                return {
+                  tripwireTriggered:
+                    item?.type === 'message' && item.content === 'restricted',
+                  outputInfo: null,
+                };
+              },
+            },
+          ],
+        });
+
+        const invoke = async () => {
+          const result = stream
+            ? await runner.run(agent, 'restricted', { stream: true })
+            : await runner.run(agent, 'restricted');
+          if ('completed' in result) await result.completed;
+        };
+        await expect(invoke()).rejects.toBeInstanceOf(
+          InputGuardrailTripwireTriggered,
+        );
+        if (!runInParallel) expect(model.calls).toHaveLength(0);
       },
     );
 

@@ -92,6 +92,8 @@ describe('splitInputGuardrails', () => {
 });
 
 describe('runInputGuardrails', () => {
+  const options = { getInput: () => 'hello' };
+
   it('records results and returns them when no tripwire triggers', async () => {
     const agent = makeAgent({ name: 'Safe' });
     const state = makeState(agent);
@@ -104,7 +106,7 @@ describe('runInputGuardrails', () => {
     });
 
     const results = await withTrace('guardrails-safe', () =>
-      runInputGuardrails(state, [guardrail]),
+      runInputGuardrails(state, [guardrail], options),
     );
 
     expect(results).toHaveLength(1);
@@ -125,7 +127,7 @@ describe('runInputGuardrails', () => {
 
     await expect(
       withTrace('guardrails-trip', () =>
-        runInputGuardrails(state, [guardrail]),
+        runInputGuardrails(state, [guardrail], options),
       ),
     ).rejects.toBeInstanceOf(InputGuardrailTripwireTriggered);
     expect(state._inputGuardrailResults).toHaveLength(1);
@@ -153,7 +155,7 @@ describe('runInputGuardrails', () => {
 
     await expect(
       withTrace('guardrails-input-single-read', () =>
-        runInputGuardrails(state, [guardrail]),
+        runInputGuardrails(state, [guardrail], options),
       ),
     ).rejects.toBeInstanceOf(InputGuardrailTripwireTriggered);
     expect(reads).toBe(1);
@@ -177,7 +179,7 @@ describe('runInputGuardrails', () => {
 
     await expect(
       withTrace('guardrails-input-unreadable', () =>
-        runInputGuardrails(state, [guardrail]),
+        runInputGuardrails(state, [guardrail], options),
       ),
     ).rejects.toBeInstanceOf(GuardrailExecutionError);
     expect(reads).toBe(1);
@@ -204,7 +206,7 @@ describe('runInputGuardrails', () => {
 
     await expect(
       withTrace('guardrails-error', () =>
-        runInputGuardrails(state, [successfulGuardrail, guardrail]),
+        runInputGuardrails(state, [successfulGuardrail, guardrail], options),
       ),
     ).rejects.toBeInstanceOf(GuardrailExecutionError);
     expect(state._inputGuardrailResults.map((r) => r.guardrail.name)).toEqual([
@@ -266,7 +268,11 @@ describe('runInputGuardrails', () => {
     });
 
     const runPromise = withTrace('guardrails-input-error-await-sibling', () =>
-      runInputGuardrails(state, [slowGuardrail, fastGuardrail, errorGuardrail]),
+      runInputGuardrails(
+        state,
+        [slowGuardrail, fastGuardrail, errorGuardrail],
+        options,
+      ),
     );
     let settled = false;
     void runPromise.then(

@@ -14,6 +14,7 @@ import {
   RunState,
   tool,
   type AgentInputItem,
+  type InputGuardrail,
   type NonStreamRunOptions,
 } from '../src';
 import { removeAllTools } from '../src/extensions';
@@ -29,6 +30,21 @@ import {
 } from '../src/testing';
 import { UncertainAppendSession } from './fixtures/sessionWriteRecovery';
 import { hostedMcpTool } from '../src/tool';
+
+const redactBlockedText: InputGuardrail = {
+  name: 'redact for local inspection',
+  execute: async ({ input }) => {
+    const item = Array.isArray(input) ? input[0] : undefined;
+    if (
+      item?.type === 'message' &&
+      item.role === 'user' &&
+      item.content === 'blocked'
+    ) {
+      item.content = 'redacted';
+    }
+    return { tripwireTriggered: false, outputInfo: null };
+  },
+};
 
 it('bounds text and returns only copies until drained', () => {
   const queue = new RunInputQueue();
@@ -310,6 +326,7 @@ for (const stream of [false, true]) {
         tracingDisabled: true,
         inputGuardrailInputFormat: format,
         inputGuardrails: [
+          redactBlockedText,
           {
             name: 'reject',
             runInParallel: false,
@@ -359,6 +376,7 @@ for (const stream of [false, true]) {
         name: 'Target',
         model,
         inputGuardrails: [
+          redactBlockedText,
           {
             name: 'check',
             runInParallel: false,
@@ -406,12 +424,17 @@ for (const stream of [false, true]) {
       target.on('agent_start', () => {
         started = true;
       });
-      await expect(
+      const failure = await (
         stream
           ? (await runner.run(source, 'task', { inputQueue, stream: true }))
               .completed
-          : runner.run(source, 'task', { inputQueue }),
-      ).rejects.toBeInstanceOf(InputGuardrailTripwireTriggered);
+          : runner.run(source, 'task', { inputQueue })
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(InputGuardrailTripwireTriggered);
+      expect(
+        (failure as InputGuardrailTripwireTriggered).state?.pendingInput,
+      ).toMatchObject([{ content: 'allowed' }, { content: 'blocked' }]);
+      expect(inputQueue.takePendingInput()).toEqual([]);
       expect(received).toMatchObject(
         format === 'input_items'
           ? [[{ content: 'allowed' }], [{ content: 'blocked' }]]
