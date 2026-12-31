@@ -143,6 +143,8 @@ type SessionWrites = {
   // The initial session has no observed writes. Each write replaces this
   // token, invalidating any acknowledgement tied to the previous attempt.
   revision: { shellApprovals?: Set<string> } | null;
+  // A storage call can settle before its writer finishes bookkeeping.
+  lastSettlement?: object;
   pending: number;
   replacement?: Promise<void>;
   // Map each outstanding approval to the call visible in ordinary storage.
@@ -326,6 +328,8 @@ async function withSessionWrite(
   } finally {
     writes.pending--;
     if (release) {
+      // A replacement is settled only after any rollback has finished.
+      writes.lastSettlement = {};
       writes.replacement = undefined;
       release();
     }
@@ -337,7 +341,11 @@ async function addSessionItems(
   items: AgentInputItem[],
   runContext: RunContext<any> | undefined,
   compactionState?: SessionCompactionState,
-  journal?: { state: RunState<any, any>; revision?: SessionWrites['revision'] },
+  journal?: {
+    state: RunState<any, any>;
+    revision?: SessionWrites['revision'];
+    shellHistory?: AgentInputItem[] | null;
+  },
 ): Promise<void> {
   return withSessionWrite(
     compactionState,
@@ -348,6 +356,7 @@ async function addSessionItems(
         appendSessionItems(session, items, runContext, compactionState);
       const pending = journal?.state._pendingSessionWrite;
       await writeWithShellApprovals(session, runContext, items, append, {
+        before: journal?.shellHistory,
         runItems: pending
           ? journal?.state._generatedItems.slice(
               pending.alreadyPersistedCount,
@@ -364,25 +373,40 @@ async function addSessionItems(
   );
 }
 
-async function appendSessionItems(
+async function trackStorageWrite(
+  binding: SessionCompactionState | undefined,
+  write: () => Promise<void> | void,
+): Promise<void> {
+  try {
+    const result = write();
+    // Session history transactions can also complete synchronously.
+    if (result) await result;
+  } finally {
+    // A rejected write may have committed. Invalidate reads at the storage
+    // boundary without advancing the revision used for compaction ownership.
+    if (binding && !binding.writes.replacement)
+      binding.writes.lastSettlement = {};
+  }
+}
+
+function appendSessionItems(
   session: Session,
   items: AgentInputItem[],
   runContext: RunContext<any> | undefined,
   compactionState?: SessionCompactionState,
 ): Promise<void> {
-  if (isOpenAIResponsesCompactionOwnershipAwareSession(session)) {
-    await session.addItemsWithCompactionOwnership(
-      items,
-      compactionState?.ownership ?? null,
-      runContext,
-    );
-    return;
-  }
-  if (runContext && isRunContextAwareSession(session)) {
-    await session.addItems(items, runContext);
-    return;
-  }
-  await session.addItems(items);
+  return trackStorageWrite(compactionState, () => {
+    if (isOpenAIResponsesCompactionOwnershipAwareSession(session)) {
+      return session.addItemsWithCompactionOwnership(
+        items,
+        compactionState?.ownership ?? null,
+        runContext,
+      );
+    }
+    return runContext && isRunContextAwareSession(session)
+      ? session.addItems(items, runContext)
+      : session.addItems(items);
+  });
 }
 
 async function clearSession(
@@ -793,27 +817,6 @@ function sessionAppendEvidence(
   return { beforeItems, comparableAppendItems };
 }
 
-function promotePreparedSessionWrite(
-  session: Session,
-  state: RunState<any, any>,
-  storedItems: AgentInputItem[],
-) {
-  const pending = state._pendingSessionWrite;
-  if (pending?.phase !== 'prepared') {
-    throw new UserError('Prepared Session write state is missing.');
-  }
-  assertPendingSessionWriteOwnership(state, pending);
-  const appendItems = getPendingStorageAppend(session, state, pending);
-  const appendReady: Extract<PendingSessionWrite, { phase: 'append_ready' }> = {
-    ...pending,
-    phase: 'append_ready',
-    ...sessionAppendEvidence(session, storedItems, appendItems),
-  };
-  state._pendingSessionWrite = structuredClone(appendReady);
-  assertPendingSessionWriteOwnership(state, appendReady);
-  return { appendReady, appendItems };
-}
-
 async function appendPreparedResumedSessionWrite(options: {
   session: Session;
   state: RunState<any, any>;
@@ -827,20 +830,74 @@ async function appendPreparedResumedSessionWrite(options: {
       'A prepared Session write belongs to a different session and cannot be resumed safely.',
     );
   }
-  checkCancellation(state._context);
+  await dispatchPreparedSessionWrite(session, state);
+}
+
+async function dispatchPreparedSessionWrite(
+  session: Session,
+  state: RunState<any, any>,
+  range?: ReturnType<typeof restoredTerminalRange>,
+) {
   const binding = getSessionCompactionState(session, state)!;
-  const revision = binding.writes.pending ? undefined : binding.writes.revision;
-  const storedItems = await getSessionItems(session, state._context);
-  const { appendItems } = promotePreparedSessionWrite(
-    session,
-    state,
-    storedItems,
-  );
+  const { writes } = binding;
+  // Refresh once. A busy shared Session can invalidate every read, even
+  // when it routes the competing writes to a different tenant.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    checkCancellation(state._context);
+    // A peer may still be unwinding after storage settled. withSessionWrite
+    // checks for an active writer at dispatch before granting a shell receipt.
+    const { lastSettlement, revision } = writes;
+    const storedItems = await getSessionItems(session, state._context);
+    checkCancellation(state._context);
+    const pending = state._pendingSessionWrite;
+    if (pending?.phase !== 'prepared') {
+      throw new UserError('Prepared Session write state is missing.');
+    }
+    assertPendingSessionWriteOwnership(state, pending);
+    const appendItems = getPendingStorageAppend(session, state, pending);
+    // Shell approval tracking needs the full history even when the journal
+    // compares a limited window. Finish both reads before freezing evidence.
+    const shellHistory = appendItems.some((item) => item.type === 'shell_call')
+      ? await readShellHistory(session, state._context)
+      : undefined;
+    // Appends may overlap. Only a replacement needs exclusive access.
+    if (writes.replacement) {
+      await writes.replacement;
+      continue;
+    }
+    if (lastSettlement !== writes.lastSettlement) continue;
+
+    checkCancellation(state._context);
+    const appendReady: Extract<PendingSessionWrite, { phase: 'append_ready' }> =
+      {
+        ...pending,
+        phase: 'append_ready',
+        ...sessionAppendEvidence(session, storedItems, appendItems),
+      };
+    const verifiedSelection =
+      range &&
+      assertTerminalRange(
+        state,
+        session,
+        pending,
+        range.items,
+        range.inAppend ? appendItems : storedItems,
+      );
+    // Publish the evidence and enter withSessionWrite without yielding.
+    checkCancellation(state._context);
+    state._pendingSessionWrite = structuredClone(appendReady);
+    assertPendingSessionWriteOwnership(state, appendReady);
+    await addSessionItems(session, appendItems, state._context, binding, {
+      state,
+      revision,
+      shellHistory,
+    });
+    return verifiedSelection;
+  }
   checkCancellation(state._context);
-  await addSessionItems(session, appendItems, state._context, binding, {
-    state,
-    revision,
-  });
+  throw new UserError(
+    'Concurrent Session writes prevented a stable history read. Please retry with the same RunState.',
+  );
 }
 
 // Compaction can replace the checked Session history before its promise rejects.
@@ -1303,7 +1360,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
       );
     }
     assertPendingWriteSessionCapability(session, state);
-    let prepared: ReturnType<typeof promotePreparedSessionWrite> | undefined;
+    let attempted;
     if (pending.phase === 'append_ready') {
       const appendItems = getPendingStorageAppend(session, state, pending);
       const comparableAppendItems = getComparablePendingWriteItems(
@@ -1322,7 +1379,7 @@ export async function reconcilePendingSessionWriteBeforeRun(
           'RunState pending Session write comparison evidence does not match the runtime Session.',
         );
       }
-      prepared = { appendReady: pending, appendItems };
+      attempted = { appendReady: pending, appendItems };
     }
     checkCancellation(state._context);
     const sessionId = await session.getSessionId();
@@ -1332,49 +1389,57 @@ export async function reconcilePendingSessionWriteBeforeRun(
       );
     }
 
-    checkCancellation(state._context);
-    const binding = getSessionCompactionState(session, state)!;
-    const { writes } = binding;
-    const revision = writes.pending ? undefined : writes.revision;
-    const storedItems = await getSessionItems(session, state._context);
-    const currentItems = comparableStoredItems(session, storedItems);
-    const { appendReady, appendItems } =
-      prepared ?? promotePreparedSessionWrite(session, state, storedItems);
-    const needsAppend = needsSessionAppend(currentItems, appendReady);
-    // A restored journal may be the first observation on a new Session.
-    if (!needsAppend && writes.revision !== null) {
-      assertShellWriteAcknowledged(
-        state._generatedItems.slice(
-          pending.alreadyPersistedCount,
-          pending.persistedItemCount,
-        ),
-        revision === writes.revision ? revision : undefined,
-      );
-    }
     const range = restoredTerminalRange(state, pending);
     let verifiedSelection;
-    if (range) {
-      // A committed append is witnessed by the actual Session. For a write that has not
-      // committed yet, bind the terminal value to the precise records about to be appended.
-      const history = range.inAppend
-        ? needsAppend
-          ? appendItems
-          : storedItems
-        : storedItems.slice(0, appendReady.beforeItems.length);
-      verifiedSelection = assertTerminalRange(
-        state,
+    let needsAppend = true;
+    if (!attempted) {
+      verifiedSelection = await dispatchPreparedSessionWrite(
         session,
-        pending,
-        range.items,
-        history,
-      );
-    }
-    if (needsAppend) {
-      checkCancellation(state._context);
-      await addSessionItems(session, appendItems, state._context, binding, {
         state,
-        revision,
-      });
+        range,
+      );
+    } else {
+      checkCancellation(state._context);
+      const binding = getSessionCompactionState(session, state)!;
+      const { writes } = binding;
+      const revision = writes.pending ? undefined : writes.revision;
+      const storedItems = await getSessionItems(session, state._context);
+      const currentItems = comparableStoredItems(session, storedItems);
+      const { appendReady, appendItems } = attempted;
+      needsAppend = needsSessionAppend(currentItems, appendReady);
+      // A restored journal may be the first observation on a new Session.
+      if (!needsAppend && writes.revision !== null) {
+        assertShellWriteAcknowledged(
+          state._generatedItems.slice(
+            pending.alreadyPersistedCount,
+            pending.persistedItemCount,
+          ),
+          revision === writes.revision ? revision : undefined,
+        );
+      }
+      if (range) {
+        // A committed append is witnessed by the actual Session. For a write that has not
+        // committed yet, bind the terminal value to the precise records about to be appended.
+        const history = range.inAppend
+          ? needsAppend
+            ? appendItems
+            : storedItems
+          : storedItems.slice(0, appendReady.beforeItems.length);
+        verifiedSelection = assertTerminalRange(
+          state,
+          session,
+          pending,
+          range.items,
+          history,
+        );
+      }
+      if (needsAppend) {
+        checkCancellation(state._context);
+        await addSessionItems(session, appendItems, state._context, binding, {
+          state,
+          revision,
+        });
+      }
     }
 
     commitSessionPersistenceState({
@@ -3440,6 +3505,12 @@ function getHistoryItemModelInputKey(
   );
 }
 
+function readShellHistory(session: Session, runContext?: RunContext<any>) {
+  return getSessionItems(session, runContext, FULL_HISTORY_LIMIT).catch(
+    () => null,
+  );
+}
+
 // Count the normalized batch, including replayed input and injected items.
 // Only generated RunItems can supply a local approval identity.
 async function writeWithShellApprovals(
@@ -3449,7 +3520,8 @@ async function writeWithShellApprovals(
   write: () => Promise<void>,
   options: {
     runItems?: RunItem[];
-    before?: AgentInputItem[];
+    // Null means the full read failed. Never repeat it after journal promotion.
+    before?: AgentInputItem[] | null;
     attempt?: SessionWrites['revision'];
     transaction?: SessionTransactionEvidence;
     transactionType?: SessionHistoryTransaction['type'];
@@ -3513,10 +3585,9 @@ async function writeWithShellApprovals(
   try {
     if (save.kind === 'shell' && group && group.before === undefined) {
       const before =
-        options.before ??
-        (await getSessionItems(session, runContext, FULL_HISTORY_LIMIT).catch(
-          () => undefined,
-        ));
+        options.before === undefined
+          ? await readShellHistory(session, runContext)
+          : options.before;
       // The first dispatch establishes the shared prefix. Other reads can
       // finish later and already include one of the overlapping writes.
       if (group.before === undefined) group.before = before?.slice() ?? null;
@@ -4346,10 +4417,12 @@ async function flushPendingSessionHistoryTransaction(
         evidence.result = structuredClone(expected);
       }
       const transactionArgs = { operationId: pending.operationId, transaction };
-      const apply = async () =>
-        isRunContextAwareSession(session)
-          ? session.applyHistoryTransaction(transactionArgs, state._context)
-          : session.applyHistoryTransaction(transactionArgs);
+      const apply = () =>
+        trackStorageWrite(binding, () =>
+          isRunContextAwareSession(session)
+            ? session.applyHistoryTransaction(transactionArgs, state._context)
+            : session.applyHistoryTransaction(transactionArgs),
+        );
       // Only dispatched writes can contribute rows. A rejected recovery
       // read holds the same barrier but cannot account for another save.
       await writeWithShellApprovals(

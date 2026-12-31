@@ -21,6 +21,10 @@ import {
   ScriptedModel,
 } from '../src/testing';
 import { FakeShell } from './stubs';
+import {
+  createApprovalRun,
+  UncertainAppendSession,
+} from './fixtures/sessionWriteRecovery';
 
 const marker = { type: 'compaction', encrypted_content: 'opaque' } as const;
 
@@ -130,6 +134,162 @@ it.each([false, true])(
     ]);
   },
 );
+
+it.each(['before', 'after'] as const)(
+  'recovers an approved append rejected %s commit after waiting for an input marker',
+  async (failure) => {
+    const runner = new Runner({ tracingDisabled: true });
+    const session = new UncertainAppendSession();
+    const { agent, execute, model } = createApprovalRun();
+    const requested = gate();
+    const respond = gate();
+    const replacing = gate();
+    const finish = gate();
+    const answer = assistantMessage('Peer answer');
+    const peer = new Agent({
+      name: 'Peer',
+      model: new ScriptedModel([
+        modelResponder(async () => {
+          requested.open();
+          await respond.ready;
+          return [answer];
+        }),
+      ]),
+    });
+    // The caller marker predates the pause, so replacement retains the new call.
+    const publisher = runner.run(peer, [marker, user('peer')], { session });
+    await requested.ready;
+    const paused = await runner.run(agent, [user('task')], { session });
+    paused.state.approve(paused.interruptions[0]!);
+    const append = session.addItems.bind(session);
+    vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+      replacing.open();
+      await finish.ready;
+      await append(items);
+      session.failNextAppend(failure);
+    });
+    respond.open();
+    await replacing.ready;
+    const read = session.getItems.bind(session);
+    vi.spyOn(session, 'getItems').mockImplementationOnce(async () => {
+      const snapshot = await read();
+      // Release the replacement only after the resume has read the old history.
+      setImmediate(finish.open);
+      return snapshot;
+    });
+    const failed = await runner.run(agent, paused.state, {
+      session,
+      stream: true,
+    });
+    await expect(failed.completed).rejects.toThrow(
+      failure === 'before' ? /before commit/ : /acknowledgement lost/,
+    );
+    await publisher;
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(model.calls).toHaveLength(1);
+    const state = await RunState.fromString(agent, failed.state.toString());
+    const resumed = await runner.run(agent, state, { session });
+    expect(resumed.finalOutput).toBe('done');
+    expect(resumed.state._pendingSessionWrite).toBeUndefined();
+    expect(execute).toHaveBeenCalledTimes(1);
+    const expected = [
+      marker,
+      user('task'),
+      expect.objectContaining({
+        type: 'function_call',
+        callId: 'approval-call',
+      }),
+      user('peer'),
+      answer,
+      expect.objectContaining({
+        type: 'function_call_result',
+        callId: 'approval-call',
+      }),
+      expect.objectContaining({ role: 'assistant' }),
+    ];
+    expect(await session.getItems()).toEqual(expected);
+    model.enqueue([assistantMessage('Next answer')]);
+    await runner.run(agent, [user('next')], { session });
+    expect(model.calls[2].request.input).toEqual([...expected, user('next')]);
+  },
+);
+
+it('refreshes a restored prepared append when a peer finishes during the history read', async () => {
+  const runner = new Runner({ tracingDisabled: true });
+  const session = new UncertainAppendSession();
+  const shell = new FakeShell();
+  const call = {
+    type: 'shell_call' as const,
+    callId: 'approval-call',
+    status: 'in_progress' as const,
+    action: { commands: ['pwd'] },
+  };
+  const model = new ScriptedModel([[call], [assistantMessage('done')]]);
+  const agent = new Agent({
+    name: 'Local',
+    tools: [shellTool({ shell, needsApproval: true })],
+    model,
+  });
+  const writing = gate();
+  const committed = gate();
+  const finish = gate();
+  const answer = assistantMessage('Peer answer');
+  const peer = new Agent({
+    name: 'Peer',
+    model: new ScriptedModel([[answer]]),
+  });
+  const append = session.addItems.bind(session);
+  vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+    writing.open();
+    await finish.ready;
+    await append(items);
+    committed.open();
+  });
+  const publisher = runner.run(peer, [user('peer')], { session });
+  await writing.ready;
+  const paused = await runner.run(agent, [user('task')], { session });
+  paused.state.approve(paused.interruptions[0]!);
+  session.failNextItemsRead();
+  await expect(runner.run(agent, paused.state, { session })).rejects.toThrow(
+    'history read rejected',
+  );
+  const prepared = await RunState.fromString(agent, paused.state.toString());
+  const read = session.getItems.bind(session);
+  vi.spyOn(session, 'getItems')
+    .mockImplementationOnce(async () => {
+      const snapshot = await read();
+      finish.open();
+      await committed.ready;
+      session.failNextAppend('after');
+      return snapshot;
+    })
+    .mockImplementationOnce(async () => {
+      // The storage call settled during the first read. The peer finishes
+      // its remaining bookkeeping during the refresh, before our dispatch.
+      const snapshot = await read();
+      await publisher;
+      return snapshot;
+    });
+  await expect(runner.run(agent, prepared, { session })).rejects.toThrow(
+    'acknowledgement lost',
+  );
+  await publisher;
+  expect(model.calls).toHaveLength(1);
+  const resumed = await runner.run(agent, prepared, { session });
+  expect(resumed.finalOutput).toBe('done');
+  expect(shell.calls).toHaveLength(1);
+  expect(await session.getItems()).toEqual([
+    user('task'),
+    expect.objectContaining(call),
+    user('peer'),
+    answer,
+    expect.objectContaining({
+      type: 'shell_call_output',
+      callId: 'approval-call',
+    }),
+    expect.objectContaining({ role: 'assistant' }),
+  ]);
+});
 
 it('keeps an already saved input queue turn once when a later response loses ownership', async () => {
   const runner = new Runner({ tracingDisabled: true });

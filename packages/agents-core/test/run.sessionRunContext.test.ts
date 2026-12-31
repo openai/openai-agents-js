@@ -287,6 +287,62 @@ describe('run context aware sessions', () => {
     expect(session.itemsByTenant.get('tenant-a')).toHaveLength(4);
   });
 
+  it('keeps the approved result retryable under sustained writes by another tenant', async () => {
+    const session = new TenantSession();
+    const execute = vi.fn(async () => 'approved');
+    const agent = new Agent({
+      name: 'Tenant A',
+      model: new ApprovalModel(),
+      tools: [
+        tool({
+          name: 'context_tool',
+          description: 'Return a context-aware result.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute,
+        }),
+      ],
+    });
+    const paused = await run(agent, 'hello', {
+      session,
+      context: { tenantId: 'a' },
+    });
+    paused.state.approve(paused.interruptions[0]);
+    const read = session.getItems.bind(session);
+    const traffic = vi
+      .spyOn(session, 'getItems')
+      .mockImplementation(async (limit, ctx) => {
+        const snapshot = await read(limit, ctx);
+        if (ctx?.context.tenantId === 'a') {
+          // Stop an unbounded retry loop deterministically on regression.
+          if (session.itemsByTenant.get('b')?.length === 4)
+            throw new Error('unexpected extra read');
+          const peer = new Agent({
+            name: 'Tenant B',
+            model: new FinalResponseModel(),
+          });
+          await run(peer, 'peer', { session, context: { tenantId: 'b' } });
+        }
+        return snapshot;
+      });
+    await expect(run(agent, paused.state, { session })).rejects.toThrow(
+      'retry with the same RunState',
+    );
+    traffic.mockRestore();
+    expect(execute).toHaveBeenCalledOnce();
+    expect(session.itemsByTenant.get('a')).toHaveLength(2);
+    expect(session.itemsByTenant.get('b')).toHaveLength(4);
+    const resumed = await run(agent, paused.state, { session });
+    expect(resumed.finalOutput).toBe('done');
+    expect(execute).toHaveBeenCalledOnce();
+    expect(session.itemsByTenant.get('a')?.map((item) => item.type)).toEqual([
+      'message',
+      'function_call',
+      'function_call_result',
+      'message',
+    ]);
+  });
+
   it('passes the run context to an opted-in compaction hook', async () => {
     const session = new ContextAwareCompactionSession();
     const result = await run(
