@@ -90,6 +90,7 @@ import { StreamEvent, StreamEventResponseCompleted } from './types/protocol';
 import type { Session, SessionInputCallback } from './memory/session';
 import type { SandboxRunConfig } from './sandbox/client';
 import { SandboxRuntimeManager } from './sandbox/runtime';
+import { assertSandboxSaveSucceeded } from './sandbox/runtime/sessionState';
 import type { SandboxRuntimeModel } from './sandbox/runtime/agentPreparation';
 import type { AgentInputItem } from './types';
 import {
@@ -861,6 +862,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
   ): Promise<
     RunResult<TContext, TAgent> | StreamedRunResult<TContext, TAgent>
   > {
+    if (input instanceof RunState) assertSandboxSaveSucceeded(input);
     const queue = options.inputQueue;
     if (queue === undefined) return this.#execute(agent, input, options);
     const live = claimInputQueue(queue);
@@ -2817,6 +2819,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 ) {
                   return undefined;
                 }
+                recordNonStreamingError(handlerError);
                 throw handlerError;
               });
         if (errorHandled) {

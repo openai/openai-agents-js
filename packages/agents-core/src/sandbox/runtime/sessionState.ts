@@ -67,6 +67,18 @@ export type SerializedSandboxState = {
   sessionsByAgent: Record<string, SerializedSandboxSessionEntry>;
 };
 
+// Missing sandbox data is valid for clients without serialization. Only a
+// failed save invalidates this continuation, never a separately saved copy.
+export const failedSandboxSaves = new WeakSet<RunState<any, any>>();
+
+export function assertSandboxSaveSucceeded(state: RunState<any, any>): void {
+  if (failedSandboxSaves.has(state)) {
+    throw new UserError(
+      'Cannot resume or serialize this RunState because the sandbox workspace could not be saved. Check prior tool effects before restarting from a known good checkpoint.',
+    );
+  }
+}
+
 export function getSerializedSandboxState<TContext>(
   runState: RunState<TContext, Agent<TContext, AgentOutputType>> | undefined,
 ): SerializedSandboxState | undefined {

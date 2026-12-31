@@ -183,6 +183,7 @@ import {
   type LocalToolCall,
 } from './toolInvocation';
 import {
+  assertSandboxSaveSucceeded,
   sanitizeSerializedSandboxState,
   type SerializedSandboxState,
 } from './sandbox/runtime/sessionState';
@@ -4043,6 +4044,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   #serialize(
     options: { includeTracingApiKey?: boolean } = {},
   ): z.infer<typeof SerializedRunState> {
+    assertSandboxSaveSucceeded(this);
     this.#assertHandoffCheckSettled();
     if (pendingStreamInputs.has(this)) {
       throw new UserError(
