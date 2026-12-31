@@ -2,6 +2,7 @@ import type { Agent, AgentOutputType } from '../agent';
 import { UserError } from '../errors';
 import logger, { logToolActionWarning } from '../logger';
 import { rehydrateProcessedResponseTools, type RunState } from '../runState';
+import { failedSandboxSaves } from '../sandbox/runtime/sessionState';
 import type { SandboxRuntimeManager } from '../sandbox/runtime';
 import type { SandboxMemoryAgentRunner } from '../sandbox/memory/generation';
 import type { SandboxRuntimeModel } from '../sandbox/runtime/agentPreparation';
@@ -90,6 +91,8 @@ export async function prepareSandboxInterruptedTurnResume<
       tracingParent,
     });
     pendingToolRehydration.delete(response);
+  } else {
+    sandboxRuntime.recordBoundToolSession(state._currentAgent);
   }
 }
 
@@ -116,7 +119,7 @@ export async function finalizeSandboxRuntime<TContext>(args: {
     tracingParent,
   } = args;
 
-  if (!preserveSessionsForInterruption) {
+  const disposeComputers = async () => {
     try {
       await disposeResolvedComputers(state);
     } catch (error) {
@@ -126,7 +129,8 @@ export async function finalizeSandboxRuntime<TContext>(args: {
         error,
       );
     }
-  }
+  };
+  if (!preserveSessionsForInterruption) await disposeComputers();
 
   await sandboxRuntime.enqueueMemoryGeneration(state, {
     exception: runError,
@@ -144,10 +148,16 @@ export async function finalizeSandboxRuntime<TContext>(args: {
       tracingParent,
     });
   } finally {
+    const lostPause =
+      preserveSessionsForInterruption && failedSandboxSaves.has(state);
+    if (lostPause) {
+      await disposeComputers();
+    }
     if (state._currentAgentSpan) {
       try {
         if (
           !preserveSessionsForInterruption ||
+          lostPause ||
           finishAgentSpanForInterruption
         ) {
           state._currentAgentSpan.end();

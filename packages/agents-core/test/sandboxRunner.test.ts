@@ -16,7 +16,7 @@ import { z } from 'zod';
 import { Agent, type AgentOutputType } from '../src/agent';
 import { handoff } from '../src/handoff';
 import type { MCPServer } from '../src/mcp';
-import { UserError } from '../src/errors';
+import { MaxTurnsExceededError, UserError } from '../src/errors';
 import logger from '../src/logger';
 import type {
   ApplyPatchOperation,
@@ -10366,6 +10366,43 @@ describe('sandbox runner integration', () => {
     return { agent, runner, result, getModel };
   }
 
+  it('releases the live router if saving a resumed worker checkpoint fails', async () => {
+    const client = new FakeSandboxClient();
+    const sandbox = { client };
+    const { agent, runner, result, getModel } = await cancelWorkerStream(
+      sandbox,
+      false,
+    );
+    getModel.mockResolvedValue(
+      new ScriptedModel([
+        modelResponse({
+          output: [],
+          usage: new Usage(),
+          checkpointReason: 'yield',
+        }),
+      ]),
+    );
+    const routerClose = vi
+      .spyOn(client.createdSessions[0]!, 'close')
+      .mockRejectedValueOnce(new Error('temporary close failure'));
+    const failure = new Error('worker save failed');
+    const save = vi
+      .spyOn(client, 'serializeSessionState')
+      .mockRejectedValueOnce(failure);
+    await expect(runner.run(agent, result.state, { sandbox })).rejects.toBe(
+      failure,
+    );
+    expect(save.mock.calls.map(([state]) => state.sessionId)).toEqual([
+      'session-2',
+    ]);
+    expect(routerClose).toHaveBeenCalledTimes(2);
+    expect([...client.closeCalls].sort()).toEqual(['session-1', 'session-2']);
+    expect(client.resumeCalls).toHaveLength(0);
+    expect(() => result.state.toString()).toThrow(
+      /sandbox workspace could not be saved/,
+    );
+  });
+
   it('replaces a live-only worker after restart fails on a cancelled stream', async () => {
     const client = new DeferredStartupClient();
     const sandbox = { client };
@@ -11457,6 +11494,396 @@ describe('sandbox runner integration', () => {
       },
     ]);
   });
+
+  it.each(['save', 'release', 'caller-owned'])(
+    'resumes a streamed approval only with a surviving workspace (%s)',
+    async (phase) => {
+      // Force the runner to close the live handle even after a successful save.
+      const client = new SerializedResumeFakeSandboxClient();
+      const sandbox =
+        phase === 'caller-owned'
+          ? {
+              client,
+              session: client.makeSession({
+                manifest: new Manifest(),
+                sessionId: 'provided',
+              }),
+            }
+          : { client };
+      const failure = new Error(phase + ' failed');
+      const serialize = client.serializeSessionState.bind(client);
+      vi.spyOn(client, 'serializeSessionState').mockImplementationOnce(
+        async (state, options) => {
+          if (phase !== 'release') throw failure;
+          vi.spyOn(client.createdSessions[0]!, 'close').mockRejectedValueOnce(
+            failure,
+          );
+          return serialize(state, options);
+        },
+      );
+      const dispose = vi.fn();
+      const processor = new RecordingTracingProcessor();
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
+      const executed: unknown[] = [];
+      class WorkspaceShell extends Capability {
+        readonly type = 'workspace_shell';
+        tools() {
+          return [
+            shellTool({
+              needsApproval: true,
+              shell: {
+                run: async () => {
+                  executed.push(this._session?.state.sessionId);
+                  return { output: [] };
+                },
+              },
+            }),
+          ];
+        }
+      }
+      const model = new ScriptedModel([
+        [
+          {
+            type: 'shell_call',
+            callId: 'write',
+            status: 'completed',
+            action: { commands: ['write marker'] },
+          },
+        ],
+        [fakeModelMessage('done')],
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model,
+        capabilities: [new WorkspaceShell()],
+        tools: [
+          computerTool({
+            computer: { create: async () => new FakeComputer(), dispose },
+          }),
+        ],
+      });
+      const stream = await run(agent, 'Write', { stream: true, sandbox });
+      await expect(stream.completed).rejects.toBe(failure);
+      expect(stream.interruptions).toHaveLength(1);
+      expect(executed).toEqual([]);
+      expect(dispose).toHaveBeenCalledTimes(phase === 'save' ? 1 : 0);
+      if (phase === 'caller-owned') {
+        stream.state.approve(stream.interruptions[0]!);
+        await run(agent, stream.state, { sandbox });
+        expect(executed).toEqual(['provided']);
+        expect(client.closeCalls).toEqual([]);
+        return;
+      }
+      if (phase === 'release') {
+        const restored = await RunState.fromString(
+          agent,
+          stream.state.toString(),
+        );
+        restored.approve(restored.getInterruptions()[0]!);
+        expect((await run(agent, restored, { sandbox })).finalOutput).toBe(
+          'done',
+        );
+        expect(client.resumeCalls[0]?.state.sessionId).toBe('session-1');
+        expect(executed).toEqual(['session-1']);
+        return;
+      }
+
+      expect(client.closeCalls).toEqual(['session-1']);
+      expect(
+        processor.spansEnded.filter((span) => span.spanData.type === 'agent'),
+      ).toHaveLength(1);
+      const lost = /sandbox workspace could not be saved/;
+      expect(() => stream.state.toString()).toThrow(lost);
+      expect(() => JSON.stringify(stream.state)).toThrow(lost);
+      expect(() => stream.state.toJSON()).toThrow(lost);
+      stream.state.approve(stream.interruptions[0]!);
+      await expect(run(agent, stream.state, { sandbox })).rejects.toThrow(lost);
+      expect(client.createCalls).toHaveLength(1);
+      expect(executed).toEqual([]);
+      expect(model.calls).toHaveLength(1);
+    },
+  );
+
+  it('keeps the Session error but blocks recovery when the checkpoint workspace was lost', async () => {
+    const client = new FakeSandboxClient();
+    const sandbox = { client };
+    const failure = new Error('Lost Session acknowledgement');
+    const session = new MemorySession();
+    const append = session.addItems.bind(session);
+    vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+      await append(items);
+      throw failure;
+    });
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => {
+      warn.mockRestore();
+    });
+    vi.spyOn(client, 'serializeSessionState').mockRejectedValueOnce(
+      new Error('private save error'),
+    );
+    const model = new ScriptedModel([
+      modelResponse({
+        output: [fakeModelMessage('Wait')],
+        usage: new Usage(),
+        checkpointReason: 'yield',
+      }),
+    ]);
+    const agent = new SandboxAgent({ name: 'Worker', model });
+    const stream = await run(agent, 'Go', { session, sandbox, stream: true });
+    await expect(stream.completed).rejects.toBe(failure);
+    expect(warn).toHaveBeenCalledWith(
+      'Sandbox save failed after an earlier run error.',
+    );
+    expect(stream.state.checkpointReason).toBe('yield');
+    expect(() => stream.state.toString()).toThrow(
+      /sandbox workspace could not be saved/,
+    );
+    const read = vi.spyOn(session, 'getItems');
+    await expect(
+      run(agent, stream.state, { session, sandbox, stream: true }),
+    ).rejects.toThrow(/sandbox workspace could not be saved/);
+    expect(read).not.toHaveBeenCalled();
+    expect(model.calls).toHaveLength(1);
+    expect(client.closeCalls).toEqual(['session-1']);
+  });
+
+  function sandboxConfirmation(model: ScriptedModel) {
+    const execute = vi.fn(async () => 'ok');
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model,
+      tools: [
+        tool({
+          name: 'confirm',
+          description: 'Confirm',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute,
+        }),
+      ],
+    });
+    return { agent, execute };
+  }
+
+  it('keeps an approved tool append failure primary when the workspace save also fails', async () => {
+    const client = new FakeSandboxClient();
+    const session = new MemorySession();
+    const options = { sandbox: { client }, session };
+    const { agent, execute } = sandboxConfirmation(
+      new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'confirm-1' })],
+      ]),
+    );
+    const paused = await run(agent, 'Go', options);
+    paused.state.approve(paused.interruptions[0]!);
+    const failure = new Error('Append failed');
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => {
+      warn.mockRestore();
+    });
+    vi.spyOn(session, 'addItems').mockRejectedValueOnce(failure);
+    vi.spyOn(client, 'serializeSessionState').mockRejectedValueOnce(
+      new Error('snapshot failed'),
+    );
+    await expect(run(agent, paused.state, options)).rejects.toBe(failure);
+    expect(warn).toHaveBeenCalledWith(
+      'Sandbox save failed after an earlier run error.',
+    );
+    expect(() => paused.state.toString()).toThrow(
+      /sandbox workspace could not be saved/,
+    );
+    await expect(run(agent, paused.state, options)).rejects.toThrow(
+      /sandbox workspace could not be saved/,
+    );
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('leaves the previous sandbox checkpoint usable when a resumed approval cannot be saved', async () => {
+    const client = new SerializedResumeFakeSandboxClient();
+    const sandbox = { client };
+    const model = new ScriptedModel([
+      modelResponse({
+        output: [],
+        usage: new Usage(),
+        checkpointReason: 'yield',
+      }),
+      [functionCall('confirm', {}, { callId: 'first' })],
+      [functionCall('confirm', {}, { callId: 'retry' })],
+      [fakeModelMessage('done')],
+    ]);
+    const { agent, execute } = sandboxConfirmation(model);
+    const first = await run(agent, 'Go', { sandbox });
+    const saved = first.state.toString();
+    const failure = new Error('snapshot failed');
+    vi.spyOn(client, 'serializeSessionState').mockRejectedValueOnce(failure);
+    await expect(run(agent, first.state, { sandbox })).rejects.toBe(failure);
+    first.state.approve(first.state.getInterruptions()[0]!);
+    await expect(run(agent, first.state, { sandbox })).rejects.toThrow(
+      /sandbox workspace could not be saved/,
+    );
+    expect(execute).not.toHaveBeenCalled();
+    const retry = await run(agent, await RunState.fromString(agent, saved), {
+      sandbox,
+    });
+    retry.state.approve(retry.interruptions[0]!);
+    expect((await run(agent, retry.state, { sandbox })).finalOutput).toBe(
+      'done',
+    );
+    expect(execute).toHaveBeenCalledOnce();
+    expect(client.createCalls).toHaveLength(1);
+  });
+
+  it('blocks the remaining approval when a bound live function ran before a failed save', async () => {
+    const client = new FakeSandboxClient();
+    const sandbox = { client };
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      capabilities: [
+        shell({
+          configureTools: (tools) =>
+            tools.map((t) =>
+              t.type === 'function' && t.name === 'exec_command'
+                ? { ...t, needsApproval: async () => true }
+                : t,
+            ),
+        }),
+      ],
+      model: new ScriptedModel([
+        ['one', 'two'].map((callId) =>
+          functionCall('exec_command', { cmd: callId }, { callId }),
+        ),
+      ]),
+    });
+    const paused = await run(agent, 'Go', { sandbox });
+    paused.state.approve(paused.interruptions[0]!);
+    const close = vi
+      .spyOn(client.createdSessions[0]!, 'close')
+      .mockRejectedValueOnce(new Error('temporary close failure'));
+    const failure = new Error('snapshot failed');
+    vi.spyOn(client, 'serializeSessionState').mockRejectedValueOnce(failure);
+    await expect(run(agent, paused.state, { sandbox })).rejects.toBe(failure);
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(client.closeCalls).toEqual(['session-1']);
+    expect(paused.interruptions).toHaveLength(1);
+    expect(client.execCommandCalls).toHaveLength(1);
+    expect(() => paused.state.toString()).toThrow(
+      /sandbox workspace could not be saved/,
+    );
+    paused.state.approve(paused.interruptions[0]!);
+    await expect(run(agent, paused.state, { sandbox })).rejects.toThrow(
+      /sandbox workspace could not be saved/,
+    );
+    expect(client.execCommandCalls).toHaveLength(1);
+  });
+
+  it('retries only unreleased owned handles once when a streamed handoff cannot be saved', async () => {
+    const client = new FakeSandboxClient();
+    const { agent } = approvalHandoff('run_llm_again');
+    const failure = new Error('snapshot failed');
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => {
+      warn.mockRestore();
+    });
+    const close = vi.fn(async () => {
+      throw new Error('private release error');
+    });
+    const serialize = vi
+      .spyOn(client, 'serializeSessionState')
+      .mockImplementationOnce(async () => {
+        const [router, worker] = client.createdSessions;
+        // The router's final close succeeds despite its earlier lifecycle error.
+        router!.preStop = async () => {
+          throw new Error('pre-stop failed');
+        };
+        worker!.close = close;
+        throw failure;
+      });
+    const stream = await run(agent, 'Go', {
+      stream: true,
+      sandbox: { client },
+    });
+    await expect(stream.completed).rejects.toBe(failure);
+    expect(serialize).toHaveBeenCalledOnce();
+    expect(client.closeCalls).toEqual(['session-1']);
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls).toEqual([
+      ['Failed to release a sandbox session after retrying cleanup.'],
+    ]);
+    expect(() => stream.state.toString()).toThrow(
+      /sandbox workspace could not be saved/,
+    );
+  });
+
+  it.each(['append', 'handler'])(
+    'preserves the stopped turn error and blocks retry after a failed save (%s)',
+    async (source) => {
+      const client = new FakeSandboxClient();
+      const session = new MemorySession();
+      const options = { sandbox: { client }, session };
+      const model = new ScriptedModel([
+        [functionCall('edit', {}, { callId: 'edit-1' })],
+        [fakeModelMessage('done')],
+      ]);
+      const execute = vi.fn(async () => 'ok');
+      const agent: Agent = new SandboxAgent({
+        name: 'Worker',
+        model,
+        tools: [
+          tool({
+            name: 'edit',
+            description: 'Edit',
+            parameters: z.object({}),
+            execute,
+          }),
+        ],
+      });
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      onTestFinished(() => {
+        warn.mockRestore();
+      });
+      vi.spyOn(client, 'serializeSessionState').mockRejectedValueOnce(
+        new Error('snapshot failed'),
+      );
+      let state: NonNullable<MaxTurnsExceededError['state']>;
+      if (source === 'handler') {
+        const failure = new Error('handler failed');
+        const maxTurns = vi.fn((_input: { error: MaxTurnsExceededError }) => {
+          throw failure;
+        });
+        await expect(
+          run(agent, 'Go', {
+            ...options,
+            maxTurns: 1,
+            errorHandlers: { maxTurns },
+          }),
+        ).rejects.toBe(failure);
+        state = maxTurns.mock.calls[0]![0].error.state!;
+      } else {
+        vi.spyOn(session, 'addItems').mockRejectedValueOnce(
+          new Error('append failed'),
+        );
+        const stream = await run(agent, 'Go', {
+          ...options,
+          stream: true,
+          maxTurns: 1,
+        });
+        await expect(stream.completed).rejects.toBeInstanceOf(
+          MaxTurnsExceededError,
+        );
+        state = stream.state;
+      }
+      expect(client.closeCalls).toEqual(['session-1']);
+      expect(execute).toHaveBeenCalledOnce();
+      const read = vi.spyOn(session, 'getItems');
+      await expect(
+        run(agent, state, { ...options, maxTurns: 2 }),
+      ).rejects.toThrow(/sandbox workspace could not be saved/);
+      expect(read).not.toHaveBeenCalled();
+      expect(model.calls).toHaveLength(1);
+      expect(warn).toHaveBeenCalled();
+    },
+  );
 
   it('closes owned sandbox sessions when serialization fails during cleanup', async () => {
     const client = new FakeSandboxClient();

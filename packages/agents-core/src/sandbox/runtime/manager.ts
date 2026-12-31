@@ -103,6 +103,7 @@ import {
   assertTrustedManifestForDockerRunState,
   clientPreparedManifestAuthoritiesMatch,
   deserializeSandboxSessionStateEntry,
+  failedSandboxSaves,
   provisionalLiveCheckpoints,
   readSandboxCheckpoint,
   getPreviousSerializedSessionsByAgent,
@@ -359,6 +360,10 @@ export class SandboxRuntimeManager<TContext> {
           tracingParent: cleanupSpan,
         });
       } catch (error) {
+        if (options.runFailed && failedSandboxSaves.has(state)) {
+          logger.warn('Sandbox save failed after an earlier run error.');
+          return;
+        }
         if (!this.failedResumeStart && !failedRetry) throw error;
         this.warnAfterSandboxFailure(error);
       } finally {
@@ -507,6 +512,18 @@ export class SandboxRuntimeManager<TContext> {
           )
         : error;
       if (this.ownedSessionAgentKeys.size > 0) {
+        // A stopped turn can resume even without an explicit pause. Only
+        // count active workspaces, not unopened handoff siblings.
+        if (
+          (options.preserveOwnedSessions ||
+            state._currentStep?.type === 'next_step_run_again') &&
+          [...this.sessionsByAgent.keys()].some((id) => {
+            const key = this.agentKeys.get(id);
+            return key !== undefined && this.ownedSessionAgentKeys.has(key);
+          })
+        ) {
+          failedSandboxSaves.add(state);
+        }
         cleanupPlan.ownedSessionCloseTarget = 'all';
         cleanupPlan.afterOwnedSessionClose = {
           forgetLivePreservedSessions: true,
@@ -669,6 +686,10 @@ export class SandboxRuntimeManager<TContext> {
           state._sandbox = undefined;
         }
       }
+      if (failedSandboxSaves.has(state)) {
+        await this.retryUnreleasedSessions(state);
+        throw plan.deferredError;
+      }
       if (closeErrors.length > 0) {
         options.onCloseError();
         throw lifecycleErrorForCloseErrors(
@@ -683,6 +704,32 @@ export class SandboxRuntimeManager<TContext> {
 
     if (plan.deferredError) {
       throw plan.deferredError;
+    }
+  }
+
+  private async retryUnreleasedSessions(
+    state: RunState<TContext, Agent<TContext, AgentOutputType>>,
+  ): Promise<void> {
+    // A terminal save failure rules out cleanup on the next run. The first
+    // close pass removes released handles, even if an earlier hook failed.
+    const pending = new Set(
+      livePreservedOwnedSessionEntries(state)
+        .filter((entry) => entry.reuseRejected)
+        .map((entry) => entry.session),
+    );
+    // A fresh run has no input RunState to remember rejected handles on.
+    for (const key of this.ownedSessionAgentKeys) {
+      const session = this.sessionsByAgentKey.get(key);
+      if (session && hasSessionCleanup(session)) pending.add(session);
+    }
+    for (const session of pending) {
+      try {
+        await this.closeRejectedSession(session, state);
+      } catch {
+        logger.warn(
+          'Failed to release a sandbox session after retrying cleanup.',
+        );
+      }
     }
   }
 
@@ -1196,6 +1243,16 @@ export class SandboxRuntimeManager<TContext> {
     return resumedSession;
   }
 
+  // A live interrupted tool can run without preparing a model turn. Its
+  // workspace still participates in the same save and close plan.
+  recordBoundToolSession(agent: Agent<TContext, AgentOutputType>): void {
+    const id = getObjectId(agent);
+    const key = this.agentKeys.get(id);
+    const session =
+      key === undefined ? undefined : this.sessionsByAgentKey.get(key);
+    if (session) this.sessionsByAgent.set(id, session);
+  }
+
   private acquireAgent(agent: SandboxAgent<TContext, AgentOutputType>): void {
     const agentId = getObjectId(agent);
     if (this.acquiredAgents.has(agentId)) {
@@ -1212,7 +1269,8 @@ export class SandboxRuntimeManager<TContext> {
     const agentId = getObjectId(agent);
     const agentKey = this.agentKey(agent);
     const existing = this.sessionsByAgent.get(agentId);
-    if (existing) {
+    // A bound tool alone has not run this turn's session startup checks.
+    if (existing && this.preparedAgents.has(agentId)) {
       assertSandboxSessionStateUsable(existing.state);
       this.currentAgentId = agentId;
       return existing;
@@ -2662,6 +2720,20 @@ export class SandboxRuntimeManager<TContext> {
           agentName: this.sessionAgentNamesByKey.get(agentKey),
           released: false,
         });
+      }
+    }
+    // A direct continuation can leave live handoff siblings solely in the
+    // state registry. A lost pause abandons them too. Rejected handles have
+    // already had their first close attempt.
+    if (this.runState && failedSandboxSaves.has(this.runState)) {
+      for (const entry of livePreservedOwnedSessionEntries(this.runState)) {
+        if (!entry.reuseRejected && !sessionsToClose.has(entry.session)) {
+          sessionsToClose.set(entry.session, {
+            agentKeys: [],
+            agentName: entry.currentAgentName,
+            released: false,
+          });
+        }
       }
     }
     if (sessionsToClose.size === 0) {
