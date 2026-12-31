@@ -125,6 +125,30 @@ it.each([pricing, rollout])(
   },
 );
 
+it.each([
+  { reason: 'missing discount_percent', args: {} },
+  { reason: 'malformed JSON', args: '{' },
+])('stops before another coordinator request on $reason', async ({ args }) => {
+  const { model, log, sessions } = setup();
+  model.enqueue(
+    [pricingCall],
+    [pricingResult],
+    [rolloutCall],
+    [rolloutResult],
+    [functionCall(discount, args, { callId: 'rule' })],
+    [assistantMessage('Incomplete recommendation')],
+  );
+  const review = main();
+  await expect(review).rejects.toThrow(
+    new Error(`Required lookup failed: ${discount}`),
+  );
+  await expect(review).rejects.not.toHaveProperty('cause');
+  await expect(review).rejects.not.toHaveProperty('state');
+  expect(model.remainingSteps).toBe(1);
+  expect(log).not.toHaveBeenCalled();
+  for (const session of sessions) session.assertComplete();
+});
+
 it('still rejects a recommendation that skips the discount rule', async () => {
   const { model, log, sessions } = setup();
   model.enqueue(
