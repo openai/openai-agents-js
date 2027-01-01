@@ -81,7 +81,12 @@ import {
   applyManifestToProvidedSession,
   withExclusiveProvidedSessionManifestMutation,
 } from './providedSessionManifest';
-import { SnapshotIdConflictError } from '../internal/snapshotPersistence';
+import {
+  SnapshotIdConflictError,
+  snapshotSpecForSave,
+  type SnapshotClient,
+  type SnapshotPublication,
+} from '../internal/snapshotPersistence';
 import {
   canRetainCheckpointAfterClose,
   detachedSessionCheckpoint,
@@ -126,6 +131,11 @@ type SandboxPreparedAgent<TContext> = {
 };
 
 type OwnedSessionCloseTarget = 'all' | ReadonlySet<string>;
+
+type SandboxCleanupOptions = {
+  preserveOwnedSessions: boolean;
+  snapshotPublication?: SnapshotPublication;
+};
 
 type SandboxCleanupPlan = {
   ownedSessionCloseTarget?: OwnedSessionCloseTarget;
@@ -333,10 +343,22 @@ export class SandboxRuntimeManager<TContext> {
     );
   }
 
+  /** @internal */
+  hasFreshNamedSnapshot(): boolean {
+    if (this.runState || this.sandboxConfig?.sessionState) return false;
+    const client: SnapshotClient | undefined = this.sandboxConfig?.client;
+    for (const key of this.ownedSessionAgentKeys) {
+      const session = this.sessionsByAgentKey.get(key);
+      if (!session) continue;
+      const spec = client?.[snapshotSpecForSave]?.(session.state);
+      if (spec?.type === 'remote' && spec.id !== undefined) return true;
+    }
+    return false;
+  }
+
   async cleanup(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
-    options: {
-      preserveOwnedSessions?: boolean;
+    options: Partial<SandboxCleanupOptions> & {
       runFailed?: boolean;
       tracingParent?: Span<any> | Trace;
     } = {},
@@ -346,23 +368,54 @@ export class SandboxRuntimeManager<TContext> {
     // error. Remember the pending retry before changing that registry.
     const failedRetry =
       options.runFailed && hasRejectedLivePreservedOwnedSessions(state);
+    const publication = options.snapshotPublication;
+    let preserveCleanupHandles = false;
+    let cleanupFailed = false;
+    const release = () => {
+      if (hasPreservedOwnedSessions(getSerializedSandboxState(state))) {
+        sandboxAgentIdentitiesByRunState.set(state, {
+          agentKeys: this.agentKeys,
+          agentsByKey: this.agentsByKey,
+        });
+      } else {
+        sandboxAgentIdentitiesByRunState.delete(state);
+      }
+      this.releaseAgents();
+      this.sessionsByAgent.clear();
+      if (!preserveCleanupHandles) {
+        this.sessionsByAgentKey.clear();
+        this.sessionAgentNamesByKey.clear();
+        this.ownedSessionAgentKeys.clear();
+      }
+      this.preparedAgents.clear();
+      this.preparedSessions.clear();
+      this.preparedManifestSignatures.clear();
+      this.failedResumeStart = undefined;
+      this.activeMemory = undefined;
+      this.currentAgentId = undefined;
+    };
     const runCleanup = async (cleanupSpan?: Span<any> | Trace) => {
-      let preserveCleanupHandles = false;
       try {
         const cleanupPlan = await this.planCleanup(
           state,
-          { preserveOwnedSessions },
+          {
+            preserveOwnedSessions,
+            snapshotPublication: publication,
+          },
           cleanupSpan,
         );
         await this.executeCleanupPlan(state, cleanupPlan, {
+          reportCloseAfterFailedSave: !!publication && !!options.runFailed,
           onCloseError: () => {
             preserveCleanupHandles = true;
           },
           tracingParent: cleanupSpan,
         });
       } catch (error) {
+        cleanupFailed = true;
         if (
           options.runFailed &&
+          !(publication && preserveCleanupHandles) &&
           (failedSandboxSaves.has(state) ||
             error instanceof SnapshotIdConflictError)
         ) {
@@ -372,53 +425,67 @@ export class SandboxRuntimeManager<TContext> {
         if (!this.failedResumeStart && !failedRetry) throw error;
         this.warnAfterSandboxFailure(error);
       } finally {
-        if (hasPreservedOwnedSessions(getSerializedSandboxState(state))) {
-          sandboxAgentIdentitiesByRunState.set(state, {
-            agentKeys: this.agentKeys,
-            agentsByKey: this.agentsByKey,
-          });
-        } else {
-          sandboxAgentIdentitiesByRunState.delete(state);
-        }
-        this.releaseAgents();
-        this.sessionsByAgent.clear();
-        if (!preserveCleanupHandles) {
-          this.sessionsByAgentKey.clear();
-          this.sessionAgentNamesByKey.clear();
-          this.ownedSessionAgentKeys.clear();
-        }
-        this.preparedAgents.clear();
-        this.preparedSessions.clear();
-        this.preparedManifestSignatures.clear();
-        this.failedResumeStart = undefined;
-        this.activeMemory = undefined;
-        this.currentAgentId = undefined;
+        if (!publication) release();
       }
     };
 
-    if (
-      this.sessionsByAgentKey.size === 0 &&
-      this.preparedAgents.size === 0 &&
-      this.ownedSessionAgentKeys.size === 0
-    ) {
-      await runCleanup(options.tracingParent);
-      return;
-    }
+    try {
+      if (
+        this.sessionsByAgentKey.size === 0 &&
+        this.preparedAgents.size === 0 &&
+        this.ownedSessionAgentKeys.size === 0
+      ) {
+        await runCleanup(options.tracingParent);
+        return;
+      }
 
-    await withSandboxSpan(
-      'sandbox.cleanup',
-      {},
-      runCleanup,
-      options.tracingParent,
-      this.traceIncludeSensitiveData,
-    );
+      await withSandboxSpan(
+        'sandbox.cleanup',
+        {},
+        runCleanup,
+        options.tracingParent,
+        this.traceIncludeSensitiveData,
+      );
+    } finally {
+      if (publication) {
+        // The terminal sandbox event can yield to cooperative cancellation.
+        // Keep ownership through that notification before publishing an approval.
+        try {
+          const saved = state._sandbox && !failedSandboxSaves.has(state);
+          if (
+            saved &&
+            publication.afterCleanup &&
+            publication.disposition(cleanupFailed) !== 'skip'
+          ) {
+            await publication.afterCleanup();
+          }
+          if (!saved || publication.disposition(cleanupFailed) === 'skip') {
+            await publication.discardFork?.().catch(() => undefined);
+            let closeErrors: unknown[] = [];
+            if (saved && preserveOwnedSessions) {
+              closeErrors = await this.retryUnreleasedSessions(state);
+              forgetLivePreservedOwnedSessions(state);
+            }
+            state._sandbox = undefined;
+            if (!cleanupFailed && closeErrors.length) {
+              await Promise.reject(
+                lifecycleErrorForCloseErrors(
+                  'Failed to release a discarded sandbox pause.',
+                  closeErrors,
+                ),
+              );
+            }
+          }
+        } finally {
+          release();
+        }
+      }
+    }
   }
 
   private async planCleanup(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
-    options: {
-      preserveOwnedSessions: boolean;
-    },
+    options: SandboxCleanupOptions,
     tracingParent?: Span<any> | Trace,
   ): Promise<SandboxCleanupPlan> {
     if (this.sessionsByAgentKey.size > 0 || this.failedResumeStart) {
@@ -433,9 +500,7 @@ export class SandboxRuntimeManager<TContext> {
 
   private async planCleanupForActiveSessions(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
-    options: {
-      preserveOwnedSessions: boolean;
-    },
+    options: SandboxCleanupOptions,
   ): Promise<SandboxCleanupPlan> {
     const cleanupPlan: SandboxCleanupPlan = options.preserveOwnedSessions
       ? {}
@@ -468,6 +533,7 @@ export class SandboxRuntimeManager<TContext> {
     try {
       await this.runPreStopHooksBeforeRelease();
       const serializedState = await this.serializeState({
+        snapshotPublication: options.snapshotPublication,
         preservedOwnedKeys,
         retryKeys,
         releasedKeys:
@@ -644,6 +710,7 @@ export class SandboxRuntimeManager<TContext> {
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
     plan: SandboxCleanupPlan,
     options: {
+      reportCloseAfterFailedSave: boolean;
       onCloseError: () => void;
       tracingParent?: Span<any> | Trace;
     },
@@ -693,7 +760,10 @@ export class SandboxRuntimeManager<TContext> {
       }
       if (failedSandboxSaves.has(state)) {
         await this.retryUnreleasedSessions(state);
-        throw plan.deferredError;
+        // A failed recovery save must not hide a mandatory release failure.
+        if (!options.reportCloseAfterFailedSave || !closeErrors.length) {
+          throw plan.deferredError;
+        }
       }
       if (closeErrors.length > 0) {
         options.onCloseError();
@@ -714,7 +784,7 @@ export class SandboxRuntimeManager<TContext> {
 
   private async retryUnreleasedSessions(
     state: RunState<TContext, Agent<TContext, AgentOutputType>>,
-  ): Promise<void> {
+  ): Promise<unknown[]> {
     // A terminal save failure rules out cleanup on the next run. The first
     // close pass removes released handles, even if an earlier hook failed.
     const pending = new Set(
@@ -727,15 +797,18 @@ export class SandboxRuntimeManager<TContext> {
       const session = this.sessionsByAgentKey.get(key);
       if (session && hasSessionCleanup(session)) pending.add(session);
     }
+    const errors: unknown[] = [];
     for (const session of pending) {
       try {
         await this.closeRejectedSession(session, state);
-      } catch {
+      } catch (error) {
+        errors.push(error);
         logger.warn(
           'Failed to release a sandbox session after retrying cleanup.',
         );
       }
     }
+    return errors;
   }
 
   private removeClosedFreshCreationSessions(
@@ -2515,6 +2588,7 @@ export class SandboxRuntimeManager<TContext> {
 
   private async serializeState(
     args: {
+      snapshotPublication?: SnapshotPublication;
       preservedOwnedKeys?: ReadonlySet<string>;
       retryKeys?: ReadonlySet<string>;
       releasedKeys?: ReadonlySet<string>;
@@ -2583,6 +2657,7 @@ export class SandboxRuntimeManager<TContext> {
           this.sandboxConfig?.options,
         ),
       clientOptions: this.sandboxConfig?.options,
+      snapshotPublication: args.snapshotPublication,
       includeOwnedSessions: args.preservedOwnedKeys !== undefined,
       unstartedSessions: pendingAdoptedStarts,
       retryKeys,

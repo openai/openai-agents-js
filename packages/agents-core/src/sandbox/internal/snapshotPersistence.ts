@@ -4,6 +4,16 @@ import type { LocalSandboxSnapshotSpec } from '../sandboxes/types';
 import type { SandboxSessionLike, SandboxSessionState } from '../session';
 import type { SerializedSandboxSessionEntry } from '../runtime/sessionState';
 
+// The runner and provider may use different module formats.
+export const snapshotPublicationKey = Symbol.for(
+  'openai.agents.sandbox.snapshotPublication',
+);
+export type SnapshotPublication = {
+  afterCleanup?: () => Promise<void>;
+  discardFork?: () => Promise<void>;
+  disposition: (cleanupFailed?: boolean) => 'skip' | 'fork' | 'rotate';
+};
+
 // Preflight and persistence must resolve the same client default on resume.
 // The provider and runner can come from different module formats.
 export const snapshotSpecForSave = Symbol.for(
@@ -18,12 +28,14 @@ export class SnapshotIdConflictError extends SandboxConfigError {
   }
 }
 
+export type SnapshotClient = SandboxClient & {
+  [snapshotSpecForSave]?(
+    state: SandboxSessionState,
+  ): LocalSandboxSnapshotSpec | null;
+};
+
 export function assertDistinctSnapshotIds(
-  client: SandboxClient & {
-    [snapshotSpecForSave]?(
-      state: SandboxSessionState,
-    ): LocalSandboxSnapshotSpec | null;
-  },
+  client: SnapshotClient,
   sessions: Iterable<SandboxSessionLike>,
   retained: Record<string, SerializedSandboxSessionEntry>,
   unstarted?: WeakSet<SandboxSessionLike>,
