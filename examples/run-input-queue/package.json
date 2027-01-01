@@ -5,7 +5,7 @@
   "dependencies": {
     "@openai/agents": "workspace:*",
     "@openai/agents-extensions": "workspace:*",
-    "ioredis": "^5.11.1"
+    "ioredis": "^6.2.0"
   },
   "scripts": {
     "build-check": "tsc --noEmit",
