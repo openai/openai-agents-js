@@ -103,9 +103,11 @@ export class AgentHooks<
   TContext = UnknownContext,
   TOutput extends AgentOutputType = TextOutput,
 > extends EventEmitterDelegate<AgentHookEvents<TContext, TOutput>> {
+  // Preserve the cross-runtime interface alongside Node's conditional types.
   protected eventEmitter = new RuntimeEventEmitter<
     AgentHookEvents<TContext, TOutput>
-  >();
+  >() as RuntimeEventEmitter<AgentHookEvents<TContext, TOutput>> &
+    EventEmitter<AgentHookEvents<TContext, TOutput>>;
 }
 
 export type RunHookEvents<
@@ -175,7 +177,9 @@ export class RunHooks<
   TContext = UnknownContext,
   TOutput extends AgentOutputType = TextOutput,
 > extends EventEmitterDelegate<RunHookEvents<TContext, TOutput>> {
+  // Preserve the cross-runtime interface alongside Node's conditional types.
   protected eventEmitter = new RuntimeEventEmitter<
     RunHookEvents<TContext, TOutput>
-  >();
+  >() as RuntimeEventEmitter<RunHookEvents<TContext, TOutput>> &
+    EventEmitter<RunHookEvents<TContext, TOutput>>;
 }

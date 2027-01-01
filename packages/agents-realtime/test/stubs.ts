@@ -1,5 +1,8 @@
 import { protocol, tool } from '@openai/agents-core';
-import { RuntimeEventEmitter } from '@openai/agents-core/_shims';
+import {
+  RuntimeEventEmitter,
+  type EventEmitter,
+} from '@openai/agents-core/_shims';
 import { assistantMessage } from '@openai/agents-core/testing';
 import { EventEmitterDelegate } from '@openai/agents-core/utils';
 import { z } from 'zod';
@@ -54,7 +57,9 @@ export class FakeTransport
   updateSessionConfigCalls: Partial<RealtimeSessionConfig>[] = [];
   addImageCalls: [string, { triggerResponse?: boolean } | undefined][] = [];
   closeCalls = 0;
-  eventEmitter = new RuntimeEventEmitter<RealtimeTransportEventTypes>();
+  eventEmitter =
+    new RuntimeEventEmitter<RealtimeTransportEventTypes>() as RuntimeEventEmitter<RealtimeTransportEventTypes> &
+      EventEmitter<RealtimeTransportEventTypes>;
   muteCalls: boolean[] = [];
   sendFunctionCallOutputCalls: [TransportToolCallEvent, string, boolean][] = [];
   sendMcpResponseCalls: [any, boolean, string | undefined][] = [];

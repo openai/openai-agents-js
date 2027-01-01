@@ -1,3 +1,4 @@
+import type { ReadableStreamDefaultController } from 'node:stream/web';
 import { Agent, AgentOutputType } from './agent';
 import { Handoff } from './handoff';
 import {
@@ -9,7 +10,6 @@ import {
 import { RunItem, RunToolApprovalItem } from './items';
 import { ModelResponse } from './model';
 import {
-  ReadableStreamController,
   ReadableStream as _ReadableStream,
   TransformStream,
   Readable,
@@ -390,7 +390,8 @@ export class StreamedRunResult<
   #combinedSignal?: AbortSignal;
   #abortSignalSnapshot?: AbortSignal;
   #abortController: AbortController;
-  #readableController: ReadableStreamController<RunStreamEvent> | undefined;
+  #readableController:
+    ReadableStreamDefaultController<RunStreamEvent> | undefined;
   #readableStream: _ReadableStream<RunStreamEvent>;
   #queuedStreamEvents: (RunStreamEvent | undefined)[] = [];
   #queuedStreamEventIndex = 0;
