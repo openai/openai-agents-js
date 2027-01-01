@@ -450,7 +450,8 @@ function isFileOperationHeader(line: string): boolean {
 }
 
 function joinDiff(lines: string[]): string {
-  return `${lines.join('\n')}\n`;
+  // Use a CRLF separator after a literal CR so applyDiff keeps the content CR.
+  return `${lines.join('\n')}\n`.replace(/\r\n/g, '\r\r\n');
 }
 
 async function applyPatchOperation(

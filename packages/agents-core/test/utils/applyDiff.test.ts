@@ -15,6 +15,52 @@ describe('applyDiff', () => {
     expect(result).toBe('hello\nworld\n');
   });
 
+  it.each([
+    ['+value\r', 'value\r'],
+    ['+value\r\r\n+', 'value\r\n'],
+    ['+value\r\n+', 'value\n'],
+  ])(
+    'distinguishes content from line endings when creating from %j',
+    (diff, expected) => {
+      expect(applyDiff('', diff, 'create')).toBe(expected);
+    },
+  );
+
+  it('matches a literal CR before CRLF on the second line', () => {
+    const input = 'old\r\nold\r\r\nfooter\r\n';
+    expect(applyDiff(input, '@@\r\n-old\r\r\n+new\r\n')).toBe(
+      'old\r\nnew\r\nfooter\r\n',
+    );
+  });
+
+  it('distinguishes a literal CR from a CRLF separator in a mixed file', () => {
+    const input = 'old\r\r\nold\r\nfooter\n';
+    expect(applyDiff(input, '@@\r\n-old\r\r\n+new\r\n')).toBe(
+      'new\r\nold\r\nfooter\n',
+    );
+  });
+
+  it('matches a named anchor with a literal CR in a mixed file', () => {
+    const input = 'group\r\nold\ngroup\r\r\nold\n';
+    expect(applyDiff(input, '@@ group\r\r\n-old\n+new')).toBe(
+      'group\r\nold\ngroup\r\r\nnew\n',
+    );
+  });
+
+  it('keeps ordinary mixed-file matches when another hunk requests a literal CR', () => {
+    const input = 'group\r\nold\ngroup\nold\nend\r\nend\ntail\r\r\ntail\r\n';
+    const diff = '@@ group\n-old\n+new\n@@\n-end\n+done\n@@\n-tail\r\r\n+last';
+    expect(applyDiff(input, diff)).toBe(
+      'group\r\nold\ngroup\nnew\nend\r\ndone\nlast\r\ntail\r\n',
+    );
+  });
+
+  it('preserves a literal CR at the end of a replacement', () => {
+    expect(applyDiff('old\r\nfooter\r\n', '@@\n-old\n+new\r\r\n')).toBe(
+      'new\r\r\nfooter\r\n',
+    );
+  });
+
   it('rejects create diff without + prefixes', () => {
     const diff = ['line1', 'line2'].join('\n');
     expect(() => applyDiff('', diff, 'create')).toThrow();

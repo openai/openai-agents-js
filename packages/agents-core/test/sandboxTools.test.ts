@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOperation, ApplyPatchResult, Editor } from '../src';
-import { Agent, RunContext, run } from '../src';
+import { Agent, RunContext, applyDiff, run } from '../src';
 import {
   filesystem,
   Manifest,
@@ -796,6 +796,48 @@ describe('sandbox filesystem tools', () => {
     await expect(
       (applyPatch as any).invoke(new RunContext(), input),
     ).resolves.toBe('Patch applied.');
+    session.assertComplete();
+  });
+
+  it('preserves literal CRs in files updated and created by a freeform patch', async () => {
+    const files = new Map([['existing.txt', 'old\r\nold\r\r\nfooter\r\n']]);
+    const editor: Editor = {
+      async updateFile({ path, diff }) {
+        files.set(path, applyDiff(files.get(path)!, diff));
+      },
+      async createFile({ path, diff }) {
+        files.set(path, applyDiff('', diff, 'create'));
+      },
+      async deleteFile({ path }) {
+        files.delete(path);
+      },
+    };
+    const session = scriptedSandboxSession([
+      { method: 'createEditor', result: editor },
+    ]);
+    const tools = filesystem()
+      .bind(session)
+      .bindModel('gpt-4o', new FakeChatCompletionsModel())
+      .tools();
+    const applyPatch = tools.find((tool) => tool.name === 'apply_patch');
+    if (applyPatch?.type !== 'function')
+      throw new Error('Expected function tool');
+    const patch = [
+      '*** Begin Patch',
+      '*** Update File: existing.txt',
+      '@@',
+      '-old\r',
+      '+new\r',
+      '*** Add File: created.txt',
+      '+value\r',
+      '+',
+      '*** End Patch',
+    ].join('\r\n');
+
+    await applyPatch.invoke(new RunContext(), JSON.stringify({ patch }));
+
+    expect(files.get('existing.txt')).toBe('old\r\nnew\r\r\nfooter\r\n');
+    expect(files.get('created.txt')).toBe('value\r\n');
     session.assertComplete();
   });
 
