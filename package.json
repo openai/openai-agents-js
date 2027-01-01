@@ -106,7 +106,7 @@
   "devDependencies": {
     "@changesets/cli": "^3.2.0",
     "@eslint/js": "^9.39.5",
-    "@types/node": "22.20.8",
+    "@types/node": "26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
     "eslint": "^9.39.5",
     "eslint-config-prettier": "^10.2.0",
