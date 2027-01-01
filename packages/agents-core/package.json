@@ -128,14 +128,14 @@
   ],
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/client": "^2.6.0",
     "@noble/hashes": "1.8.0",
     "@standard-schema/spec": "^1.1.0",
-    "@zip.js/zip.js": "^2.27.0",
+    "@zip.js/zip.js": "^2.28.2",
     "debug": "^4.4.3",
     "minimatch": "10.2.6",
-    "openai": "^7.79.0",
-    "tar": "8.1.12"
+    "openai": "^7.83.0",
+    "tar": "8.2.1"
   },
   "peerDependencies": {
     "zod": "^4.0.0"
