@@ -129,7 +129,7 @@
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/client": "^2.4.0",
-    "@noble/hashes": "1.8.0",
+    "@noble/hashes": "2.5.1",
     "@standard-schema/spec": "^1.1.0",
     "@zip.js/zip.js": "^2.27.0",
     "debug": "^4.4.3",
