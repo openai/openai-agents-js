@@ -4,7 +4,13 @@
     "noEmit": true,
     "skipLibCheck": false,
     "types": ["node"],
-    "lib": ["ES2018", "DOM"]
+    "lib": ["ES2018", "DOM"],
+    "paths": {
+      "@openai/agents-core/_shims": ["./dist/shims/shims-node.d.ts"],
+      "@openai/agents-core/_shims/config": ["./dist/shims/config-node.d.ts"],
+      "@openai/agents-core": ["./dist/index.d.ts"],
+      "@openai/agents-core/*": ["./dist/*"]
+    }
   },
   "include": ["./dist/**/*.d.ts"],
   "exclude": ["./dist/runner/**"]

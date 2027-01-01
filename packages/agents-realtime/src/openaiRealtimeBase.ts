@@ -1,3 +1,4 @@
+import type { EventEmitter } from '@openai/agents-core/_shims';
 import { RuntimeEventEmitter, UserError, Usage } from '@openai/agents-core';
 import { normalizeHostedMcpRequireApproval } from '@openai/agents-core/utils';
 import {
@@ -191,8 +192,10 @@ export abstract class OpenAIRealtimeBase
   >();
   #historyRequestSeq = 0;
 
-  protected eventEmitter: RuntimeEventEmitter<OpenAIRealtimeEventTypes> =
-    new RuntimeEventEmitter<OpenAIRealtimeEventTypes>();
+  // Preserve the cross-runtime interface alongside Node's conditional types.
+  protected eventEmitter =
+    new RuntimeEventEmitter<OpenAIRealtimeEventTypes>() as RuntimeEventEmitter<OpenAIRealtimeEventTypes> &
+      EventEmitter<OpenAIRealtimeEventTypes>;
 
   constructor(options: OpenAIRealtimeBaseOptions = {}) {
     super();

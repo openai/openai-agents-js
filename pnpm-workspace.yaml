@@ -18,7 +18,7 @@ allowBuilds:
   prisma: true
 
 overrides:
-  '@types/node': 22.20.8
+  '@types/node': 26.6.12
   # Keep xcode's CommonJS UUID API on a patched release until upstream removes it.
   'xcode@3.0.1>uuid': ^11.1.1
   # Remove when Express 4 and body-parser 1 resolve patched qs within the release-age policy.
