@@ -103,6 +103,7 @@ import { setRunnerInvocationSpanParent } from './runner/invocationContext';
 import {
   createAgentToolStreamBuffer,
   drainAgentToolStream,
+  hasCommittedAgentToolOutcome,
   setAgentToolStreamBuffer,
 } from './runner/agentToolStream';
 import type { Span } from './tracing';
@@ -1159,16 +1160,12 @@ export class Agent<
               combinedSignal!,
               streamController!,
             );
-            if (streamResult.cancelled) {
-              const currentStep = streamResult.state._currentStep;
-              const hasCommittedOutcome =
-                (currentStep?.type === 'next_step_final_output' &&
-                  streamResult.state._currentTurnInProgress === false) ||
-                (streamResult.interruptions?.length ?? 0) > 0;
-              if (!hasCommittedOutcome) {
-                combinedSignal?.throwIfAborted();
-                throw new Error('Nested agent run was cancelled.');
-              }
+            if (
+              streamResult.cancelled &&
+              !hasCommittedAgentToolOutcome(streamResult)
+            ) {
+              combinedSignal?.throwIfAborted();
+              throw new Error('Nested agent run was cancelled.');
             }
           }
 

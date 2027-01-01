@@ -2904,7 +2904,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               state,
               completed: !!completedResult,
               failure: completedResult ? undefined : { error: runError },
-              handlerAttempted: attemptedRunErrorHandlers.size > 0,
+              // The caller retains the input state even on a plain model error.
+              callerHasState:
+                (isResumedState && !nestedRunners.has(this)) ||
+                attemptedRunErrorHandlers.size > 0,
               signal: options.signal,
               persistSession:
                 completedResult && !completedResultPersisted && persistResult
@@ -3051,7 +3054,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     let runFailure: { error: unknown } | undefined;
     let modelStreamAborted = false;
     let pendingApprovalWrite: (() => Promise<void>) | undefined;
-    const attemptedRunErrorHandlers = new WeakSet<object>();
+    const attemptedRunErrorHandlers = new Set<object>();
     let suppressStreamInputPersistence = false;
     const resumedStateHasPersistedToolOutput =
       isResumedState && hasPersistedToolOutput(result.state);
@@ -4420,6 +4423,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         ? freshSnapshotPublication({
             failure: runFailure ?? sessionFailure,
             modelStreamAborted,
+            callerHasState:
+              !nestedRunners.has(this) || attemptedRunErrorHandlers.size > 0,
             stream: result,
             persistSession: pendingApprovalWrite,
           })
