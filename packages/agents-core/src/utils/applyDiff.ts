@@ -23,9 +23,15 @@ export function applyDiff(
   return applyChunks(inputLines, chunks);
 }
 
+type MatchLines = {
+  length: number;
+  line: (index: number) => string;
+};
+
 type SourceLines = {
   length: number;
   lineEnding: '\n' | '\r\n';
+  content: (index: number) => string;
   range: (start: number, end?: number) => string;
 };
 
@@ -44,6 +50,13 @@ function indexLines(input: string): SourceLines {
     starts[i] = input.indexOf('\n', starts[i - 1]) + 1;
   }
 
+  function content(index: number) {
+    // Match only the text before this line's separator, even in mixed files.
+    if (index === length - 1) return input.slice(starts[index]);
+    const lf = starts[index + 1] - 1;
+    return input.slice(starts[index], input[lf - 1] === '\r' ? lf - 1 : lf);
+  }
+
   function range(start: number, end = start + 1) {
     // Exclude the last separator. applyChunks adds it if another line follows.
     const stop =
@@ -51,7 +64,7 @@ function indexLines(input: string): SourceLines {
     return input.slice(starts[start], stop);
   }
 
-  return { length, lineEnding, range };
+  return { length, lineEnding, content, range };
 }
 
 type Chunk = { origIndex: number; delLines: string[]; insLines: string[] };
@@ -77,10 +90,10 @@ const SECTION_TERMINATORS = [
 ];
 
 function normalizeDiffLines(diff: string): string[] {
-  return diff
-    .split(/\r?\n/)
-    .map((line) => line.replace(/\r$/, ''))
-    .filter((line, idx, arr) => !(idx === arr.length - 1 && line === ''));
+  // Any CR left after splitting on LF or CRLF belongs to the line content.
+  const lines = diff.split(/\r?\n/);
+  if (lines.at(-1) === '') lines.pop();
+  return lines;
 }
 
 function isDone(state: ParserState, prefixes: string[]): boolean {
@@ -128,9 +141,28 @@ function parseUpdateDiff(
     index: 0,
     fuzz: 0,
   };
-  const findAnchor = createAnchorLookup(inputLines, lines);
-  const contextEnds = new Map<number, Map<number, number>>();
-  let eofLines: SourceLines | undefined;
+  // Ordinary mixed-file matches historically prefer LF lines. Only a lookup
+  // requesting a literal CR needs to exclude each line's own separator.
+  function createLookup(line: MatchLines['line']) {
+    const source = { length: inputLines.length, line };
+    return {
+      source,
+      eofSource:
+        source.length > 1 && line(source.length - 1) === ''
+          ? { length: source.length - 1, line }
+          : source,
+      findAnchor: createAnchorLookup(source, lines),
+      contextEnds: new Map<number, Map<number, number>>(),
+    };
+  }
+  const ordinary = createLookup(inputLines.range);
+  let literal: ReturnType<typeof createLookup> | undefined;
+  function lookupFor(literalCR: boolean) {
+    if (literalCR && inputLines.lineEnding === '\n') {
+      return (literal ??= createLookup(inputLines.content));
+    }
+    return ordinary;
+  }
   const chunks: Chunk[] = [];
   let cursor = 0;
 
@@ -147,7 +179,7 @@ function parseUpdateDiff(
       // Only another named anchor narrows the search and replaces the alternative.
       ({ cursor, findAlternate } = advanceCursorToAnchor(
         anchor,
-        findAnchor,
+        lookupFor(anchor.endsWith('\r')).findAnchor,
         cursor,
         parser,
         requireAnchorMatch,
@@ -159,13 +191,10 @@ function parseUpdateDiff(
       parser.lines,
       parser.index,
     );
-    if (eof && !eofLines) {
-      eofLines =
-        inputLines.length > 1 && inputLines.range(inputLines.length - 1) === ''
-          ? { ...inputLines, length: inputLines.length - 1 }
-          : inputLines;
-    }
-    const searchLines = eof ? eofLines! : inputLines;
+    const { source, eofSource, contextEnds } = lookupFor(
+      nextContext.some((line) => line.endsWith('\r')),
+    );
+    const searchLines = eof ? eofSource : source;
     const { newIndex, fuzz, normalize } = findContext(
       searchLines,
       nextContext,
@@ -236,7 +265,7 @@ function readAnchors(parser: ParserState): {
 }
 
 // Index only names requested by this diff, and scan only as far as needed.
-function createAnchorLookup(inputLines: SourceLines, diffLines: string[]) {
+function createAnchorLookup(inputLines: MatchLines, diffLines: string[]) {
   const exact = new Map<string, number[]>();
   const trimmed = new Map<string, number[]>();
   for (const line of diffLines) {
@@ -263,7 +292,7 @@ function createAnchorLookup(inputLines: SourceLines, diffLines: string[]) {
 
     while (scanned < inputLines.length) {
       const index = scanned++;
-      const line = inputLines.range(index);
+      const line = inputLines.line(index);
       exact.get(line)?.push(index);
       trimmed.get(line.trim())?.push(index);
       if (index >= start && positions.at(-1) === index) return index;
@@ -401,7 +430,7 @@ type ContextMatch = {
 };
 
 function findContext(
-  lines: SourceLines,
+  lines: MatchLines,
   context: string[],
   start: number,
   eof: boolean,
@@ -430,7 +459,7 @@ const contextStrengths: [number, NormalizeLine][] = [
 ];
 
 function findContextCore(
-  lines: SourceLines,
+  lines: MatchLines,
   context: string[],
   start: number,
 ): ContextMatch {
@@ -451,7 +480,7 @@ function findContextCore(
 // Use Aho-Corasick to find the rightmost occurrence of each hunk context in
 // one file scan per match strength. Only diff lines create nodes in the trie.
 function indexContextEnds(
-  lines: SourceLines,
+  lines: MatchLines,
   diff: string[],
   normalize: NormalizeLine,
 ) {
@@ -501,7 +530,7 @@ function indexContextEnds(
 
   node = root;
   for (let i = 0; i < lines.length; i++) {
-    node = advance(node, normalize(lines.range(i)));
+    node = advance(node, normalize(lines.line(i)));
     node.lastEnd = i;
   }
   // A longer match also matches its suffixes. Propagate once per node.
@@ -517,14 +546,14 @@ function indexContextEnds(
 }
 
 function equalsSlice(
-  source: SourceLines,
+  source: MatchLines,
   target: string[],
   start: number,
   mapFn: (value: string) => string,
 ): boolean {
   if (start + target.length > source.length) return false;
   for (let i = 0; i < target.length; i += 1) {
-    if (mapFn(source.range(start + i)) !== mapFn(target[i])) return false;
+    if (mapFn(source.line(start + i)) !== mapFn(target[i])) return false;
   }
   return true;
 }
