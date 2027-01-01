@@ -42,6 +42,17 @@ const render = functionCall(
 const done = assistantMessage('done');
 const runner = new Runner({ tracingDisabled: true });
 
+it.each([
+  ['abc', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'],
+  [
+    'café 🚀',
+    '22b8c9581c75829df9ef018ebff80267c35f980ae1501f77d8a93ee193bede78',
+  ],
+])('hashes skill Markdown as UTF-8: %s', (markdown, expectedSha256) => {
+  const skill = new Skill({ name: 'guide', description: 'Check.', markdown });
+  expect(skill.sha256).toBe(expectedSha256);
+});
+
 it('delivers a complete boundary-sized document and rejects larger inline skills', async () => {
   const markdown = '界'.repeat(21845) + '!';
   const options = { name: 'guide', description: 'x'.repeat(1024), markdown };
