@@ -141,7 +141,15 @@ function truncateWithByteBudget(
   let byteIndex = 0;
 
   for (const character of output) {
-    const characterBytes = byteLength(character);
+    const codePoint = character.codePointAt(0)!;
+    const characterBytes =
+      codePoint <= 0x7f
+        ? 1
+        : codePoint <= 0x7ff
+          ? 2
+          : codePoint <= 0xffff
+            ? 3
+            : 4;
     const characterEnd = byteIndex + characterBytes;
     if (characterEnd <= leftBudget) {
       prefixEnd = characterEnd;

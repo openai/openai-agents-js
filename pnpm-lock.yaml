@@ -976,6 +976,9 @@ importers:
       '@types/debug':
         specifier: ^4.1.13
         version: 4.1.13
+      esbuild:
+        specifier: 0.28.1
+        version: 0.28.1
       zod:
         specifier: ^4.6.7
         version: 4.6.7
