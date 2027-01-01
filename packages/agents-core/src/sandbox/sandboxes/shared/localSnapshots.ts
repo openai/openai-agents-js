@@ -1,6 +1,13 @@
 import { UserError } from '../../../errors';
 import { SandboxConfigError, SandboxSnapshotNotFoundError } from '../../errors';
-import type { SandboxArchiveLimits } from '../../client';
+import {
+  snapshotPublicationKey,
+  type SnapshotPublication,
+} from '../../internal/snapshotPersistence';
+import type {
+  SandboxArchiveLimits,
+  SandboxSessionSerializationOptions,
+} from '../../client';
 import {
   isNoopSnapshotSpec,
   type RemoteSnapshot,
@@ -123,6 +130,9 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
   providerName: string,
   state: TState,
   spec: SnapshotSpec | null,
+  options: SandboxSessionSerializationOptions & {
+    [snapshotPublicationKey]?: SnapshotPublication;
+  },
   capture: <T>(
     operation: (source: LocalSnapshotState) => Promise<T>,
   ) => Promise<T> = (operation) => operation(state),
@@ -133,6 +143,8 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
     return null;
   }
   if (isRemoteSnapshotSpec(spec)) {
+    const publication =
+      spec.id === undefined ? undefined : options[snapshotPublicationKey];
     const { fingerprint, data } = await capture(async (source) => ({
       fingerprint: await computeLocalSnapshotFingerprint(source),
       data: await createWorkspaceArchive(
@@ -140,11 +152,23 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
         localSnapshotExcludedPaths(source),
       ),
     }));
-    const saved = await spec.store.save({
-      id: spec.id,
-      data,
-      metadata: spec.metadata,
-    });
+    const action = publication?.disposition();
+    if (action === 'skip') return null;
+    const id = action === 'fork' ? randomUUID() : spec.id;
+    const { store } = spec;
+    const saved = await store.save({ id, data, metadata: spec.metadata });
+    // Only this operation's newly allocated ID can be discarded before delivery.
+    if (
+      publication &&
+      action === 'fork' &&
+      id &&
+      saved.id === id &&
+      store.delete
+    ) {
+      publication.discardFork = async () => {
+        await store.delete?.({ id });
+      };
+    }
     const snapshot: RemoteSnapshot = {
       id: saved.id,
       type: 'remote',

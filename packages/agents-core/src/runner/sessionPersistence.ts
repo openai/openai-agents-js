@@ -1264,10 +1264,12 @@ async function reconcileStoredInput(
           ]));
   // A peer can finish between the snapshot and our retry. Its records
   // belong to neither this acknowledgement nor a new append baseline.
-  const current = attempt === writes.revision;
-  if (committed || !current) {
-    assertShellWriteAcknowledged(runItems, current ? previous : undefined);
-    if (committed) return;
+  if (attempt !== writes.revision) {
+    throw new UserError(UNACKNOWLEDGED_WRITE_ERROR);
+  }
+  if (committed) {
+    assertShellWriteAcknowledged(runItems, previous);
+    return;
   }
   if (
     operation !== 'append' &&
@@ -1297,7 +1299,7 @@ async function reconcileStoredInput(
   await writeWithShellApprovals(session, state._context, input, write, {
     runItems,
     attempt,
-    before: current ? storedItems : undefined,
+    before: storedItems,
   });
 }
 

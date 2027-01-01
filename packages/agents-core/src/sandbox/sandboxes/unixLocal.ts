@@ -27,6 +27,7 @@ import type {
   SandboxClientCreateArgs,
   SandboxArchiveLimits,
   SandboxClientResumeOptions,
+  SandboxSessionSerializationOptions,
   SandboxConcurrencyLimits,
 } from '../client';
 import {
@@ -1452,6 +1453,7 @@ export class UnixLocalSandboxClient implements SandboxClient<
 
   async serializeSessionState(
     state: UnixLocalSandboxSessionState,
+    options: SandboxSessionSerializationOptions = {},
   ): Promise<Record<string, unknown>> {
     assertSandboxSessionStateUsable(state);
     const stateGeneration = captureSandboxStateGeneration(state);
@@ -1462,6 +1464,7 @@ export class UnixLocalSandboxClient implements SandboxClient<
       'UnixLocalSandboxClient',
       state,
       snapshotSpec,
+      options,
       (capture) =>
         withUnixLocalFileAccess(state, () =>
           capture({ ...state, workspaceRootPath: checkedWorkspaceRoot(state) }),

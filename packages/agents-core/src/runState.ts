@@ -4050,7 +4050,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     this.#assertHandoffCheckSettled();
     if (pendingStreamInputs.has(this)) {
       throw new UserError(
-        'Cannot save RunState after an unconfirmed write of streamed input or a completed tool turn. Resume with the original RunState and the same Session to attempt reconciliation.',
+        'Cannot save RunState after an unconfirmed write of streamed input, a completed tool turn, or a pending approval. Resume with the original RunState and the same Session to attempt reconciliation.',
       );
     }
     assertSandboxStateUsesCurrentSessionEnvelope(this._sandbox);

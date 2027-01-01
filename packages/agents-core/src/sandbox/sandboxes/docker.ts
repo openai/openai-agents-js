@@ -1,3 +1,4 @@
+import { isNoopSnapshotSpec } from '../snapshot';
 import { snapshotSpecForSave } from '../internal/snapshotPersistence';
 import { listingLimits } from '../internal/directoryListing';
 import { UserError } from '../../errors';
@@ -1684,13 +1685,14 @@ export class DockerSandboxClient implements SandboxClient<
       'DockerSandboxClient',
       state,
       snapshotSpec,
+      options,
     );
     state.snapshotSpec = snapshotSpec;
     if (
       options.preserveOwnedSession === true &&
       options.reuseLiveSession === false &&
       options.willCloseAfterSerialize === true &&
-      snapshot === null
+      isNoopSnapshotSpec(snapshotSpec)
     ) {
       throw new UserError(
         'Docker sandbox session cannot be preserved after live reuse was rejected because no restorable snapshot is configured.',

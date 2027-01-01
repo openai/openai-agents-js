@@ -46,6 +46,13 @@ export interface RemoteSnapshot extends Snapshot {
 
 export interface RemoteSnapshotSpec extends SnapshotSpec {
   type: 'remote';
+  /**
+   * Destination for successful saves. A fresh runner-managed run can save
+   * recovery state under a separate ID on failure, cancellation or a pause
+   * that must be saved before updating a Session. Resume from the returned
+   * state. Configure store retention or delete abandoned recovery archives
+   * when no saved state still needs them.
+   */
   id?: string;
   store: RemoteSnapshotStore;
   /**

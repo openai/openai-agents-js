@@ -1,6 +1,10 @@
 import logger, { logModelAndToolActionWarning } from '../../logger';
 import type { SandboxClient, SandboxClientOptions } from '../client';
-import { assertDistinctSnapshotIds } from '../internal/snapshotPersistence';
+import {
+  assertDistinctSnapshotIds,
+  snapshotPublicationKey,
+  type SnapshotPublication,
+} from '../internal/snapshotPersistence';
 import type { Manifest } from '../manifest';
 import {
   assertSandboxSessionStateUsable,
@@ -103,6 +107,7 @@ export async function serializeSandboxRuntimeState(args: {
   trustedManifestForAgentKey?: (agentKey: string) => Manifest | undefined;
   clientOptions?: SandboxClientOptions;
   includeOwnedSessions?: boolean;
+  snapshotPublication?: SnapshotPublication;
   unstartedSessions?: WeakSet<SandboxSessionLike>;
   retryKeys?: ReadonlySet<string>;
   releasedKeys?: ReadonlySet<string>;
@@ -180,6 +185,8 @@ export async function serializeSandboxRuntimeState(args: {
       unstartedSessions,
     );
   }
+
+  if (args.snapshotPublication?.disposition() === 'skip') return undefined;
 
   for (const plans of plansBySession.values()) {
     const session = plans[0]!.session;
@@ -282,6 +289,11 @@ export async function serializeSandboxRuntimeState(args: {
               client,
               session.state,
               {
+                ...(plan.isOwnedSession && args.snapshotPublication
+                  ? {
+                      [snapshotPublicationKey]: args.snapshotPublication,
+                    }
+                  : {}),
                 preserveOwnedSession:
                   plan.isOwnedSession && !!includeOwnedSessions,
                 reuseLiveSession: plan.reuseLiveSession,
