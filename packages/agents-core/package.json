@@ -10,6 +10,7 @@
   "scripts": {
     "prebuild": "node ../../scripts/embedMeta.mts",
     "build": "tsc",
+    "bundle": "esbuild src/skills/files.ts --bundle --format=cjs --platform=neutral --target=es2022 --external:../errors --sourcemap --outfile=dist/skills/files.js",
     "build-check": "tsc --noEmit -p ./tsconfig.test.json",
     "dist:check": "tsc --noEmit -p ./tsconfig.dist-check.json"
   },
@@ -129,7 +130,7 @@
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/client": "^2.4.0",
-    "@noble/hashes": "1.8.0",
+    "@noble/hashes": "2.5.1",
     "@standard-schema/spec": "^1.1.0",
     "@zip.js/zip.js": "^2.27.0",
     "debug": "^4.4.3",
@@ -187,9 +188,11 @@
   },
   "devDependencies": {
     "@types/debug": "^4.1.13",
+    "esbuild": "0.28.1",
     "zod": "^4.6.7"
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE.noble-hashes"
   ]
 }
