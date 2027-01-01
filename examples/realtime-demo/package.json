@@ -11,12 +11,12 @@
   },
   "devDependencies": {
     "typescript": "~6.0.3",
-    "vite": "^8.4.5"
+    "vite": "^8.4.6"
   },
   "dependencies": {
     "@openai/agents-realtime": "workspace:*",
     "@tailwindcss/vite": "^4.3.5",
-    "openai": "^7.79.0",
+    "openai": "^7.83.0",
     "tailwindcss": "^4.3.5",
     "zod": "^4.6.7"
   },

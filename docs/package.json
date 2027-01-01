@@ -11,7 +11,7 @@
     "translate": "node src/scripts/translate.ts"
   },
   "dependencies": {
-    "@astrojs/mdx": "^8.1.6",
+    "@astrojs/mdx": "^8.2.1",
     "@astrojs/starlight": "^0.43.4",
     "@astrojs/starlight-tailwind": "^5.0.0",
     "@openai/agents": "workspace:*",

@@ -6,7 +6,7 @@ export const METADATA = {
   "version": "0.25.0",
   "versions": {
     "@openai/agents-core": "0.25.0",
-    "openai": "^7.79.0"
+    "openai": "^7.83.0"
   }
 };
 
