@@ -52,16 +52,17 @@ async function main() {
       // Method 2: Using options object (recommended for more control)
       const allToolsWithOptions = await getAllMcpTools({
         mcpServers: servers,
-        convertSchemasToStrict: true, // Convert schemas to strict mode
+        convertSchemasToStrict: true,
       });
 
-      console.log(
-        `Found ${allToolsWithOptions.length} tools with strict schemas:`,
-      );
+      // Tools can fall back to non-strict mode when conversion fails.
+      console.log('Tool schemas after requesting strict conversion:');
       allToolsWithOptions.forEach((tool) => {
-        const description =
-          tool.type === 'function' ? tool.description : 'No description';
-        console.log(`- ${tool.name}: ${description}`);
+        if (tool.type === 'function') {
+          console.log(
+            `- ${tool.name} (strict: ${tool.strict}): ${tool.description}`,
+          );
+        }
       });
 
       console.log('\n=== Creating agent with pre-fetched tools ===\n');

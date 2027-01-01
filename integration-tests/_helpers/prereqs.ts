@@ -1,4 +1,32 @@
 import { access, readFile, unlink, writeFile } from 'node:fs/promises';
+import type { ResultPromise } from 'execa';
+
+export function waitForWrangler(server: ResultPromise): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onData = (chunk: Buffer) => {
+      if (chunk.toString().includes('Ready')) {
+        server.stdout?.off('data', onData);
+        server.nodeChildProcess.off('exit', onExit);
+        resolve();
+      }
+    };
+    server.stdout?.on('data', onData);
+
+    // Report the process status without copying worker output into test errors.
+    const onExit = () => {
+      server.stdout?.off('data', onData);
+      const { exitCode, signalCode } = server.nodeChildProcess;
+      reject(
+        new Error(
+          `Wrangler exited before readiness (status: ${signalCode ?? exitCode ?? 'unknown'}).`,
+        ),
+      );
+    };
+    // Descendants can hold stdout open after npm exits. Spawn failures may skip exit.
+    server.nodeChildProcess.once('exit', onExit);
+    void server.catch(onExit);
+  });
+}
 
 function isNotFoundError(error: unknown): boolean {
   return (

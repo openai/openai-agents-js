@@ -7,6 +7,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeFile } from 'node:fs/promises';
 import { setup } from './setup';
+import { execa } from 'execa';
+import { waitForWrangler } from './prereqs';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -62,6 +64,56 @@ async function expectOriginals() {
     expect(await fs.readFile(file)).toEqual(content);
   }
 }
+
+describe('Cloudflare worker startup', () => {
+  it('accepts the readiness message before the process exits', async () => {
+    const server = execa(process.execPath, [
+      '-e',
+      "console.log('Ready on http://localhost:8787')",
+    ]);
+    await expect(waitForWrangler(server)).resolves.toBeUndefined();
+    await server;
+  });
+
+  it('reports failure without copying child output', async () => {
+    const server = execa(process.execPath, [
+      '-e',
+      "console.error('private fixture output'); process.exitCode = 1;",
+    ]);
+    await expect(waitForWrangler(server)).rejects.toThrow(
+      new Error('Wrangler exited before readiness (status: 1).'),
+    );
+  });
+
+  it('ignores late readiness from a descendant holding stdout open', async () => {
+    const gate = path.join(temporaryRoot, 'waiting');
+    await fs.writeFile(gate, '');
+    const descendant = `
+      const { existsSync } = require('node:fs');
+      function wait() {
+        if (existsSync('waiting')) setTimeout(wait, 10);
+        else console.log('Ready');
+      }
+      wait();
+    `;
+    const server = execa(
+      process.execPath,
+      [
+        '-e',
+        `require('node:child_process').spawn(process.execPath, [
+        '-e', process.argv[1]
+      ], { stdio: 'inherit' }).unref();`,
+        descendant,
+      ],
+      { cwd: temporaryRoot },
+    );
+    await expect(waitForWrangler(server)).rejects.toThrow(
+      'Wrangler exited before readiness (status: 0).',
+    );
+    await fs.unlink(gate);
+    expect((await server).stdout).toBe('Ready');
+  });
+});
 
 describe('integration registry setup', () => {
   it('keeps every hosted updater on public npm without a custom registry', async () => {

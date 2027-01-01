@@ -3,7 +3,11 @@ import { execa as execaBase, ResultPromise } from 'execa';
 import path from 'node:path';
 
 import { createIntegrationSubprocessEnv } from './_helpers/env';
-import { requireEnvVar, withManagedFile } from './_helpers/prereqs';
+import {
+  requireEnvVar,
+  waitForWrangler,
+  withManagedFile,
+} from './_helpers/prereqs';
 
 const execa = execaBase({
   cwd: './integration-tests/cloudflare-workers/worker',
@@ -38,13 +42,7 @@ describe('Cloudflare Workers', () => {
     );
     console.log('[cloudflare] Starting server');
     server = execa`npm run start`;
-    await new Promise((resolve) => {
-      server.stdout?.on('data', (data) => {
-        if (data.toString().includes('Ready')) {
-          resolve(true);
-        }
-      });
-    });
+    await waitForWrangler(server);
     process.on('exit', () => {
       if (server) {
         server.kill();
