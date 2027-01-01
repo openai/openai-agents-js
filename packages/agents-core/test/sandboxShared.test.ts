@@ -205,6 +205,19 @@ describe('sandbox shared helpers', () => {
     ).toBeLessThanOrEqual(128);
   });
 
+  it.each([
+    ['é', 'éééé...36 tokens truncated...éééé', 40],
+    ['\ud800', '\uFFFD\uFFFD...57 tokens truncated...\uFFFD\uFFFD', 60],
+  ] as const)(
+    'preserves encoded boundaries for %j output',
+    (character, body, originalTokenCount) => {
+      expect(truncateOutput(character.repeat(80), 16)).toEqual({
+        text: `Total output lines: 1\n\n${body}`,
+        originalTokenCount,
+      });
+    },
+  );
+
   it('preserves active process truncation notices when applying output budgets', () => {
     const result = truncateOutput(
       `[...1200 characters truncated from process output...]\n${'0123456789'.repeat(1000)}`,
