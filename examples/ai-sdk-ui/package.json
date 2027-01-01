@@ -29,7 +29,7 @@
     "@types/node": "^26",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "typescript": "^6"
+    "typescript": "^7"
   },
   "engines": {
     "node": "^22.18.0 || ^24.0.0 || >=26.0.0"

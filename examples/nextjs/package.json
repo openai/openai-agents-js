@@ -28,6 +28,6 @@
     "@types/react-dom": "^19",
     "tailwindcss": "^4",
     "tw-animate-css": "^1.5.0",
-    "typescript": "^6"
+    "typescript": "^7"
   }
 }
