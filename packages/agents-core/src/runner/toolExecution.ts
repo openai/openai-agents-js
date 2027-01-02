@@ -17,6 +17,7 @@ import {
 import { FunctionCallResultItem } from '../types/protocol';
 import { Agent, AgentOutputType, ToolsToFinalOutputResult } from '../agent';
 import {
+  siblingSnapshots,
   setAgentToolParentRunConfigOnDetails,
   setToolCallParentSpanOnDetails,
 } from '../agentToolRunConfig';
@@ -119,6 +120,7 @@ import * as protocol from '../types/protocol';
 import { Computer } from '../computer';
 import type { ApplyPatchResult } from '../editor';
 import {
+  hasResumableCallbackTool,
   recordPendingSessionWriteTerminalProducer,
   RunState,
 } from '../runState';
@@ -179,6 +181,7 @@ type FunctionToolCallDeps<TContext = UnknownContext> = {
   runner: Runner;
   state: RunState<TContext, Agent<TContext, any>>;
   toolErrorFormatter?: ToolErrorFormatter;
+  siblingSnapshots?: ReturnType<typeof siblingSnapshots>;
   agentToolParentRunConfig?: Partial<RunConfig>;
   signal?: AbortSignal;
   reserveFailure?: (error: unknown) => void;
@@ -407,6 +410,18 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     state,
     toolErrorFormatter,
     agentToolParentRunConfig,
+    // Resume may execute only a subset of the original calls. A completed
+    // tool with no current binding could still have a named write in flight.
+    siblingSnapshots:
+      (state._lastProcessedResponse?.functions ?? toolRuns).filter(
+        (run) =>
+          getGraphSource(run.tool, true) ||
+          (onResumeFailure &&
+            !run.mcpToolBinding &&
+            !hasResumableCallbackTool(run)),
+      ).length > 1
+        ? siblingSnapshots(!!onResumeFailure)
+        : undefined,
     signal,
     onInvalidOutputFailure: trackInvalidOutputFailure,
   };
@@ -1603,6 +1618,7 @@ async function runApprovedFunctionTool<TContext>(
         setAgentToolParentRunConfigOnDetails(
           toolDetails,
           agentToolParentRunConfig ?? runner.config,
+          deps.siblingSnapshots,
         );
         setToolCallParentSpanOnDetails(toolDetails, span);
         setFunctionToolTracePolicy(

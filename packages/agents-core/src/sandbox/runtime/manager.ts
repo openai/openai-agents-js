@@ -374,8 +374,7 @@ export class SandboxRuntimeManager<TContext> {
       }
     }
     if (!sessions.size && !retained.size) return inherited;
-    return (store, id, state) => {
-      if (inherited?.(store, id, state)) return true;
+    return (store, id, state, previousId) => {
       for (const session of sessions) {
         if (session.state === state) continue;
         const spec = client
@@ -389,16 +388,20 @@ export class SandboxRuntimeManager<TContext> {
         )
           return true;
       }
-      if (!retained.size) return false;
-      const spec = client?.[snapshotSpecForResume]?.(
-        config?.snapshot ??
-          (config?.options?.snapshot as SnapshotSpec | undefined),
-      );
-      return (
-        spec?.type === 'remote' &&
-        spec.store === store &&
-        (retained.has(id) || spec.id === id)
-      );
+      if (retained.size) {
+        const spec = client?.[snapshotSpecForResume]?.(
+          config?.snapshot ??
+            (config?.options?.snapshot as SnapshotSpec | undefined),
+        );
+        if (
+          spec?.type === 'remote' &&
+          spec.store === store &&
+          (retained.has(id) || spec.id === id)
+        )
+          return true;
+      }
+      // Only claim an inherited destination if this parent permits the write.
+      return inherited?.(store, id, state, previousId) ?? false;
     };
   }
 

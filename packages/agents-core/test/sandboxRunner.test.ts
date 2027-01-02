@@ -5188,18 +5188,10 @@ describe('sandbox runner integration', () => {
     },
   );
 
-  function nestedApproval(
-    stream: boolean,
-    childNote = 'child-note',
-    childSandbox?: SandboxRunConfig,
-  ) {
-    const manifest = (content: string) =>
-      new Manifest({ entries: { note: file({ content }) } });
-    const read = (callId: string) =>
-      functionCall('exec_command', { cmd: 'cat note' }, { callId });
-    const child = new SandboxAgent({
-      name: 'Child',
-      defaultManifest: manifest(childNote),
+  function approvalReader(name: string, content: string) {
+    return new SandboxAgent({
+      name,
+      defaultManifest: new Manifest({ entries: { note: file({ content }) } }),
       capabilities: [
         shell({
           configureTools: (tools) =>
@@ -5210,9 +5202,252 @@ describe('sandbox runner integration', () => {
             ),
         }),
       ],
-      model: new ScriptedModel([[read('read-child')]]),
+      model: new ScriptedModel([
+        [
+          functionCall(
+            'exec_command',
+            { cmd: 'cat note' },
+            { callId: `read-${name.toLowerCase()}` },
+          ),
+        ],
+      ]),
       toolUseBehavior: 'stop_on_first_tool',
     });
+  }
+
+  it.each([
+    { stream: false, partial: false },
+    { stream: true, partial: false },
+    { stream: false, partial: true },
+  ])(
+    'isolates sibling sandbox approval checkpoints (stream=$stream, partial=$partial)',
+    async ({ stream, partial }) => {
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const store = new InMemoryRemoteSnapshotStore();
+      const sandbox = (workspaceBaseDir: string, snapshots = store) => ({
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir,
+          snapshot: { type: 'remote', store: snapshots, id: 'project' },
+        }),
+      });
+      const names = ['alpha', 'beta'];
+      // The wrapper owns the same name on a different store. Its descendant
+      // still competes with alpha for the original store's named archive.
+      const wrapperStore = new InMemoryRemoteSnapshotStore();
+      const reader = (name: string) => {
+        const child = approvalReader(name, name + '-note');
+        if (!partial || name !== 'beta') return child;
+        return new SandboxAgent({
+          name: 'Wrapper',
+          tools: [
+            child.asTool({
+              toolName: 'inner',
+              toolDescription: 'Read beta.',
+              runConfig: { sandbox: sandbox(first) },
+            }),
+          ],
+          model: new ScriptedModel([
+            [functionCall('inner', { input: 'Read' }, { callId: 'inner' })],
+          ]),
+          toolUseBehavior: 'stop_on_first_tool',
+        });
+      };
+      const parent = new Agent({
+        name: 'Parent',
+        tools: names.map((name) =>
+          reader(name).asTool({
+            runConfig:
+              partial && name === 'beta'
+                ? { sandbox: sandbox(first, wrapperStore) }
+                : undefined,
+            toolName: name,
+            toolDescription: 'Read the note.',
+            onStream: stream ? () => {} : undefined,
+          }),
+        ),
+        model: new ScriptedModel([
+          names.map((name) =>
+            functionCall(name, { input: 'Read' }, { callId: name }),
+          ),
+          [fakeModelMessage('done')],
+        ]),
+      });
+      const pause = stream
+        ? await run(parent, 'Go', { sandbox: sandbox(first), stream: true })
+        : await run(parent, 'Go', {
+            sandbox: sandbox(first),
+            toolExecution: partial
+              ? { maxFunctionToolConcurrency: 1 }
+              : undefined,
+          });
+      if ('completed' in pause) await pause.completed;
+      expect(pause.interruptions).toHaveLength(2);
+      const saved = pause.state.toString();
+      await rm(first, { recursive: true });
+      if (partial) await mkdir(first);
+      let state = await RunState.fromString(parent, saved);
+      if (partial) {
+        // Alpha saved first. Resume beta before alpha can reopen its archive.
+        const named = await store.load({ id: 'project' });
+        const load = store.load.bind(store);
+        const save = store.save.bind(store);
+        let release!: () => void;
+        const betaSaved = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        vi.spyOn(store, 'load').mockImplementation(async (args) => {
+          if (args.id === 'project') await betaSaved;
+          return load(args);
+        });
+        vi.spyOn(store, 'save').mockImplementationOnce(async (args) => {
+          const result = await save(args);
+          release();
+          return result;
+        });
+        state.approve(
+          state
+            .getInterruptions()
+            .find(
+              (item) =>
+                item.rawItem.type === 'function_call' &&
+                item.rawItem.callId === 'read-beta',
+            )!,
+        );
+        const next = await run(parent, state, { sandbox: sandbox(root) });
+        expect(next.interruptions).toHaveLength(1);
+        expect((await store.load({ id: 'project' })).data).toEqual(named.data);
+        state = await RunState.fromString(parent, next.state.toString());
+      }
+      for (const item of state.getInterruptions()) state.approve(item);
+      const result = stream
+        ? await run(parent, state, { sandbox: sandbox(root), stream: true })
+        : await run(parent, state, { sandbox: sandbox(root) });
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('done');
+      const outputs = result.newItems.filter(
+        (item) => item.type === 'tool_call_output_item',
+      );
+      expect(
+        Object.fromEntries(
+          outputs.map((item) => [item.rawItem.callId, item.output]),
+        ),
+      ).toEqual({
+        alpha: expect.stringContaining('alpha-note'),
+        beta: expect.stringContaining('beta-note'),
+      });
+    },
+  );
+
+  it.each([false, true])(
+    'keeps a sibling checkpoint isolated after a timed-out named save finishes (deferred=%s)',
+    async (deferred) => {
+      const root = await sandboxSnapshotRoot();
+      const store = new InMemoryRemoteSnapshotStore();
+      const sandbox = {
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir: root,
+          snapshot: { type: 'remote', store, id: 'project' },
+        }),
+      };
+      let enabled = true;
+      const slow = approvalReader('slow', 'slow-note').asTool({
+        isEnabled: () => enabled,
+        toolName: 'slow',
+        toolDescription: 'Read slowly.',
+      });
+      slow.timeoutMs = 60_000;
+      slow.timeoutBehavior = 'error_as_result';
+      slow.timeoutErrorFunction = () => 'Timed out';
+      const reader = approvalReader('reader', 'reader-note');
+      reader.model = new ScriptedModel([
+        [functionCall('exec_command', { cmd: 'cat note' }, { callId: 'one' })],
+        [functionCall('exec_command', { cmd: 'cat note' }, { callId: 'two' })],
+      ]);
+      reader.toolUseBehavior = 'run_llm_again';
+      const parent = new Agent({
+        name: 'Parent',
+        tools: [
+          slow,
+          reader.asTool({
+            toolName: 'reader',
+            toolDescription: 'Read notes.',
+            needsApproval: deferred,
+          }),
+        ],
+        model: new ScriptedModel([
+          ['slow', 'reader'].map((name) =>
+            functionCall(name, { input: 'Read' }, { callId: name }),
+          ),
+          [fakeModelMessage('done')],
+        ]),
+      });
+      const save = store.save.bind(store);
+      let release!: () => void;
+      const delay = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let late: ReturnType<typeof save> | undefined;
+      vi.spyOn(store, 'save').mockImplementationOnce((args) => {
+        late = delay.then(() => save(args));
+        vi.advanceTimersByTime(60_000);
+        return late;
+      });
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+        shouldAdvanceTime: true,
+      });
+      try {
+        const pause = await run(parent, 'Go', {
+          sandbox,
+          toolExecution: { maxFunctionToolConcurrency: 1 },
+        });
+        vi.useRealTimers();
+        // A completed call may have only a history placeholder on resume.
+        if (deferred) enabled = false;
+        expect(late).toBeDefined();
+        expect(pause.interruptions).toHaveLength(1);
+        const state = await RunState.fromString(parent, pause.state.toString());
+        state.approve(state.getInterruptions()[0]!);
+        const next = await run(parent, state, { sandbox });
+        expect(next.interruptions).toHaveLength(1);
+        const saved = next.state.toString();
+        release();
+        await late;
+        // Force the second approval to read the persisted bytes.
+        await rm(root, { recursive: true });
+        await mkdir(root);
+        const resumed = await RunState.fromString(parent, saved);
+        resumed.approve(resumed.getInterruptions()[0]!);
+        reader.toolUseBehavior = 'stop_on_first_tool';
+        const result = await run(parent, resumed, { sandbox });
+        expect(
+          result.newItems.find(
+            (item) =>
+              item.type === 'tool_call_output_item' &&
+              item.rawItem.callId === 'reader',
+          )?.rawItem,
+        ).toMatchObject({
+          output: { text: expect.stringContaining('reader-note') },
+        });
+      } finally {
+        vi.useRealTimers();
+        release();
+        await late;
+      }
+    },
+  );
+
+  function nestedApproval(
+    stream: boolean,
+    childNote = 'child-note',
+    childSandbox?: SandboxRunConfig,
+  ) {
+    const manifest = (content: string) =>
+      new Manifest({ entries: { note: file({ content }) } });
+    const read = (callId: string) =>
+      functionCall('exec_command', { cmd: 'cat note' }, { callId });
+    const child = approvalReader('Child', childNote);
     return new SandboxAgent({
       name: 'Parent',
       defaultManifest: manifest('parent-note'),
