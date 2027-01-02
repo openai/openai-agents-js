@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "@openai/agents": "latest",
-    "openai": "7.79.0",
+    "openai": "7.83.0",
     "zod": "^4"
   },
   "devDependencies": {
