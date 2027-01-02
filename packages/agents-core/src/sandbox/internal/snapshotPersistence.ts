@@ -14,6 +14,7 @@ export type ParentSnapshots = (
   store: RemoteSnapshotStore,
   id: string,
   state: object,
+  previousId?: string,
 ) => boolean;
 
 export function parentSnapshots(options: object | undefined) {

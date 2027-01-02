@@ -161,7 +161,13 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
     const reserved = parentSnapshots(options);
     const fork =
       action === 'fork' ||
-      (spec.id !== undefined && reserved?.(spec.store, spec.id, state));
+      (spec.id !== undefined &&
+        reserved?.(
+          spec.store,
+          spec.id,
+          state,
+          state.snapshot?.type === 'remote' ? state.snapshot.id : undefined,
+        ));
     const id = fork ? randomUUID() : spec.id;
     const { store } = spec;
     const saved = await store.save({ id, data, metadata: spec.metadata });
@@ -263,7 +269,10 @@ export async function replaceLocalSnapshot<TState extends LocalSnapshotState>(
     previousSnapshot.id !== snapshot?.id
   ) {
     const store = remoteSnapshotStoreFromSpec(state);
-    if (store && !reserved?.(store, previousSnapshot.id, state)) {
+    if (
+      store &&
+      !reserved?.(store, previousSnapshot.id, state, previousSnapshot.id)
+    ) {
       await store.delete?.({ id: previousSnapshot.id }).catch(() => undefined);
     }
   }
