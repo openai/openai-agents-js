@@ -2,6 +2,8 @@ import logger, { logModelAndToolActionWarning } from '../../logger';
 import type { SandboxClient, SandboxClientOptions } from '../client';
 import {
   assertDistinctSnapshotIds,
+  parentSnapshotsKey,
+  type ParentSnapshots,
   snapshotPublicationKey,
   type SnapshotPublication,
 } from '../internal/snapshotPersistence';
@@ -108,6 +110,7 @@ export async function serializeSandboxRuntimeState(args: {
   clientOptions?: SandboxClientOptions;
   includeOwnedSessions?: boolean;
   snapshotPublication?: SnapshotPublication;
+  parentSnapshots?: ParentSnapshots;
   unstartedSessions?: WeakSet<SandboxSessionLike>;
   retryKeys?: ReadonlySet<string>;
   releasedKeys?: ReadonlySet<string>;
@@ -289,6 +292,9 @@ export async function serializeSandboxRuntimeState(args: {
               client,
               session.state,
               {
+                ...(args.parentSnapshots
+                  ? { [parentSnapshotsKey]: args.parentSnapshots }
+                  : {}),
                 ...(plan.isOwnedSession && args.snapshotPublication
                   ? {
                       [snapshotPublicationKey]: args.snapshotPublication,

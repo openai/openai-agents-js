@@ -89,6 +89,8 @@ import { DEFAULT_MAX_TURNS } from './runner/constants';
 import { StreamEvent, StreamEventResponseCompleted } from './types/protocol';
 import type { Session, SessionInputCallback } from './memory/session';
 import type { SandboxRunConfig } from './sandbox/client';
+import { snapshotsForAgentTool } from './agentToolRunConfig';
+import { parentSnapshots } from './sandbox/internal/snapshotPersistence';
 import { SandboxRuntimeManager } from './sandbox/runtime';
 import { assertSandboxSaveSucceeded } from './sandbox/runtime/sessionState';
 import type { SandboxRuntimeModel } from './sandbox/runtime/agentPreparation';
@@ -1563,7 +1565,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
   #getAgentToolParentRunConfig<
     TContext,
     TAgent extends Agent<TContext, AgentOutputType>,
-  >(options: SharedRunOptions<TContext, TAgent>): Partial<RunConfig> {
+  >(
+    options: SharedRunOptions<TContext, TAgent>,
+    sandboxRuntime: SandboxRuntimeManager<TContext>,
+  ) {
     const hasSandboxOverride = typeof options.sandbox !== 'undefined';
     const hasToolExecutionOverride =
       typeof options.toolExecution !== 'undefined';
@@ -1573,6 +1578,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       typeof options.toolNameCollisionPolicy !== 'undefined';
     const hasTracingOverride = typeof options.tracing !== 'undefined';
     if (
+      !this.config.sandbox &&
+      !parentSnapshots(options) &&
       !hasSandboxOverride &&
       !hasToolExecutionOverride &&
       !hasToolNotFoundBehaviorOverride &&
@@ -1583,6 +1590,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     }
     return {
       ...this.config,
+      [snapshotsForAgentTool]: () => sandboxRuntime.snapshotsForAgentTool(),
       ...(hasSandboxOverride ? { sandbox: options.sandbox } : {}),
       ...(hasToolExecutionOverride
         ? { toolExecution: options.toolExecution }
@@ -1658,13 +1666,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        parentSnapshots: parentSnapshots(options),
         traceIncludeSensitiveData: this.config.traceIncludeSensitiveData,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
           : undefined,
       });
-      const agentToolParentRunConfig =
-        this.#getAgentToolParentRunConfig(options);
+      const agentToolParentRunConfig = this.#getAgentToolParentRunConfig(
+        options,
+        sandboxRuntime,
+      );
       const resolvedReasoningItemIdPolicy =
         options.reasoningItemIdPolicy ??
         (isResumedState ? state._reasoningItemIdPolicy : undefined) ??
@@ -3042,7 +3053,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       options.outputGuardrailBlockedMessage === undefined
         ? this.config.outputGuardrailBlockedMessage
         : options.outputGuardrailBlockedMessage;
-    const agentToolParentRunConfig = this.#getAgentToolParentRunConfig(options);
+    const agentToolParentRunConfig = this.#getAgentToolParentRunConfig(
+      options,
+      sandboxRuntime,
+    );
     const useTaskAndTurnSpans =
       !this.config.tracingDisabled && includeTaskAndTurnSpans(options.tracing);
     // Tracks when we resume an approval interruption so the next run-again step stays in the same turn.
@@ -4579,6 +4593,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent: agent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        parentSnapshots: parentSnapshots(options),
         traceIncludeSensitiveData: this.config.traceIncludeSensitiveData,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)

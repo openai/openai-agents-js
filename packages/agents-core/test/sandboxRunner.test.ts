@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -5185,6 +5185,166 @@ describe('sandbox runner integration', () => {
       ).rejects.toThrow(/omit the remote snapshot ID/i);
       expect(save).not.toHaveBeenCalled();
       expect(await session.getItems()).toEqual([]);
+    },
+  );
+
+  function nestedApproval(
+    stream: boolean,
+    childNote = 'child-note',
+    childSandbox?: SandboxRunConfig,
+  ) {
+    const manifest = (content: string) =>
+      new Manifest({ entries: { note: file({ content }) } });
+    const read = (callId: string) =>
+      functionCall('exec_command', { cmd: 'cat note' }, { callId });
+    const child = new SandboxAgent({
+      name: 'Child',
+      defaultManifest: manifest(childNote),
+      capabilities: [
+        shell({
+          configureTools: (tools) =>
+            tools.map((t) =>
+              t.type === 'function' && t.name === 'exec_command'
+                ? { ...t, needsApproval: async () => true }
+                : t,
+            ),
+        }),
+      ],
+      model: new ScriptedModel([[read('read-child')]]),
+      toolUseBehavior: 'stop_on_first_tool',
+    });
+    return new SandboxAgent({
+      name: 'Parent',
+      defaultManifest: manifest('parent-note'),
+      capabilities: [shell()],
+      tools: [
+        child.asTool({
+          toolName: 'consult',
+          toolDescription: 'Read the child note.',
+          runConfig: childSandbox && { sandbox: childSandbox },
+          onStream: stream ? () => {} : undefined,
+        }),
+      ],
+      model: new ScriptedModel([
+        [functionCall('consult', { input: 'Read' }, { callId: 'consult' })],
+        [read('read-parent')],
+        [fakeModelMessage('done')],
+      ]),
+    });
+  }
+
+  it.each([
+    { stream: false, id: undefined },
+    { stream: true, id: undefined },
+    { stream: false, id: 'project' },
+    { stream: true, id: 'project' },
+    { stream: false, id: 'project', provided: 'client' },
+    { stream: false, id: 'project', provided: 'local' },
+    { stream: false, id: 'project', provided: 'manual' },
+  ])(
+    'restores each nested sandbox approval workspace (stream=$stream, id=$id, provided=$provided)',
+    async ({ stream, id, provided }) => {
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const store = new InMemoryRemoteSnapshotStore();
+      const save = vi.spyOn(store, 'save');
+      const sandbox = (workspaceBaseDir: string) => ({
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir,
+          snapshot: { type: 'remote', store, id },
+        }),
+      });
+      const initial = sandbox(first);
+      const session = provided ? await initial.client.create() : undefined;
+      const parent = provided
+        ? nestedApproval(stream, 'child-note', initial)
+        : nestedApproval(stream);
+      const options = {
+        sandbox: provided === 'manual' ? { session } : { ...initial, session },
+      };
+      const pause = stream
+        ? await run(parent, 'Go', { ...options, stream: true })
+        : await run(parent, 'Go', options);
+      if ('completed' in pause) await pause.completed;
+      expect(pause.interruptions).toHaveLength(1);
+      const saved = pause.state.toString();
+      const manual =
+        provided === 'manual'
+          ? await initial.client.serializeSessionState(session!.state)
+          : undefined;
+      await session?.close();
+      await rm(first, { recursive: true });
+      // The explicitly configured child client still uses this base directory.
+      if (provided) await mkdir(first);
+      const state = await RunState.fromString(parent, saved);
+      state.approve(state.getInterruptions()[0]!);
+      const { client } = sandbox(root);
+      const resumed: SandboxRunConfig = { client };
+      if (manual)
+        resumed.sessionState = await client.deserializeSessionState(manual);
+      if (provided === 'local') resumed.snapshot = { type: 'local' };
+      const result = stream
+        ? await run(parent, state, { sandbox: resumed, stream: true })
+        : await run(parent, state, { sandbox: resumed });
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('done');
+      const outputs = result.newItems
+        .filter((item) => item.type === 'tool_call_output_item')
+        .map((item) => item.output);
+      expect(outputs).toEqual([
+        expect.stringContaining('child-note'),
+        expect.stringContaining('parent-note'),
+      ]);
+      // Only the parent can replace the named archive at pause and completion.
+      const childId = id ? expect.not.stringMatching(id) : undefined;
+      expect(save.mock.calls.map(([args]) => args.id)).toEqual([
+        childId,
+        id,
+        childId,
+        id,
+      ]);
+    },
+  );
+
+  it.each([false, true])(
+    'protects a provided parent session on nested sandbox resume (shared=%s)',
+    async (shared) => {
+      const { client, snapshot } = await seededSnapshot();
+      const save = vi.spyOn(snapshot.store, 'save');
+      const session = await client.create();
+      try {
+        const parent = shared
+          ? nestedApproval(false, 'parent-note')
+          : nestedApproval(false, 'child-note', { client });
+        // The approved tool can finish the parent without another model turn.
+        parent.toolUseBehavior = 'stop_on_first_tool';
+        const sandbox = { client, session };
+        const pause = await run(parent, 'Go', { sandbox });
+        expect(pause.interruptions).toHaveLength(1);
+        pause.state.approve(pause.interruptions[0]!);
+        const result = await run(parent, pause.state, { sandbox });
+        expect(result.finalOutput).toContain(
+          shared ? 'parent-note' : 'child-note',
+        );
+        if (shared) {
+          expect(save).toHaveBeenCalled();
+          expect(
+            save.mock.calls.every(([args]) => args.id === snapshot.id),
+          ).toBe(true);
+        }
+      } finally {
+        await session.close();
+      }
+      const restored = await client.create({
+        snapshot: { ...snapshot, restoreOnCreate: true },
+      });
+      try {
+        expect(
+          new TextDecoder().decode(await restored.readFile({ path: 'note' })),
+        ).toBe('parent-note');
+      } finally {
+        await restored.close();
+      }
     },
   );
 

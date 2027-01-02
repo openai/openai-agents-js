@@ -1,5 +1,10 @@
 import { isNoopSnapshotSpec } from '../snapshot';
-import { snapshotSpecForSave } from '../internal/snapshotPersistence';
+import type { SnapshotSpec } from '../snapshot';
+import {
+  liveSnapshotSpec,
+  snapshotSpecForResume,
+  snapshotSpecForSave,
+} from '../internal/snapshotPersistence';
 import { listingLimits } from '../internal/directoryListing';
 import { UserError } from '../../errors';
 import type {
@@ -1661,8 +1666,16 @@ export class DockerSandboxClient implements SandboxClient<
     return inspection.reusable;
   }
 
+  [snapshotSpecForResume](override?: SnapshotSpec) {
+    return (
+      (override as LocalSandboxSnapshotSpec | undefined) ??
+      this.options.snapshot ??
+      null
+    );
+  }
+
   [snapshotSpecForSave](state: DockerSandboxSessionState) {
-    return state.snapshotSpec ?? this.options.snapshot ?? null;
+    return liveSnapshotSpec(state) ?? this.options.snapshot ?? null;
   }
 
   async serializeSessionState(
@@ -1785,11 +1798,9 @@ export class DockerSandboxClient implements SandboxClient<
         materializedEntriesFingerprint: undefined,
         image: resolvedOptions.image ?? DEFAULT_DOCKER_IMAGE,
         environment: await resolveDockerRunStateEnvironment(state),
-        snapshotSpec:
-          (trustedConfig?.snapshot as LocalSandboxSnapshotSpec | undefined) ??
-          resolvedOptions.snapshot ??
-          this.options.snapshot ??
-          null,
+        snapshotSpec: this[snapshotSpecForResume](
+          trustedConfig?.snapshot ?? resolvedOptions.snapshot,
+        ),
         defaultUser: getHostDockerUser(),
         configuredExposedPorts,
         networkMode,

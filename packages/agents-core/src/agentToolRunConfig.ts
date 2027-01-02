@@ -1,3 +1,7 @@
+import {
+  parentSnapshotsKey,
+  type ParentSnapshots,
+} from './sandbox/internal/snapshotPersistence';
 import type { RunConfig } from './run';
 import type { Model } from './model';
 import { mergeModelSettings } from './runner/modelSettingsMerge';
@@ -23,10 +27,19 @@ function hasOwn(value: object, key: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
+export const snapshotsForAgentTool = Symbol('snapshotsForAgentTool');
+
 export function setAgentToolParentRunConfigOnDetails(
   details: object,
-  parentRunConfig: Partial<RunConfig> | undefined,
+  parentRunConfig:
+    | (Partial<RunConfig> & {
+        [snapshotsForAgentTool]?: () => ParentSnapshots | undefined;
+      })
+    | undefined,
 ): void {
+  const reserved = parentRunConfig?.[snapshotsForAgentTool]?.();
+  if (reserved)
+    Object.defineProperty(details, parentSnapshotsKey, { value: reserved });
   const safeParentRunConfig = {
     ...getInheritedAgentToolRunConfig(parentRunConfig, undefined),
     // The invoking tool needs this policy even though nested runners do not inherit it.

@@ -50,7 +50,9 @@ export interface RemoteSnapshotSpec extends SnapshotSpec {
    * Destination for successful saves. A fresh runner-managed run can save
    * recovery state under a separate ID on failure, cancellation or a pause
    * that must be saved before updating a Session. Resume from the returned
-   * state. Configure store retention or delete abandoned recovery archives
+   * state. A nested agent tool with its own workspace saves under a separate
+   * ID when the parent workspace uses the same store and ID.
+   * Configure store retention or delete abandoned recovery archives
    * when no saved state still needs them.
    */
   id?: string;
