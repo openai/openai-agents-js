@@ -123,6 +123,7 @@ import {
   DockerSandboxClient,
   type DockerSandboxSessionState,
 } from '../src/sandbox/sandboxes/docker';
+import { snapshotSpecForResume } from '../src/sandbox/internal/snapshotPersistence';
 import { UnixLocalSandboxClient } from '../src/sandbox/local';
 import * as sandboxProcess from '../src/sandbox/sandboxes/shared/runProcess';
 import type { Tool } from '../src/tool';
@@ -5214,6 +5215,188 @@ describe('sandbox runner integration', () => {
       toolUseBehavior: 'stop_on_first_tool',
     });
   }
+
+  it.each([
+    { stream: false, partial: true, separateStores: false },
+    { stream: true, partial: false, separateStores: false },
+    { stream: false, partial: false, separateStores: true },
+    { stream: false, partial: false, separateStores: false, rebind: 'parent' },
+    { stream: false, partial: false, separateStores: false, rebind: 'nested' },
+    { stream: false, partial: false, separateStores: true, rebind: 'nested' },
+    { stream: false, partial: false, separateStores: false, rebind: 'live' },
+    { stream: false, partial: false, separateStores: true, rebind: 'parent' },
+    { stream: false, partial: true, separateStores: true, rebind: 'parent' },
+  ])(
+    'checks pending snapshot owners through an agent wrapper (stream=$stream, partial=$partial, separateStores=$separateStores, rebind=$rebind)',
+    async ({ stream, partial, separateStores, rebind }) => {
+      // Simulate the saved remote reference without opening a real workspace.
+      const store = new InMemoryRemoteSnapshotStore();
+      const other = new InMemoryRemoteSnapshotStore();
+      class SnapshotClient extends SerializedResumeFakeSandboxClient {
+        [snapshotSpecForResume](spec: unknown) {
+          return spec;
+        }
+
+        override makeSession(state: FakeSandboxSessionState) {
+          state.snapshot = { type: 'remote', id: 'saved' };
+          return super.makeSession(state);
+        }
+      }
+      const client = new SnapshotClient();
+      const sandbox = (target = store, id = 'next') => ({
+        client,
+        snapshot: { type: 'remote' as const, store: target, id },
+      });
+      const started = vi.fn();
+      const replacementOutput = vi.fn(() => 'rebound');
+      let switched = false;
+      const replacement = {
+        client: new FakeSandboxClient(),
+        sessionState: scriptedSandboxSession().state,
+      };
+      const parent = (target: InMemoryRemoteSnapshotStore) => {
+        const reader = (name: string) => {
+          const agent = approvalReader(name, name);
+          agent.on('agent_tool_start', started);
+          return agent;
+        };
+        const call = (name: string) =>
+          functionCall(name, { input: 'Read' }, { callId: name });
+        const beta = reader('beta');
+        const nested = rebind === 'nested' || rebind === 'live';
+        const wrapperConfig = {
+          name: 'Wrapper',
+          tools: nested
+            ? [target, separateStores ? other : store].map(
+                (destination, index) =>
+                  beta.asTool({
+                    toolName: 'beta',
+                    toolDescription: 'Read.',
+                    runOptions: { sandbox: sandbox(destination) },
+                    customOutputExtractor:
+                      index === 1 ? replacementOutput : undefined,
+                    isEnabled: ({ runContext }) => {
+                      if (rebind === 'live') return switched === (index === 1);
+                      // The later registration can win even when the original stays enabled.
+                      if (index === 0 && !separateStores) return true;
+                      const useSecond =
+                        switched &&
+                        runContext.isToolApproved({
+                          toolName: 'exec_command',
+                          callId: 'read-beta',
+                          agent: beta,
+                        }) === true;
+                      return useSecond === (index === 1);
+                    },
+                  }),
+              )
+            : [beta.asTool({ toolName: 'beta', toolDescription: 'Read.' })],
+          model: new ScriptedModel([[call('beta')]]),
+          toolUseBehavior: 'stop_on_first_tool' as const,
+        };
+        const wrapper =
+          rebind === 'nested'
+            ? new SandboxAgent({ ...wrapperConfig, capabilities: [] })
+            : new Agent(wrapperConfig);
+        const tools = [
+          reader('alpha').asTool({
+            toolName: 'alpha',
+            toolDescription: 'Read.',
+            runOptions:
+              rebind === 'parent' ? { sandbox: sandbox() } : undefined,
+          }),
+          ...(rebind === 'parent'
+            ? [target, separateStores ? other : store]
+            : [target]
+          ).map((destination, index) =>
+            wrapper.asTool({
+              toolName: 'wrap',
+              toolDescription: 'Delegate.',
+              customOutputExtractor:
+                index === 1 ? replacementOutput : undefined,
+              runConfig: {
+                sandbox: nested
+                  ? sandbox(new InMemoryRemoteSnapshotStore())
+                  : sandbox(destination, 'beta-next'),
+              },
+              isEnabled: () => switched === (index === 1) || nested,
+            }),
+          ),
+        ];
+        const config = {
+          name: 'Parent',
+          tools,
+          model: new ScriptedModel([[call('alpha'), call('wrap')]]),
+          toolUseBehavior: 'stop_on_first_tool' as const,
+        };
+        return rebind === 'parent'
+          ? new SandboxAgent({ ...config, capabilities: [] })
+          : new Agent(config);
+      };
+      const initial = parent(other);
+      const firstSandbox =
+        rebind === 'parent' && partial
+          ? {
+              client: replacement.client,
+              session: await replacement.client.create(),
+            }
+          : sandbox();
+      const paused = await run(initial, 'Go', { sandbox: firstSandbox });
+      expect(paused.interruptions).toHaveLength(2);
+      const agent = rebind ? initial : parent(separateStores ? other : store);
+      const state =
+        rebind === 'parent' || rebind === 'live'
+          ? paused.state
+          : await RunState.fromString<undefined, typeof agent>(
+              agent,
+              paused.state.toString(),
+            );
+      const resumed = rebind === 'parent' ? replacement : sandbox();
+      switched = !!rebind && !partial;
+      const approvals = state
+        .getInterruptions()
+        .filter((item) => !partial || item.agent.name === 'alpha');
+      expect(approvals).toHaveLength(partial ? 1 : 2);
+      for (const item of approvals) state.approve(item);
+      started.mockClear();
+      const finish = async () => {
+        const options = {
+          sandbox: resumed,
+          toolExecution: { maxFunctionToolConcurrency: 1 },
+        };
+        const result = stream
+          ? await run(agent, state, { ...options, stream: true })
+          : await run(agent, state, options);
+        if ('completed' in result) await result.completed;
+      };
+      if (separateStores) {
+        if (partial) {
+          // The first approval keeps the live parent tools. Only the second
+          // approval rebuilds them against the replacement session.
+          const next = await run(agent, state, { sandbox: firstSandbox });
+          expect(next.interruptions).toHaveLength(1);
+          expect(client.execCommandCalls).toHaveLength(1);
+          switched = true;
+          state.approve(next.interruptions[0]!);
+        }
+        await finish();
+        expect(client.execCommandCalls).toHaveLength(2);
+        if (rebind) expect(replacementOutput).toHaveBeenCalledOnce();
+        return;
+      }
+      const conflict = /same remote snapshot/;
+      await expect(finish()).rejects.toThrow(conflict);
+      await expect(finish()).rejects.toThrow(conflict);
+      expect(started).not.toHaveBeenCalled();
+      expect(client.resumeCalls).toHaveLength(0);
+      expect(client.execCommandCalls).toHaveLength(0);
+      if (rebind) {
+        switched = false;
+        await finish();
+        expect(client.execCommandCalls).toHaveLength(2);
+      }
+    },
+  );
 
   it.each([
     { stream: false, partial: true, separateStores: false },

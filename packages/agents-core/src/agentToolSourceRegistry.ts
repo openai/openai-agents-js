@@ -20,6 +20,7 @@ type AgentToolHandoffConfig = {
   resumeContext: (
     context: RunContext<any>,
     input: unknown,
+    preparedContext?: RunContext<any>,
   ) => {
     contextOverride?: RunContext<any>;
     contextStrategy?: 'merge' | 'replace';

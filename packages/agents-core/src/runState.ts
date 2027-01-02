@@ -166,7 +166,9 @@ import {
 } from './runner/toolSearch';
 import { resolveModelVisibleToolNameCollisions } from './runner/modelPreparation';
 import { ensureToolCallerAllowed } from './runner/toolCaller';
+import { isSandboxAgent } from './sandbox/runtime/agentKeys';
 import {
+  processedResponseRequiresExecutionToolRehydration,
   getSerializedApplyPatchToolPlaceholder,
   getSerializedComputerToolPlaceholder,
   getSerializedFunctionToolPlaceholder,
@@ -2409,40 +2411,221 @@ function readChildSnapshot(serialized: string) {
   }
 }
 
+const pendingSandboxState = SerializedRunState.pick({
+  sandbox: true,
+  pendingAgentToolRuns: true,
+});
+
+// A workspace can only collide with a separate branch using the same saved
+// ID. Find those paths before restoring any live child bindings.
+function sharedSnapshotPaths(children: Iterable<string>) {
+  const first = new Map<string, string[]>();
+  const shared = new Set<string>();
+  function visit(serialized: string, ancestors: string[]): Set<string> {
+    const child = pendingSandboxState.safeParse(
+      readChildSnapshot(serialized),
+    ).data;
+    const ids = new Set<string>();
+    if (!child) return ids;
+    const path = [...ancestors, serialized];
+    for (const nested of Object.values(child.pendingAgentToolRuns)) {
+      for (const id of visit(nested, path)) ids.add(id);
+    }
+    // Keep the deepest path for each ID. It includes every ancestor that
+    // might use the same ID in another store. The manager checks one chain.
+    const sandbox = child.sandbox;
+    if (sandbox) {
+      for (const entry of [
+        sandbox,
+        ...Object.values(sandbox.sessionsByAgent),
+      ]) {
+        const snapshot = entry.sessionState.snapshot;
+        if (snapshot?.type !== 'remote' || ids.has(snapshot.id)) continue;
+        ids.add(snapshot.id);
+        const previous = first.get(snapshot.id);
+        if (!previous) {
+          first.set(snapshot.id, path);
+          continue;
+        }
+        for (const step of previous) shared.add(step);
+        for (const step of path) shared.add(step);
+      }
+    }
+    return ids;
+  }
+  for (const child of children) visit(child, []);
+  return shared;
+}
+
+// A sandbox may rebuild its tool table after admission. Check the selected
+// invocation against the final dispatch table before publishing that table.
+const snapshotBindings = new WeakMap<
+  ToolRunFunction<any>,
+  ToolRunFunction<any>
+>();
+const checkedSnapshotChildren = new WeakSet<RunState<any, any>>();
+
+function clearSnapshotBindings(state: RunState<any, any>) {
+  for (const run of state._lastProcessedResponse?.functions ?? []) {
+    if (!snapshotBindings.delete(run)) continue;
+    const child = preparedAgentToolResumes.get(run)?.state;
+    if (child) {
+      checkedSnapshotChildren.delete(child);
+      clearSnapshotBindings(child);
+    }
+  }
+}
+
+export function needsSnapshotToolRehydration(run: ToolRunFunction<any>) {
+  const selected = snapshotBindings.get(run);
+  return selected !== undefined && selected !== run;
+}
+
+async function selectSnapshotTool(
+  state: RunState<any, any>,
+  run: ToolRunFunction<any>,
+  context: RunContext<any>,
+) {
+  const agent: Agent<any, any> = state._currentAgent;
+  if (
+    run.preserveToolOnExecutionRehydration ||
+    (!isSandboxAgent(agent) &&
+      !processedResponseRequiresExecutionToolRehydration(
+        state._lastProcessedResponse,
+      ))
+  )
+    return run;
+
+  // Limit enablement to this route. Exact search results retain their own
+  // binding. The normal lookup gives precedence to the last enabled tool.
+  const candidates = agent.tools.filter(
+    (tool) =>
+      tool.type === 'function' &&
+      getFunctionToolStateKeyForResolvedCall(run.toolCall, tool),
+  );
+  if (!candidates.length) return run;
+  const enabled = await getEnabledAgentTools(agent, context, candidates);
+  const functions = enabled.filter((tool) => tool.type === 'function');
+  const tool = resolveFunctionToolCall(
+    run.toolCall,
+    buildFunctionToolLookupMap(functions),
+  );
+  if (
+    !tool ||
+    getAgentToolSourceAgent(tool) !== getAgentToolSourceAgent(run.tool)
+  ) {
+    throwCurrentResponseOwnershipError('ambiguous nested approval');
+  }
+  if (tool.invoke === run.tool.invoke) return run;
+  return createToolRunFunction({
+    toolCall: run.toolCall,
+    tool,
+    availableFunctionTools: functions,
+    mcpToolBinding: run.mcpToolBinding,
+  });
+}
+
 // Check all pending owners together before dispatch. A failed worker can
 // otherwise consume one child and leave its sibling alone on the next retry.
-export function assertDistinctAgentToolSnapshots(
+export async function assertDistinctAgentToolSnapshots(
   state: RunState<any, any>,
   parent?: SandboxRunConfig,
 ) {
-  if (state._pendingAgentToolRuns.size < 2) return;
-  const sources = new Map<RemoteSnapshotStore, Map<string, string>>();
-  for (const [key, run] of getPendingAgentToolRuns(state)) {
-    const config = getAgentToolHandoffConfig(run.tool)?.resumeSandbox(parent);
-    if (!config?.client || config.sessionState !== undefined) continue;
-    const spec = resumeSnapshotSpec(config.client, config);
-    if (spec?.type !== 'remote') continue;
-    const child = readChildSnapshot(state._pendingAgentToolRuns.get(key)!);
-    if (!child || !('sandbox' in child)) continue;
-    const sandbox = sandboxStateSchema.safeParse(child.sandbox).data;
-    if (!sandbox) continue;
-    const entries = getPreviousSerializedSessionsByAgent(
-      sandbox as SerializedSandboxState,
-      config.client,
-    );
-    let owners = sources.get(spec.store);
-    if (!owners) sources.set(spec.store, (owners = new Map()));
-    for (const entry of Object.values(entries)) {
-      // The manager adopts preserved sessions before using a provided session.
-      if (config.session && !entry.preservedOwnedSession) continue;
-      const snapshot = entry.sessionState.snapshot;
-      if (snapshot?.type !== 'remote') continue;
-      const owner = owners.get(snapshot.id);
-      if (owner !== undefined && owner !== key)
+  // A prepared child inherits this attempt's selections. A new top-level
+  // approval can reuse the response even after one of its siblings finished.
+  if (checkedSnapshotChildren.delete(state)) return;
+  clearSnapshotBindings(state);
+  if (!state._pendingAgentToolRuns.size) return;
+  const paths = sharedSnapshotPaths(state._pendingAgentToolRuns.values());
+  if (!paths.size) return;
+  const sources = new Map<RemoteSnapshotStore, Set<string>>();
+
+  // Publish only after every branch passes. A failed attempt must not pin
+  // the current choice of a live wrapper's conditional tools on retry.
+  const publish: (() => void)[] = [];
+  async function visit(
+    state: RunState<any, any>,
+    context: RunContext<any>,
+    parent?: SandboxRunConfig,
+  ) {
+    for (const [key, previous] of getPendingAgentToolRuns(state)) {
+      const serialized = state._pendingAgentToolRuns.get(key)!;
+      if (!paths.has(serialized) || !getAgentToolHandoffConfig(previous.tool))
+        continue;
+      const run = await selectSnapshotTool(state, previous, context);
+      publish.push(() => snapshotBindings.set(previous, run));
+      const binding = getAgentToolHandoffConfig(run.tool)!;
+      const child = pendingSandboxState.parse(readChildSnapshot(serialized));
+      const config = binding.resumeSandbox(parent);
+      const source = pendingSnapshotSource(child.sandbox, config);
+      if (source?.ids.some((id) => sources.get(source.store)?.has(id)))
         throw new ChildCheckpointError('sandbox');
-      owners.set(snapshot.id, key);
+
+      if (
+        Object.values(child.pendingAgentToolRuns).some((value) =>
+          paths.has(value),
+        )
+      ) {
+        const cached = preparedAgentToolResumes.get(run);
+        const prepared =
+          cached?.serialized === serialized
+            ? cached
+            : await preparePendingAgentTool(
+                state,
+                run,
+                serialized,
+                state.getInterruptions(),
+                context,
+              );
+        // Deserialization may precede approval. Use the same context merge
+        // as invocation without modifying the cached child during admission.
+        const input = prepared.input?.result;
+        const { contextOverride } = binding.resumeContext(
+          context,
+          input?.success ? input.value : undefined,
+          prepared.state._context,
+        );
+        await visit(
+          prepared.state,
+          contextOverride ?? prepared.state._context,
+          config,
+        );
+        publish.push(() => {
+          preparedAgentToolResumes.set(run, prepared);
+          checkedSnapshotChildren.add(prepared.state);
+        });
+      }
+
+      if (source) {
+        let ids = sources.get(source.store);
+        if (!ids) sources.set(source.store, (ids = new Set()));
+        for (const id of source.ids) ids.add(id);
+      }
     }
   }
+  await visit(state, state._context, parent);
+  for (const commit of publish) commit();
+}
+
+function pendingSnapshotSource(
+  sandbox: z.infer<typeof sandboxStateSchema> | undefined,
+  config?: SandboxRunConfig,
+) {
+  if (!sandbox || !config?.client || config.sessionState !== undefined) return;
+  const spec = resumeSnapshotSpec(config.client, config);
+  if (spec?.type !== 'remote') return;
+  const entries = getPreviousSerializedSessionsByAgent(
+    sandbox as SerializedSandboxState,
+    config.client,
+  );
+  const ids: string[] = [];
+  for (const entry of Object.values(entries)) {
+    // The manager adopts preserved sessions before using a provided session.
+    if (config.session && !entry.preservedOwnedSession) continue;
+    const snapshot = entry.sessionState.snapshot;
+    if (snapshot?.type === 'remote') ids.push(snapshot.id);
+  }
+  return { store: spec.store, ids };
 }
 
 /** @internal Project only existing parent interruptions from the deferred invocation. */
@@ -8966,12 +9149,19 @@ export async function rehydrateProcessedResponseTools<
     index,
     previous,
   ] of state._lastProcessedResponse.functions.entries()) {
+    const next = rebound.functions[index];
+    const selected = snapshotBindings.get(previous);
+    if (selected) {
+      if (selected.tool.invoke !== next.tool.invoke)
+        throw new ChildCheckpointError('sandbox');
+      const prepared = preparedAgentToolResumes.get(selected);
+      if (prepared) {
+        preparedAgentToolResumes.set(next, prepared);
+        snapshotBindings.set(next, next);
+      }
+    }
     const source = getAgentToolSourceAgent(previous.tool);
-    if (
-      !source ||
-      source === getAgentToolSourceAgent(rebound.functions[index].tool)
-    )
-      continue;
+    if (!source || source === getAgentToolSourceAgent(next.tool)) continue;
     const key = getFunctionToolStateKey(previous.tool);
     if (key && state.hasPendingAgentToolRun(key, previous.toolCall.callId))
       throwCurrentResponseOwnershipError('ambiguous nested approval');
@@ -10076,6 +10266,7 @@ async function preparePendingAgentTool<TContext>(
   run: ToolRunFunction<TContext>,
   serialized: string,
   interruptions: readonly RunToolApprovalItem[],
+  context = parent._context,
 ) {
   const config = getAgentToolHandoffConfig(run.tool)!;
   const input =
@@ -10088,7 +10279,7 @@ async function preparePendingAgentTool<TContext>(
   }
   const state = await config.restore(
     serialized,
-    parent._context,
+    context,
     input?.result.success ? input.result.value : undefined,
     interruptions,
   );

@@ -936,7 +936,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         this.config.runHandoffInputGuardrails) === true;
     if (input instanceof RunState) {
       await input._assertHandoffGuardrails(runHandoffInputGuardrails);
-      assertDistinctAgentToolSnapshots(
+      await assertDistinctAgentToolSnapshots(
         input,
         options.sandbox ?? this.config.sandbox,
       );
