@@ -145,17 +145,31 @@ export const sessionApi: unique symbol = Symbol.for('openai.agents.sessionApi');
 
 export class ChildCheckpointError extends UserError {
   // A tool may throw a proxy whose properties and prototype cannot be read.
-  static #issued = new WeakSet<object>();
+  static #issued = new WeakMap<object, 'model' | 'sandbox'>();
 
-  static is(error: unknown): error is ChildCheckpointError {
+  static is(error: unknown): boolean {
     return ChildCheckpointError.#issued.has(error as object);
   }
 
-  constructor() {
+  static isSandboxConflict(error: unknown): boolean {
+    return ChildCheckpointError.#issued.get(error as object) === 'sandbox';
+  }
+
+  // Preserve the fatal signal through SDK cleanup without reading arbitrary
+  // tool errors or following caller-supplied cause chains.
+  static registerSandboxCleanupError(error: AggregateError) {
+    if (ChildCheckpointError.isSandboxConflict(error.cause)) {
+      ChildCheckpointError.#issued.set(error, 'sandbox');
+    }
+  }
+
+  constructor(source: 'model' | 'sandbox' = 'model') {
     super(
-      'Persistent reasoning and model checkpoints require a top-level agent.',
+      source === 'sandbox'
+        ? 'Cannot resume separate sandbox workspaces from the same remote snapshot. Start a new run with distinct snapshots.'
+        : 'Persistent reasoning and model checkpoints require a top-level agent.',
     );
-    ChildCheckpointError.#issued.add(this);
+    ChildCheckpointError.#issued.set(this, source);
   }
 }
 

@@ -1,3 +1,4 @@
+import { sharedRegistry } from '../../utils/sharedRegistry';
 import type { SandboxClientOptions } from '../client';
 import type { SandboxSessionState } from '../session';
 import type { SnapshotSpec } from '../snapshot';
@@ -7,10 +8,12 @@ export type RunStateSessionTrustedConfig = {
   snapshot?: SnapshotSpec;
 };
 
-const runStateSessionTrust = new WeakMap<
-  object,
-  RunStateSessionTrustedConfig
->();
+// A runner and client loaded through different module formats must agree
+// on the trusted overrides for the same restored state.
+const runStateSessionTrust = sharedRegistry(
+  'runStateSessionTrust',
+  () => new WeakMap<object, RunStateSessionTrustedConfig>(),
+);
 
 export function markRunStateSessionState<TState extends SandboxSessionState>(
   state: TState,

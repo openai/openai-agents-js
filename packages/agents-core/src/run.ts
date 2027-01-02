@@ -2910,7 +2910,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             }
           }
         };
-        snapshotPublication = sandboxRuntime.hasNamedSnapshot()
+        // A conflict also needs recovery and cleanup error handling when
+        // the caller no longer specifies a destination ID.
+        const guardSnapshots =
+          sandboxRuntime.hasNamedSnapshot() ||
+          ChildCheckpointError.isSandboxConflict(runError);
+        snapshotPublication = guardSnapshots
           ? namedSnapshotPublication({
               state,
               completed: !!completedResult,
@@ -4433,7 +4438,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         (result.cancelled || !runFailure) &&
         result.state._currentStep?.type !== 'next_step_final_output';
       if (cancelledAfterDelivery) checkpointAcceptedInput(result.state);
-      const snapshotPublication = sandboxRuntime.hasNamedSnapshot()
+      const guardSnapshots =
+        sandboxRuntime.hasNamedSnapshot() ||
+        ChildCheckpointError.isSandboxConflict(runFailure?.error);
+      const snapshotPublication = guardSnapshots
         ? namedSnapshotPublication({
             failure: runFailure ?? sessionFailure,
             modelStreamAborted,

@@ -5468,6 +5468,228 @@ describe('sandbox runner integration', () => {
     });
   }
 
+  it('blocks a late child resume after its parent rotates the saved snapshot', async () => {
+    const root = await sandboxSnapshotRoot();
+    const first = await mkdtemp(join(root, 'first-'));
+    const archive = new InMemoryRemoteSnapshotStore();
+    // The original archive remains readable in a store without delete.
+    const store = {
+      load: archive.load.bind(archive),
+      save: archive.save.bind(archive),
+    };
+    const client = (workspaceBaseDir: string, id?: string) =>
+      new UnixLocalSandboxClient({
+        workspaceBaseDir,
+        snapshot: { type: 'remote', store, id },
+      });
+    const pause = await run(
+      nestedApproval(false, 'child-note', {
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir: first,
+          snapshot: {
+            type: 'remote',
+            store: new InMemoryRemoteSnapshotStore(),
+            id: 'project',
+          },
+        }),
+      }),
+      'Go',
+      { sandbox: { client: client(first, 'project') } },
+    );
+    const saved = pause.state.toString();
+    await rm(first, { recursive: true });
+
+    const child = client(root, 'project');
+    const parent = nestedApproval(false, 'child-note', { client: child });
+    parent.toolUseBehavior = 'stop_on_first_tool';
+    const consult = parent.tools.find((t) => t.name === 'consult');
+    if (consult?.type !== 'function') throw new Error('Missing child tool.');
+    consult.timeoutMs = 60_000;
+    consult.timeoutBehavior = 'error_as_result';
+    consult.timeoutErrorFunction = () => 'Timed out';
+    const invocation = vi.spyOn(Runner.prototype, 'run');
+    onTestFinished(() => {
+      invocation.mockRestore();
+    });
+    const state = await RunState.fromString(parent, saved);
+    state.approve(state.getInterruptions()[0]!);
+    const resume = vi.spyOn(child, 'resume');
+    const save = vi.spyOn(store, 'save');
+    const deserialize = child.deserializeSessionState.bind(child);
+    let release!: () => void;
+    const delay = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(child, 'deserializeSessionState').mockImplementationOnce(
+      async (value) => {
+        vi.advanceTimersByTime(60_000);
+        await delay;
+        return deserialize(value);
+      },
+    );
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout'],
+      shouldAdvanceTime: true,
+    });
+    try {
+      const result = await run(parent, state, {
+        sandbox: { client: client(root), snapshot: { type: 'remote', store } },
+      });
+      expect(result.finalOutput).toBe('Timed out');
+      expect(save).toHaveBeenCalledOnce();
+      expect((await save.mock.results[0]!.value).id).not.toBe('project');
+    } finally {
+      vi.useRealTimers();
+      release();
+    }
+    // Wait for the timed-out child runner before checking provider calls.
+    const nested = invocation.mock.calls.findIndex(
+      ([agent]) => agent.name === 'Child',
+    );
+    await expect(invocation.mock.results[nested]!.value).rejects.toThrow(
+      /same remote snapshot/,
+    );
+    expect(resume).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { stream: false, sameStore: true, unnamed: true },
+    { stream: true, sameStore: true },
+    { stream: true, sameStore: true, unnamed: true, outer: true },
+    {
+      stream: false,
+      sameStore: true,
+      unnamed: true,
+      outer: true,
+      failShutdown: true,
+    },
+    { stream: true, sameStore: true, unnamed: true, failShutdown: true },
+    { stream: false, sameStore: false },
+  ])(
+    'checks saved nested snapshot sources before approval resume (stream=$stream, sameStore=$sameStore, outer=$outer, failShutdown=$failShutdown)',
+    async ({ stream, sameStore, unnamed, outer, failShutdown }) => {
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const parentStore = new InMemoryRemoteSnapshotStore();
+      const childStore = new InMemoryRemoteSnapshotStore();
+      const id = 'project';
+      const remote = (
+        store: InMemoryRemoteSnapshotStore,
+        name: string | undefined,
+      ) => ({ type: 'remote' as const, store, id: name });
+      // Docker inspection rejects live reuse, so even a paused parent must close.
+      const ParentClient = snapshotClientFor(
+        failShutdown ? 'Docker' : 'UnixLocal',
+      );
+      const initialSandbox = (store: InMemoryRemoteSnapshotStore) => ({
+        client: new ParentClient({
+          workspaceBaseDir: first,
+          snapshot: remote(store, id),
+        }),
+      });
+      const entry = (parent: ReturnType<typeof nestedApproval>) =>
+        outer
+          ? new Agent({
+              name: 'Outer',
+              tools: [
+                parent.asTool({
+                  toolName: 'call_parent',
+                  toolDescription: 'Ask the parent.',
+                  onStream: stream ? () => {} : undefined,
+                }),
+              ],
+              model: new ScriptedModel([
+                [
+                  functionCall(
+                    'call_parent',
+                    { input: 'Read' },
+                    { callId: 'outer' },
+                  ),
+                ],
+              ]),
+              toolUseBehavior: 'stop_on_first_tool',
+            })
+          : parent;
+      // Separate stores let the SDK emit the same saved IDs as v0.25.0.
+      const initial = nestedApproval(
+        stream,
+        'child-note',
+        initialSandbox(childStore),
+      );
+      const pause = await run(entry(initial), 'Go', {
+        sandbox: initialSandbox(parentStore),
+      });
+      const saved = pause.state.toString();
+      const archive = await parentStore.load({ id });
+      expect((await childStore.load({ id })).data).not.toEqual(archive.data);
+      await rm(first, { recursive: true });
+
+      // In the old shared store only the parent's archive survived.
+      // Load the client separately, as when a CommonJS client is passed to
+      // an ESM runner. The run override must select the actual store.
+      vi.resetModules();
+      const { UnixLocalSandboxClient: Client } =
+        await import('../src/sandbox/local');
+      const defaults = new InMemoryRemoteSnapshotStore();
+      const ResumedClient = failShutdown ? ParentClient : Client;
+      const clientOptions = {
+        workspaceBaseDir: root,
+        snapshot: remote(defaults, id),
+      };
+      const child = {
+        client: new ResumedClient(clientOptions),
+        snapshot: remote(sameStore ? parentStore : childStore, id),
+      };
+      const resume = vi.spyOn(child.client, 'resume');
+      const parent = nestedApproval(stream, 'child-note', child);
+      parent.toolUseBehavior = 'stop_on_first_tool';
+      const agent = entry(parent);
+      const state = await RunState.fromString(agent, saved);
+      const save = vi.spyOn(parentStore, 'save');
+      state.approve(state.getInterruptions()[0]!);
+      const resumed: SandboxRunConfig = {
+        client: new ResumedClient(clientOptions),
+        snapshot: remote(parentStore, unnamed ? undefined : id),
+      };
+      if (failShutdown) failDockerRemoval();
+      const options = { sandbox: resumed };
+      const finish = async () => {
+        const result = stream
+          ? await run(agent, state, { ...options, stream: true })
+          : await run(agent, state, options);
+        if ('completed' in result) await result.completed;
+        return result.finalOutput;
+      };
+      if (sameStore) {
+        const message =
+          'Cannot resume separate sandbox workspaces from the same remote snapshot.';
+        if (failShutdown) {
+          const error = await finish().catch((reason: unknown) => reason);
+          expect(error).toBeInstanceOf(AggregateError);
+          const failure = error as AggregateError;
+          expect(failure.cause).toMatchObject({
+            message: expect.stringContaining(message),
+          });
+          expect(failure.errors[0]).toBe(failure.cause);
+          expect(failure.errors[1]).toMatchObject({
+            message: expect.stringMatching(/daemon unavailable/),
+          });
+        } else {
+          await expect(finish()).rejects.toThrow(message);
+        }
+        expect(resume).not.toHaveBeenCalled();
+        expect(await parentStore.load({ id })).toEqual(archive);
+        if (outer) {
+          // No caller can retrieve the intermediate runner's recovery state.
+          expect(save).not.toHaveBeenCalled();
+          expect(await readdir(root)).toEqual([]);
+        }
+      } else {
+        expect(await finish()).toContain('child-note');
+      }
+    },
+  );
+
   it.each([
     { stream: false, id: undefined },
     { stream: true, id: undefined },

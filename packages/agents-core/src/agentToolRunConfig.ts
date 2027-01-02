@@ -34,6 +34,7 @@ export const snapshotsForAgentTool = Symbol('snapshotsForAgentTool');
 export function siblingSnapshots(resuming: boolean): ParentSnapshots {
   const owners = new WeakMap<RemoteSnapshotStore, Map<string, object>>();
   return (store, id, workspace, previousId) => {
+    if (workspace === 'resume') return false;
     // An unopened sibling or a timed-out write can still own a name after
     // approval. Only the workspace already using it may publish there.
     if (resuming && previousId !== id) return true;
