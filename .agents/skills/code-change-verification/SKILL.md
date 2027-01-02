@@ -19,18 +19,16 @@ Ensure work is only marked complete after installing dependencies, building, lin
 6. If any command fails, fix the issue, rerun the script, and report the failing output.
 7. Confirm completion only when all commands succeed with no remaining issues.
 
-## Start condition and host capacity
+## When to start
 
 - During iterative review, use only focused tests and a narrowly targeted static check when the changed typing boundary requires one. Defer repository-wide `pnpm -r build-check` and the rest of this complete stack until review is clean.
-- Immediately before starting the complete stack, use available read-only task or process evidence to check whether another repository-wide test, typecheck, build, examples runner, or integration command is already active on the same host.
-- When concrete contention is visible, continue useful non-heavy work such as review, remediation, evidence preparation, or focused checks, then check again later. Do not create or wait on a repository lock, host-wide mutex, or sentinel file.
-- Start automatically once review is clean, the diff is stable, and observable host capacity is available. Do not require a user-triggered `finalize` message. If host telemetry is unavailable, do not block solely because capacity cannot be measured.
+- Start automatically once review is clean and the diff is stable. Do not inspect host load, poll other jobs, create or wait on a scheduling lock or sentinel file, or require a user-triggered `finalize` message.
 
 ## Codex execution policy
 
-Repository verification and all child processes must remain in the normal Codex workspace sandbox. Never request elevated sandbox permissions for verification, and never retry with broader host access after a failure.
+Keep focused tests, reproductions, benchmarks, coverage, verification scripts, and their child processes in the normal Codex workspace sandbox. Never request elevated sandbox permissions for verification, and never retry with broader host access after a failure. Run authorized Git operations separately so their permissions cannot extend to verification. If a check is blocked, use an equivalent in-sandbox check when available and report any remaining gap. A partial check cannot satisfy a required gate.
 
-On macOS/Linux, use the exact Codex command from Quick start so an inherited `OPENAI_API_KEY` is removed before the repository-controlled wrapper starts. Investigate failures inside the workspace sandbox and report any coverage that the sandbox cannot provide instead of weakening the sandbox boundary.
+Remove the inherited `OPENAI_API_KEY` before starting any of these checks. On macOS/Linux, use `/usr/bin/env -u OPENAI_API_KEY pnpm exec vitest run <path>` for focused tests and the exact Codex command from Quick start for the final stack.
 
 ## Manual workflow
 
