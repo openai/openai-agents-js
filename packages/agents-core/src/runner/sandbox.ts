@@ -138,7 +138,7 @@ export function checkNonStreamingCancellation(
 
 // An approval with a pending Session write needs a resumable archive before
 // the append. Keep the named destination intact until a successful resume.
-export function freshSnapshotPublication(
+export function namedSnapshotPublication(
   args: {
     callerHasState: boolean;
     persistSession?: (options?: SessionPersistenceOptions) => Promise<void>;

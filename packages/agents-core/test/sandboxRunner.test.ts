@@ -5696,7 +5696,7 @@ describe('sandbox runner integration', () => {
     }
   });
 
-  async function seededSnapshot(restoreOnCreate = false) {
+  async function seededSnapshot(restoreOnCreate?: boolean) {
     const store = new InMemoryRemoteSnapshotStore();
     const snapshot = {
       type: 'remote' as const,
@@ -5933,6 +5933,65 @@ describe('sandbox runner integration', () => {
         ).toBe('originaledited');
       } finally {
         await recovery.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'preserves both archives when a named snapshot retry times out (stream=%s)',
+    async (stream) => {
+      const { client, snapshot, original } = await seededSnapshot();
+      const first = new ModelTimeoutError({ timeoutMs: 1000 });
+      const second = new ModelTimeoutError({ timeoutMs: 1000 });
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        capabilities: [shell()],
+        model: new ScriptedModel([
+          { type: 'error', error: first },
+          [
+            functionCall(
+              'exec_command',
+              { cmd: 'printf retry >> note' },
+              { callId: 'edit' },
+            ),
+          ],
+          { type: 'error', error: second },
+          [fakeModelMessage('done')],
+        ]),
+      });
+      const attempt = async (saved?: string) => {
+        const input = saved ? await RunState.fromString(agent, saved) : 'Edit';
+        const sandbox = { client };
+        const result = stream
+          ? await run(agent, input, { sandbox, stream: true })
+          : await run(agent, input, { sandbox });
+        if ('completed' in result) await result.completed;
+        return result.finalOutput;
+      };
+      await expect(attempt()).rejects.toBe(first);
+      const incoming = first.state!.toString();
+      const checkpoint = JSON.parse(incoming).sandbox.sessionState.snapshot;
+      expect(checkpoint.id).not.toBe(snapshot.id);
+      const archive = await snapshot.store.load(checkpoint);
+
+      await expect(attempt(incoming)).rejects.toBe(second);
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      expect(await snapshot.store.load(checkpoint)).toEqual(archive);
+      const recovery = second.state!.toString();
+      const next = JSON.parse(recovery).sandbox.sessionState.snapshot;
+      expect([snapshot.id, checkpoint.id]).not.toContain(next.id);
+
+      expect(await attempt(recovery)).toBe('done');
+      expect(await snapshot.store.exists(next)).toBe(false);
+      const published = await client.create({
+        snapshot: { ...snapshot, restoreOnCreate: true },
+      });
+      try {
+        expect(
+          new TextDecoder().decode(await published.readFile({ path: 'note' })),
+        ).toBe('retry');
+      } finally {
+        await published.close();
       }
     },
   );
