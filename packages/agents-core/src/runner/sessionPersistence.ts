@@ -1,7 +1,7 @@
 import { sharedRegistry } from '../utils/sharedRegistry';
 import { sha256 } from '../utils/sha256';
 import type { SingleStepResult } from './steps';
-import { hasHistoryOverride } from './providerRecords';
+import { getHistoryOverride } from './providerRecords';
 import { checkCancellation } from '../runner/cooperativeCancellation';
 import { getLocalCompactionPairKey } from './toolResultCorrelation';
 import {
@@ -240,13 +240,14 @@ export function prepareSessionCompactionExchange(
     return () => {};
   }
   binding.modelExchange = undefined;
-  const opaque = hasHistoryOverride(state._lastModelSettings);
-  const snapshot = structuredClone(input);
+  const override = getHistoryOverride(state._lastModelSettings);
+  // A provider input replacement discards the prepared items before dispatch.
+  const snapshot = override === 'input' ? [] : structuredClone(input);
   const reasoningItemIdPolicy = state._reasoningItemIdPolicy;
   return (output, responseId) => {
     binding.modelExchange = {
       items: [...snapshot, ...structuredClone(output)],
-      ...(opaque ? { opaque: true } : {}),
+      ...(override ? { opaque: true } : {}),
       responseId,
       reasoningItemIdPolicy,
       ...(replayedRetainedUsers ? { replayedRetainedUsers: true } : {}),

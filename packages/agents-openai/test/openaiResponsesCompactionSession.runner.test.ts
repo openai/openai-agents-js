@@ -199,6 +199,161 @@ describe('Runner compaction ownership', () => {
     expect(await other.getItems()).toEqual([]);
   });
 
+  it.each([
+    { mode: 'reference', stream: false },
+    { mode: 'reference', stream: true },
+    { mode: 'previous_response_id', stream: false },
+    { mode: 'input', stream: true },
+  ])(
+    'includes omitted history in manual compaction ($mode, stream=$stream)',
+    async ({ mode, stream }) => {
+      const earlier = user('Earlier');
+      const store = new MemorySession({ initialItems: [earlier] });
+      const { runner, session, compact, decision, compacted } = setup(store);
+      decision.mockReturnValue(false);
+      // Exercise the Responses adapter because provider overrides apply after Runner input preparation.
+      const response = {
+        id: 'resp_latest',
+        status: 'completed',
+        output: [assistantMessage('Done.', { id: 'msg_done' })],
+      };
+      const create = vi
+        .fn()
+        .mockResolvedValue(
+          stream ? [{ type: 'response.completed', response }] : response,
+        );
+      const client = { responses: { create } } as unknown as OpenAI;
+      const current = { role: 'user', content: 'Current' };
+      const agent = new Agent({
+        name: 'Worker',
+        model: new OpenAIResponsesModel(client, 'gpt-5'),
+        modelSettings: {
+          store: true,
+          providerData:
+            mode === 'reference'
+              ? {}
+              : mode === 'input'
+                ? { input: [current] }
+                : { previous_response_id: 'resp_other' },
+        },
+      });
+      const input = [user('Current')];
+      if (mode === 'reference') {
+        input.unshift({
+          type: 'unknown',
+          id: 'msg_other',
+          providerData: { type: 'item_reference' },
+        });
+      }
+      const options: NonStreamRunOptions<unknown, Agent> = {
+        session,
+        sessionInputCallback:
+          mode === 'input' ? undefined : (_history, items) => items,
+      };
+      const result = stream
+        ? await runner.run(agent, input, { ...options, stream: true })
+        : await runner.run(agent, input, options);
+      if ('completed' in result) await result.completed;
+
+      const sent =
+        mode === 'reference'
+          ? [{ type: 'item_reference', id: 'msg_other' }, current]
+          : [current];
+      expect(create.mock.calls[0][0].input).toEqual(sent);
+      if (mode === 'previous_response_id') {
+        expect(create.mock.calls[0][0].previous_response_id).toBe('resp_other');
+      }
+      expect((await store.getItems())[0]).toEqual(earlier);
+      expect(compact).not.toHaveBeenCalled();
+
+      const retained = {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'Earlier' }],
+      };
+      compact.mockImplementationOnce(async ({ input }) => ({
+        output:
+          input?.[0]?.content === 'Earlier'
+            ? [retained, compacted]
+            : [compacted],
+      }));
+      await session.runCompaction({ force: true });
+      expect(compact).toHaveBeenCalledExactlyOnceWith({
+        model: expect.any(String),
+        input: [
+          { role: 'user', content: 'Earlier' },
+          ...sent,
+          expect.objectContaining({ id: 'msg_done' }),
+        ],
+      });
+      expect(await store.getItems()).toEqual([retained, compacted]);
+    },
+  );
+
+  async function runWithOmittedHistory() {
+    const store = new MemorySession({ initialItems: [user('Earlier')] });
+    const { runner, session, compact, decision, compacted } = setup(store);
+    decision.mockReturnValue(false);
+    const agent = new Agent({
+      name: 'Worker',
+      model: new ScriptedModel([[assistantMessage('Done.')]]),
+      modelSettings: {
+        store: true,
+        providerData: { previous_response_id: 'resp_other' },
+      },
+    });
+    await runner.run(agent, 'Current', {
+      session,
+      sessionInputCallback: (_history, items) => items,
+    });
+    return { store, session, compact, compacted };
+  }
+
+  it('rechecks local history before sending and replacing a skipped turn', async () => {
+    const { store, session, compact, compacted } =
+      await runWithOmittedHistory();
+    const other = setup(store).session;
+    await session.runCompaction();
+    const correct = async (text: string) => {
+      await other.popItem();
+      await other.addItems([user(text)]);
+    };
+    await correct('Correction');
+    await expect(session.runCompaction({ force: true })).resolves.toBeNull();
+    expect(compact).not.toHaveBeenCalled();
+
+    compact.mockImplementationOnce(async () => {
+      await correct('Final correction');
+      return {
+        output: [compacted],
+        usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 },
+      };
+    });
+    const result = await session.runCompaction({ force: true });
+    expect(result?.usage.totalTokens).toBe(10);
+    expect(compact.mock.calls[0][0].input.at(-1)).toMatchObject({
+      content: 'Correction',
+    });
+    expect((await store.getItems()).at(-1)).toEqual(user('Final correction'));
+    await session.runCompaction({ force: true });
+    expect(compact.mock.calls[1][0].input.at(-1)).toMatchObject({
+      content: 'Final correction',
+    });
+    expect(await store.getItems()).toEqual([compacted]);
+  });
+
+  it('allows explicit response chaining after skipping an uncovered turn', async () => {
+    const { session, compact } = await runWithOmittedHistory();
+    await session.runCompaction({
+      force: true,
+      compactionMode: 'previous_response_id',
+    });
+    expect(compact).toHaveBeenCalledExactlyOnceWith({
+      model: expect.any(String),
+      previous_response_id: 'scripted-response-1',
+    });
+  });
+
   it.each(['typed', 'legacy', 'reference', 'override'])(
     'keeps manual compaction current when skipping %s history',
     async (mode) => {

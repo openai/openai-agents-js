@@ -39,15 +39,18 @@ function opaqueReference(input: AgentInputItem) {
   );
 }
 
-export function hasHistoryOverride(settings?: ModelSettings) {
+export function getHistoryOverride(settings?: ModelSettings) {
   const raw = settings?.providerData;
-  return [raw, raw?.extraBody, raw?.extra_body].some(
-    (body) =>
-      body &&
-      ['input', 'messages', 'conversation', 'previous_response_id'].some(
-        (key) => key in body,
-      ),
-  );
+  const bodies = [raw, raw?.extraBody, raw?.extra_body];
+  if (bodies.some((body) => body && ('input' in body || 'messages' in body)))
+    return 'input';
+  if (
+    bodies.some(
+      (body) =>
+        body && ('conversation' in body || 'previous_response_id' in body),
+    )
+  )
+    return 'context';
 }
 
 export function skipsAutomaticCompaction(input: AgentInputItem) {
@@ -207,7 +210,7 @@ function requestEffort(
   settings: ModelSettings,
   previous?: ModelResponse,
 ) {
-  if (hasHistoryOverride(settings)) return;
+  if (getHistoryOverride(settings)) return;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = wireItem(items[i]);
     if (item?.type === 'compaction' || opaqueReference(items[i])) return;
