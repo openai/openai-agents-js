@@ -1,6 +1,8 @@
 import { describe, test, expect, beforeAll } from 'vitest';
 import { execa as execaBase } from 'execa';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import { installNodeFixture } from './_helpers/installNodeFixture';
 import { createIntegrationSubprocessEnv } from './_helpers/env';
@@ -40,11 +42,17 @@ describe('Node.js', () => {
   test(
     'codex runner should not lose tracing context',
     { timeout: 120_000 },
-    async () => {
+    async ({ onTestFinished }) => {
       const fixtureManifest = JSON.parse(
         await readFile(new URL('./node/package.json', import.meta.url), 'utf8'),
       );
-      const { stdout } = await execa`npm run start:codex`;
+      const codexHome = await mkdtemp(
+        path.join(tmpdir(), 'openai-agents-js-codex-'),
+      );
+      onTestFinished(() => rm(codexHome, { recursive: true, force: true }));
+      const { stdout } = await execa({
+        env: { CODEX_HOME: codexHome },
+      })`npm run start:codex`;
       expect(stdout).toContain('codex thread started:');
       expect(stdout).toContain('codex turn completed, usage:');
       const toolResponse = stdout.match(

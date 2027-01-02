@@ -1,5 +1,8 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { execa as execaBase, ResultPromise } from 'execa';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { createIntegrationSubprocessEnv } from './_helpers/env';
@@ -15,6 +18,7 @@ const execa = execaBase({
 });
 
 let server: ResultPromise;
+let wranglerDir: string | undefined;
 const devVarsPath = path.join(
   process.cwd(),
   'integration-tests',
@@ -41,7 +45,15 @@ describe('Cloudflare Workers', () => {
       `OPENAI_API_KEY=${apiKey}\n`,
     );
     console.log('[cloudflare] Starting server');
-    server = execa`npm run start`;
+    wranglerDir = await mkdtemp(
+      path.join(tmpdir(), 'openai-agents-js-wrangler-'),
+    );
+    server = execa({
+      env: {
+        WRANGLER_REGISTRY_PATH: path.join(wranglerDir, 'registry'),
+        WRANGLER_LOG_PATH: path.join(wranglerDir, 'logs'),
+      },
+    })`npm run start`;
     await waitForWrangler(server);
     process.on('exit', () => {
       if (server) {
@@ -89,11 +101,17 @@ describe('Cloudflare Workers', () => {
   );
 
   afterAll(async () => {
-    if (server) {
-      server.kill();
-    }
-    if (cleanupDevVars) {
-      await cleanupDevVars();
+    // Descendants can keep stdout open after npm exits.
+    const stopped = server?.kill()
+      ? once(server.nodeChildProcess, 'exit')
+      : undefined;
+    try {
+      await cleanupDevVars?.();
+    } finally {
+      await stopped;
+      if (wranglerDir) {
+        await rm(wranglerDir, { recursive: true, force: true });
+      }
     }
   });
 });
