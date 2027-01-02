@@ -1,4 +1,4 @@
-import type { RemoteSnapshotStore, SnapshotSpec } from '../snapshot';
+import type { RemoteSnapshotStore, Snapshot, SnapshotSpec } from '../snapshot';
 import type { SandboxClient, SandboxRunConfig } from '../client';
 import { SandboxConfigError } from '../errors';
 import type { LocalSandboxSnapshotSpec } from '../sandboxes/types';
@@ -29,6 +29,8 @@ export const snapshotPublicationKey = Symbol.for(
 );
 export type SnapshotPublication = {
   afterCleanup?: () => Promise<void>;
+  isRetained?: (snapshot: Snapshot) => boolean;
+  retireSuperseded?: Array<() => Promise<void>>;
   discardFork?: () => Promise<void>;
   disposition: (cleanupFailed?: boolean) => 'skip' | 'fork' | 'rotate';
 };
@@ -80,6 +82,7 @@ export function assertDistinctSnapshotIds(
   sessions: Iterable<SandboxSessionLike>,
   retained: Record<string, SerializedSandboxSessionEntry>,
   unstarted?: WeakSet<SandboxSessionLike>,
+  isRetained?: SnapshotPublication['isRetained'],
 ): void {
   const resolve = client[snapshotSpecForSave];
   if (!resolve) return;
@@ -102,7 +105,8 @@ export function assertDistinctSnapshotIds(
     if (
       previous?.type === 'remote' &&
       previous.id !== spec.id &&
-      spec.store.delete
+      spec.store.delete &&
+      !isRetained?.(previous)
     ) {
       if (ids.get(previous.id) === 'keep') throw new SnapshotIdConflictError();
       ids.set(previous.id, 'delete');

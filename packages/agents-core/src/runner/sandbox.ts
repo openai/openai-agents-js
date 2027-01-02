@@ -144,7 +144,7 @@ export function checkNonStreamingCancellation(
 
 // An approval with a pending Session write needs a resumable archive before
 // the append. Keep the named destination intact until a successful resume.
-export function namedSnapshotPublication(
+export function createSnapshotPublication(
   args: {
     callerHasState: boolean;
     persistSession?: (options?: SessionPersistenceOptions) => Promise<void>;
@@ -180,23 +180,22 @@ export function namedSnapshotPublication(
               !hasCommittedAgentToolOutcome(args.stream)))
         )
           return 'skip';
-        return failure ||
-          args.modelStreamAborted ||
-          args.stream.cancelled ||
-          persist
+        return failure || args.modelStreamAborted || args.stream.cancelled
           ? 'fork'
           : 'rotate';
       }
-      if (publication.committedApproval) return 'fork';
       if (
         args.completed &&
         !cleanupFailed &&
         !failure &&
         !cooperativeSignal(args.state._context)?.aborted
       ) {
-        return persist || args.signal?.aborted ? 'fork' : 'rotate';
+        return args.signal?.aborted ? 'fork' : 'rotate';
       }
-      return canRecover(args.state, failure?.error) ? 'fork' : 'skip';
+      return publication.committedApproval ||
+        canRecover(args.state, failure?.error)
+        ? 'fork'
+        : 'skip';
     },
   };
   if (persist) {

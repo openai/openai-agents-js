@@ -1,5 +1,12 @@
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -2623,11 +2630,6 @@ describe('sandbox runner integration', () => {
         reuseLiveSession: false,
         willCloseAfterSerialize: true,
       },
-      {
-        preserveOwnedSession: true,
-        reuseLiveSession: false,
-        willCloseAfterSerialize: true,
-      },
     ]);
     expect(client.closeCalls).toEqual([sharedLiveSession.state.sessionId]);
 
@@ -2711,11 +2713,6 @@ describe('sandbox runner integration', () => {
     await firstManager.cleanup(state, { preserveOwnedSessions: true });
 
     expect(client.serializedOptions).toEqual([
-      {
-        preserveOwnedSession: true,
-        reuseLiveSession: false,
-        willCloseAfterSerialize: true,
-      },
       {
         preserveOwnedSession: true,
         reuseLiveSession: false,
@@ -6117,6 +6114,88 @@ describe('sandbox runner integration', () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { storage: 'remote', renew: false, stream: false },
+    { storage: 'remote', renew: false, stream: true },
+    { storage: 'local', renew: true, stream: false },
+    { storage: 'remote', renew: true, stream: false },
+  ])(
+    'resumes a shared owned handoff session after a Session-backed approval ($storage, renew=$renew, stream=$stream)',
+    async ({ storage, renew, stream }) => {
+      class SharedClient extends UnixLocalSandboxClient {
+        private shared?: ReturnType<UnixLocalSandboxClient['create']>;
+
+        override create(...args: Parameters<UnixLocalSandboxClient['create']>) {
+          return (this.shared ??= super.create(...args));
+        }
+      }
+
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const store = new InMemoryRemoteSnapshotStore();
+      const snapshot =
+        storage === 'local'
+          ? undefined
+          : { type: 'remote' as const, store, id: 'project' };
+      const client = new SharedClient({ workspaceBaseDir: first, snapshot });
+      const session = new MemorySession();
+      const { agent, worker } = approvalHandoff('run_llm_again', true);
+      const reasoning = {
+        experimental: { persistent: { deadline: '24h' as const } },
+      };
+      if (renew) {
+        worker.model = new ScriptedModel([
+          {
+            output: [fakeModelMessage('Paused')],
+            usage: new Usage(),
+            checkpointReason: 'reasoning_deadline_exceeded',
+          },
+          [functionCall('confirm', {}, { callId: 'approval' })],
+          [functionCall(handoff(agent).toolName, {}, { callId: 'return' })],
+        ]);
+      }
+      const runner = new Runner(renew ? { modelSettings: { reasoning } } : {});
+      const initial = { session, sandbox: { client } };
+      const paused = stream
+        ? await runner.run(agent, 'Hello', { ...initial, stream: true })
+        : await runner.run(agent, 'Hello', initial);
+      if ('completed' in paused) await paused.completed;
+      const saved = paused.state.toString();
+      const { Router, Worker } = JSON.parse(saved).sandbox.sessionsByAgent;
+      if (snapshot) expect(await store.exists(snapshot)).toBe(false);
+      const archive = Router.sessionState.snapshot;
+      expect(Worker.sessionState.snapshot.id).toBe(archive.id);
+      const exists = () =>
+        snapshot ? store.exists(archive) : existsSync(archive.path);
+      expect(await exists()).toBe(true);
+      await rm(first, { recursive: true });
+      let state = await RunState.fromString(agent, saved);
+      // Cold restore creates separate workspaces, so let the store allocate their next IDs.
+      const options = {
+        session,
+        sandbox: {
+          client: new UnixLocalSandboxClient({
+            workspaceBaseDir: root,
+            snapshot,
+          }),
+          snapshot: snapshot && { type: 'remote' as const, store },
+        },
+      };
+      if (renew) {
+        expect(paused.checkpointReason).toBe('reasoning_deadline_exceeded');
+        state.addInput([{ type: 'configuration_update', reasoning }]);
+        // Only Worker reopens before the approval. Router still needs the original archive.
+        const next = await runner.run(agent, state, options);
+        expect(await exists()).toBe(true);
+        state = await RunState.fromString(agent, next.state.toString());
+      }
+      state.approve(state.getInterruptions()[0]!);
+      const resumed = await runner.run(agent, state, options);
+      expect(resumed.finalOutput).toBe('returned');
+      expect(await exists()).toBe(false);
+    },
+  );
+
   it('keeps a named snapshot for one provided session across a handoff approval', async () => {
     const store = new InMemoryRemoteSnapshotStore();
     const client = new UnixLocalSandboxClient({
@@ -6385,6 +6464,158 @@ describe('sandbox runner integration', () => {
       expect(stop).toHaveBeenCalledOnce();
       expect(await snapshot.store.load(snapshot)).toEqual(original);
       expect(save).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(
+    [false, true].flatMap((stream) =>
+      ['local', 'allocated', 'project'].map((storage) => ({ stream, storage })),
+    ),
+  )(
+    'retries the same deadline checkpoint after a model failure ($storage, stream=$stream)',
+    async ({ stream, storage }) => {
+      const store = new InMemoryRemoteSnapshotStore();
+      const sandbox = {
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir: await sandboxSnapshotRoot(),
+          snapshot:
+            storage === 'local'
+              ? undefined
+              : {
+                  type: 'remote',
+                  store,
+                  id: storage === 'project' ? 'project' : undefined,
+                },
+        }),
+      };
+      const reasoning = {
+        experimental: { persistent: { deadline: '24h' as const } },
+      };
+      const failure = new Error('Model failed');
+      const model = new ScriptedModel([
+        [
+          functionCall(
+            'exec_command',
+            { cmd: 'printf original > note' },
+            { callId: 'write' },
+          ),
+        ],
+        {
+          output: [fakeModelMessage('Paused')],
+          usage: new Usage({ requests: 1 }),
+          checkpointReason: 'reasoning_deadline_exceeded',
+        },
+        [
+          functionCall(
+            'exec_command',
+            { cmd: 'printf partial > note' },
+            { callId: 'edit' },
+          ),
+        ],
+        { type: 'error', error: failure },
+        [functionCall('exec_command', { cmd: 'cat note' }, { callId: 'read' })],
+        [fakeModelMessage('Done')],
+      ]);
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model,
+        modelSettings: { reasoning },
+        capabilities: [shell()],
+      });
+      const attempt = async (saved?: string) => {
+        const input = saved ? await RunState.fromString(agent, saved) : 'Start';
+        if (typeof input !== 'string')
+          input.addInput([{ type: 'configuration_update', reasoning }]);
+        const result = stream
+          ? await run(agent, input, { sandbox, stream: true })
+          : await run(agent, input, { sandbox });
+        if ('completed' in result) await result.completed;
+        return result;
+      };
+      const paused = await attempt();
+      expect(paused.checkpointReason).toBe('reasoning_deadline_exceeded');
+      const saved = paused.state.toString();
+      const snapshot = JSON.parse(saved).sandbox.sessionState.snapshot;
+      const exists = async () =>
+        storage === 'local'
+          ? existsSync(snapshot.path)
+          : store.exists(snapshot);
+      await expect(attempt(saved)).rejects.toBe(failure);
+      expect(await exists()).toBe(true);
+      const retry = await attempt(saved);
+      expect(retry.finalOutput).toBe('Done');
+      expect(model.calls.at(-1)!.request.input.at(-1)).toMatchObject({
+        callId: 'read',
+        output: { text: expect.stringContaining('original') },
+      });
+      expect(await exists()).toBe(storage === 'project');
+    },
+  );
+
+  it.for(['remote', 'read-only local'])(
+    'returns a resumable second checkpoint after Session persistence (%s archive)',
+    async (storage, { skip }) => {
+      const readOnly = storage === 'read-only local';
+      if (
+        readOnly &&
+        (process.platform === 'win32' || process.getuid?.() === 0)
+      )
+        skip();
+      const store = new InMemoryRemoteSnapshotStore();
+      const options = {
+        session: new MemorySession(),
+        sandbox: {
+          manifest: new Manifest({
+            entries: { note: file({ content: 'original' }) },
+          }),
+          client: new UnixLocalSandboxClient({
+            workspaceBaseDir: await sandboxSnapshotRoot(),
+            snapshot: readOnly ? undefined : { type: 'remote', store },
+          }),
+        },
+      };
+      const reasoning = {
+        experimental: { persistent: { deadline: '24h' as const } },
+      };
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        modelSettings: { reasoning },
+        model: new ScriptedModel([
+          {
+            output: [fakeModelMessage('Paused')],
+            usage: new Usage(),
+            checkpointReason: 'reasoning_deadline_exceeded',
+          },
+          {
+            output: [fakeModelMessage('More')],
+            usage: new Usage(),
+            checkpointReason: 'yield',
+          },
+          [fakeModelMessage('Done')],
+        ]),
+      });
+      const first = (await run(agent, 'Go', options)).state.toString();
+      const state = await RunState.fromString(agent, first);
+      state.addInput([{ type: 'configuration_update', reasoning }]);
+      const prior = JSON.parse(first).sandbox.sessionState.snapshot;
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      onTestFinished(() => {
+        warn.mockRestore();
+      });
+      if (readOnly) await chmod(prior.path, 0o500);
+      const next = await run(agent, state, options).finally(async () => {
+        if (readOnly && existsSync(prior.path)) await chmod(prior.path, 0o700);
+      });
+      expect(next.checkpointReason).toBe('yield');
+      if (readOnly) {
+        expect(warn).toHaveBeenCalledWith(
+          'Failed to remove a superseded sandbox snapshot.',
+        );
+      } else {
+        expect(await store.exists(prior)).toBe(false);
+      }
+      const resumed = await RunState.fromString(agent, next.state.toString());
+      expect((await run(agent, resumed, options)).finalOutput).toBe('Done');
     },
   );
 
@@ -6768,6 +6999,36 @@ describe('sandbox runner integration', () => {
       return { ...result, status: 1, stderr: 'daemon unavailable' };
     });
   }
+
+  it('keeps the input archive if shutdown fails after saving a replacement', async () => {
+    const Client = snapshotClientFor('Docker');
+    const store = new InMemoryRemoteSnapshotStore();
+    const sandbox = {
+      client: new Client({
+        workspaceBaseDir: await sandboxSnapshotRoot(),
+        snapshot: { type: 'remote', store },
+      }),
+    };
+    const { agent } = sandboxConfirmation(
+      new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'confirm' })],
+        [fakeModelMessage('Done')],
+      ]),
+    );
+    const paused = await run(agent, 'Go', { sandbox });
+    paused.state.approve(paused.interruptions[0]!);
+    const saved = paused.state.toString();
+    const snapshot = JSON.parse(saved).sandbox.sessionState.snapshot;
+    const archive = await store.load(snapshot);
+    const state = await RunState.fromString(agent, saved);
+    const save = vi.spyOn(store, 'save');
+    failDockerRemoval();
+    await expect(run(agent, state, { sandbox })).rejects.toThrow(
+      /daemon unavailable/,
+    );
+    expect(save).toHaveBeenCalledOnce();
+    expect(await store.load(snapshot)).toEqual(archive);
+  });
 
   async function expectRunAndShutdownFailures(
     completion: Promise<unknown>,

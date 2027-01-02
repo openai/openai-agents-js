@@ -448,12 +448,14 @@ export class SandboxRuntimeManager<TContext> {
   }
 
   /** @internal */
-  hasNamedSnapshot(): boolean {
+  hasSnapshotToProtect(): boolean {
     const client: SnapshotClient | undefined = this.sandboxConfig?.client;
     for (const key of this.ownedSessionAgentKeys) {
       const session = this.sessionsByAgentKey.get(key);
-      if (!session) continue;
-      const spec = client?.[snapshotSpecForSave]?.(session.state);
+      if (!session || !client?.[snapshotSpecForSave]) continue;
+      // A resumed archive needs protection even when the next save has no fixed ID.
+      if (session.state.snapshot) return true;
+      const spec = client[snapshotSpecForSave](session.state);
       if (spec?.type === 'remote' && spec.id !== undefined) return true;
     }
     return false;
@@ -562,7 +564,18 @@ export class SandboxRuntimeManager<TContext> {
           ) {
             await publication.afterCleanup();
           }
-          if (!saved || publication.disposition(cleanupFailed) === 'skip') {
+          const action = publication.disposition(cleanupFailed);
+          if (saved && !cleanupFailed && action === 'rotate') {
+            // A failed deletion cannot undo a committed Session write.
+            for (const retire of publication.retireSuperseded ?? []) {
+              try {
+                await retire();
+              } catch {
+                logger.warn('Failed to remove a superseded sandbox snapshot.');
+              }
+            }
+          }
+          if (!saved || action === 'skip') {
             await publication.discardFork?.().catch(() => undefined);
             let closeErrors: unknown[] = [];
             if (saved && preserveOwnedSessions) {
