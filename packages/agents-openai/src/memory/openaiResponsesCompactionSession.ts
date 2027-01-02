@@ -104,7 +104,7 @@ export type OpenAIResponsesCompactionSessionOptions = {
   /**
    * Controls how the compaction request is built.
    *
-   * - `auto` (default): Uses `input` when the last response was not stored or no response id is available.
+   * - `auto` (default): Uses `input` when the last response was not stored or no eligible response ID was recorded.
    * - `previous_response_id`: Uses the server-managed response chain.
    * - `input`: Sends the locally stored session items as input and does not require a response id.
    */
@@ -198,9 +198,11 @@ export class OpenAIResponsesCompactionSession
   private retainedWindow?: { prefix: AgentInputItem[]; length: number };
   private response?: {
     id: string;
-    // Explicit and opaque IDs omit the exchange. Revocation only blocks implicit reuse.
+    // Only caller-supplied IDs omit the exchange.
     exchange?:
-      Pick<ModelExchange, 'items' | 'reasoningItemIdPolicy'> | 'revoked';
+      | Pick<ModelExchange, 'items' | 'reasoningItemIdPolicy'>
+      | 'revoked'
+      | 'unverified';
   };
   private lastStore?: boolean;
   private readonly shouldTriggerCompaction: (
@@ -265,16 +267,16 @@ export class OpenAIResponsesCompactionSession
       let completeApprovalGroups = true;
       if (ownership !== undefined) {
         if (!modelExchange) return null;
-        // Remember the latest owned exchange for manual mode selection.
-        if (
+        const skipAutomatic =
           modelExchange.opaque ||
-          modelExchange.items.some(skipsAutomaticCompaction)
-        ) {
+          modelExchange.items.some(skipsAutomaticCompaction);
+        if (skipAutomatic) {
+          // Keep the ID available for explicit use even if it cannot cover the whole store.
           this.response = modelExchange.responseId
-            ? { id: modelExchange.responseId }
+            ? { id: modelExchange.responseId, exchange: 'unverified' }
             : undefined;
           this.lastStore = args.store;
-          return null;
+          if (!this.response) return null;
         }
         if (
           (args.compactionMode ?? this.compactionMode) ===
@@ -289,6 +291,7 @@ export class OpenAIResponsesCompactionSession
         // A marker-first request omits archived rows. Read the full hook and rollback
         // history only if the bounded read shows rows before the marker.
         if (
+          !skipAutomatic &&
           modelExchange.items[0]?.type === 'compaction' &&
           history.some((item, index) => index > 0 && item.type === 'compaction')
         ) {
@@ -311,15 +314,6 @@ export class OpenAIResponsesCompactionSession
           );
           return null;
         }
-        // Read the approval marker from storage. The corresponding model input omits it.
-        completeApprovalGroups = hasCompleteApprovalGroups(
-          automaticInput,
-          (index) => getCompactionApprovalMarker(selected[index])?.id,
-        );
-        // Keep decisions tied to the actual complete snapshot, not a stale candidate cache.
-        this.sessionItems = history;
-        this.compactionCandidateItems =
-          selectCompactionCandidateItems(selected);
         // Keep only the covered occurrences, without model-only context or the runner's usage scope.
         this.response = modelExchange.responseId
           ? {
@@ -330,6 +324,16 @@ export class OpenAIResponsesCompactionSession
               },
             }
           : undefined;
+        if (skipAutomatic) return null;
+        // Read the approval marker from storage. The corresponding model input omits it.
+        completeApprovalGroups = hasCompleteApprovalGroups(
+          automaticInput,
+          (index) => getCompactionApprovalMarker(selected[index])?.id,
+        );
+        // Keep decisions tied to the actual complete snapshot, not a stale candidate cache.
+        this.sessionItems = history;
+        this.compactionCandidateItems =
+          selectCompactionCandidateItems(selected);
       } else if (args.responseId !== undefined) {
         this.response = { id: args.responseId };
       }
@@ -376,7 +380,8 @@ export class OpenAIResponsesCompactionSession
     const requestedMode = args.compactionMode ?? this.compactionMode;
     const resolvedMode = resolveCompactionMode({
       requestedMode,
-      responseId,
+      responseId:
+        this.response?.exchange === 'unverified' ? undefined : responseId,
       store: args.store ?? this.lastStore,
     });
 
@@ -399,15 +404,22 @@ export class OpenAIResponsesCompactionSession
         ? this.response
         : undefined;
     const exchange = retained?.exchange;
-    if (exchange === 'revoked') return null;
-    // A shorter prefix can still match the exchange after a pop or expiry.
-    const coversHistory = (items: AgentInputItem[]) =>
-      !exchange ||
-      (items.length === exchange.items.length &&
-        getModelVisibleSessionItems(this, items, exchange) !== undefined);
-
+    if (typeof exchange === 'string') return null;
     const { compactionCandidateItems, sessionItems } =
       await this.ensureCompactionCandidates();
+    const coversHistory = (items: AgentInputItem[]) => {
+      // A declined decision can leave cached input stale even when the row count matches.
+      if (requestedMode === 'auto' && resolvedMode === 'input') {
+        return sessionItemArraysMatch(items, sessionItems);
+      }
+      // A shorter prefix can still match the exchange after a pop or expiry.
+      return (
+        !exchange ||
+        (items.length === exchange.items.length &&
+          getModelVisibleSessionItems(this, items, exchange) !== undefined)
+      );
+    };
+
     const shouldTriggerCompaction =
       args.force === true
         ? true
@@ -774,8 +786,7 @@ export class OpenAIResponsesCompactionSession
     if (items.length > this.maxRollbackItems) {
       // Even this partial read can prove that the retained exchange is too short.
       if (
-        this.response?.exchange &&
-        this.response.exchange !== 'revoked' &&
+        typeof this.response?.exchange === 'object' &&
         items.length > this.response.exchange.items.length
       ) {
         this.response.exchange = 'revoked';
