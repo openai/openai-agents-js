@@ -781,6 +781,30 @@ describe('resumed Session write recovery', () => {
       'before commit',
     );
     expect(first.state.getInterruptions()).toEqual([]);
+    // A retry must also cover the full shell read. A failed peer save
+    // invalidates that read even if a later retry sees unchanged history.
+    const pending = structuredClone(first.state._pendingSessionWrite);
+    let failedPeer: Promise<unknown> | undefined;
+    const retryRead = vi
+      .spyOn(session, 'getItems')
+      .mockImplementation(async (limit) => {
+        const snapshot = await read(limit);
+        if (limit === Number.MAX_SAFE_INTEGER) {
+          retryRead.mockRestore();
+          session.failNextAppend('before');
+          const other = peer.clone({
+            model: new ScriptedModel([[fakeModelMessage('Other answer')]]),
+          });
+          failedPeer = run(other, 'other', { session });
+          await failedPeer.catch(() => {});
+        }
+        return snapshot;
+      });
+    await expect(run(payment, first.state, { session })).rejects.toThrow(
+      'Session history changed',
+    );
+    await expect(failedPeer).rejects.toThrow('before commit');
+    expect(first.state._pendingSessionWrite).toEqual(pending);
     const recovered = await run(payment, first.state, { session });
     expect(recovered.interruptions.map((item) => item.rawItem)).toMatchObject([
       { callId: 'pending' },
@@ -2301,6 +2325,65 @@ describe('resumed Session write recovery', () => {
         'function_call',
         'function_call_result',
       ]);
+    },
+  );
+
+  it.each([
+    ['non_streamed', 'before', 'during read'],
+    ['streamed', 'after', 'during read'],
+    ['non_streamed', 'before', 'already writing'],
+  ] as const)(
+    'rejects stale %s recovery after a %s-commit failure with a peer %s',
+    async (mode, failure, timing) => {
+      const { agent, execute, model } = createApprovalRun();
+      const session = new UncertainAppendSession();
+      const first = await runOnce(mode, agent, 'Use approval_tool', session);
+      first.state.approve(first.interruptions[0]!);
+      session.failNextAppend(failure);
+      await expect(runOnce(mode, agent, first.state, session)).rejects.toThrow(
+        /append/,
+      );
+      const pending = structuredClone(first.state._pendingSessionWrite);
+      expect(pending?.phase).toBe('append_ready');
+      const before = await session.getItems();
+      const peer = new Agent({
+        name: 'Peer',
+        model: new ScriptedModel([[fakeModelMessage('Peer answer')]]),
+      });
+      const publish = () => new Runner().run(peer, [user('peer')], { session });
+      const rejectRetry = async () => {
+        await expect(
+          runOnce(mode, agent, first.state, session),
+        ).rejects.toThrow('Session history changed');
+        expect(first.state._pendingSessionWrite).toEqual(pending);
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(model.calls).toHaveLength(1);
+      };
+      if (timing === 'during read') {
+        const read = session.getItems.bind(session);
+        vi.spyOn(session, 'getItems').mockImplementationOnce(async (limit) => {
+          const snapshot = await read(limit);
+          await publish();
+          return snapshot;
+        });
+        await rejectRetry();
+      } else {
+        const add = session.addItems.bind(session);
+        vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+          await rejectRetry();
+          expect(await session.getItems()).toEqual(before);
+          await add(items);
+        });
+        await publish();
+      }
+      const stored = await session.getItems();
+      expect(stored).toEqual([
+        ...before,
+        user('peer'),
+        expect.objectContaining({ role: 'assistant' }),
+      ]);
+      await rejectRetry();
+      expect(await session.getItems()).toEqual(stored);
     },
   );
 

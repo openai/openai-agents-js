@@ -1404,21 +1404,12 @@ export async function reconcilePendingSessionWriteBeforeRun(
       checkCancellation(state._context);
       const binding = getSessionCompactionState(session, state)!;
       const { writes } = binding;
-      const revision = writes.pending ? undefined : writes.revision;
+      if (writes.pending) throw new UserError(UNACKNOWLEDGED_WRITE_ERROR);
+      const { revision } = writes;
       const storedItems = await getSessionItems(session, state._context);
       const currentItems = comparableStoredItems(session, storedItems);
       const { appendReady, appendItems } = attempted;
       needsAppend = needsSessionAppend(currentItems, appendReady);
-      // A restored journal may be the first observation on a new Session.
-      if (!needsAppend && writes.revision !== null) {
-        assertShellWriteAcknowledged(
-          state._generatedItems.slice(
-            pending.alreadyPersistedCount,
-            pending.persistedItemCount,
-          ),
-          revision === writes.revision ? revision : undefined,
-        );
-      }
       if (range) {
         // A committed append is witnessed by the actual Session. For a write that has not
         // committed yet, bind the terminal value to the precise records about to be appended.
@@ -1435,12 +1426,30 @@ export async function reconcilePendingSessionWriteBeforeRun(
           history,
         );
       }
+      const shellHistory =
+        needsAppend && appendItems.some((item) => item.type === 'shell_call')
+          ? await readShellHistory(session, state._context)
+          : undefined;
+      checkCancellation(state._context);
+      // Replacements also count as pending. With no writer, we can confirm
+      // this snapshot or reserve the retry in withSessionWrite without yielding.
+      if (writes.pending || revision !== writes.revision)
+        throw new UserError(UNACKNOWLEDGED_WRITE_ERROR);
       if (needsAppend) {
-        checkCancellation(state._context);
         await addSessionItems(session, appendItems, state._context, binding, {
           state,
           revision,
+          shellHistory,
         });
+      } else if (revision !== null) {
+        // A restored journal may be the first observation on a new Session.
+        assertShellWriteAcknowledged(
+          state._generatedItems.slice(
+            pending.alreadyPersistedCount,
+            pending.persistedItemCount,
+          ),
+          revision,
+        );
       }
     }
 
