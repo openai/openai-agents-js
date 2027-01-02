@@ -1,5 +1,134 @@
 # @openai/agents-openai
 
+## 0.26.0
+
+### Minor Changes
+
+- db033d9: fix(session): Defer manual Responses compaction even with force when function results or hosted MCP approval responses are pending (openai/openai-agents-python#7023).
+- 807221b: feat: switch the default OpenAI model from `gpt-5.6-luna` to `gpt-6-luna` and leave Responses reasoning effort to the API
+
+### Patch Changes
+
+- 05d1c6d: fix: keep standalone Chat Completions reasoning separate from later assistant messages and tool calls (openai/openai-agents-python#7083).
+- 866dc48: fix(openai): prevent input compaction from restoring expired session items (#3178)
+- 3a00b0c: fix: default reasoning effort to `none` for sampling requests on the default `gpt-6-luna` model in Responses and Chat Completions (openai/openai-agents-python#7036)
+- cd821ee: fix(openai): preserve omitted session history during manual Responses compaction after item references or history overrides
+- e464c38: fix(agents-core): Reconcile failed streamed compaction input replacements on live resume and block unsafe RunState saves (#3054, #3082).
+- dc14d48: fix(openai): default implicit GPT-6 Luna sampling to reasoning effort none on regional OpenAI API roots
+- f001251: feat: support live follow-ups and steering with in-memory, SQLite, Redis and custom remote run input queues (openai/openai-agents-python#6777, openai/openai-agents-python#7024)
+- c446137: fix(openai): derive missing token totals in Responses usage (#3149)
+- 44eb3cc: fix(agents-openai): preserve developer messages in OpenAI Conversations sessions (#3034)
+- 9624730: fix(openai): keep tool-only Chat Completions replies separate from earlier assistant messages during history replay
+- 9d55de9: fix(openai): Default GPT-6 Luna reasoning effort to `none` for function tools and handoffs on regional OpenAI Chat Completions endpoints.
+- e2b81d4: fix(agents-openai): reload retained session history before repeating manual compaction (openai/openai-agents-python#6984)
+- 0977e4c: fix(openai): fill missing token totals in non-streaming Chat Completions failure traces (openai/openai-agents-python#6952)
+- 9b9939f: fix(openai): preserve sampling defaults when the request body repeats the default `gpt-6-luna` model (openai/openai-agents-python#7045)
+- 5e1ac42: fix(openai): record the provider-reported model in streamed Chat Completions trace output (openai/openai-agents-python#6986)
+- d3c71dc: fix(core): Preserve turns saved by overlapping runs on the same session during server-side compaction (#3221).
+- 0913649: fix(openai): derive missing token totals from prompt and completion counts in Chat Completions streams (#3103)
+- c555e6a: feat: Support persistent reasoning progress, deadline checkpoints, and explicit resume
+- 5c83c6c: feat(agents): add direct skills and plugins with scoped resources and scripts
+
+  UnixLocal and Docker now wait for pending writes and remove the new workspace if staging fails.
+
+- db3be77: fix: preserve compaction rollback history when a session clears its items in place
+- 4a259fb: fix: allow repeated automatic Responses compaction while preserving earlier history and recording usage when response processing fails (#3167)
+- 92280bc: fix(core): replay assistant messages without stale IDs when removeAllTools removes their reasoning
+- f74a050: fix(openai): preserve session history when a cached response no longer covers manual compaction
+- d8b3efa: fix(openai): Reject regional Chat Completions streams that end before choice 0 receives a finish reason.
+- a734003: fix(openai): Preserve Chat Completions trace output and usage when a consumer stops at `response_done` (#3098).
+- 0bc5b97: fix(openai): Preserve file search call IDs when saving turns with `OpenAIConversationsSession` (#3236).
+- cb4735f: fix(agents-openai): Allow direct non-streaming Chat Completions and Responses calls with tracing disabled outside a trace (#3137).
+- f367fa8: fix(deps): update compatible dependencies while retaining supported docs, Expo, Daytona, and Modal versions.
+- 61d9844: fix(agents-openai): invalidate cached compaction response IDs after nonempty session appends so manual compaction includes new history
+- Updated dependencies [fbf4a5c]
+- Updated dependencies [3a00b0c]
+- Updated dependencies [c95141f]
+- Updated dependencies [c751043]
+- Updated dependencies [3919d9e]
+- Updated dependencies [cd821ee]
+- Updated dependencies [1461aab]
+- Updated dependencies [74d508b]
+- Updated dependencies [db033d9]
+- Updated dependencies [e464c38]
+- Updated dependencies [09bddda]
+- Updated dependencies [9a28b49]
+- Updated dependencies [807221b]
+- Updated dependencies [8a02f70]
+- Updated dependencies [441e7e5]
+- Updated dependencies [dddabc5]
+- Updated dependencies [dcffcda]
+- Updated dependencies [331c69f]
+- Updated dependencies [f001251]
+- Updated dependencies [8f58b19]
+- Updated dependencies [9484f7f]
+- Updated dependencies [f8bcc2d]
+- Updated dependencies [8825126]
+- Updated dependencies [e44e9f8]
+- Updated dependencies [dd3a5a7]
+- Updated dependencies [1106c60]
+- Updated dependencies [58665d5]
+- Updated dependencies [d89d268]
+- Updated dependencies [1f0a3af]
+- Updated dependencies [5b2b8cb]
+- Updated dependencies [faa9666]
+- Updated dependencies [1935d34]
+- Updated dependencies [d63ca82]
+- Updated dependencies [7a15131]
+- Updated dependencies [fb46d9b]
+- Updated dependencies [803f99f]
+- Updated dependencies [9205cb7]
+- Updated dependencies [d23cf2c]
+- Updated dependencies [d3c71dc]
+- Updated dependencies [7c2b7b6]
+- Updated dependencies [9a6f330]
+- Updated dependencies [7f24b17]
+- Updated dependencies [30f1ea7]
+- Updated dependencies [7116f66]
+- Updated dependencies [c555e6a]
+- Updated dependencies [93cbd81]
+- Updated dependencies [5c83c6c]
+- Updated dependencies [a87f015]
+- Updated dependencies [9150021]
+- Updated dependencies [27ea68f]
+- Updated dependencies [1a105af]
+- Updated dependencies [95ed28f]
+- Updated dependencies [039041f]
+- Updated dependencies [b4a3e4b]
+- Updated dependencies [4a259fb]
+- Updated dependencies [92280bc]
+- Updated dependencies [efde39f]
+- Updated dependencies [d069ae2]
+- Updated dependencies [38b2598]
+- Updated dependencies [47e0df6]
+- Updated dependencies [9379eb8]
+- Updated dependencies [0b62078]
+- Updated dependencies [5c00c6e]
+- Updated dependencies [7c3cc63]
+- Updated dependencies [0d74678]
+- Updated dependencies [9dfa15c]
+- Updated dependencies [b3c26af]
+- Updated dependencies [72bc6bf]
+- Updated dependencies [8ec19a2]
+- Updated dependencies [dd8868c]
+- Updated dependencies [8c4487f]
+- Updated dependencies [6251c52]
+- Updated dependencies [3d8d1b6]
+- Updated dependencies [12545a8]
+- Updated dependencies [56a1f49]
+- Updated dependencies [40732e9]
+- Updated dependencies [688190b]
+- Updated dependencies [4216fdf]
+- Updated dependencies [5a10259]
+- Updated dependencies [7035010]
+- Updated dependencies [67c2a3a]
+- Updated dependencies [3a640fa]
+- Updated dependencies [f367fa8]
+- Updated dependencies [2e1491f]
+- Updated dependencies [5f1babc]
+- Updated dependencies [224fd39]
+  - @openai/agents-core@0.26.0
+
 ## 0.25.0
 
 ### Patch Changes

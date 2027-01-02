@@ -1,5 +1,113 @@
 # @openai/agents-realtime
 
+## 0.26.0
+
+### Patch Changes
+
+- cac2f1e: fix(realtime): require both model and tool logging opt-ins for function call error details
+- 583cc16: fix(deps): bump ws from 8.23.2 to 8.23.3
+- 4675696: test(realtime): cover disconnects during an approved tool's input guardrail (openai/openai-agents-python#6868)
+- 24404e9: chore: refresh development dependencies for extensions and realtime
+- 6527cbb: fix(realtime): Keep voice guardrails and follow-up responses independent of parallel text cancellation (openai/openai-agents-python#7078).
+- 5c83c6c: feat(agents): add direct skills and plugins with scoped resources and scripts
+
+  UnixLocal and Docker now wait for pending writes and remove the new workspace if staging fails.
+
+- 2707442: fix(realtime): Preserve edits to messages made before their creation is acknowledged (#3096).
+- 13d2e8d: fix(realtime): preserve voice interruption on Twilio when an out-of-band response overlaps the default turn (#3172)
+- da09e3c: fix(realtime): preserve tool choice across agent updates when previewing session settings during connection setup (#3097).
+- cf48c17: fix(deps): update ws to 8.23.4
+- 3a640fa: fix: Preserve lifecycle and stream typing with Node.js 26 development types.
+- 8d091bd: fix(realtime): reject repeated item IDs in one history update before sending any changes
+- f367fa8: fix(deps): update compatible dependencies while retaining supported docs, Expo, Daytona, and Modal versions.
+- Updated dependencies [fbf4a5c]
+- Updated dependencies [3a00b0c]
+- Updated dependencies [c95141f]
+- Updated dependencies [c751043]
+- Updated dependencies [3919d9e]
+- Updated dependencies [cd821ee]
+- Updated dependencies [1461aab]
+- Updated dependencies [74d508b]
+- Updated dependencies [db033d9]
+- Updated dependencies [e464c38]
+- Updated dependencies [09bddda]
+- Updated dependencies [9a28b49]
+- Updated dependencies [807221b]
+- Updated dependencies [8a02f70]
+- Updated dependencies [441e7e5]
+- Updated dependencies [dddabc5]
+- Updated dependencies [dcffcda]
+- Updated dependencies [331c69f]
+- Updated dependencies [f001251]
+- Updated dependencies [8f58b19]
+- Updated dependencies [9484f7f]
+- Updated dependencies [f8bcc2d]
+- Updated dependencies [8825126]
+- Updated dependencies [e44e9f8]
+- Updated dependencies [dd3a5a7]
+- Updated dependencies [1106c60]
+- Updated dependencies [58665d5]
+- Updated dependencies [d89d268]
+- Updated dependencies [1f0a3af]
+- Updated dependencies [5b2b8cb]
+- Updated dependencies [faa9666]
+- Updated dependencies [1935d34]
+- Updated dependencies [d63ca82]
+- Updated dependencies [7a15131]
+- Updated dependencies [fb46d9b]
+- Updated dependencies [803f99f]
+- Updated dependencies [9205cb7]
+- Updated dependencies [d23cf2c]
+- Updated dependencies [d3c71dc]
+- Updated dependencies [7c2b7b6]
+- Updated dependencies [9a6f330]
+- Updated dependencies [7f24b17]
+- Updated dependencies [30f1ea7]
+- Updated dependencies [7116f66]
+- Updated dependencies [c555e6a]
+- Updated dependencies [93cbd81]
+- Updated dependencies [5c83c6c]
+- Updated dependencies [a87f015]
+- Updated dependencies [9150021]
+- Updated dependencies [27ea68f]
+- Updated dependencies [1a105af]
+- Updated dependencies [95ed28f]
+- Updated dependencies [039041f]
+- Updated dependencies [b4a3e4b]
+- Updated dependencies [4a259fb]
+- Updated dependencies [92280bc]
+- Updated dependencies [efde39f]
+- Updated dependencies [d069ae2]
+- Updated dependencies [38b2598]
+- Updated dependencies [47e0df6]
+- Updated dependencies [9379eb8]
+- Updated dependencies [0b62078]
+- Updated dependencies [5c00c6e]
+- Updated dependencies [7c3cc63]
+- Updated dependencies [0d74678]
+- Updated dependencies [9dfa15c]
+- Updated dependencies [b3c26af]
+- Updated dependencies [72bc6bf]
+- Updated dependencies [8ec19a2]
+- Updated dependencies [dd8868c]
+- Updated dependencies [8c4487f]
+- Updated dependencies [6251c52]
+- Updated dependencies [3d8d1b6]
+- Updated dependencies [12545a8]
+- Updated dependencies [56a1f49]
+- Updated dependencies [40732e9]
+- Updated dependencies [688190b]
+- Updated dependencies [4216fdf]
+- Updated dependencies [5a10259]
+- Updated dependencies [7035010]
+- Updated dependencies [67c2a3a]
+- Updated dependencies [3a640fa]
+- Updated dependencies [f367fa8]
+- Updated dependencies [2e1491f]
+- Updated dependencies [5f1babc]
+- Updated dependencies [224fd39]
+  - @openai/agents-core@0.26.0
+
 ## 0.25.0
 
 ### Patch Changes

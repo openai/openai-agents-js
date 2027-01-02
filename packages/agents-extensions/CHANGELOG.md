@@ -1,5 +1,119 @@
 # @openai/agents-extensions
 
+## 0.26.0
+
+### Patch Changes
+
+- 767704a: test(sandbox): Cover resuming an existing Daytona sandbox without reapplying a saved local file (openai/openai-agents-python#6874).
+- 583cc16: fix(deps): bump ws from 8.23.2 to 8.23.3
+- f001251: feat: support live follow-ups and steering with in-memory, SQLite, Redis and custom remote run input queues (openai/openai-agents-python#6777, openai/openai-agents-python#7024)
+- b750617: fix(sandbox): avoid duplicate E2B termination while allowing retries after failed cleanup
+- 24404e9: chore: refresh development dependencies for extensions and realtime
+- 9624730: fix(openai): keep tool-only Chat Completions replies separate from earlier assistant messages during history replay
+- 1f0a3af: test(sandbox): shorten rollback test names, speed up Docker cases and tolerate slow Git and Python startup
+- d068ac2: fix(extensions): preserve surrogate pairs when splitting transformed AI SDK output (#3095)
+- 0839d42: fix(sandbox): protect shared Blaxel Drives and replacement sandboxes during mount cleanup (openai/openai-agents-python#7019)
+- 5ff1273: fix(ai-sdk): allow direct `getResponse()` calls without an active trace when tracing is disabled (#3099)
+- 76a61a9: fix(sandbox): Keep delayed PTY output from reporting stale E2B session IDs or terminating processes that reuse an ID.
+- c555e6a: feat: Support persistent reasoning progress, deadline checkpoints, and explicit resume
+- 7b77677: fix(sandbox): clear setuid and setgid on regular files during remote TAR restores (openai/openai-agents-python#6690, openai/openai-agents-python#6731)
+- 0479c7d: fix(extensions): preserve empty and whitespace-only text in A2A task artifacts (#3135)
+- 9379eb8: fix(sandbox): verify Blaxel Drive mounts, reject paths Blaxel cannot list, and preserve cleanup across live Runner resumes (openai/openai-agents-python#6686)
+- be42fe3: fix(sandbox): coordinate E2B PTY startup and input with session shutdown
+- 13d2e8d: fix(realtime): preserve voice interruption on Twilio when an out-of-band response overlaps the default turn (#3172)
+- 3080b01: fix(sandbox): wait for E2B workspace saves and restores before releasing the session
+- 6251c52: fix(sandbox): avoid splitting surrogate pairs when truncating unread process output in UnixLocal, Docker, and Modal
+- cf48c17: fix(deps): update ws to 8.23.4
+- f367fa8: fix(deps): update compatible dependencies while retaining supported docs, Expo, Daytona, and Modal versions.
+- 2f406c6: fix(ai-sdk-ui): Allow reusing the assistant message ID when resuming a stream after tool approval (#3239).
+- Updated dependencies [fbf4a5c]
+- Updated dependencies [3a00b0c]
+- Updated dependencies [c95141f]
+- Updated dependencies [c751043]
+- Updated dependencies [3919d9e]
+- Updated dependencies [cd821ee]
+- Updated dependencies [1461aab]
+- Updated dependencies [74d508b]
+- Updated dependencies [db033d9]
+- Updated dependencies [e464c38]
+- Updated dependencies [09bddda]
+- Updated dependencies [9a28b49]
+- Updated dependencies [807221b]
+- Updated dependencies [8a02f70]
+- Updated dependencies [441e7e5]
+- Updated dependencies [dddabc5]
+- Updated dependencies [dcffcda]
+- Updated dependencies [331c69f]
+- Updated dependencies [f001251]
+- Updated dependencies [8f58b19]
+- Updated dependencies [9484f7f]
+- Updated dependencies [f8bcc2d]
+- Updated dependencies [8825126]
+- Updated dependencies [e44e9f8]
+- Updated dependencies [dd3a5a7]
+- Updated dependencies [1106c60]
+- Updated dependencies [58665d5]
+- Updated dependencies [d89d268]
+- Updated dependencies [1f0a3af]
+- Updated dependencies [5b2b8cb]
+- Updated dependencies [faa9666]
+- Updated dependencies [1935d34]
+- Updated dependencies [d63ca82]
+- Updated dependencies [7a15131]
+- Updated dependencies [fb46d9b]
+- Updated dependencies [803f99f]
+- Updated dependencies [9205cb7]
+- Updated dependencies [d23cf2c]
+- Updated dependencies [d3c71dc]
+- Updated dependencies [7c2b7b6]
+- Updated dependencies [9a6f330]
+- Updated dependencies [7f24b17]
+- Updated dependencies [30f1ea7]
+- Updated dependencies [7116f66]
+- Updated dependencies [c555e6a]
+- Updated dependencies [93cbd81]
+- Updated dependencies [5c83c6c]
+- Updated dependencies [a87f015]
+- Updated dependencies [9150021]
+- Updated dependencies [27ea68f]
+- Updated dependencies [1a105af]
+- Updated dependencies [95ed28f]
+- Updated dependencies [039041f]
+- Updated dependencies [b4a3e4b]
+- Updated dependencies [4a259fb]
+- Updated dependencies [92280bc]
+- Updated dependencies [efde39f]
+- Updated dependencies [d069ae2]
+- Updated dependencies [38b2598]
+- Updated dependencies [47e0df6]
+- Updated dependencies [9379eb8]
+- Updated dependencies [0b62078]
+- Updated dependencies [5c00c6e]
+- Updated dependencies [7c3cc63]
+- Updated dependencies [0d74678]
+- Updated dependencies [9dfa15c]
+- Updated dependencies [b3c26af]
+- Updated dependencies [72bc6bf]
+- Updated dependencies [8ec19a2]
+- Updated dependencies [dd8868c]
+- Updated dependencies [8c4487f]
+- Updated dependencies [6251c52]
+- Updated dependencies [3d8d1b6]
+- Updated dependencies [12545a8]
+- Updated dependencies [56a1f49]
+- Updated dependencies [40732e9]
+- Updated dependencies [688190b]
+- Updated dependencies [4216fdf]
+- Updated dependencies [5a10259]
+- Updated dependencies [7035010]
+- Updated dependencies [67c2a3a]
+- Updated dependencies [3a640fa]
+- Updated dependencies [f367fa8]
+- Updated dependencies [2e1491f]
+- Updated dependencies [5f1babc]
+- Updated dependencies [224fd39]
+  - @openai/agents-core@0.26.0
+
 ## 0.25.0
 
 ### Patch Changes
