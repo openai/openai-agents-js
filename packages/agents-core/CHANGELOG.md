@@ -1,5 +1,102 @@
 # @openai/agents-core
 
+## 0.26.0
+
+### Minor Changes
+
+- db033d9: fix(session): Defer manual Responses compaction even with force when function results or hosted MCP approval responses are pending (openai/openai-agents-python#7023).
+- 807221b: feat: switch the default OpenAI model from `gpt-5.6-luna` to `gpt-6-luna` and leave Responses reasoning effort to the API
+- d63ca82: fix(sandbox): protect UnixLocal and Docker mounts during snapshots and restore. Live Docker workspace hydration with nested mounts now requires Python 3 in the container (#3083)
+
+### Patch Changes
+
+- fbf4a5c: fix(core): reduce memory use when `applyDiff` edits files with many unchanged lines
+- 3a00b0c: fix: default reasoning effort to `none` for sampling requests on the default `gpt-6-luna` model in Responses and Chat Completions (openai/openai-agents-python#7036)
+- c95141f: fix(core): preserve named sandbox snapshots and incoming checkpoints when resumed runs fail
+- c751043: fix(agents-core): Prevent saving RunState while a failed streamed input write still needs reconciliation with the same Session (#3054, openai/openai-agents-python#6894).
+- 3919d9e: fix(sandbox): Recommend explicit ripgrep search paths and clarify the default PTY behavior (#3201).
+- cd821ee: fix(openai): preserve omitted session history during manual Responses compaction after item references or history overrides
+- 1461aab: fix(core): Keep all items from the handoff turn in newItems when a run resumes after tool approval (openai/openai-agents-python#6883).
+- 74d508b: feat(sandbox): opt into restoring named remote snapshots on UnixLocal and Docker creation with `restoreOnCreate` and signal missing snapshots with `SandboxSnapshotNotFoundError` (openai/openai-agents-python#7100)
+- e464c38: fix(agents-core): Reconcile failed streamed compaction input replacements on live resume and block unsafe RunState saves (#3054, #3082).
+- 09bddda: fix: prevent resuming a cancelled server-managed stream when doing so would resend a function result after the final response arrived (openai/openai-agents-python#7104).
+- 9a28b49: fix(core): Keep completed tool calls and results in the session when a stream is cancelled (#3170).
+- 8a02f70: feat(core): add `Runner` option `inputGuardrailInputFormat` to pass strings as user message arrays to initial input guardrails (openai/openai-agents-python#6951)
+- 441e7e5: fix(deps): bump tar from 8.1.1 to 8.1.2
+- dddabc5: fix(sandbox): reject conflicting remote snapshot IDs before saving UnixLocal or Docker handoff workspaces. Omit the ID to let the store allocate a separate snapshot for each workspace.
+- dcffcda: perf(sandbox): speed up UTF-8 truncation of large command outputs
+- 331c69f: fix(core): Reconcile failed Session writes at the first streamed approval pause (#3198).
+- f001251: feat: support live follow-ups and steering with in-memory, SQLite, Redis and custom remote run input queues (openai/openai-agents-python#6777, openai/openai-agents-python#7024)
+- 8f58b19: fix(sandbox): skip non-UTF-8 SKILL.md files during lazy local skill discovery (openai/openai-agents-python#7000)
+- 9484f7f: feat(core): report per-agent model calls, usage and local tool starts to tracing processors (openai/openai-agents-python#6993)
+- f8bcc2d: fix(core): Recover new approvals after a resumed Session append fails without repeating tool calls (openai/openai-agents-python#6976). Checkpoints with a new approval continuation or unpublished approvals require a RunState 1.29 reader.
+- 8825126: fix(core): omit strict null placeholders before Zod coercion in optional tool parameters, including unions and intersections (#3273)
+- e44e9f8: fix(core): preserve literal trailing carriage returns in V4A diffs and freeform sandbox patches
+- dd3a5a7: fix(core): preserve CommonJS and UTF-8 skill fingerprints with the hashing update and reduce large-output truncation overhead
+- 1106c60: feat(core): restore approvals for custom handoff destinations declared with targetAgents (openai/openai-agents-python#7046)
+- 58665d5: fix(core): prevent resuming paused runs after a failed sandbox save
+- d89d268: fix(tracing): Record input and output guardrail decisions under function tool spans (openai/openai-agents-python#6880).
+- 1f0a3af: test(sandbox): shorten rollback test names, speed up Docker cases and tolerate slow Git and Python startup
+- 5b2b8cb: fix(core): allow RunState.addInput before function tool approval when a handoff takes precedence over tool finalization
+- faa9666: fix(sandbox): check remote snapshot ownership across nested agent tool branches on resume
+- 1935d34: fix(sandbox): honor client and per-run snapshot settings in runner-created UnixLocal and Docker sessions (#3258). Review these settings before upgrading. A fresh run can overwrite a fixed remote snapshot ID without loading its files first. Set `restoreOnCreate: true` to load existing files. Docker cannot restore a workspace from a serialized `RunState` saved with `noop` because no snapshot was created.
+- 7a15131: fix(core): Honor reasoning ID omission for Session history on resume (openai/openai-agents-python#7105). Checkpoints tracking these IDs require a RunState 1.29 reader and must be saved with `state.toString()` or `JSON.stringify(state)`.
+- fb46d9b: fix(core): Require the MCP client so Node.js imports work when optional dependencies are omitted (#3204).
+- 803f99f: fix(core): allow tools to append deferred input and avoid replaying completed calls on resume (openai/openai-agents-python#6752)
+- 9205cb7: fix(core): reject stale Session history when recovering an unacknowledged append
+- d23cf2c: feat(core): Add `RunToolApprovalItem.getPreparedArguments()` to review normalized function arguments without saving them in RunState (openai/openai-agents-python#7133).
+- d3c71dc: fix(core): Preserve turns saved by overlapping runs on the same session during server-side compaction (#3221).
+- 7c2b7b6: fix(core): reject ambiguous handoff destinations when restoring a pending Session write (openai/openai-agents-python#7079)
+- 9a6f330: fix(sandbox): reject nested approval resumes when separate workspaces reference the same saved ID in the same remote snapshot store.
+- 7f24b17: fix(core): preserve replaced lines' original line endings in mixed LF and CRLF files with `applyDiff` (openai/openai-agents-python#6889).
+- 30f1ea7: fix(sandbox): persist consolidated memory, generated skills and live edits to the configured memory store (#3231)
+- 7116f66: fix(sandbox): Correct the line count in truncated output ending with a newline (#3150).
+- c555e6a: feat: Support persistent reasoning progress, deadline checkpoints, and explicit resume
+- 93cbd81: fix(sandbox): preserve queued PTY output when a command exits
+- 5c83c6c: feat(agents): add direct skills and plugins with scoped resources and scripts
+
+  UnixLocal and Docker now wait for pending writes and remove the new workspace if staging fails.
+
+- a87f015: fix(core): preserve Zod constraints when optional fields trigger schema fallback (#3214)
+- 9150021: perf(core): Index tool calls and outputs by agent and call ID to speed up RunState checkpoints and tool completion tracking (#3065, #3069).
+- 27ea68f: fix(core): reject ambiguous RunState owners after a default model update
+- 1a105af: test: Seed sandbox runner snapshots in memory to avoid redundant workspace setup.
+- 95ed28f: fix: update tar to 8.1.4 for Docker sandbox archives.
+- 039041f: fix: update tar to 8.1.3 for PAX record parsing fixes.
+- b4a3e4b: fix(core): Save completed tool calls and results to the Session when a run reaches maxTurns (#3187)
+- 4a259fb: fix: allow repeated automatic Responses compaction while preserving earlier history and recording usage when response processing fails (#3167)
+- 92280bc: fix(core): replay assistant messages without stale IDs when removeAllTools removes their reasoning
+- efde39f: fix(core): preserve nested approval decisions for namespaced agent tools across RunState restoration (#3075)
+- d069ae2: fix(core): Filter resumed timing records from handoffs without duplicating session history
+- 38b2598: fix(deps): update tar to 8.1.12 for sandbox archive encoding
+- 47e0df6: fix(core): preserve sandbox checkpoints when resumed runs fail
+- 9379eb8: fix(sandbox): verify Blaxel Drive mounts, reject paths Blaxel cannot list, and preserve cleanup across live Runner resumes (openai/openai-agents-python#6686)
+- 0b62078: fix(core): avoid saving copied history again when `sessionInputCallback` reorders object keys (#3212)
+- 5c00c6e: fix(core): keep sibling sandbox approval checkpoints separate when agent tools share a named remote snapshot. On approval resume in a turn with multiple agent tools, only a workspace already using the configured ID can reuse it.
+- 7c3cc63: fix: keep local PTY output flowing and preserve input order during large writes
+- 0d74678: fix(core): give each guardrail its own user message for initial and queued text with `inputGuardrailInputFormat: 'input_items'` (#3133)
+- 9dfa15c: fix(core): Ask callers to check for tool side effects before starting a new run when unfinished tool work blocks recovery (openai/openai-agents-python#7010).
+- b3c26af: fix(core): Preserve named remote snapshots during fresh sandbox failures, cancellation, and pending Session approval writes.
+- 72bc6bf: fix(core): restore saved runs stopped before the handoff destination responds (#3168)
+- 8ec19a2: test(core): cover stream cancellation during computer disposal (openai/openai-agents-python#6923)
+- dd8868c: fix(sandbox): reject ambiguous remote snapshot restores for pending sibling agent tools
+- 8c4487f: fix(sandbox): show effective mount paths in manifest descriptions and agent instructions
+- 6251c52: fix(sandbox): avoid splitting surrogate pairs when truncating unread process output in UnixLocal, Docker, and Modal
+- 3d8d1b6: fix(core): prevent overlapping memory runs from hanging on a shared sandbox session (#3215)
+- 12545a8: fix: update tar to 8.1.10 while preserving the workspace dependency graph
+- 56a1f49: fix(deps): update tar to 8.1.5
+- 40732e9: fix: update tar to 8.1.6 for strict checksum parsing and signed-checksum compatibility.
+- 688190b: fix(deps): bump tar from 8.1.6 to 8.1.7
+- 4216fdf: fix(deps): bump tar from 8.1.8 to 8.1.9
+- 5a10259: fix(core): recover resumed Session appends after a competing write finishes
+- 7035010: fix(core): preserve sandbox snapshots when resumed sessions fail to start
+- 67c2a3a: fix(core): Preserve `this` when evaluating `isEnabled` on configured function tools and their namespace copies.
+- 3a640fa: fix: Preserve lifecycle and stream typing with Node.js 26 development types.
+- f367fa8: fix(deps): update compatible dependencies while retaining supported docs, Expo, Daytona, and Modal versions.
+- 2e1491f: fix(core): keep nested sandbox checkpoints separate when parent and child workspaces share a remote snapshot ID
+- 5f1babc: fix: Require hosted MCP servers for pending nested approvals and allow completed approvals to resume without their original servers.
+- 224fd39: fix(core): preserve named remote snapshots when a resumed workflow creates its first sandbox and then fails or is cancelled.
+
 ## 0.25.0
 
 ### Minor Changes
