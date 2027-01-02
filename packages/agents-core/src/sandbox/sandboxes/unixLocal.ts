@@ -1,4 +1,9 @@
-import { snapshotSpecForSave } from '../internal/snapshotPersistence';
+import type { SnapshotSpec } from '../snapshot';
+import {
+  liveSnapshotSpec,
+  snapshotSpecForResume,
+  snapshotSpecForSave,
+} from '../internal/snapshotPersistence';
 import { listingLimits } from '../internal/directoryListing';
 import { getRunStateSessionTrustedConfig } from '../internal/sessionStateTrust';
 import type {
@@ -1374,8 +1379,10 @@ export class UnixLocalSandboxClient implements SandboxClient<
       options.clientOptions) as UnixLocalSandboxClientOptions | undefined;
     // The checkpoint stores the archive ID but omits the live store.
     if (trustedConfig && state.snapshot?.type === 'remote') {
-      const snapshot = trustedConfig.snapshot ?? currentOptions?.snapshot;
-      if (isRemoteSnapshotSpec(snapshot)) state.snapshotSpec = snapshot;
+      state.snapshotSpec = this[snapshotSpecForResume](
+        trustedConfig.snapshot ?? currentOptions?.snapshot,
+        state.snapshotSpec ?? null,
+      );
     }
     const files = new UnixLocalFiles(
       currentOptions?.fileIOProtection ?? this.options.fileIOProtection,
@@ -1447,8 +1454,15 @@ export class UnixLocalSandboxClient implements SandboxClient<
     );
   }
 
+  [snapshotSpecForResume](
+    override?: SnapshotSpec,
+    restored: LocalSandboxSnapshotSpec | null = this.options.snapshot ?? null,
+  ) {
+    return isRemoteSnapshotSpec(override) ? override : restored;
+  }
+
   [snapshotSpecForSave](state: UnixLocalSandboxSessionState) {
-    return state.snapshotSpec ?? this.options.snapshot ?? null;
+    return liveSnapshotSpec(state) ?? this.options.snapshot ?? null;
   }
 
   async serializeSessionState(

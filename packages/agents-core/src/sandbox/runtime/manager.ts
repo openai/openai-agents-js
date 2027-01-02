@@ -82,7 +82,10 @@ import {
   withExclusiveProvidedSessionManifestMutation,
 } from './providedSessionManifest';
 import {
+  type ParentSnapshots,
   SnapshotIdConflictError,
+  liveSnapshotSpec,
+  snapshotSpecForResume,
   snapshotSpecForSave,
   type SnapshotClient,
   type SnapshotPublication,
@@ -170,6 +173,7 @@ const pendingAdoptedStarts = new WeakSet<SandboxSessionLike>();
 
 export class SandboxRuntimeManager<TContext> {
   private readonly sandboxConfig?: SandboxRunConfig;
+  private readonly parentSnapshots?: ParentSnapshots;
   private readonly workspaceScope: SandboxWorkspaceScope;
   private readonly traceIncludeSensitiveData: boolean;
   private readonly runState?: RunState<
@@ -222,10 +226,12 @@ export class SandboxRuntimeManager<TContext> {
   constructor(args: {
     startingAgent: Agent<TContext, AgentOutputType>;
     sandboxConfig?: SandboxRunConfig;
+    parentSnapshots?: ParentSnapshots;
     traceIncludeSensitiveData?: boolean;
     runState?: RunState<TContext, Agent<TContext, AgentOutputType>>;
   }) {
     this.sandboxConfig = args.sandboxConfig;
+    this.parentSnapshots = args.parentSnapshots;
     this.traceIncludeSensitiveData = args.traceIncludeSensitiveData ?? true;
     this.workspaceScope = new SandboxWorkspaceScope(args.sandboxConfig?.cwd);
     this.runState = args.runState;
@@ -341,6 +347,59 @@ export class SandboxRuntimeManager<TContext> {
       tracingParent,
       this.traceIncludeSensitiveData,
     );
+  }
+
+  /** @internal */
+  snapshotsForAgentTool(): ParentSnapshots | undefined {
+    const inherited = this.parentSnapshots;
+    const config = this.sandboxConfig;
+    const client: SnapshotClient | undefined = config?.client;
+    const sessions = new Set(this.sessionsByAgentKey.values());
+    if (config?.session) sessions.add(config.session);
+
+    // A configured tool can resume before the parent's next model turn.
+    // Protect unopened checkpoints using the provider's restore policy.
+    const retained = new Set<string>();
+    if (client && !config?.session) {
+      const previous = getPreviousSerializedSessionsByAgent(
+        getSerializedSandboxState(this.runState),
+        client,
+      );
+      for (const [key, { sessionState }] of Object.entries(previous)) {
+        if (
+          !this.sessionsByAgentKey.has(key) &&
+          sessionState.snapshot?.type === 'remote'
+        )
+          retained.add(sessionState.snapshot.id);
+      }
+    }
+    if (!sessions.size && !retained.size) return inherited;
+    return (store, id, state) => {
+      if (inherited?.(store, id, state)) return true;
+      for (const session of sessions) {
+        if (session.state === state) continue;
+        const spec = client
+          ? client[snapshotSpecForSave]?.(session.state)
+          : liveSnapshotSpec(session.state);
+        const saved = session.state.snapshot;
+        if (
+          spec?.type === 'remote' &&
+          spec.store === store &&
+          (spec.id === id || (saved?.type === 'remote' && saved.id === id))
+        )
+          return true;
+      }
+      if (!retained.size) return false;
+      const spec = client?.[snapshotSpecForResume]?.(
+        config?.snapshot ??
+          (config?.options?.snapshot as SnapshotSpec | undefined),
+      );
+      return (
+        spec?.type === 'remote' &&
+        spec.store === store &&
+        (retained.has(id) || spec.id === id)
+      );
+    };
   }
 
   /** @internal */
@@ -2662,6 +2721,7 @@ export class SandboxRuntimeManager<TContext> {
           this.sandboxConfig?.options,
         ),
       clientOptions: this.sandboxConfig?.options,
+      parentSnapshots: this.parentSnapshots,
       snapshotPublication: args.snapshotPublication,
       includeOwnedSessions: args.preservedOwnedKeys !== undefined,
       unstartedSessions: pendingAdoptedStarts,

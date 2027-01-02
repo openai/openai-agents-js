@@ -71,6 +71,10 @@ import {
   type StructuredToolInputBuilder,
 } from './agentToolInput';
 import {
+  parentSnapshots,
+  parentSnapshotsKey,
+} from './sandbox/internal/snapshotPersistence';
+import {
   getToolCallParentSpanFromDetails,
   getAgentToolParentRunConfigFromDetails,
   getInheritedAgentToolRunConfig,
@@ -1125,6 +1129,7 @@ export class Agent<
               };
         const runOptionsWithContext = {
           ...(runOptions ?? {}),
+          [parentSnapshotsKey]: parentSnapshots(details),
           context: runContext,
           ...(combinedSignal ? { signal: combinedSignal } : {}),
         };
