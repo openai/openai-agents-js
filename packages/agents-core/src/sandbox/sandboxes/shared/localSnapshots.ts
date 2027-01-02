@@ -139,14 +139,13 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
     operation: (source: LocalSnapshotState) => Promise<T>,
   ) => Promise<T> = (operation) => operation(state),
 ): Promise<LocalSandboxSnapshot | null> {
+  const publication = options[snapshotPublicationKey];
   if (isNoopSnapshotSpec(spec)) {
-    await replaceLocalSnapshot(state, null);
+    await replaceLocalSnapshot(state, null, undefined, publication);
     replaceLocalSnapshotFingerprint(state, null);
     return null;
   }
   if (isRemoteSnapshotSpec(spec)) {
-    const publication =
-      spec.id === undefined ? undefined : options[snapshotPublicationKey];
     const { fingerprint, data } = await capture(async (source) => ({
       fingerprint: await computeLocalSnapshotFingerprint(source),
       data: await createWorkspaceArchive(
@@ -156,12 +155,14 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
     }));
     const action = publication?.disposition();
     if (action === 'skip') return null;
+    // A pending Session append needs a separate archive until it succeeds.
     // Keep the named destination available to the parent through approval
     // and resume, including when the child finishes before the parent saves.
     const reserved = parentSnapshots(options);
     const fork =
-      action === 'fork' ||
-      (spec.id !== undefined &&
+      spec.id !== undefined &&
+      (publication?.afterCleanup !== undefined ||
+        action === 'fork' ||
         reserved?.(
           spec.store,
           spec.id,
@@ -182,12 +183,12 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
       type: 'remote',
       ...(saved.metadata ? { metadata: saved.metadata } : {}),
     };
-    // Recovery must leave the incoming checkpoint usable. Cancellation can
-    // also arrive after save was submitted but before retiring that checkpoint.
-    if (publication && publication.disposition() !== 'rotate') {
+    // Forking leaves the configured destination intact, including after a
+    // successful Session append. Only the new ID belongs to this checkpoint.
+    if (fork && state.snapshot?.id === spec.id) {
       state.snapshot = snapshot;
     } else {
-      await replaceLocalSnapshot(state, snapshot, reserved);
+      await replaceLocalSnapshot(state, snapshot, reserved, publication);
     }
     replaceLocalSnapshotFingerprint(state, fingerprint);
     return snapshot;
@@ -205,7 +206,7 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
       (spec as LocalSnapshotSpec | null) ?? undefined,
     ),
   }));
-  await replaceLocalSnapshot(state, snapshot);
+  await replaceLocalSnapshot(state, snapshot, undefined, publication);
   replaceLocalSnapshotFingerprint(state, fingerprint);
   return snapshot;
 }
@@ -260,26 +261,36 @@ export async function replaceLocalSnapshot<TState extends LocalSnapshotState>(
   state: TState,
   snapshot: LocalSandboxSnapshot | null,
   reserved?: ParentSnapshots,
+  publication?: SnapshotPublication,
 ): Promise<void> {
   const previousSnapshot = state.snapshot;
   state.snapshot = snapshot;
+  // A later workspace save or session close can still fail. Keep each input
+  // archive until the runner has successfully published the whole replacement.
+  const retire = async (remove: () => Promise<void>) => {
+    if (publication) (publication.retireSuperseded ??= []).push(remove);
+    else await remove();
+  };
   if (
     previousSnapshot?.type === 'local' &&
     previousSnapshot.path !== snapshot?.path &&
     previousSnapshot.path !== state.workspaceRootPath
   ) {
-    await rm(previousSnapshot.path, { recursive: true, force: true });
+    const path = previousSnapshot.path;
+    await retire(() => rm(path, { recursive: true, force: true }));
   }
   if (
     previousSnapshot?.type === 'remote' &&
     previousSnapshot.id !== snapshot?.id
   ) {
     const store = remoteSnapshotStoreFromSpec(state);
-    if (
-      store &&
-      !reserved?.(store, previousSnapshot.id, state, previousSnapshot.id)
-    ) {
-      await store.delete?.({ id: previousSnapshot.id }).catch(() => undefined);
+    const id = previousSnapshot.id;
+    if (store?.delete) {
+      await retire(async () => {
+        if (!reserved?.(store, id, state, id)) {
+          await store.delete?.({ id }).catch(() => undefined);
+        }
+      });
     }
   }
 }

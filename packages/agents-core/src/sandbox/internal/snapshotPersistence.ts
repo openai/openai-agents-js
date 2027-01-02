@@ -29,6 +29,7 @@ export const snapshotPublicationKey = Symbol.for(
 );
 export type SnapshotPublication = {
   afterCleanup?: () => Promise<void>;
+  retireSuperseded?: Array<() => Promise<void>>;
   discardFork?: () => Promise<void>;
   disposition: (cleanupFailed?: boolean) => 'skip' | 'fork' | 'rotate';
 };
