@@ -895,11 +895,10 @@ export class OpenAIChatCompletionsModel implements Model {
         'chat_completions',
       );
     if (
-      ((defaultForTools || defaultForSampling) &&
-        isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')) ||
-      (defaultForTools &&
-        requestData.model === 'gpt-6-luna' &&
-        isRegionalOpenAIBaseURL(this.#client.baseURL))
+      (defaultForTools || defaultForSampling) &&
+      (isOfficialOpenAIEndpoint(this.#client.baseURL, 'http') ||
+        (requestData.model === 'gpt-6-luna' &&
+          isRegionalOpenAIBaseURL(this.#client.baseURL)))
     ) {
       requestData.reasoning_effort = 'none';
     }

@@ -1,4 +1,7 @@
-import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
+import {
+  isOfficialOpenAIEndpoint,
+  isRegionalOpenAIBaseURL,
+} from './utils/openaiEndpoint';
 import {
   Model,
   Usage,
@@ -1561,6 +1564,13 @@ export class OpenAIResponsesModel implements Model {
   /**
    * @internal
    */
+  protected _usesRegionalOpenAIBaseURL(): boolean {
+    return isRegionalOpenAIBaseURL(this._client.baseURL);
+  }
+
+  /**
+   * @internal
+   */
   protected _convertResponseOutputItems(
     items: Array<Record<string, any>>,
   ): protocol.OutputModelItem[] {
@@ -1898,7 +1908,7 @@ export class OpenAIResponsesModel implements Model {
         requestData,
         'responses',
       ) &&
-      this._usesOfficialOpenAIEndpoint()
+      (this._usesOfficialOpenAIEndpoint() || this._usesRegionalOpenAIBaseURL())
     ) {
       requestData.reasoning = { effort: 'none' };
     }
@@ -2308,9 +2318,16 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
    * @internal
    */
   protected override _usesOfficialOpenAIEndpoint(): boolean {
-    return this._isOfficialOpenAIEndpoint(
-      this.#websocketBaseURL ?? this._client.baseURL,
-    );
+    return this._isOfficialOpenAIEndpoint(this.#endpoint);
+  }
+
+  /** @internal */
+  protected override _usesRegionalOpenAIBaseURL(): boolean {
+    return isRegionalOpenAIBaseURL(this.#endpoint, 'websocket');
+  }
+
+  get #endpoint(): string {
+    return this.#websocketBaseURL ?? this._client.baseURL;
   }
 
   override getRetryAdvice(
@@ -2679,7 +2696,7 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
   #prepareWebSocketURL(
     extraQuery: Record<string, unknown> | undefined,
   ): string {
-    const endpoint = this.#websocketBaseURL ?? this._client.baseURL;
+    const endpoint = this.#endpoint;
     let baseURL: URL;
     try {
       baseURL = new URL(endpoint);

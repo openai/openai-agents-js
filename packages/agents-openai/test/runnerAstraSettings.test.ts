@@ -57,6 +57,21 @@ describe('Runner GPT-5-and-newer settings', () => {
       expectedVerbosity: 'low',
     },
     {
+      name: 'runner sampling on a regional OpenAI root',
+      baseURL: 'https://eu.api.openai.com/v1',
+      runnerSettings: { temperature: 0.2 },
+      expectedFields: { temperature: 0.2 },
+      expectedReasoning: { effort: 'none' },
+      expectedVerbosity: 'low',
+    },
+    {
+      name: 'explicit effort with regional sampling',
+      baseURL: 'https://eu.api.openai.com/v1',
+      runnerSettings: { temperature: 0.2, reasoning: { effort: 'low' } },
+      expectedReasoning: { effort: 'low' },
+      expectedVerbosity: 'low',
+    },
+    {
       name: 'default Luna repeated in provider data',
       settings: { temperature: 0, providerData: { model: 'gpt-6-luna' } },
       expectedFields: { temperature: 0 },
@@ -342,11 +357,15 @@ describe('Runner GPT-5-and-newer settings', () => {
     );
   });
 
-  function chatClient(stream: boolean, bodies: Record<string, any>[]) {
+  function chatClient(
+    stream: boolean,
+    bodies: Record<string, any>[],
+    baseURL = 'https://api.openai.com/v1',
+  ) {
     const message = { role: 'assistant', content: '391' };
     // Capture client serialization at the Chat Completions boundary.
     return new OpenAI({
-      baseURL: 'https://api.openai.com/v1',
+      baseURL,
       apiKey: 'test-key',
       fetch: async (_url, init) => {
         const body = JSON.parse(init!.body as string);
@@ -383,14 +402,17 @@ describe('Runner GPT-5-and-newer settings', () => {
     async (stream) => {
       vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
       const bodies: Record<string, any>[] = [];
-      const modelProvider = new OpenAIProvider({
-        openAIClient: chatClient(stream, bodies),
-        useResponses: false,
-      });
       const agent = new Agent({ name: 'Chat' });
-      async function runChat(modelSettings?: ModelSettings, target = agent) {
+      async function runChat(
+        modelSettings?: ModelSettings,
+        target = agent,
+        baseURL?: string,
+      ) {
         const runner = new Runner({
-          modelProvider,
+          modelProvider: new OpenAIProvider({
+            openAIClient: chatClient(stream, bodies, baseURL),
+            useResponses: false,
+          }),
           modelSettings,
           tracingDisabled: true,
         });
@@ -410,6 +432,25 @@ describe('Runner GPT-5-and-newer settings', () => {
         verbosity: 'low',
         stream,
       });
+      const regional = 'https://eu.api.openai.com/v1';
+      expect(
+        await runChat({ temperature: 0.2 }, agent, regional),
+      ).toMatchObject({
+        model: 'gpt-6-luna',
+        temperature: 0.2,
+        reasoning_effort: 'none',
+        stream,
+      });
+      expect(await runChat(undefined, agent, regional)).not.toHaveProperty(
+        'reasoning_effort',
+      );
+      expect(
+        await runChat(
+          { temperature: 0.2 },
+          agent,
+          'https://compatible.example/v1',
+        ),
+      ).not.toHaveProperty('reasoning_effort');
       expect(await runChat()).not.toHaveProperty('reasoning_effort');
       const sampled = new Agent({
         name: 'Sample',

@@ -620,11 +620,16 @@ describe('OpenAIResponsesWSModel', () => {
     }
   });
 
-  it('keeps sampling defaults when extra_body repeats Luna on the socket', async () => {
-    const client = createFakeClient();
-    client.baseURL = 'https://api.openai.com/v1';
+  it.each([
+    ['https://api.openai.com/v1', undefined, 'none'],
+    ['https://proxy.example.test/v1', 'wss://eu.api.openai.com/v1', 'none'],
+    ['https://eu.api.openai.com/v1', 'wss://proxy.example.test/v1', undefined],
+  ] as const)('Luna socket sampling (%s, %s)', async (...args) => {
+    const [baseURL, websocketBaseURL, effort] = args;
     const modelProvider = new OpenAIProvider({
-      openAIClient: client,
+      apiKey: 'test-key',
+      baseURL,
+      websocketBaseURL,
       useResponsesWebSocket: true,
     });
     // Capture the serialized frame after the transport applies body overrides.
@@ -665,9 +670,10 @@ describe('OpenAIResponsesWSModel', () => {
           type: 'response.create',
           model: 'gpt-6-luna',
           temperature: 0,
-          reasoning: { effort: 'none' },
         },
       ]);
+      if (effort) expect(frames[0]).toMatchObject({ reasoning: { effort } });
+      else expect(frames[0]).not.toHaveProperty('reasoning');
     } finally {
       vi.unstubAllEnvs();
       await modelProvider.close();
