@@ -218,6 +218,23 @@ describe('sandbox shared helpers', () => {
     },
   );
 
+  it('counts the bytes actually kept at mixed UTF-8 boundaries', () => {
+    const output = 'あ'.repeat(41) + '\n' + '😀'.repeat(30);
+    expect(truncateOutput(output, 16)).toEqual({
+      text: 'Total output lines: 2\n\nああ...58 tokens truncated...😀😀',
+      originalTokenCount: 61,
+    });
+  });
+
+  it('keeps a short body once when its process notice exceeds the budget', () => {
+    const output =
+      '[...1200 characters truncated from process output...]\ntail';
+    expect(truncateOutput(output, 11)).toEqual({
+      text: 'tail...14 tokens truncated...',
+      originalTokenCount: 15,
+    });
+  });
+
   it('preserves active process truncation notices when applying output budgets', () => {
     const result = truncateOutput(
       `[...1200 characters truncated from process output...]\n${'0123456789'.repeat(1000)}`,
