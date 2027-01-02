@@ -18,7 +18,7 @@ Read the applicable `.agents/skills/<name>/SKILL.md` and only its needed referen
 | --- | --- |
 | `implementation-strategy` | Before changing/reviewing runtime, public APIs, configuration, persisted schemas, or wire protocols. Record behavior, compatibility, unsupported cases, and an existing alternative. Revisit changed contracts/designs; independent reviewers inherit the contract and report uncertainty rather than rerunning strategy. |
 | `implementation-final-review` | After focused checks, before broad checks: runtime, tests, examples, build/test behavior, behavior-impacting docs. Entrypoint classifies lightweight/ordinary/high-risk; only demonstrably non-semantic changes may omit independent review. |
-| `code-change-verification` | Final SDK stack for `packages/`, `examples/`, `helpers/`, `scripts/`, `integration-tests/`, or root build/test config (`package.json`, lock/workspace files, `tsconfig*`, `tsc-multi.json`, ESLint/Vitest config). Skill owns command order, installation/build barriers, sandbox/capacity checks, and retries. Lightweight review does not waive it. |
+| `code-change-verification` | Final SDK stack for `packages/`, `examples/`, `helpers/`, `scripts/`, `integration-tests/`, or root build/test config (`package.json`, lock/workspace files, `tsconfig*`, `tsc-multi.json`, ESLint/Vitest config). Skill owns command order, installation/build barriers, sandbox execution, and retries. Lightweight review does not waive it. |
 | `changeset-validation` | Any `packages/` or `.changeset/` change: create/validate changesets for every changed package, with Conventional Commit summaries. Final validation follows review, alongside SDK verification, before handoff. |
 | `openai-knowledge` | External evidence for OpenAI API/platform behavior. Use local code for SDK-owned behavior; do not repeat unchanged external research for local details. |
 | `pr-draft-summary` | After review, changeset validation, and verification: local draft for runtime, tests, examples, build/test changes, or behavior-impacting docs, including uncommitted work. |
@@ -63,6 +63,8 @@ Use the repository translator, not independent localized rewrites. CI builds/che
 Use the selected checkout and branch, including its dependency tree, without re-requesting permission. Creating or switching branches/worktrees requires explicit authorization for that action in this conversation; implementation/review/test requests and skill recommendations do not provide it. If isolation is needed and approval is missing, explain why and obtain approval first.
 
 A direct user request to implement with [implementation-kickoff](.agents/skills/implementation-kickoff/SKILL.md#non-negotiable-boundaries) explicitly approves its listed local Git steps for that task through handoff. Reuse this approval on resumption. Mentioning, reviewing or editing the skill grants no such authority. Respect narrower user limits and separate host permissions.
+
+Give remote Git operations, including helpers that fetch tags, a deadline that stops the command and its children. For example, use `GIT_TERMINAL_PROMPT=0 timeout -k 5s 60s git fetch origin main` with GNU timeout or an equivalent runner deadline. A wait that only returns control to the caller leaves Git running. Treat a timeout as a failure. For cleanup, use only the task's own command handle. Never search the host process table or signal processes by name to clean up Git commands.
 
 ### pnpm Safety
 
@@ -168,6 +170,10 @@ Use [CONTRIBUTING.md#prerequisites](CONTRIBUTING.md#prerequisites) for supported
 Stay in the current checkout and branch unless a Git state change is explicitly authorized. Implement the requested behavior, add meaningful regression coverage, and follow the applicable skills above through local handoff. Commit only when authorized, using Conventional Commits. Never push, open a PR, or otherwise mutate GitHub.
 
 ### Testing & Automated Checks
+
+In Codex, follow the [verification sandbox policy](.agents/skills/code-change-verification/SKILL.md#codex-execution-policy) from the first focused test or reproduction through final verification. Skip host load checks throughout the task.
+
+For sandbox snapshots, test state transitions and destination selection in memory when possible. Keep end-to-end coverage in isolated temporary workspaces for behavior that depends on storage, including archive creation, file identity, fingerprinting, and cold restores.
 
 Use focused checks during iteration. Add tests for required behavior and concrete regressions, not to mirror implementation logic. Reuse passing checks for unchanged content; broaden or repeat them only when changes, failures, or unresolved concerns justify it. Run eligible final SDK verification after clean review and documentation checks according to their tiers. `$code-change-verification` owns the required final command sequence, including installation and build barriers; do not run broad builds or type checking merely to begin review. Explicit requests to run a suite outside implementation review remain supported.
 

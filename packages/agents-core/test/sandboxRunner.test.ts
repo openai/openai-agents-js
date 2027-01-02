@@ -6221,14 +6221,16 @@ describe('sandbox runner integration', () => {
       workspaceBaseDir,
       snapshot,
     });
-    const source = await client.create({
-      manifest: new Manifest({
-        entries: { note: file({ content: 'original' }) },
-      }),
+    // Seed a portable archive in memory. The run still captures and restores real workspaces.
+    const files = [
+      { path: 'note', data: Buffer.from('original').toString('base64') },
+    ];
+    await store.save({
+      id: snapshot.id,
+      data: new TextEncoder().encode(
+        JSON.stringify({ version: 1, directories: [], files }),
+      ),
     });
-    await client
-      .serializeSessionState(source.state)
-      .finally(() => source.close());
     const original = await store.load(snapshot);
     return { client, snapshot, original, workspaceBaseDir };
   }
