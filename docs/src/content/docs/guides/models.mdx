@@ -4,6 +4,7 @@ description: Choose and configure language models for your agents
 ---
 
 import { Aside, Code } from '@astrojs/starlight/components';
+import persistentReasoningExample from '../../../../../examples/docs/models/persistentReasoning.ts?raw';
 import modelCustomProviderExample from '../../../../../examples/docs/models/customProviders.ts?raw';
 import setDefaultOpenAIKeyExample from '../../../../../examples/docs/config/setDefaultOpenAIKey.ts?raw';
 import agentWithModelExample from '../../../../../examples/docs/models/agentWithModel.ts?raw';
@@ -43,7 +44,7 @@ With the default OpenAI provider, the SDK checks these settings in order on each
 2. **For one runner**, set `model` on the `Runner` to supply a default for agents that omit it. The runner keeps each agent's explicit model choice.
 3. **For your application**, set `OPENAI_DEFAULT_MODEL` to change the OpenAI provider's default.
 
-If you leave all three unset, the SDK uses [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna). To use `gpt-6.2-sol` as your application default, set the environment variable before starting the app.
+If you leave all three unset, the SDK uses [`gpt-6-luna`](https://developers.openai.com/api/docs/models/gpt-6-luna). To use `gpt-6.2-sol` as your application default, set the environment variable before starting the app.
 
 ```bash
 export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
@@ -73,8 +74,11 @@ With the default OpenAI provider and the Responses API, the SDK applies these de
 
 | Model          | Reasoning effort | Text verbosity |
 | -------------- | ---------------- | -------------- |
+| `gpt-6-luna`   | Left to the API  | `'low'`        |
 | `gpt-5.6-luna` | `'none'`         | `'low'`        |
 | `gpt-6.2-sol`  | Left to the API  | `'low'`        |
+
+On the official OpenAI endpoint, when the SDK chooses `gpt-6-luna` implicitly and you omit reasoning settings, the SDK defaults effort to `'none'` for requests with `temperature`, `topP`, or log probabilities. If you select the model explicitly, set the effort yourself when using sampling. For Chat Completions with function tools on GPT-6 Luna, the SDK also defaults effort to `'none'` when you omit it.
 
 Check the [supported effort levels](https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort) before sharing settings across models. For example, GPT-6.2 Sol requires at least `'low'` on the Responses API. If your runner sets `reasoning.effort` to `'none'`, override it on the specialist as shown above.
 
@@ -159,7 +163,7 @@ When a Responses assistant message includes a `phase` of `commentary` or `final_
 
 #### Responses terminal states
 
-The [Responses streaming protocol](https://developers.openai.com/api/reference/resources/responses/streaming-events) uses typed terminal events. The SDK accepts a `response.completed` event with a response payload as a successful model result. A `failed` or `incomplete` response, a `response.failed`, `response.incomplete`, or `response.error` event, an `error` event, or a `response.completed` event without its required response payload raises `ModelBehaviorError` in both streaming and non-streaming runs.
+The [Responses streaming protocol](https://developers.openai.com/api/reference/resources/responses/streaming-events) uses typed terminal events. The SDK accepts a `response.completed` event with a response payload as a successful model result. Except for a [resumable reasoning deadline](#persistent-reasoning), a `failed` or `incomplete` response, a `response.failed`, `response.incomplete`, or `response.error` event, an `error` event, or a `response.completed` event without its required response payload raises `ModelBehaviorError` in both streaming and non-streaming runs.
 
 The SDK treats an unsuccessful terminal state as a response that may already have started and is unsafe to replay. For a non-streaming run, the default retry advice does not automatically repeat the request; a custom retry policy must explicitly approve an unsafe replay before the runner can retry it. For a streaming run, the runner does not retry after it emits the raw terminal event, even when a custom retry policy approves unsafe replay. If the unsuccessful response reports usage, the runner still includes that usage in tracing and run accounting. A streamed result retains the usage in `result.state.usage` even though `result.completed` rejects.
 
@@ -304,6 +308,7 @@ Use `modelSettings` on a runner for shared defaults. An agent's explicit setting
 | `promptCacheOptions` | `{ mode?: 'implicit' \| 'explicit'; ttl?: '30m' }` | Controls implicit or explicit prompt-cache breakpoints for GPT-5.6 and later models. |
 | `contextManagement` | `ModelSettingsContextManagement` | Controls provider context management, such as server-side compaction. |
 | `reasoning.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | Supported [effort levels](#reasoning-and-verbosity) depend on the model and API. |
+| `reasoning.experimental.persistent.deadline` | `'24h'` | Enable [persistent reasoning](#persistent-reasoning) on a supported Responses model. |
 | `reasoning.mode` | `'standard' \| 'pro' \| string` | Selects the reasoning execution mode. This setting requires the Responses API. |
 | `reasoning.context` | `'auto' \| 'current_turn' \| 'all_turns' \| null` | Controls which reasoning items are rendered back to the model on later turns. This setting requires the Responses API. |
 | `reasoning.summary` | `'auto' \| 'concise' \| 'detailed'` | Controls how much reasoning summary the model returns. |
@@ -331,6 +336,22 @@ On supported Responses models, set `reasoning.mode` to select a reasoning mode a
 />
 
 Explicit breakpoints are supported on GPT-5.6 and later models. The supported content-part types and breakpoint limits vary by API; see the official [prompt cache breakpoint guide](https://developers.openai.com/api/docs/guides/prompt-caching#prompt-cache-breakpoints) for current details.
+
+### Persistent reasoning
+
+Use [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) (beta) for a long task on a supported model such as GPT-6.3 Astra. Set the deadline on every worker and leave `reasoning.effort` unset. The standard Responses adapter adds the hosted clock tool and requests encrypted reasoning content. With a saved prompt, supply the tools explicitly, using `tools: []` for the clock alone.
+
+<Code
+  lang="typescript"
+  code={persistentReasoningExample}
+  title="Renew a deadline once"
+/>
+
+When the deadline expires with a resumable response, the runner returns `checkpointReason: 'reasoning_deadline_exceeded'`. Commentary messages report progress. A response with `end_turn: false` can lead to another model request even if it contains text. A checkpoint has no final answer and needs no tool approval. For streaming, await `stream.completed` before checking the reason.
+
+Save `result.state.toString()` in trusted storage if another worker will continue. Rebuild the same agent, restore the state, and stage a fresh `OpenAIResponsesModel.persistentReasoningUpdate()` before resuming. Preserve that update in any model input filter. Renewal does not reset `maxTurns`. If the task pauses again, decide whether to renew again before continuing.
+
+Use a top-level agent with the standard Responses adapter. Omit truncation and avoid Conversations, Chat Completions, and nested agents used as tools. The deadline controls reasoning time. Configure [request timeouts](#model-call-timeouts) separately.
 
 ### Model call timeouts
 

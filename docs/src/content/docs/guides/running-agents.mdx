@@ -4,6 +4,8 @@ description: Configure and execute agent workflows with the Runner class
 ---
 
 import { Aside, Code } from '@astrojs/starlight/components';
+import liveInputExample from '../../../../../examples/docs/running-agents/liveInput.ts?raw';
+import sqliteInputExample from '../../../../../examples/docs/running-agents/sqliteInput.ts?raw';
 import helloWorldWithRunnerExample from '../../../../../examples/docs/hello-world-with-runner.ts?raw';
 import helloWorldExample from '../../../../../examples/docs/hello-world.ts?raw';
 import runningAgentsExceptionExample from '../../../../../examples/docs/running-agents/exceptions1.ts?raw';
@@ -36,14 +38,15 @@ The runner then runs a loop:
 
 1. Call the current agent’s model with the current input.
 2. Inspect the LLM response.
-   - **Final output** → return.
+   - **Final output** → return unless the runner accepts [more input](#send-input-to-a-running-agent).
+   - **Checkpoint** → return the paused state and a [checkpoint reason](/openai-agents-js/guides/results#interruptions-and-resumable-state).
    - **Handoff** → switch to the new agent, keep the accumulated conversation history, go to 1.
    - **Tool calls** → execute tools, append their results to the conversation, go to 1.
 3. If another turn would exceed `maxTurns`, the runner throws [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) by default. [Check tool results](#check-tool-results-before-retrying) before you retry.
 
 <Aside type="note">
-  The rule for whether the LLM output is considered as a "final output" is that
-  it produces text output with the desired type, and there are no tool calls.
+  A model can send progress messages before it finishes. Use the run result's
+  final output to decide what to publish.
 </Aside>
 
 #### Runner lifecycle
@@ -63,6 +66,7 @@ The additional options are:
 | `stream` | `false` | If `true` the call returns a `StreamedRunResult` and emits events as they arrive from the model. |
 | `context` | – | Context object forwarded to every tool / guardrail / handoff. Learn more in the [context guide](/openai-agents-js/guides/context). |
 | `maxTurns` | `10` | Maximum number of model turns per run. Pass `null` to disable the limit. |
+| `inputQueue` | – | Receive [follow-ups and corrections](#send-input-to-a-running-agent) during a regular or streamed run. |
 | `signal` | – | `AbortSignal` for cancellation. |
 | `session` | – | Session persistence implementation. See the [sessions guide](/openai-agents-js/guides/sessions). |
 | `sessionInputCallback` | – | Custom merge logic for session history and new input; runs before the model call. See [sessions](/openai-agents-js/guides/sessions). |
@@ -91,8 +95,10 @@ If you are creating your own `Runner` instance, you can pass in a `RunConfig` ob
 | `model` | `string \| Model` | Default model for agents that omit `model`. An agent's own model name or `Model` instance takes precedence. After a handoff, the same rule applies to the receiving agent. |
 | `modelProvider` | `ModelProvider` | Resolves model names – defaults to the OpenAI provider. |
 | `modelSettings` | `ModelSettings` | Default model settings for agents. An agent's own model settings take precedence field by field. See the [models guide](/openai-agents-js/guides/models#modelsettings) for details, including opt-in retry configuration. |
+| `runHandoffInputGuardrails` | `boolean` | Run the [destination agent's input checks](/openai-agents-js/guides/handoffs#input-filters) before its first request. Defaults to `false`. |
 | `handoffInputFilter` | `HandoffInputFilter` | Mutates input items when performing handoffs (if the handoff itself doesn’t already define one). |
-| `inputGuardrails` | `InputGuardrail[]` | Guardrails applied to the _initial_ user input. |
+| `inputGuardrails` | `InputGuardrail[]` | Checks for initial and additional user input. |
+| `inputGuardrailInputFormat` | `'preserve' \| 'input_items'` | Keep strings by default or [pass them as user message arrays](/openai-agents-js/guides/guardrails#input-guardrails). |
 | `outputGuardrails` | `OutputGuardrail[]` | Guardrails applied to the _final_ output. |
 | `tracingDisabled` | `boolean` | Disable OpenAI Tracing completely. |
 | `traceIncludeSensitiveData` | `boolean` | Exclude LLM/tool inputs & outputs from traces while still emitting spans. |
@@ -114,6 +120,52 @@ If you are creating your own `Runner` instance, you can pass in a `RunConfig` ob
 `toolExecution.preApprovalInputGuardrails` is disabled by default. When set to `true`, local function tools that require approval run their input guardrails before the SDK records a pending approval interruption. If the guardrail returns `rejectContent`, the SDK sends that rejection message back as the tool output instead of asking for approval. If the guardrail allows the call, the approval request is still raised, and the same input guardrails run again immediately before tool execution after the approval is resolved.
 
 `toolNameCollisionPolicy` only controls collisions between enabled function tools and handoffs. Existing strict validation for namespaced tools, deferred tools, and duplicate local MCP tool names is unchanged.
+
+## Send input to a running agent
+
+Pass one `inputQueue` per active run to `run()` or `Runner.run()`. The runner normally sends the original input first. A correction that arrives during request preparation can join that first request. If the meeting room changes while the agent drafts an announcement, choose how urgently to deliver the update.
+
+- `addInput(text)` lets the current request finish. The runner can start another turn even after the model produces an answer.
+- `steer(text)` queues a correction and asks the runner to interrupt the current model request if it can safely retry with the correction. Tools already running can finish. Hosted tools and server-managed history can delay delivery.
+
+<Code
+  lang="typescript"
+  code={liveInputExample}
+  title="Send updates in the same process"
+/>
+
+[`RunInputQueue`](/openai-agents-js/openai/agents/classes/runinputqueue) and `InMemoryRunInputQueue` are the same class. The methods are synchronous. Inspect `pendingInput` for unread messages. After the run stops, `takePendingInput()` removes and returns them.
+
+If steering interrupts a request after dispatch, the replacement uses another turn toward `maxTurns`. [Model retries](/openai-agents-js/guides/models#model-retries) for the same call share one turn. Steering cannot retract streamed text. Output guardrails and `agent_end` can run for more than one answer, so wait for completion before publishing the [final result](/openai-agents-js/guides/results#final-output).
+
+### Send updates from another worker
+
+Install `@openai/agents-extensions` for the remote adapters. Generate a unique run ID on the server, authorize each producer for that run, and allow only one worker to consume the queue. Both sides must use the same store and run ID.
+
+| Deployment | Queue | How the runner notices updates |
+| --- | --- | --- |
+| Processes sharing a local file | [`SQLiteRunInputQueue`](/openai-agents-js/openai/agents-extensions/run-input-queue/sqlite/classes/sqliteruninputqueue) from `@openai/agents-extensions/run-input-queue/sqlite` | Polls every 100 ms by default. Requires Node.js with `node:sqlite`. |
+| Different hosts | [`RedisRunInputQueue`](/openai-agents-js/openai/agents-extensions/run-input-queue/redis/classes/redisruninputqueue) from `@openai/agents-extensions/run-input-queue/redis` | Uses Pub/Sub with a five-second fallback check. Set `notificationMode: 'polling'` for 100 ms polling instead. |
+
+Use a writable local directory for SQLite. In this example, the web server calls `correct()` while the worker runs `draft()`. Await remote writes before acknowledging them to the user.
+
+<Code
+  lang="typescript"
+  code={sqliteInputExample}
+  title="Share a SQLite queue between processes"
+/>
+
+For Redis, create an `ioredis` client for a writable primary with `autoResendUnfulfilledCommands: false` and no key prefix. Pass it to `new RedisRunInputQueue(runId, { client })`. Keep the client open until the run finishes. Pub/Sub needs an extra connection per watcher. Protect queued text like conversation history and prevent eviction or expiry.
+
+Both operations share a limit of 64 outstanding messages and 64 KiB of text. For remote retries, save a unique `messageId` with the operation and text before sending. Reuse that ID only for the identical submission. The queue remembers outstanding IDs and the last 256 settled IDs.
+
+### Resume or recover a queue
+
+Approvals, turn limits, or a stop can leave messages unread. `RunState` does not serialize the queue. Keep the in-memory instance or save the remote run ID alongside the checkpoint and reopen the queue on resume. For input that arrives while paused, you can also [stage it on the state](/openai-agents-js/guides/human-in-the-loop#add-input-before-resuming).
+
+If a remote consumer crashes, stop the old worker before calling `inspectRecovery()`. Check each in-flight message against the session and your application records. Build a `dispositions` map from every `applying` message ID to `retry` for untouched messages or `settle` for confirmed effects. If any outcome is unknown, keep the queue blocked. Once you can account for every message, call `recover({ generation, revision, dispositions })` with the observed generation and revision. A queue receipt alone cannot tell you whether a tool already ran.
+
+See the [offline queue examples](https://github.com/openai/openai-agents-js/tree/main/examples/run-input-queue) for both run modes, durable transfers with `confirmTransfer()`, and the atomic storage operations required by a custom [`RemoteRunInputQueue`](/openai-agents-js/openai/agents/classes/remoteruninputqueue).
 
 ## State and conversation management
 
@@ -306,7 +358,7 @@ A tool can finish its work before a run fails. For example, if one tool books a 
 
 If the service supports idempotency keys, assign a key to each reservation before the first attempt. Reuse that key for retries, even if the model requests the same booking with a new tool call ID.
 
-Here is an example code that handles `GuardrailExecutionError`. Because input guardrails only run on the first user input, the example restarts the run with the original input and context. It also shows reusing the saved state to retry output guardrails without calling the model again:
+This example handles `GuardrailExecutionError` by starting a new run to retry an initial input check. It also shows how to retry output guardrails using the saved state without calling the model again.
 
 <Code
   lang="typescript"
@@ -316,7 +368,7 @@ Here is an example code that handles `GuardrailExecutionError`. Because input gu
 
 Input vs. output retries:
 
-- Input guardrails run only on the very first user input of a run, so you must start a fresh run with the same input/context to retry them—passing a saved `state` will not re-trigger input guardrails.
+- Before restarting after an initial input check fails, check whether a parallel request already caused side effects. For a rejected live update, inspect the [input queue](#send-input-to-a-running-agent) before resuming.
 - Output guardrails run after the model response, so you can reuse the saved `state` from a `GuardrailExecutionError` to rerun output guardrails without another model call.
 
 When you run the above example, you will see the following output:

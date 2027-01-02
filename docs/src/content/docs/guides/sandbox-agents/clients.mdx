@@ -82,7 +82,19 @@ Sandbox state and conversation state are separate:
 - SDK conversation state lives in `result.history`, an SDK `Session`, `conversationId`, or `previousResponseId`.
 - Sandbox session state identifies the workspace and can reference a snapshot of its files. `RunState` can carry this state for a runner-managed workflow.
 
-With UnixLocal and Docker, a fresh session starts from the manifest by default. Reusing a local `baseDir` or a remote snapshot `id` alone does not load saved files. If you manage the session, save the result of `await client.serializeSessionState(session.state)` before closing it. Keep the latest record and its snapshot together.
+#### Create a workspace
+
+UnixLocal and Docker start fresh sessions from the manifest by default. A local `baseDir` selects the storage directory. A remote snapshot `id` is save-only by default, so saving a fresh workspace can overwrite an existing snapshot without loading its files. Use a distinct ID for each independent workspace, or omit `id` and let the store allocate IDs. The runner rejects conflicting IDs before saving separate handoff workspaces to the same destination.
+
+To start from a named remote snapshot, set `restoreOnCreate: true` and supply an `id` in the remote snapshot configuration. The client checks the store when creating the session.
+
+- If the snapshot exists, the saved files replace durable manifest entries. The client then applies the current ephemeral entries and mounts.
+- If `store.exists()` returns `false`, the client starts from the manifest. A store without `exists()` signals a missing snapshot by throwing `SandboxSnapshotNotFoundError` from `load()`.
+- Other lookup or load errors stop creation. This includes a snapshot that disappears after `exists()` returns `true`.
+
+#### Resume a saved session
+
+If you manage the session, save the result of `await client.serializeSessionState(session.state)` before closing it. Keep the latest record and its snapshot together.
 
 <Code
   lang="typescript"
@@ -94,7 +106,7 @@ The example calls `client.resume()` directly. To let the runner manage the resum
 
 Resume can reuse an available workspace or restore files from a snapshot. To copy files into a separate session, see [Start from a snapshot](/openai-agents-js/guides/sandbox-agents/concepts#start-from-a-snapshot).
 
-For Docker, resuming the same in-memory `RunState` can reuse the live container only after the SDK verifies its identity and revalidates the current manifest, environment, and path grants. If live reuse is unavailable or rejected, Docker falls back to a restorable snapshot. A `RunState` serialized and reconstructed with `RunState.fromString(...)` does not carry trusted live-container authority, so Docker also restores from a snapshot instead of attaching to the serialized container ID. Resume fails rather than attaching to an unverified container when no restorable snapshot is configured.
+For Docker, resuming the same in-memory `RunState` can reuse the live container only after the SDK verifies its identity and revalidates the current manifest, environment, and path grants. If Docker cannot reuse the live container, it needs a restorable snapshot. A container ID in JSON cannot authorize access to a live container. After `RunState.fromString(...)`, Docker must restore the files from a snapshot. With `type: 'noop'`, the client saves no files, so resuming from serialized state fails.
 
 For local snapshots with no explicit `baseDir`, set `OPENAI_AGENTS_SANDBOX_SNAPSHOT_DIR` to override the storage directory. Otherwise the SDK uses `~/Library/Application Support/openai-agents-js/sandbox-snapshots` on macOS, `%LOCALAPPDATA%\openai-agents-js\sandbox-snapshots` on Windows, and `$XDG_STATE_HOME/openai-agents-js/sandbox-snapshots` on other platforms, with home-directory and temporary-directory fallbacks when those locations are unavailable.
 
@@ -187,6 +199,8 @@ Serialized sandbox state omits mount credentials, including ambient environment 
 | `E2BSandboxClient` | Supports rclone-backed mounts with `E2BCloudBucketMountStrategy` on S3, GCS, R2, Azure Blob, and Box mount entries. |
 | `VercelSandboxClient` | Supports create-time S3 mounts with `VercelCloudBucketMountStrategy`. For new code, acknowledge inline credentials with `withInContainerMountCredentialExposureAcknowledged()` for each exact mount path. The deprecated `allowS3CredentialExposure: true` option remains accepted for compatibility with released inline S3 credential configurations, but it does not authorize ambient credentials or other broad authority. Reuse the live mounted session because serialized mount state cannot be resumed directly. |
 
+For Blaxel Drives, use a `drivePath` without colons and use ordinary spaces for whitespace so Blaxel can list the mount reliably. The SDK checks the mount result and, when available, the mount listing. A writable result for a read-only request fails the mount. On shared sandboxes, use distinct targets and leave pre-existing mounts under their owner's control.
+
 For E2B rclone-backed mounts, the SDK uses an existing `rclone` binary when available. Otherwise it installs an SDK-pinned Linux archive only after verifying its SHA-256 checksum; unsupported architectures and checksum failures abort the mount.
 
 The table below summarizes which remote storage entries each backend can mount directly:
@@ -228,6 +242,9 @@ Declare the ports in the client options when you need a backend to enforce an al
 | Local snapshots | Supported | Supported |
 | Local/Docker mounts | Local bind-style support | Bind and Docker volume-style support |
 
-Local PTY support uses a small Python 3 bridge in the SDK process. The bridge is only used for `tty: true` sessions, where Node.js does not provide a built-in PTY API and the SDK needs standard POSIX PTY behavior for interactive stdin, signal handling, and exit status reporting. Install `python3` in the environment that runs your SDK code, or set `OPENAI_AGENTS_PYTHON` to a Python 3 executable. This is separate from the Python version, if any, installed inside a Docker sandbox image.
+Python 3 is required in two different environments depending on the operation.
+
+- **Inside the Docker container**, restoring a workspace archive into a running container with nested mounts requires Python 3 and access to Linux mount information in `/proc`. The SDK uses this information to protect mounted paths during restoration.
+- **On the host**, interactive commands with `tty: true` use a Python 3 bridge for PTY input, signals, and exit status. Install `python3` where the SDK runs or set `OPENAI_AGENTS_PYTHON` to a Python 3 executable on that host.
 
 Hosted provider support varies by provider. Check the provider-specific docs for exact options, environment variables, port behavior, PTY support, snapshot behavior, and cleanup behavior.

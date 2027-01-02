@@ -53,11 +53,26 @@ You do not need to resolve every pending approval in the same pass. If you rerun
 
 Sticky decisions created with `alwaysApprove: true` or `alwaysReject: true` provide the default for later calls to the same tool. An exact decision for one call ID takes precedence over that sticky default: you can reject one call under sticky approval or approve one call under sticky rejection without changing the default for other calls. If you later replace that exact decision, the new exact decision applies to that call while the sticky default remains available for the rest.
 
+### Review function arguments
+
+In Node.js, a pending `RunToolApprovalItem` can show how a function tool's schema changes the model's input. For example, suppose the schema converts a name to uppercase and supplies a default value for `options`.
+
+| Read from the interruption | Example value |
+| --- | --- |
+| `interruption.arguments` (raw JSON string for this function call) | `'{"name":"alice"}'` |
+| `interruption.getPreparedArguments()` (copy of the normalized input) | `{ name: 'ALICE', options: [2] }` |
+
+Defaults and transformations can introduce sensitive values. Show only the fields the reviewer is authorized to see. The preview can be `undefined`, including for other tool types and inputs the SDK cannot safely copy. The SDK omits the preview from JSON, so `getPreparedArguments()` returns `undefined` after `RunState.fromString(...)`.
+
+The preview does not bind execution. When the run resumes, the SDK can validate the arguments again or select a different tool.
+
 ### Add input before resuming
 
 If you use a [session](/openai-agents-js/guides/sessions#handling-approvals-and-resumable-runs), wait for the paused run to finish before starting a new run with that session.
 
 Use `RunState.addInput()` when new user input arrives while a run is paused and should be admitted before the next resumed model call. Add the input before resolving approvals and passing the same state back to `Runner.run()`. The staged input is part of the serialized state, so it survives `toString()` / `fromString()` even if unresolved approvals or local tool work delay that model call.
+
+For a running agent, use a [live input queue](/openai-agents-js/guides/running-agents#send-input-to-a-running-agent). If the model requested both a function tool and a handoff, you can stage input before deciding the approval even when the tool would normally end the run. The handoff takes precedence. The next agent to call the model can receive the update. The pending tool arguments and approval stay unchanged.
 
 Read `state.pendingInput` to inspect a cloned snapshot of the staged items, or call `state.clearPendingInput()` before resuming to remove all of them. `addInput()` accepts either a string or an array of input items. It raises a `UserError` when the state cannot safely reach another model call, such as a terminal state, a state with no remaining turns, or an interruption whose tool result may end the run.
 
@@ -97,7 +112,9 @@ The human-in-the-loop flow is designed to be interruptible for longer periods of
 
 You can serialize the state using `result.state.toString()` (or `JSON.stringify(result.state)`) and resume later on by passing the serialized state into `RunState.fromString(agent, serializedState)` where `agent` is the instance of the agent that triggered the overall run.
 
-Output guardrails impose a stricter resume boundary when an approved function-tool result can become the run's final output. The current `RunState` schema records exact current-response generated-item ownership when the SDK can prove it, so supported output-bearing partial approval checkpoints can round-trip through serialized state. The SDK validates that ownership before further model, tool, or session side effects. Older snapshots and checkpoints with missing, invalid, or ambiguous ownership still fail closed with a `UserError`. Start a new run from safe input when this happens. Rebuild the same agent graph and preserve the original `toolUseBehavior`; do not work around an ownership error by replaying raw items.
+Output guardrails impose a stricter resume boundary when an approved function-tool result can become the run's final output. The current `RunState` schema records exact current-response generated-item ownership when the SDK can prove it, so supported output-bearing partial approval checkpoints can round-trip through serialized state. The SDK validates that ownership before further model, tool, or session side effects. Older snapshots and checkpoints with missing, invalid, or ambiguous ownership still fail closed with a `UserError`. Check external tool effects before starting a new run from safe input when this happens. Rebuild the same agent graph and preserve the original `toolUseBehavior`; do not work around an ownership error by replaying raw items.
+
+If a resumed session write fails after a tool completes, follow the [session recovery steps](/openai-agents-js/guides/sessions#handling-approvals-and-resumable-runs) before issuing another approval. Check [reader compatibility](/openai-agents-js/guides/release#upgrading-from-0250) when workers run different SDK versions.
 
 When `RunState` is serialized, the SDK records stable agent identities for the handoff and `Agent.asTool()` graph. This lets paused runs resume even when distinct agents share the same `name`, as long as the process that resumes the run rebuilds the same agent graph.
 

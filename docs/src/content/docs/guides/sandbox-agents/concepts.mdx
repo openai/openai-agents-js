@@ -243,7 +243,7 @@ If you also need file-level sharing rules, combine users with manifest groups an
 For UnixLocal and Docker, the `SnapshotSpec` you pass as `sandbox.snapshot` controls how the client saves workspace files when it serializes session state. A fresh session starts from the manifest by default.
 
 - A local snapshot uses a new directory and ID for each save. `baseDir` selects the parent directory.
-- A remote snapshot uses a store supplied by your application. If you specify an `id`, the client passes it to the store when saving. Reusing an ID alone can overwrite saved files without loading them first.
+- A remote snapshot uses a store supplied by your application. If you specify an `id`, the client passes it to the store when saving. Reusing an ID alone can overwrite saved files without loading them first. To load the saved files when creating a new UnixLocal or Docker sandbox, set `restoreOnCreate: true` alongside `id` in the remote snapshot settings.
 
 To recover saved files, [resume from session state](#resume-from-session-state). Mounted and ephemeral paths are excluded from snapshots. Keep these paths and their contents out of workspace archives you restore. If the workspace root itself is ephemeral, use only an empty archive.
 

@@ -28,6 +28,7 @@ Most applications only need a few properties:
 | Rich run items with agent/tool/handoff metadata | `newItems` |
 | The agent that should usually handle the next user turn | `lastAgent` or `activeAgent` |
 | OpenAI Responses API chaining with `previousResponseId` | `lastResponseId` |
+| A pause requested by the model | `checkpointReason` and `state` |
 | Pending approvals and a resumable snapshot | `interruptions` and `state` |
 | App context, approvals, usage, and nested agent-tool input | `runContext` |
 | Metadata about the current nested `Agent.asTool()` invocation, for example inside `customOutputExtractor` | `agentToolInvocation` |
@@ -49,7 +50,7 @@ The SDK still applies `outputType` when you read `finalOutput`. For structured o
 
 If you configure [output guardrails](/openai-agents-js/guides/guardrails#output-guardrails), the SDK also applies `outputType` before calling them. A parsing or validation error can cause the run to fail before the guardrails execute.
 
-For a [streamed run](#streamed-results), await `stream.completed` and check for cancellation or pending approvals before you read `finalOutput`. A run that pauses for approval can end without a final output.
+For a [streamed run](#streamed-results), await `stream.completed` and check for cancellation, a model checkpoint, or pending approvals before you read `finalOutput`. A run that pauses for approval can end without a final output.
 
 If you are using handoffs with different output types, you should use the `Agent.create()` method instead of the `new Agent()` constructor to create your agents.
 
@@ -104,7 +105,7 @@ In practice:
 `newItems` gives you the richest view of what happened during the run. Common item types are:
 
 - [`RunMessageOutputItem`](/openai-agents-js/openai/agents/classes/runmessageoutputitem) for assistant messages.
-- [`RunInputItem`](/openai-agents-js/openai/agents/classes/runinputitem) for input admitted from `RunState.pendingInput` while resuming a run.
+- [`RunInputItem`](/openai-agents-js/openai/agents/classes/runinputitem) for input admitted from a live queue or staged with `RunState.addInput()`.
 - [`RunReasoningItem`](/openai-agents-js/openai/agents/classes/runreasoningitem) for reasoning items.
 - [`RunToolSearchCallItem`](/openai-agents-js/openai/agents/classes/runtoolsearchcallitem) and [`RunToolSearchOutputItem`](/openai-agents-js/openai/agents/classes/runtoolsearchoutputitem) for Responses tool-search requests and the loaded tool definitions they return.
 - [`RunToolCallItem`](/openai-agents-js/openai/agents/classes/runtoolcallitem) and [`RunToolCallOutputItem`](/openai-agents-js/openai/agents/classes/runtoolcalloutputitem) for tool calls and their results.
@@ -126,6 +127,8 @@ The `lastAgent` property contains the last agent that ran. This is often the bes
 In streaming mode, `currentAgent` tells you which agent is currently active while the run is still in progress.
 
 ### Interruptions and resumable state
+
+Check `result.checkpointReason` even when `interruptions` is empty. For example, `'reasoning_deadline_exceeded'` means the model paused without a final answer. Use the [deadline renewal flow](/openai-agents-js/guides/models#persistent-reasoning) to continue.
 
 If a tool needs approval, the run pauses and `interruptions` contains the pending [`RunToolApprovalItem`](/openai-agents-js/openai/agents/classes/runtoolapprovalitem)s. This can include approvals raised by direct tools, by tools reached after a handoff, or by nested `agent.asTool()` runs.
 
@@ -208,6 +211,8 @@ If one guardrail fails to execute, results from sibling guardrails that complete
 During streaming, the SDK updates usage as it processes each `response_done` event. If the stream disconnects before that event and the model reports no usage for the failed request, both the totals and `requestUsageEntries` can omit that request. If a later read fails after the SDK processes the event, the recorded usage remains available even when `result.completed` rejects.
 
 When the runner records usage for a successful retry, `usage.requests` includes earlier failed attempts. For each earlier attempt that reported no usage, `requestUsageEntries` shows zero tokens. In this case, the actual token count is unknown.
+
+When OpenAI reports input and output token counts but omits the total, the SDK derives the total from those counts. Use `rawUsage` if you need to distinguish provider values from normalized counts.
 
 A completed streamed or non-streamed Chat Completions call counts as one request even when the provider omits its usage object. In that case, token totals remain zero because the provider did not report them.
 

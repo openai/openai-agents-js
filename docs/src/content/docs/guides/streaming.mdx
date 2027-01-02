@@ -23,7 +23,9 @@ Pass `{ stream: true }` to `run()` or `Runner.run()`. The returned `stream` impl
 
 A single run can produce several assistant messages. For example, an agent might write a message before handing off to a specialist. The stream can include text from both agents. A `message_output_created` event marks one message, and the run can continue.
 
-If your chat needs only the final answer, await `stream.completed`. Check `stream.cancelled` and `stream.interruptions` before displaying `stream.finalOutput`.
+If your chat needs only the final answer, await `stream.completed`. Check `stream.cancelled`, `stream.interruptions`, and `stream.checkpointReason` before displaying `stream.finalOutput`.
+
+With [live input](/openai-agents-js/guides/running-agents#send-input-to-a-running-agent), a correction can interrupt a model request while the run continues. Treat earlier text as a draft. A [reasoning deadline](/openai-agents-js/guides/models#persistent-reasoning) can also end the stream with progress messages and a resumable state.
 
 <Code
   lang="typescript"
@@ -199,7 +201,7 @@ If you abort an OpenAI request before the first model event, `stream.completed` 
 
 If `stream.completed` resolves after cancellation, you can continue the unfinished turn. After an early `APIUserAbortError`, resuming can count as another turn. With `maxTurns: 1`, the runner can throw `MaxTurnsExceededError` before sending another request.
 
-Before you resume, check for side effects. The server may have received the first request, and resuming can send another one.
+Before you resume, check for side effects and [completed tool turns in the session](/openai-agents-js/guides/sessions#handling-approvals-and-resumable-runs). The server may have received the first request, and resuming can send another one.
 
 To resume, pass `stream.state` to `run()` with the same agent and, if you use one, the same `session`. Don't append the user message again. The state retains any `conversationId` or `previousResponseId`.
 

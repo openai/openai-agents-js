@@ -140,6 +140,8 @@ Computer calls without pending checks do not invoke this callback. To collect a 
 
 #### Shell tool specifics
 
+Use [agent skills](/openai-agents-js/guides/skills) to let the model read procedures without a shell. To make files available to commands in a shell environment, configure skills on that environment.
+
 `shellTool()` has two modes:
 
 - Local mode: provide `shell`, and optionally `environment: { type: 'local', skills }` plus `needsApproval` and `onApproval` for automatic approval handling.

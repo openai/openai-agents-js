@@ -3,6 +3,14 @@ title: Release process
 description: Learn how we version and release the SDK and recent changes.
 ---
 
+## Upgrading from 0.25.0
+
+- **Check model defaults.** The default OpenAI model changes from `gpt-5.6-luna` to `gpt-6-luna`. The SDK normally leaves Responses reasoning effort to the API. Set `OPENAI_DEFAULT_MODEL=gpt-5.6-luna` to keep the previous model or [choose a model and effort explicitly](/openai-agents-js/guides/models#reasoning-and-verbosity).
+- **Upgrade workers that restore runs first.** Checkpoints with a skill catalog, provider records, certain resumed approvals, or input filter receipts can require a reader for `RunState` schema `1.29`. Keep the same agent graph and [skill packages](/openai-agents-js/guides/skills#resume-and-inspect-a-run) available on each worker. Keep the [live input queue](/openai-agents-js/guides/running-agents#resume-or-recover-a-queue) or its remote run ID separately.
+- **Check why a run stopped.** If you enable [persistent reasoning](/openai-agents-js/guides/models#persistent-reasoning), check `checkpointReason` as well as `interruptions`. A deadline can pause the run with no pending approvals.
+- **Review session recovery.** Before repeating an action after cancellation or a turn limit, check [completed tool results](/openai-agents-js/guides/sessions#handling-approvals-and-resumable-runs). Even forced [manual compaction](/openai-agents-js/guides/sessions#manual-compaction-for-low-latency-streaming) now skips history with pending function results or hosted MCP approval responses.
+- **Review [sandbox snapshot settings](/openai-agents-js/guides/sandbox-agents/clients#resume-and-snapshots).** The runner now honors client and per-run snapshot settings when creating UnixLocal and Docker sessions. A remote snapshot ID is save-only by default. A fresh run can overwrite the snapshot without reading it first. Set `restoreOnCreate: true` to load the saved files when available. Use a separate ID for each workspace. Docker needs a snapshot to restore files from serialized state, so avoid `noop` if you plan to resume from JSON.
+
 ## Versioning
 
 The project follows a slightly modified version of semantic versioning using the form `0.Y.Z`. The leading `0` indicates the SDK is still evolving rapidly. Increment the components as follows:

@@ -24,6 +24,9 @@ const [extensionsStarlightTypeDoc, extensionsTypeDocSidebarGroup] =
 const [a2aStarlightTypeDoc, a2aTypeDocSidebarGroup] =
   createStarlightTypeDocPlugin();
 
+const [sqliteTypeDoc, sqliteSidebarGroup] = createStarlightTypeDocPlugin();
+const [redisTypeDoc, redisSidebarGroup] = createStarlightTypeDocPlugin();
+
 const typeDocConfig = {
   useCodeBlocks: true,
   parametersFormat: 'htmlTable',
@@ -85,6 +88,28 @@ const plugins = [
     output: 'openai/agents-extensions/a2a',
     tsconfig: '../packages/agents-extensions/tsconfig.json',
     typeDoc: { ...typeDocConfig, name: '@openai/agents-extensions/a2a' },
+  }),
+  sqliteTypeDoc({
+    sidebar: { label: '@openai/agents-extensions/run-input-queue/sqlite' },
+    entryPoints: [
+      '../packages/agents-extensions/src/run-input-queue/sqlite.ts',
+    ],
+    output: 'openai/agents-extensions/run-input-queue/sqlite',
+    tsconfig: '../packages/agents-extensions/tsconfig.json',
+    typeDoc: {
+      ...typeDocConfig,
+      name: '@openai/agents-extensions/run-input-queue/sqlite',
+    },
+  }),
+  redisTypeDoc({
+    sidebar: { label: '@openai/agents-extensions/run-input-queue/redis' },
+    entryPoints: ['../packages/agents-extensions/src/run-input-queue/redis.ts'],
+    output: 'openai/agents-extensions/run-input-queue/redis',
+    tsconfig: '../packages/agents-extensions/tsconfig.json',
+    typeDoc: {
+      ...typeDocConfig,
+      name: '@openai/agents-extensions/run-input-queue/redis',
+    },
   }),
   starlightLlmsTxt({
     projectName: 'OpenAI Agents SDK (TypeScript)',
@@ -353,6 +378,10 @@ const sidebar = [
         },
       },
       {
+        label: 'Skills / Plugins',
+        link: '/guides/skills',
+      },
+      {
         label: 'Model Context Protocol (MCP)',
         link: '/guides/mcp',
         translations: {
@@ -483,7 +512,12 @@ const sidebar = [
         label: '@openai/agents-extensions',
         collapsed: true,
         // Add the generated public sidebar group to the sidebar.
-        items: [extensionsTypeDocSidebarGroup, a2aTypeDocSidebarGroup],
+        items: [
+          extensionsTypeDocSidebarGroup,
+          a2aTypeDocSidebarGroup,
+          sqliteSidebarGroup,
+          redisSidebarGroup,
+        ],
       },
     ],
   },
