@@ -5216,6 +5216,113 @@ describe('sandbox runner integration', () => {
   }
 
   it.each([
+    { stream: false, partial: true, separateStores: false },
+    { stream: true, partial: false, separateStores: false },
+    { stream: false, partial: false, separateStores: true },
+  ])(
+    'checks sibling snapshot sources before approval resume (stream=$stream, partial=$partial, separateStores=$separateStores)',
+    async ({ stream, partial, separateStores }) => {
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const store = new InMemoryRemoteSnapshotStore();
+      const other = new InMemoryRemoteSnapshotStore();
+      const sandbox = (workspaceBaseDir: string, target = store) => ({
+        client: new UnixLocalSandboxClient({ workspaceBaseDir }),
+        snapshot: { type: 'remote' as const, store: target, id: 'project' },
+      });
+      const names = ['alpha', 'beta'];
+      const started = vi.fn();
+      const parent = (beta?: SandboxRunConfig) =>
+        new Agent({
+          name: 'Parent',
+          tools: names.map((name) => {
+            const child = approvalReader(name, name + '-note');
+            child.on('agent_tool_start', started);
+            return child.asTool({
+              toolName: name,
+              toolDescription: 'Read the note.',
+              onStream: stream ? () => {} : undefined,
+              runOptions:
+                name === 'beta' && beta ? { sandbox: beta } : undefined,
+            });
+          }),
+          model: new ScriptedModel([
+            // A repeated call ID still represents just one pending owner.
+            (separateStores ? ['alpha', 'alpha', 'beta'] : names).map((name) =>
+              functionCall(name, { input: 'Read' }, { callId: name }),
+            ),
+          ]),
+          toolUseBehavior: 'stop_on_first_tool',
+        });
+      // Separate stores reproduce the two identical saved IDs from v0.25.0.
+      const pause = await run(parent(sandbox(first, other)), 'Go', {
+        sandbox: sandbox(first),
+      });
+      expect(pause.interruptions).toHaveLength(2);
+      const saved = pause.state.toString();
+      await rm(first, { recursive: true });
+      const agent = parent(separateStores ? sandbox(root, other) : undefined);
+      const state = await RunState.fromString(agent, saved);
+      for (const item of state.getInterruptions()) {
+        if (
+          !partial ||
+          (item.rawItem.type === 'function_call' &&
+            item.rawItem.callId === 'read-beta')
+        )
+          state.approve(item);
+      }
+      const resumed = sandbox(root);
+      const resume = vi.spyOn(resumed.client, 'resume');
+      const archive = await store.load({ id: 'project' });
+      const load = vi.spyOn(store, 'load');
+      const save = vi.spyOn(store, 'save');
+      const remove = vi.spyOn(store, 'delete');
+      const finish = async (session?: SandboxRunConfig['session']) => {
+        const options = {
+          sandbox: { ...resumed, session },
+          toolExecution: partial
+            ? { maxFunctionToolConcurrency: 1 }
+            : undefined,
+        };
+        const result = stream
+          ? await run(agent, state, { ...options, stream: true })
+          : await run(agent, state, options);
+        if ('completed' in result) await result.completed;
+        return result.newItems
+          .filter((item) => item.type === 'tool_call_output_item')
+          .map((item) => item.output);
+      };
+      if (separateStores) {
+        expect(await finish()).toEqual([
+          expect.stringContaining('alpha-note'),
+          expect.stringContaining('beta-note'),
+        ]);
+        return;
+      }
+      const conflict =
+        /same remote snapshot.*Start a new run with distinct snapshots/;
+      await expect(finish()).rejects.toThrow(conflict);
+      // A failed attempt must not consume either pending owner.
+      if (partial) {
+        await expect(finish()).rejects.toThrow(conflict);
+        // Preserved SDK sessions are adopted before a provided session.
+        const session = await resumed.client.create();
+        try {
+          await expect(finish(session)).rejects.toThrow(conflict);
+        } finally {
+          await session.close();
+        }
+      }
+      expect(resume).not.toHaveBeenCalled();
+      expect(started).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect(await store.load({ id: 'project' })).toEqual(archive);
+    },
+  );
+
+  it.each([
     { stream: false, partial: false },
     { stream: true, partial: false },
     { stream: false, partial: true },

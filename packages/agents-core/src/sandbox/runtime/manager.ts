@@ -86,7 +86,7 @@ import {
   type ParentSnapshots,
   SnapshotIdConflictError,
   liveSnapshotSpec,
-  snapshotSpecForResume,
+  resumeSnapshotSpec,
   snapshotSpecForSave,
   type SnapshotClient,
   type SnapshotPublication,
@@ -391,7 +391,7 @@ export class SandboxRuntimeManager<TContext> {
         sources.push({ store: spec.store, id: saved.id });
     }
     const retainedSpec = retained.size
-      ? this.resumeSnapshotSpec(client)
+      ? resumeSnapshotSpec(client, config)
       : undefined;
     if (retainedSpec?.type === 'remote') {
       for (const id of retained)
@@ -433,19 +433,12 @@ export class SandboxRuntimeManager<TContext> {
     };
   }
 
-  private resumeSnapshotSpec(client?: SnapshotClient) {
-    return client?.[snapshotSpecForResume]?.(
-      this.sandboxConfig?.snapshot ??
-        (this.sandboxConfig?.options?.snapshot as SnapshotSpec | undefined),
-    );
-  }
-
   private checkSnapshotForResume(
     client: SnapshotClient,
     state: SandboxSessionState,
   ) {
     if (!this.reservedSnapshots || state.snapshot?.type !== 'remote') return;
-    const spec = this.resumeSnapshotSpec(client);
+    const spec = resumeSnapshotSpec(client, this.sandboxConfig);
     if (
       spec?.type === 'remote' &&
       this.reservedSnapshots(spec.store, state.snapshot.id, 'resume')

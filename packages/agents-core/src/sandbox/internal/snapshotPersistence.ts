@@ -1,5 +1,5 @@
 import type { RemoteSnapshotStore, SnapshotSpec } from '../snapshot';
-import type { SandboxClient } from '../client';
+import type { SandboxClient, SandboxRunConfig } from '../client';
 import { SandboxConfigError } from '../errors';
 import type { LocalSandboxSnapshotSpec } from '../sandboxes/types';
 import type { SandboxSessionLike, SandboxSessionState } from '../session';
@@ -65,6 +65,15 @@ export type SnapshotClient = SandboxClient & {
     state: SandboxSessionState,
   ): LocalSandboxSnapshotSpec | null;
 };
+
+export function resumeSnapshotSpec(
+  client: SnapshotClient | undefined,
+  config?: SandboxRunConfig,
+) {
+  return client?.[snapshotSpecForResume]?.(
+    config?.snapshot ?? (config?.options?.snapshot as SnapshotSpec | undefined),
+  );
+}
 
 export function assertDistinctSnapshotIds(
   client: SnapshotClient,

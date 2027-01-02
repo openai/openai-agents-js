@@ -8,11 +8,13 @@ import type {
   ToolCallDetails,
 } from './tool';
 import type { RunContext } from './runContext';
+import type { SandboxRunConfig } from './sandbox/client';
 import type { RunState } from './runState';
 import type { ToolRunFunction } from './runner/types';
 
 type ChildState = RunState<any, any>;
 type AgentToolHandoffConfig = {
+  resumeSandbox: (parent?: SandboxRunConfig) => SandboxRunConfig | undefined;
   checkDeadline: () => void;
   checksHandoffs: () => boolean;
   resumeContext: (
