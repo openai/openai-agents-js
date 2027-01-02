@@ -47,7 +47,8 @@ export function truncateOutput(
   }
 
   const maxBytes = Math.max(0, maxOutputTokens) * APPROX_BYTES_PER_TOKEN;
-  const outputBytes = byteLength(output);
+  const source = new TextEncoder().encode(output);
+  const outputBytes = source.byteLength;
   if (outputBytes <= maxBytes) {
     return { text: output };
   }
@@ -57,22 +58,22 @@ export function truncateOutput(
   const fullMarker = formatTruncationMarker(originalTokenCount);
   let lineCountPrefix = `Total output lines: ${totalLines}\n\n`;
   let preservedNotice = getPreservedLeadingNotice(output);
-  const body = preservedNotice ? output.slice(preservedNotice.length) : output;
+  // The ASCII process notice stays separate from the body even if it cannot fit.
+  const body = source.subarray(preservedNotice.length);
+  const markerBytes = byteLength(fullMarker);
 
-  if (byteLength(preservedNotice) > maxBytes) {
+  if (preservedNotice.length > maxBytes) {
     preservedNotice = '';
   }
   if (
-    byteLength(lineCountPrefix) +
-      byteLength(preservedNotice) +
-      byteLength(fullMarker) >
+    byteLength(lineCountPrefix) + preservedNotice.length + markerBytes >
     maxBytes
   ) {
     lineCountPrefix = '';
   }
 
-  const prefixBytes = byteLength(lineCountPrefix) + byteLength(preservedNotice);
-  if (prefixBytes + byteLength(fullMarker) > maxBytes) {
+  const prefixBytes = byteLength(lineCountPrefix) + preservedNotice.length;
+  if (prefixBytes + markerBytes > maxBytes) {
     return {
       text: `${lineCountPrefix}${preservedNotice}${truncateUtf8(
         fullMarker,
@@ -82,10 +83,9 @@ export function truncateOutput(
     };
   }
 
-  const bodyBudget = maxBytes - prefixBytes - byteLength(fullMarker);
+  const bodyBudget = maxBytes - prefixBytes - markerBytes;
   const truncatedBody = truncateWithByteBudget(body, bodyBudget);
-  const retainedBytes =
-    byteLength(preservedNotice) + truncatedBody.retainedBytes;
+  const retainedBytes = preservedNotice.length + truncatedBody.retainedBytes;
   const marker = formatTruncationMarker(
     approximateTokenCountFromBytes(outputBytes - retainedBytes),
   );
@@ -128,57 +128,27 @@ export function elapsedSeconds(start: number): number {
 }
 
 function truncateWithByteBudget(
-  output: string,
+  bytes: Uint8Array,
   maxBytes: number,
 ): { prefix: string; suffix: string; retainedBytes: number } {
   const leftBudget = Math.floor(maxBytes / 2);
   const rightBudget = maxBytes - leftBudget;
-  const totalBytes = byteLength(output);
-  const tailStartTarget = Math.max(0, totalBytes - rightBudget);
-  let prefixEnd = 0;
-  let suffixStart = totalBytes;
-  let suffixStarted = false;
-  let byteIndex = 0;
+  const totalBytes = bytes.byteLength;
 
-  for (const character of output) {
-    const codePoint = character.codePointAt(0)!;
-    const characterBytes =
-      codePoint <= 0x7f
-        ? 1
-        : codePoint <= 0x7ff
-          ? 2
-          : codePoint <= 0xffff
-            ? 3
-            : 4;
-    const characterEnd = byteIndex + characterBytes;
-    if (characterEnd <= leftBudget) {
-      prefixEnd = characterEnd;
-      byteIndex = characterEnd;
-      continue;
-    }
-
-    if (byteIndex >= tailStartTarget) {
-      if (!suffixStarted) {
-        suffixStart = byteIndex;
-        suffixStarted = true;
-      }
-      byteIndex = characterEnd;
-      continue;
-    }
-
-    byteIndex = characterEnd;
+  // Move each cut toward the retained end past UTF-8 continuation bytes.
+  let prefixEnd = Math.min(leftBudget, totalBytes);
+  while (prefixEnd < totalBytes && (bytes[prefixEnd] & 0xc0) === 0x80) {
+    prefixEnd--;
+  }
+  let suffixStart = Math.max(prefixEnd, Math.ceil(totalBytes - rightBudget));
+  while (suffixStart < totalBytes && (bytes[suffixStart] & 0xc0) === 0x80) {
+    suffixStart++;
   }
 
-  if (suffixStart < prefixEnd) {
-    suffixStart = prefixEnd;
-  }
-
-  const bytes = new TextEncoder().encode(output);
-  const prefix = new TextDecoder().decode(bytes.slice(0, prefixEnd));
-  const suffix = new TextDecoder().decode(bytes.slice(suffixStart));
+  const decoder = new TextDecoder();
   return {
-    prefix,
-    suffix,
+    prefix: decoder.decode(bytes.subarray(0, prefixEnd)),
+    suffix: decoder.decode(bytes.subarray(suffixStart)),
     retainedBytes: prefixEnd + totalBytes - suffixStart,
   };
 }
