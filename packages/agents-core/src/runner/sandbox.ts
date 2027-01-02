@@ -1,4 +1,5 @@
 import type { StreamedRunResult } from '../result';
+import { ChildCheckpointError } from './providerRecords';
 import { hasCommittedAgentToolOutcome } from './agentToolStream';
 import type { SnapshotPublication } from '../sandbox/internal/snapshotPersistence';
 import type { Agent, AgentOutputType } from '../agent';
@@ -243,6 +244,7 @@ export class SandboxRunCleanupError extends AggregateError {
     super([primary, cleanup], 'The run and sandbox cleanup both failed.', {
       cause: primary,
     });
+    ChildCheckpointError.registerSandboxCleanupError(this);
   }
 }
 

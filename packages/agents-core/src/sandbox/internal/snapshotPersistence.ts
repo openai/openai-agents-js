@@ -13,7 +13,7 @@ export const parentSnapshotsKey = Symbol.for(
 export type ParentSnapshots = (
   store: RemoteSnapshotStore,
   id: string,
-  state: object,
+  state: object | 'resume',
   previousId?: string,
 ) => boolean;
 

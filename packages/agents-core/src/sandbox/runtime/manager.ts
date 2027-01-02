@@ -1,3 +1,4 @@
+import { ChildCheckpointError } from '../../runner/providerRecords';
 import { cooperativeSignal } from '../../runner/cooperativeCancellation';
 import { refreshPreparedAgentTools } from '../../agentToolConfiguration';
 import type { Agent, AgentOutputType } from '../../agent';
@@ -47,7 +48,7 @@ import { isDefaultRemoteMountCommandAllowlist } from '../shared/remoteMountComma
 import { serializeManifestEnvironment } from '../shared/environment';
 import { stableJsonStringify } from '../shared/stableJson';
 import { SandboxMemoryStorage } from '../memory/storage';
-import type { SnapshotSpec } from '../snapshot';
+import type { RemoteSnapshotStore, SnapshotSpec } from '../snapshot';
 import {
   getOrCreateSandboxMemoryGenerationManager,
   type SandboxMemoryAgentRunner,
@@ -173,7 +174,7 @@ const pendingAdoptedStarts = new WeakSet<SandboxSessionLike>();
 
 export class SandboxRuntimeManager<TContext> {
   private readonly sandboxConfig?: SandboxRunConfig;
-  private readonly parentSnapshots?: ParentSnapshots;
+  private reservedSnapshots?: ParentSnapshots;
   private readonly workspaceScope: SandboxWorkspaceScope;
   private readonly traceIncludeSensitiveData: boolean;
   private readonly runState?: RunState<
@@ -231,7 +232,7 @@ export class SandboxRuntimeManager<TContext> {
     runState?: RunState<TContext, Agent<TContext, AgentOutputType>>;
   }) {
     this.sandboxConfig = args.sandboxConfig;
-    this.parentSnapshots = args.parentSnapshots;
+    this.reservedSnapshots = args.parentSnapshots;
     this.traceIncludeSensitiveData = args.traceIncludeSensitiveData ?? true;
     this.workspaceScope = new SandboxWorkspaceScope(args.sandboxConfig?.cwd);
     this.runState = args.runState;
@@ -351,7 +352,7 @@ export class SandboxRuntimeManager<TContext> {
 
   /** @internal */
   snapshotsForAgentTool(): ParentSnapshots | undefined {
-    const inherited = this.parentSnapshots;
+    const inherited = this.reservedSnapshots;
     const config = this.sandboxConfig;
     const client: SnapshotClient | undefined = config?.client;
     const sessions = new Set(this.sessionsByAgentKey.values());
@@ -374,12 +375,45 @@ export class SandboxRuntimeManager<TContext> {
       }
     }
     if (!sessions.size && !retained.size) return inherited;
+
+    // A timed-out tool can still be deserializing when the parent saves
+    // under a new ID. Keep the original sources separate from live writes.
+    const sources: { store: RemoteSnapshotStore; id: string }[] = [];
+    const sessionSpec = (session: SandboxSessionLike) =>
+      client
+        ? client[snapshotSpecForSave]?.(session.state)
+        : liveSnapshotSpec(session.state);
+    for (const session of sessions) {
+      const saved = session.state.snapshot;
+      if (saved?.type !== 'remote') continue;
+      const spec = sessionSpec(session);
+      if (spec?.type === 'remote')
+        sources.push({ store: spec.store, id: saved.id });
+    }
+    const retainedSpec = retained.size
+      ? this.resumeSnapshotSpec(client)
+      : undefined;
+    if (retainedSpec?.type === 'remote') {
+      for (const id of retained)
+        sources.push({ store: retainedSpec.store, id });
+    }
+
     return (store, id, state, previousId) => {
+      if (state === 'resume') {
+        if (
+          !sources.some((source) => source.store === store && source.id === id)
+        )
+          return inherited?.(store, id, state) ?? false;
+        // An unnamed recovery save must not retire the conflicting archive.
+        const reserved = this.reservedSnapshots;
+        this.reservedSnapshots = (target, key, ...args) =>
+          (target === store && key === id) ||
+          (reserved?.(target, key, ...args) ?? false);
+        return true;
+      }
       for (const session of sessions) {
         if (session.state === state) continue;
-        const spec = client
-          ? client[snapshotSpecForSave]?.(session.state)
-          : liveSnapshotSpec(session.state);
+        const spec = sessionSpec(session);
         const saved = session.state.snapshot;
         if (
           spec?.type === 'remote' &&
@@ -388,21 +422,36 @@ export class SandboxRuntimeManager<TContext> {
         )
           return true;
       }
-      if (retained.size) {
-        const spec = client?.[snapshotSpecForResume]?.(
-          config?.snapshot ??
-            (config?.options?.snapshot as SnapshotSpec | undefined),
-        );
-        if (
-          spec?.type === 'remote' &&
-          spec.store === store &&
-          (retained.has(id) || spec.id === id)
-        )
-          return true;
-      }
+      if (
+        retainedSpec?.type === 'remote' &&
+        retainedSpec.store === store &&
+        (retained.has(id) || retainedSpec.id === id)
+      )
+        return true;
       // Only claim an inherited destination if this parent permits the write.
       return inherited?.(store, id, state, previousId) ?? false;
     };
+  }
+
+  private resumeSnapshotSpec(client?: SnapshotClient) {
+    return client?.[snapshotSpecForResume]?.(
+      this.sandboxConfig?.snapshot ??
+        (this.sandboxConfig?.options?.snapshot as SnapshotSpec | undefined),
+    );
+  }
+
+  private checkSnapshotForResume(
+    client: SnapshotClient,
+    state: SandboxSessionState,
+  ) {
+    if (!this.reservedSnapshots || state.snapshot?.type !== 'remote') return;
+    const spec = this.resumeSnapshotSpec(client);
+    if (
+      spec?.type === 'remote' &&
+      this.reservedSnapshots(spec.store, state.snapshot.id, 'resume')
+    ) {
+      throw new ChildCheckpointError('sandbox');
+    }
   }
 
   /** @internal */
@@ -1339,6 +1388,7 @@ export class SandboxRuntimeManager<TContext> {
         }
         continue;
       }
+      this.checkSnapshotForResume(client, serializedState);
       const rejectedLiveEntry =
         await this.prepareRejectedLiveSessionReplacement(client, liveDecision);
       let session = await readSandboxCheckpoint(entry, () =>
@@ -1951,6 +2001,7 @@ export class SandboxRuntimeManager<TContext> {
       return undefined;
     }
 
+    this.checkSnapshotForResume(client, serializedState);
     const rejectedLiveEntry = await this.prepareRejectedLiveSessionReplacement(
       client,
       liveDecision,
@@ -2718,7 +2769,7 @@ export class SandboxRuntimeManager<TContext> {
           this.sandboxConfig?.options,
         ),
       clientOptions: this.sandboxConfig?.options,
-      parentSnapshots: this.parentSnapshots,
+      parentSnapshots: this.reservedSnapshots,
       snapshotPublication: args.snapshotPublication,
       includeOwnedSessions: args.preservedOwnedKeys !== undefined,
       unstartedSessions: pendingAdoptedStarts,
