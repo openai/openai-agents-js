@@ -14,7 +14,11 @@ import {
   type SessionPersistenceOptions,
 } from './sessionPersistence';
 import logger, { logToolActionWarning } from '../logger';
-import { rehydrateProcessedResponseTools, type RunState } from '../runState';
+import {
+  needsSnapshotToolRehydration,
+  rehydrateProcessedResponseTools,
+  type RunState,
+} from '../runState';
 import { failedSandboxSaves } from '../sandbox/runtime/sessionState';
 import type { SandboxRuntimeManager } from '../sandbox/runtime';
 import type { SandboxMemoryAgentRunner } from '../sandbox/memory/generation';
@@ -91,6 +95,7 @@ export async function prepareSandboxInterruptedTurnResume<
     ) ||
     resumedPreservedSessions ||
     pendingToolRehydration.has(response) ||
+    response.functions.some(needsSnapshotToolRehydration) ||
     needsNativeWorkspacePreparation(state);
   if (force || requiresExecutionToolRehydration) {
     pendingToolRehydration.add(response);

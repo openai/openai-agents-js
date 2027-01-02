@@ -982,6 +982,7 @@ export class Agent<
     const resumeContext = (
       context: RunContext<TContext> | undefined,
       runContext: RunContext<TContext>,
+      preparedContext?: RunContext<TContext>,
     ) => {
       const contextStrategy = resumeState?.contextStrategy ?? 'merge';
       if (contextStrategy === 'preferSerialized') return {};
@@ -994,6 +995,16 @@ export class Agent<
         });
         runContext._replaceApprovalState(merged);
       }
+      if (preparedContext) {
+        // The caller can change a default after preparation. Import this
+        // checkpoint with the same precedence as an ordinary serialized run.
+        runContext._mergeApprovalState(preparedContext, {
+          preserveCurrentDefault: true,
+        });
+        if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
+          runContext.toolInput = preparedContext.toolInput;
+        }
+      }
       return { contextOverride: runContext, contextStrategy };
     };
     const restore = async (
@@ -1003,7 +1014,11 @@ export class Agent<
       parentRequests: readonly RunToolApprovalItem[],
       prepared?: RunState<TContext, TAgent>,
     ) => {
-      const { contextStrategy } = resumeContext(context, runContext);
+      const { contextStrategy } = resumeContext(
+        context,
+        runContext,
+        prepared?._context,
+      );
       if (!contextStrategy) {
         return (
           prepared ??
@@ -1013,14 +1028,6 @@ export class Agent<
         );
       }
       if (prepared) {
-        // The caller can change a default after preparation. Import this
-        // checkpoint with the same precedence as an ordinary serialized run.
-        runContext._mergeApprovalState(prepared._context, {
-          preserveCurrentDefault: true,
-        });
-        if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
-          runContext.toolInput = prepared._context.toolInput;
-        }
         prepared._context = runContext;
         return prepared;
       }
@@ -1284,10 +1291,11 @@ export class Agent<
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,
-      resumeContext: (context, input) =>
+      resumeContext: (context, input, preparedContext) =>
         resumeContext(
           context,
           resolveContext(context, input)._cloneForRunStateDeserialization(),
+          preparedContext,
         ),
       restore: (serialized, context, input, parentRequests) =>
         restore(
