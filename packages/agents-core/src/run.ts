@@ -252,7 +252,7 @@ import {
   primaryRunError,
   SandboxRunCleanupError,
   finalizeSandboxRuntime,
-  freshSnapshotPublication,
+  namedSnapshotPublication,
   isSandboxRuntimeAgent,
   prepareSandboxInterruptedTurnResume,
   type SandboxMemoryPersistenceContext,
@@ -1632,7 +1632,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     sessionReasoningItemIds?: Set<string>,
   ): Promise<RunResult<TContext, TAgent>> {
     let snapshotPublication:
-      ReturnType<typeof freshSnapshotPublication> | undefined;
+      ReturnType<typeof namedSnapshotPublication> | undefined;
     const runResult = await withNewSpanContext(async () => {
       // if we have a saved state we use that one, otherwise we create a new one
       const isResumedState = input instanceof RunState;
@@ -2910,8 +2910,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             }
           }
         };
-        snapshotPublication = sandboxRuntime.hasFreshNamedSnapshot()
-          ? freshSnapshotPublication({
+        snapshotPublication = sandboxRuntime.hasNamedSnapshot()
+          ? namedSnapshotPublication({
               state,
               completed: !!completedResult,
               failure: completedResult ? undefined : { error: runError },
@@ -3322,7 +3322,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             streamStepItemsToRunResult(result, [
               preparedErrorOutput.deferredItem,
             ]);
-            if (live || sandboxRuntime.hasFreshNamedSnapshot()) {
+            if (live || sandboxRuntime.hasNamedSnapshot()) {
               // Let queue release and mandatory sandbox cleanup settle first.
               result._preserveQueuedItemsOnError();
               throw error;
@@ -4305,7 +4305,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 });
               if (
                 options.session &&
-                sandboxRuntime.hasFreshNamedSnapshot() &&
+                sandboxRuntime.hasNamedSnapshot() &&
                 !this.#shouldDeferInterruptedSessionItems(result.state)
               ) {
                 pendingApprovalWrite = saveApproval;
@@ -4433,8 +4433,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         (result.cancelled || !runFailure) &&
         result.state._currentStep?.type !== 'next_step_final_output';
       if (cancelledAfterDelivery) checkpointAcceptedInput(result.state);
-      const snapshotPublication = sandboxRuntime.hasFreshNamedSnapshot()
-        ? freshSnapshotPublication({
+      const snapshotPublication = sandboxRuntime.hasNamedSnapshot()
+        ? namedSnapshotPublication({
             failure: runFailure ?? sessionFailure,
             modelStreamAborted,
             callerHasState:

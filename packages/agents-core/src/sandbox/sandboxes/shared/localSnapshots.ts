@@ -182,7 +182,13 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
       type: 'remote',
       ...(saved.metadata ? { metadata: saved.metadata } : {}),
     };
-    await replaceLocalSnapshot(state, snapshot, reserved);
+    // Recovery must leave the incoming checkpoint usable. Cancellation can
+    // also arrive after save was submitted but before retiring that checkpoint.
+    if (publication && publication.disposition() !== 'rotate') {
+      state.snapshot = snapshot;
+    } else {
+      await replaceLocalSnapshot(state, snapshot, reserved);
+    }
     replaceLocalSnapshotFingerprint(state, fingerprint);
     return snapshot;
   }
