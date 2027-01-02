@@ -1,5 +1,14 @@
+import { workspaceMountCheckCommand } from '../shared/workspaceCommands';
+import {
+  withWorkspaceAccess,
+  confirmedWorkspaceExit,
+  trackWorkspaceRequest,
+} from '../shared/workspaceAccess';
+import {
+  withExclusiveSandboxStateInspection,
+  workspaceProtectedPaths,
+} from '@openai/agents-core/sandbox/internal';
 import { UserError } from '@openai/agents-core';
-import { withExclusiveSandboxStateInspection } from '@openai/agents-core/sandbox/internal';
 import {
   Manifest,
   SandboxProviderError,
@@ -487,7 +496,11 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
   async persistWorkspace(): Promise<Uint8Array> {
     return this.runWorkspaceOperation(async () => {
       if (this.state.workspacePersistence === 'snapshot') {
-        const archive = await this.persistWorkspaceViaNativeSnapshot();
+        const archive = await withWorkspaceAccess(
+          this.workspaceKey,
+          'archive',
+          () => this.persistWorkspaceViaNativeSnapshot(),
+        );
         if (archive) {
           return archive;
         }
@@ -509,6 +522,15 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     return this.runWorkspaceOperation(async () => {
       const snapshotRef = decodeNativeSnapshotRef(data);
       if (snapshotRef?.provider === 'e2b') {
+        if (this.state.manifest.mountTargets().length) {
+          throw new SandboxUnsupportedFeatureError(
+            'E2B cannot replace a mounted sandbox from a native snapshot. Use a workspace tar archive instead.',
+            { provider: 'e2b', feature: 'snapshot hydration with mounts' },
+          );
+        }
+        await withWorkspaceAccess(this.workspaceKey, 'archive', () =>
+          this.checkNativeSnapshotLayout(),
+        );
         await this.replaceSandboxFromSnapshot(snapshotRef.snapshotId);
         return;
       }
@@ -533,9 +555,13 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
       return undefined;
     }
 
+    await this.checkNativeSnapshotLayout();
     let snapshot: { snapshotId?: string };
     try {
-      snapshot = await this.sandbox.createSnapshot();
+      snapshot = await trackWorkspaceRequest(
+        this.workspaceKey,
+        this.sandbox.createSnapshot(),
+      );
     } catch (error) {
       throw new SandboxProviderError(
         'E2BSandboxClient failed to create a native workspace snapshot.',
@@ -563,8 +589,32 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     });
   }
 
+  // A checkpoint may predate a mount made through a different handle.
+  protected override get workspaceKey(): string {
+    return 'e2b:' + this.sandbox.sandboxId;
+  }
+
+  private async checkNativeSnapshotLayout(): Promise<void> {
+    const result = await this.archiveIo().runCommand(
+      workspaceMountCheckCommand(this.state.manifest.root),
+    );
+    if (result.status !== 0) {
+      throw new SandboxUnsupportedFeatureError(
+        'E2B cannot verify an unmounted workspace for a native snapshot.',
+        { provider: 'e2b', feature: 'native snapshot with unknown mounts' },
+      );
+    }
+  }
+
+  protected override activeArchiveMountPaths(): ReadonlySet<string> {
+    return new Set(this.activeMountPaths.keys());
+  }
+
   private nativeSnapshotRequiresTarFallback(): boolean {
-    return this.state.manifest.ephemeralPersistencePaths().size > 0;
+    return (
+      workspaceProtectedPaths(this.state.manifest, this.activeMountPaths.keys())
+        .size > 0
+    );
   }
 
   private async replaceSandboxFromSnapshot(snapshotId: string): Promise<void> {
@@ -592,9 +642,22 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     }
 
     try {
-      await previousSandbox.kill();
+      // Creation can outlive a mount request from another handle. Recheck at
+      // retirement and keep new attachments out until the provider responds.
+      await withWorkspaceAccess(
+        'e2b:' + previousSandbox.sandboxId,
+        'archive',
+        async () => {
+          await this.checkNativeSnapshotLayout();
+          await trackWorkspaceRequest(
+            this.workspaceKey,
+            previousSandbox.kill(),
+          );
+        },
+      );
     } catch (error) {
       await sandbox.kill().catch(() => {});
+      if (error instanceof SandboxUnsupportedFeatureError) throw error;
       throw new SandboxProviderError(
         'E2BSandboxClient failed to terminate the previous sandbox while restoring a native workspace snapshot.',
         {
@@ -805,7 +868,10 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
       user: options.runAs,
     });
     return {
-      status: result.exitCode ?? 1,
+      status:
+        options.kind === 'archive'
+          ? confirmedWorkspaceExit(result.exitCode)
+          : (result.exitCode ?? 1),
       stdout: result.stdout ?? '',
       stderr: [result.stderr ?? '', result.error ?? '']
         .filter((value) => value.trim().length > 0)
@@ -911,6 +977,7 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
     }
     const mountPath = absolutePath;
     const handle = await mountRcloneCloudBucket({
+      workspaceKey: this.workspaceKey,
       providerName: 'E2BSandboxClient',
       providerId: 'e2b',
       strategyType: 'e2b_cloud_bucket',
@@ -955,7 +1022,7 @@ export class E2BSandboxSession extends RemoteSandboxSessionBase<E2BSandboxSessio
         user: options.user,
       });
       return {
-        status: result.exitCode ?? 1,
+        status: confirmedWorkspaceExit(result.exitCode),
         stdout: result.stdout ?? '',
         stderr: result.stderr ?? result.error ?? '',
       };
@@ -1471,7 +1538,7 @@ function commandResultFromRecord(
   }
 
   return {
-    exitCode: exitCode ?? 1,
+    exitCode,
     stdout,
     stderr,
   };

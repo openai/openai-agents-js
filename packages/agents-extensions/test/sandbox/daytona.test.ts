@@ -1267,6 +1267,80 @@ describe('DaytonaSandboxClient', () => {
         trustedWithoutRedirect,
       ),
     ).toBe(false);
+    await session.close();
+
+    const created = vi.spyOn(client, 'create');
+    const archive = makeTarArchive([{ name: 'redirected/logs/file' }]);
+    const agent = new SandboxAgent({
+      name: 'DaytonaWorker',
+      defaultManifest: manifest,
+      model: new ScriptedModel([[assistantMessage('done')]]),
+      instructions: async () => {
+        const active = await created.mock.results[0]!.value;
+        downloadFileMock.mockResolvedValueOnce(archive);
+        await expect(active.persistWorkspace()).rejects.toThrow(
+          /overlaps protected/,
+        );
+        await expect(active.hydrateWorkspace(archive)).rejects.toThrow(
+          /overlaps protected/,
+        );
+        return 'Finish';
+      },
+    });
+    const result = await new Runner({ tracingDisabled: true }).run(
+      agent,
+      'Hello',
+      {
+        sandbox: { client },
+      },
+    );
+    expect(result.finalOutput).toBe('done');
+    expect(created).toHaveBeenCalledOnce();
+  });
+
+  test('protects the active destination if a later replacement lookup fails', async () => {
+    const root = '/home/daytona/workspace';
+    const mount = () => ({
+      type: 's3_mount' as const,
+      bucket: 'private',
+      mountStrategy: new DaytonaCloudBucketMountStrategy(),
+    });
+    const manifest = new Manifest({
+      entries: { first: mount(), second: mount() },
+    }).withInContainerMountCredentialExposureAcknowledged(
+      'first',
+      'second',
+      'active',
+      'replacement',
+    );
+    const execute = executeCommandMock.getMockImplementation()!;
+    let replacing = false;
+    executeCommandMock.mockImplementation(async (command, ...args) => {
+      const path = resolvedRemotePathFromValidationCommand(String(command));
+      if (path === `${root}/first`) {
+        const stdout = `${root}/${replacing ? 'replacement' : 'active'}
+`;
+        return { exitCode: 0, result: stdout, artifacts: { stdout } };
+      }
+      if (replacing && path === `${root}/second`)
+        throw new Error('lookup failed');
+      return execute(command, ...args);
+    });
+    const session = await new DaytonaSandboxClient().create(manifest);
+    replacing = true;
+    await expect(session.rematerializeMountEntries()).rejects.toThrow();
+    const archive = makeTarArchive([{ name: 'active/file' }]);
+    downloadFileMock.mockResolvedValueOnce(archive);
+    await expect(session.persistWorkspace()).rejects.toThrow(
+      /overlaps protected/,
+    );
+    await expect(session.hydrateWorkspace(archive)).rejects.toThrow(
+      /overlaps protected/,
+    );
+    await session.hydrateWorkspace(
+      makeTarArchive([{ name: 'replacement/file' }]),
+    );
+    await session.close();
   });
 
   test('tombstones rematerialization when an active mount cannot unmount', async () => {

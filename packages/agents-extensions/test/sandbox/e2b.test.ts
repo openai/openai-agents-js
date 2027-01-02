@@ -29,6 +29,7 @@ import {
 } from '../../src/sandbox/e2b';
 import {
   decodeNativeSnapshotRef,
+  encodeNativeSnapshotRef,
   markRemoteSandboxSessionStateUnsafe,
 } from '../../src/sandbox/shared';
 import {
@@ -1755,6 +1756,11 @@ describe('E2BSandboxClient', () => {
   });
 
   test('keeps the old deletion target until snapshot rollback settles', async () => {
+    // A failed retirement leaves workspace completion uncertain for this sandbox.
+    createMock.mockResolvedValueOnce({
+      ...(await createMock.getMockImplementation()!()),
+      sandboxId: 'sbx_rollback',
+    });
     const session = await new E2BSandboxClient({
       workspacePersistence: 'snapshot',
     }).create(new Manifest());
@@ -1782,7 +1788,7 @@ describe('E2BSandboxClient', () => {
     finish.open();
     await Promise.all([restoring, deleting]);
     expect(killsDuringRollback).toBe(1);
-    expect(session.state.sandboxId).toBe('sbx_test');
+    expect(session.state.sandboxId).toBe('sbx_rollback');
     expect(rollback).toHaveBeenCalledOnce();
     expect(killMock).toHaveBeenCalledTimes(2);
   });
@@ -1881,7 +1887,8 @@ describe('E2BSandboxClient', () => {
   });
 
   test('keeps previous sandbox state when native snapshot restore cannot kill the old sandbox', async () => {
-    const old = controlledPty();
+    // A lost retirement response leaves this backend uncertain across reconnects.
+    const old = controlledPty('sbx_kill_failed');
     const client = new E2BSandboxClient({
       workspacePersistence: 'snapshot',
     });
@@ -1918,7 +1925,7 @@ describe('E2BSandboxClient', () => {
       details: {
         provider: 'e2b',
         operation: 'restore snapshot',
-        sandboxId: 'sbx_test',
+        sandboxId: 'sbx_kill_failed',
         replacementSandboxId: 'sbx_restored',
         snapshotId: 'snap_test',
         cause: 'kill failed',
@@ -1926,7 +1933,7 @@ describe('E2BSandboxClient', () => {
     });
 
     expect(restoredKillMock).toHaveBeenCalledOnce();
-    expect(session.state.sandboxId).toBe('sbx_test');
+    expect(session.state.sandboxId).toBe('sbx_kill_failed');
     const next = session.writeStdin({
       sessionId,
       chars: 'continue\n',
@@ -1984,6 +1991,199 @@ describe('E2BSandboxClient', () => {
 
     await expect(session.persistWorkspace()).resolves.toEqual(archive);
     expect(createSnapshotMock).not.toHaveBeenCalled();
+  });
+
+  test('rejects competing mounts before rollback and permits retry after a confirmed restore exit', async () => {
+    const client = new E2BSandboxClient();
+    const original = await client.create(new Manifest());
+    const saved = await client.serializeSessionState(original.state);
+    const resumed = await client.resume(
+      await client.deserializeSessionState(saved),
+    );
+    let started!: () => void;
+    const restoring = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const run = runMock.getMockImplementation()!;
+    runMock.mockImplementation(async (command: string) => {
+      if (command.includes('-xf ')) {
+        started();
+        await held;
+        return { exitCode: 1, stdout: '', stderr: '' };
+      }
+      return run(command);
+    });
+    const request = () =>
+      original.materializeEntry({
+        path: 'data',
+        entry: {
+          type: 's3_mount',
+          bucket: 'logs',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      });
+    const restore = resumed.hydrateWorkspace(makeTarArchive([]));
+    await restoring;
+    try {
+      await expect(request()).rejects.toThrow(/in progress/);
+      expect(killMock).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await expect(restore).rejects.toThrow(/failed to hydrate/);
+    }
+    await request();
+    await expect(
+      original.hydrateWorkspace(makeTarArchive([{ name: 'data/note' }])),
+    ).rejects.toThrow(/overlaps protected/);
+    expect(killMock).not.toHaveBeenCalled();
+  });
+
+  test('a lost restore response blocks mounts across independent handles for that backend only', async () => {
+    const client = new E2BSandboxClient();
+    const backend = {
+      ...(await createMock.getMockImplementation()!()),
+      sandboxId: 'lost_restore',
+    };
+    createMock.mockResolvedValueOnce(backend);
+    connectMock.mockResolvedValueOnce(backend);
+    const original = await client.create(new Manifest());
+    const saved = await client.serializeSessionState(original.state);
+    const resumed = await client.resume(
+      await client.deserializeSessionState(saved),
+    );
+    const run = runMock.getMockImplementation()!;
+    runMock.mockImplementation(async (command: string) => {
+      if (command.includes('-xf '))
+        throw Object.assign(new Error('transport lost'), { stdout: 'partial' });
+      return run(command);
+    });
+    await expect(
+      resumed.hydrateWorkspace(makeTarArchive([])),
+    ).rejects.toThrow();
+    runMock.mockClear();
+    await expect(
+      original.materializeEntry({
+        path: 'data',
+        entry: {
+          type: 's3_mount',
+          bucket: 'logs',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      }),
+    ).rejects.toThrow(/uncertain/);
+    await expect(original.persistWorkspace()).rejects.toThrow(/uncertain/);
+    expect(runMock).not.toHaveBeenCalled();
+    expect(killMock).not.toHaveBeenCalled();
+    runMock.mockImplementation(run);
+    const fresh = await client.create(new Manifest());
+    await fresh.hydrateWorkspace(makeTarArchive([]));
+  });
+
+  test('checks the running workspace before using an older checkpoint for native or tar operations', async () => {
+    const client = new E2BSandboxClient({ workspacePersistence: 'snapshot' });
+    const original = await client.create(new Manifest());
+    const saved = await client.serializeSessionState(original.state);
+    const resumed = await client.resume(
+      await client.deserializeSessionState(saved),
+    );
+    const archive = await resumed.persistWorkspace();
+    expect(createSnapshotMock).toHaveBeenCalledOnce();
+    await original.materializeEntry({
+      path: 'data',
+      entry: {
+        type: 's3_mount',
+        bucket: 'logs',
+        mountStrategy: new E2BCloudBucketMountStrategy(),
+      },
+    });
+    const run = runMock.getMockImplementation()!;
+    runMock.mockImplementation(async (command: string) => {
+      if (command.includes('/proc/self/mountinfo'))
+        return { exitCode: 1, stdout: '', stderr: '' };
+      return run(command);
+    });
+    await expect(resumed.persistWorkspace()).rejects.toThrow(
+      /unmounted workspace/,
+    );
+    await expect(resumed.hydrateWorkspace(archive)).rejects.toThrow(
+      /unmounted workspace/,
+    );
+    await expect(resumed.hydrateWorkspace(makeTarArchive([]))).rejects.toThrow(
+      /failed to hydrate/,
+    );
+    expect(createSnapshotMock).toHaveBeenCalledOnce();
+    expect(killMock).not.toHaveBeenCalled();
+  });
+
+  test('discards a replacement if another handle attached storage during creation', async () => {
+    const client = new E2BSandboxClient({ workspacePersistence: 'snapshot' });
+    const original = await client.create(new Manifest());
+    const saved = await client.serializeSessionState(original.state);
+    const resumed = await client.resume(
+      await client.deserializeSessionState(saved),
+    );
+    const archive = await resumed.persistWorkspace();
+    const replacementKill = vi.fn(async () => {});
+    let attached = false;
+    const run = runMock.getMockImplementation()!;
+    runMock.mockImplementation(async (command: string) => {
+      if (attached && command.includes('/proc/self/mountinfo'))
+        return { exitCode: 1, stdout: '', stderr: '' };
+      return run(command);
+    });
+    createMock.mockImplementationOnce(async () => {
+      await original.materializeEntry({
+        path: 'data',
+        entry: {
+          type: 's3_mount',
+          bucket: 'logs',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      });
+      attached = true;
+      return { sandboxId: 'replacement', kill: replacementKill };
+    });
+    await expect(resumed.hydrateWorkspace(archive)).rejects.toThrow(
+      /unmounted workspace/,
+    );
+    expect(replacementKill).toHaveBeenCalledOnce();
+    expect(killMock).not.toHaveBeenCalled();
+    expect(resumed.state.sandboxId).toBe(original.state.sandboxId);
+    await expect(resumed.persistWorkspace()).rejects.toThrow(
+      /unmounted workspace/,
+    );
+  });
+
+  test('keeps non-ephemeral cloud mounts out of native snapshot replacement', async () => {
+    const session = await new E2BSandboxClient({
+      workspacePersistence: 'snapshot',
+    }).create(
+      new Manifest({
+        entries: {
+          alias: {
+            type: 's3_mount',
+            bucket: 'logs',
+            mountPath: 'mounted/logs',
+            ephemeral: false,
+            mountStrategy: new E2BCloudBucketMountStrategy(),
+          },
+        },
+      }),
+    );
+    await expect(
+      session.hydrateWorkspace(
+        encodeNativeSnapshotRef({ provider: 'e2b', snapshotId: 'snap_test' }),
+      ),
+    ).rejects.toThrow(/mounted sandbox/);
+    expect(killMock).not.toHaveBeenCalled();
+    await expect(
+      session.hydrateWorkspace(makeTarArchive([{ name: 'mounted/logs/log' }])),
+    ).rejects.toThrow(/overlaps protected/);
+    await session.close();
   });
 
   test('persists an empty tar when the workspace root is ephemeral', async () => {

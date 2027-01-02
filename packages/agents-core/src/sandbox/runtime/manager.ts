@@ -29,8 +29,11 @@ import {
 } from '../manifest';
 import {
   captureLiveMountCredentialAuthorityIfAbsent,
+  copyValidatedMountEffectivePaths,
   assertNoDockerInContainerMounts,
   assertSandboxSessionStateUsable,
+  assertSandboxStateGenerationUnchanged,
+  captureSandboxStateGeneration,
   isSandboxSessionStateUnsafe,
   liveMountCredentialAuthorityMatches,
   liveMountEnvironmentAuthorityMatches,
@@ -1852,7 +1855,13 @@ export class SandboxRuntimeManager<TContext> {
     const explicitTrustedManifest = explicitSessionStateInput
       ? resumeTrustedManifest
       : trustedManifest;
+    // Rebinding may copy the state and lose its live validity marker.
+    const explicitGeneration =
+      explicitSessionStateInput && !clientPreparesEnvironment
+        ? captureSandboxStateGeneration(explicitSessionStateInput)
+        : undefined;
     if (explicitSessionStateInput) {
+      assertSandboxSessionStateUsable(explicitSessionStateInput);
       client.validateSessionStateForResume?.(
         { source: 'explicit', state: explicitSessionStateInput },
         {
@@ -1954,6 +1963,12 @@ export class SandboxRuntimeManager<TContext> {
           backend_id: client.backendId,
         },
         async () => {
+          if (explicitSessionStateInput && explicitGeneration !== undefined) {
+            assertSandboxStateGenerationUnchanged(
+              explicitSessionStateInput,
+              explicitGeneration,
+            );
+          }
           bindLiveSession?.(explicitSessionState);
           return await resumeSandboxSession(client, explicitSessionState, {
             archiveLimits: this.sandboxConfig?.archiveLimits,
@@ -1966,6 +1981,18 @@ export class SandboxRuntimeManager<TContext> {
         tracingParent,
         this.traceIncludeSensitiveData,
       );
+      // A retained session may wrap the rebound copy while the caller mutates the original.
+      // Fresh replacements have their own state and lifecycle.
+      if (
+        session.state === explicitSessionState &&
+        explicitSessionStateInput &&
+        explicitGeneration !== undefined
+      ) {
+        assertSandboxStateGenerationUnchanged(
+          explicitSessionStateInput,
+          explicitGeneration,
+        );
+      }
       return await this.replaceRejectedLiveSession(rejectedLiveEntry, session);
     }
 
@@ -2129,6 +2156,11 @@ export class SandboxRuntimeManager<TContext> {
       {
         replaceWithTrustedManifest: client.backendId === 'docker',
       },
+    );
+    // Both credential and path grant rebinding clone the retained manifest.
+    copyValidatedMountEffectivePaths(
+      sessionState.manifest,
+      persistedState.manifest,
     );
     for (const key of Object.keys(sessionState.manifest.environment)) {
       delete sessionState.manifest.environment[key];
@@ -3156,6 +3188,7 @@ function bindClientPreparedTrustedManifest(
     trustedManifest,
   );
   recordLiveMountCredentialAuthority(runnerManifest, trustedManifest);
+  copyValidatedMountEffectivePaths(runnerManifest, session.state.manifest);
   session.state.manifest = runnerManifest;
 }
 

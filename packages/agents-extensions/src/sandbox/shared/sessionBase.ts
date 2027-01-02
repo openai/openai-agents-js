@@ -1,3 +1,4 @@
+import { withWorkspaceAccess } from './workspaceAccess';
 import { type ToolOutputImage } from '@openai/agents-core';
 import {
   copyManifestMountCredentialExposurePolicy,
@@ -6,6 +7,7 @@ import {
   manifestHasInContainerMounts,
   validateMountCredentialBoundaries,
   withExclusiveSandboxManifestMutation,
+  withExclusiveSandboxStateInspection,
 } from '@openai/agents-core/sandbox/internal';
 import {
   cloneManifest,
@@ -300,7 +302,9 @@ export abstract class RemoteSandboxSessionBase<
   async materializeEntry(args: MaterializeEntryArgs): Promise<void> {
     const entry = structuredClone(args.entry);
     return await withExclusiveSandboxManifestMutation(this.state, async () =>
-      this.materializeEntryExclusive({ ...args, entry }),
+      withWorkspaceAccess(this.workspaceKey, 'manifest', () =>
+        this.materializeEntryExclusive({ ...args, entry }),
+      ),
     );
   }
 
@@ -394,7 +398,9 @@ export abstract class RemoteSandboxSessionBase<
   async applyManifest(manifest: Manifest, runAs?: string): Promise<void> {
     const manifestSnapshot = cloneManifest(manifest);
     return await withExclusiveSandboxManifestMutation(this.state, async () =>
-      this.applyManifestExclusive(manifestSnapshot, runAs),
+      withWorkspaceAccess(this.workspaceKey, 'manifest', () =>
+        this.applyManifestExclusive(manifestSnapshot, runAs),
+      ),
     );
   }
 
@@ -446,24 +452,28 @@ export abstract class RemoteSandboxSessionBase<
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    this.assertSessionUsable();
-    assertTarWorkspacePersistence(
-      this.providerName,
-      this.workspacePersistence(),
-    );
-    return await this.persistWorkspaceTar();
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      assertTarWorkspacePersistence(
+        this.providerName,
+        this.workspacePersistence(),
+      );
+      return await this.persistWorkspaceTar();
+    });
   }
 
   async hydrateWorkspace(
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
-    this.assertSessionUsable();
-    assertTarWorkspacePersistence(
-      this.providerName,
-      this.workspacePersistence(),
-    );
-    await this.hydrateWorkspaceTar(data, options);
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      assertTarWorkspacePersistence(
+        this.providerName,
+        this.workspacePersistence(),
+      );
+      await this.hydrateWorkspaceTar(data, options);
+    });
   }
 
   protected abstract runRemoteCommand(
@@ -652,10 +662,19 @@ export abstract class RemoteSandboxSessionBase<
     }
   }
 
+  protected get workspaceKey(): string | undefined {
+    return undefined;
+  }
+
+  protected activeArchiveMountPaths(): ReadonlySet<string> | undefined {
+    return undefined;
+  }
+
   protected async persistWorkspaceTar(): Promise<Uint8Array> {
     return await persistRemoteWorkspaceTar({
       providerName: this.providerName,
       manifest: this.state.manifest,
+      additionalMountPaths: this.activeArchiveMountPaths(),
       io: this.archiveIo(),
     });
   }
@@ -667,6 +686,7 @@ export abstract class RemoteSandboxSessionBase<
     await hydrateRemoteWorkspaceTar({
       providerName: this.providerName,
       manifest: this.state.manifest,
+      additionalMountPaths: this.activeArchiveMountPaths(),
       io: this.archiveIo(),
       data,
       archiveLimits:
@@ -704,6 +724,7 @@ export abstract class RemoteSandboxSessionBase<
 
   protected archiveIo(): RemoteWorkspaceTarIo {
     return {
+      sharedMounts: this.workspaceKey,
       runCommand: async (command) =>
         await this.runRemoteCommand(command, {
           kind: 'archive',

@@ -1,4 +1,9 @@
 import {
+  mountedTarCommand,
+  workspaceMountCheckCommand,
+} from './workspaceCommands';
+import { withWorkspaceAccess, trackWorkspaceRequest } from './workspaceAccess';
+import {
   Manifest,
   SandboxArchiveError,
   SandboxUnsupportedFeatureError,
@@ -7,6 +12,11 @@ import {
   type SandboxArchiveLimits,
   type WorkspaceArchiveData,
 } from '@openai/agents-core/sandbox';
+import {
+  isUnderPosixPath,
+  workspaceMountPaths,
+  workspaceProtectedPaths,
+} from '@openai/agents-core/sandbox/internal';
 import { shellQuote, validateRemoteSandboxPathForManifest } from './paths';
 import type { RemoteManifestWriter } from './types';
 
@@ -15,6 +25,8 @@ const TAR_BLOCK_SIZE = 512;
 const MAX_TAR_END_BYTES = 1024 * 1024;
 // BusyBox tar skips larger PAX headers and uses the fallback name.
 const MAX_PAX_OVERRIDE_HEADER_BYTES = 0xfffff;
+// libarchive skips larger GNU long names and falls back to the member header.
+const MAX_GNU_LONG_NAME_BYTES = 1024 * 1024;
 
 export type RemoteWorkspaceTarCommandResult = {
   status: number;
@@ -23,6 +35,16 @@ export type RemoteWorkspaceTarCommandResult = {
 };
 
 export type RemoteWorkspaceTarIo = RemoteManifestWriter & {
+  // Other handles can attach storage even with an empty local manifest.
+  sharedMounts?: string;
+  // Live image mounts installed by the provider at the exact workspace root.
+  knownRootMounts?: string;
+  // Vercel suspends all attachments under its own operation mutex.
+  mountsDetached?: boolean;
+  waitForUpload?(
+    upload: Promise<void>,
+    cleanup: () => Promise<void>,
+  ): Promise<void>;
   runCommand(command: string): Promise<RemoteWorkspaceTarCommandResult>;
   readFile(path: string): Promise<Uint8Array>;
 };
@@ -64,54 +86,87 @@ export async function persistRemoteWorkspaceTar(args: {
   manifest: Manifest;
   io: RemoteWorkspaceTarIo;
   archivePath?: string;
+  additionalMountPaths?: ReadonlySet<string>;
+  allowInternalSymlinks?: boolean;
 }): Promise<Uint8Array> {
+  return withWorkspaceAccess(args.io.sharedMounts, 'archive', () =>
+    persistRemoteWorkspaceTarExclusive(args),
+  );
+}
+
+async function persistRemoteWorkspaceTarExclusive(
+  args: Parameters<typeof persistRemoteWorkspaceTar>[0],
+): Promise<Uint8Array> {
   const root = args.manifest.root;
-  const archivePath = args.archivePath ?? remoteArchivePath(args.providerName);
+  const archivePath =
+    args.archivePath ?? remoteArchivePath(args.providerName, root);
   assertRemoteWorkspaceTarRoot(args.providerName, root, archivePath, 'persist');
 
-  const protectedPaths = workspaceTarProtectedPaths(args.manifest);
+  const protectedPaths = workspaceTarProtectedPaths(
+    args.manifest,
+    args.additionalMountPaths,
+  );
   if (protectedPaths.includes('')) {
     return createEmptyWorkspaceTarArchive();
   }
 
-  await validateRemoteSandboxPathForManifest({
-    manifest: args.manifest,
-    path: root,
-    options: { forWrite: true },
-    runCommand: args.io.runCommand,
-  });
-
-  const excludeArgs = workspaceTarExcludeArgs(args.manifest);
-  const tarCommand = [
-    `mkdir -p -- ${shellQuote(root)}`,
-    [
-      'tar',
-      ...excludeArgs,
-      '-C',
-      shellQuote(root),
-      '-cf',
-      shellQuote(archivePath),
-      '.',
-    ].join(' '),
-  ].join(' && ');
+  const mounts = args.io.mountsDetached
+    ? new Set<string>()
+    : workspaceMountPaths(args.manifest, args.additionalMountPaths);
+  const { layout, cleanup } = await prepareArchiveLayout(
+    args,
+    archivePath,
+    mounts,
+  );
+  const tarCommand = mounts.size
+    ? mountedTarCommand(
+        'capture',
+        root,
+        archivePath,
+        mounts,
+        protectedPaths,
+        !!args.io.sharedMounts,
+      )
+    : [
+        `mkdir -p -- ${shellQuote(root)}`,
+        [
+          'tar',
+          ...workspaceTarExcludeArgs(args.manifest),
+          '-C',
+          shellQuote(root),
+          '-cf',
+          shellQuote(archivePath),
+          '.',
+        ].join(' '),
+      ].join(' && ');
 
   try {
-    const result = await args.io.runCommand(tarCommand);
+    const result = await trackWorkspaceRequest(
+      args.io.sharedMounts,
+      args.io.runCommand([layout, tarCommand].join(' && ')),
+    );
     if (result.status !== 0) {
       throw new SandboxArchiveError(
-        `${args.providerName} failed to create a workspace tar archive.`,
+        `${args.providerName} failed to create a workspace tar archive.${mounts.size ? ' Check the mount layout, Python 3 and Linux procfs.' : ''}`,
         {
           provider: args.providerName,
           root,
           archivePath,
-          stdout: result.stdout ?? '',
-          stderr: result.stderr ?? '',
+          ...(!mounts.size
+            ? { stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+            : {}),
         },
       );
     }
 
     const archive = await args.io.readFile(archivePath);
-    validateWorkspaceTarArchive(archive);
+    validateWorkspaceTarArchive(archive, {
+      rejectRelPaths: protectedPaths,
+      allowSymlinks: args.allowInternalSymlinks,
+      allowExternalSymlinkTargets: args.allowInternalSymlinks
+        ? false
+        : undefined,
+    });
     return archive;
   } catch (error) {
     if (error instanceof SandboxArchiveError) {
@@ -127,9 +182,7 @@ export async function persistRemoteWorkspaceTar(args: {
       },
     );
   } finally {
-    await args.io
-      .runCommand(`rm -f -- ${shellQuote(archivePath)}`)
-      .catch(() => {});
+    await args.io.runCommand(cleanup).catch(() => {});
   }
 }
 
@@ -139,32 +192,88 @@ export async function hydrateRemoteWorkspaceTar(args: {
   io: RemoteWorkspaceTarIo;
   data: WorkspaceArchiveData;
   archivePath?: string;
+  additionalMountPaths?: ReadonlySet<string>;
+  allowInternalSymlinks?: boolean;
   archiveLimits?: SandboxArchiveLimits | null;
 }): Promise<void> {
+  return withWorkspaceAccess(args.io.sharedMounts, 'archive', () =>
+    hydrateRemoteWorkspaceTarExclusive(args),
+  );
+}
+
+async function hydrateRemoteWorkspaceTarExclusive(
+  args: Parameters<typeof hydrateRemoteWorkspaceTar>[0],
+): Promise<void> {
   const root = args.manifest.root;
-  const archive = prepareWorkspaceTarForHydration(args.data, {
-    allowSymlinks: false,
-    rejectRelPaths: workspaceTarProtectedPaths(args.manifest),
-    archiveLimits: args.archiveLimits,
-  });
+  const protectedPaths = workspaceTarProtectedPaths(
+    args.manifest,
+    args.additionalMountPaths,
+  );
+  const mounts = args.io.mountsDetached
+    ? new Set<string>()
+    : workspaceMountPaths(args.manifest, args.additionalMountPaths);
+  const archive = processWorkspaceTarArchive(
+    args.data,
+    {
+      allowSymlinks: args.allowInternalSymlinks ?? false,
+      allowExternalSymlinkTargets: false,
+      rejectRelPaths: protectedPaths,
+      archiveLimits: args.archiveLimits,
+    },
+    'hydrate',
+  );
 
-  const archivePath = args.archivePath ?? remoteArchivePath(args.providerName);
+  const archivePath =
+    args.archivePath ?? remoteArchivePath(args.providerName, root);
   assertRemoteWorkspaceTarRoot(args.providerName, root, archivePath, 'hydrate');
-  await validateRemoteSandboxPathForManifest({
-    manifest: args.manifest,
-    path: root,
-    options: { forWrite: true },
-    runCommand: args.io.runCommand,
-  });
+  if (mounts.has('')) return;
+  const { layout, cleanup } = await prepareArchiveLayout(
+    args,
+    archivePath,
+    mounts,
+  );
 
+  // Verify the physical staging parent and required runtime before uploading.
+  const check = mounts.size
+    ? mountedTarCommand(
+        'check',
+        root,
+        archivePath,
+        mounts,
+        protectedPaths,
+        !!args.io.sharedMounts,
+      )
+    : 'true';
+  if ((await args.io.runCommand([layout, check].join(' && '))).status !== 0) {
+    throw new SandboxArchiveError(
+      `${args.providerName} failed to hydrate a workspace tar archive. Check the staging directory and mount layout.${mounts.size ? ' Mounted workspaces require Python 3 and Linux procfs.' : ''}`,
+    );
+  }
+  const removeUpload = async () => {
+    await args.io.runCommand(cleanup).catch(() => {});
+  };
   try {
-    await args.io.writeFile(archivePath, archive);
-    const result = await args.io.runCommand(
-      [
-        `mkdir -p -- ${shellQuote(root)}`,
-        `find ${shellQuote(root)} -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`,
-        `tar -C ${shellQuote(root)} -xf ${shellQuote(archivePath)}`,
-      ].join(' && '),
+    const upload = args.io.writeFile(archivePath, archive);
+    if (args.io.waitForUpload)
+      await args.io.waitForUpload(upload, removeUpload);
+    else await upload;
+    const restore = mounts.size
+      ? mountedTarCommand(
+          'restore',
+          root,
+          archivePath,
+          mounts,
+          protectedPaths,
+          !!args.io.sharedMounts,
+        )
+      : [
+          `mkdir -p -- ${shellQuote(root)}`,
+          `find ${shellQuote(root)} -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`,
+          `tar -C ${shellQuote(root)} -xf ${shellQuote(archivePath)}`,
+        ].join(' && ');
+    const result = await trackWorkspaceRequest(
+      args.io.sharedMounts,
+      args.io.runCommand([layout, restore].join(' && ')),
     );
     if (result.status !== 0) {
       throw new SandboxArchiveError(
@@ -173,8 +282,9 @@ export async function hydrateRemoteWorkspaceTar(args: {
           provider: args.providerName,
           root,
           archivePath,
-          stdout: result.stdout ?? '',
-          stderr: result.stderr ?? '',
+          ...(!mounts.size
+            ? { stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+            : {}),
         },
       );
     }
@@ -192,10 +302,53 @@ export async function hydrateRemoteWorkspaceTar(args: {
       },
     );
   } finally {
-    await args.io
-      .runCommand(`rm -f -- ${shellQuote(archivePath)}`)
-      .catch(() => {});
+    await removeUpload();
   }
+}
+
+async function prepareArchiveLayout(
+  args: {
+    manifest: Manifest;
+    io: RemoteWorkspaceTarIo;
+  },
+  archivePath: string,
+  mounts: Set<string>,
+): Promise<{ layout: string; cleanup: string }> {
+  const root = args.manifest.root;
+  const resolvedRoot = await validateRemoteSandboxPathForManifest({
+    manifest: args.manifest,
+    path: root,
+    options: { forWrite: true },
+    runCommand: args.io.runCommand,
+  });
+  // Never clear the upload before extraction or stage a capture in its own input.
+  if (
+    isUnderPosixPath(archivePath, resolvedRoot) ||
+    isUnderPosixPath(archivePath, root)
+  ) {
+    throw new SandboxArchiveError(
+      'Workspace archive staging must be outside the workspace.',
+    );
+  }
+  const verifyRoot = args.io.sharedMounts || mounts.size;
+  if (verifyRoot && root !== resolvedRoot) {
+    throw new SandboxArchiveError(
+      'Cannot verify mount layout for a redirected workspace root.',
+    );
+  }
+  const directory = archivePath.slice(0, archivePath.lastIndexOf('/')) || '/';
+  const checks = [
+    `(cd -P ${shellQuote(directory)} && case "$PWD"/ in ${shellQuote(resolvedRoot)}/*|${shellQuote(root)}/*) exit 1 ;; esac)`,
+    `test ! -L ${shellQuote(archivePath)}`,
+  ];
+  // A changed mount layout prevents extraction but must not prevent cleanup
+  // of an upload whose staging directory is still outside the workspace.
+  const cleanup = [...checks, `rm -f -- ${shellQuote(archivePath)}`].join(
+    ' && ',
+  );
+  if (!mounts.size && args.io.sharedMounts)
+    checks.push(workspaceMountCheckCommand(root, args.io.knownRootMounts));
+  return { layout: checks.join(' && '), cleanup };
 }
 
 function assertRemoteWorkspaceTarRoot(
@@ -244,6 +397,10 @@ function processWorkspaceTarArchive(
     normalizeTarRelPath,
   );
   checkArchiveInputBytes(input.byteLength, archiveLimits);
+  // Never ask a remote extractor to choose between the validated path and
+  // fallback names in the original headers when exclusions are present.
+  const output: Uint8Array[] | undefined =
+    operation === 'hydrate' && rejectedPaths.length ? [] : undefined;
   // Only ArrayBuffer inputs still share caller storage after conversion.
   const bytes =
     operation === 'hydrate' && data instanceof ArrayBuffer
@@ -273,18 +430,27 @@ function processWorkspaceTarArchive(
         }
         break;
       }
+      // Old GNU headers store timestamps where POSIX stores the name prefix.
+      const magic = String.fromCharCode(...header.subarray(257, 265));
+      const isPosix = magic.startsWith('ustar\0') && magic.endsWith('00');
+      if (!isPosix && magic !== 'ustar  \0') {
+        throw tarError('<tar>', 'invalid tar magic');
+      }
       if (offset === 0) {
         assertUncompressedTarHeader(header);
       }
       offset += TAR_BLOCK_SIZE;
 
       const rawType = header[156] === 0 ? '' : String.fromCharCode(header[156]);
-      const name =
-        pending.path ??
-        joinTarName(
-          readTarString(header, 0, 100),
-          readTarString(header, 345, 155),
-        );
+      const strictName =
+        rejectedPaths.length > 0 &&
+        pending.path === undefined &&
+        !['x', 'g', 'L'].includes(rawType);
+      const headerName = joinTarName(
+        readTarString(header, 0, 100, strictName),
+        isPosix ? readTarString(header, 345, 155, strictName) : '',
+      );
+      const name = pending.path ?? headerName;
       if (
         operation === 'hydrate' &&
         parseTarOctal(header, 148, 8, 'checksum') !== tarHeaderChecksum(header)
@@ -292,7 +458,13 @@ function processWorkspaceTarArchive(
         throw tarError(name, 'invalid tar header checksum');
       }
 
+      if (rejectedPaths.length && pending.path === '') {
+        throw tarError('<tar>', 'empty tar path override');
+      }
       const size = parseTarOctal(header, 124, 12);
+      if (rawType === 'L' && size > MAX_GNU_LONG_NAME_BYTES) {
+        throw tarError(name, 'GNU long name exceeds supported header size');
+      }
       // GNU tar treats slash-terminated regular names as directories.
       const isDirectory =
         rawType === '5' ||
@@ -309,10 +481,9 @@ function processWorkspaceTarArchive(
       offset += Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
 
       if (rawType === 'x' || rawType === 'g') {
-        const headerName = readTarString(header, 0, 100);
         parsePaxPayload(
           payload,
-          headerName,
+          readTarString(header, 0, 100),
           rawType === 'x' ? pending : undefined,
         );
         continue;
@@ -328,7 +499,12 @@ function processWorkspaceTarArchive(
         setTarPathOverride(
           pending,
           'path',
-          readTarString(payload, 0, payload.byteLength),
+          readTarString(
+            payload,
+            0,
+            payload.byteLength,
+            rejectedPaths.length > 0,
+          ),
         );
         pending.gnuLongName = true;
         continue;
@@ -336,7 +512,14 @@ function processWorkspaceTarArchive(
 
       const checkTrimmedLongName =
         rejectedPaths.length > 0 && pending.gnuLongName && name.endsWith('\n');
-      const linkName = pending.linkpath ?? readTarString(header, 157, 100);
+      const linkName =
+        pending.linkpath ??
+        readTarString(
+          header,
+          157,
+          100,
+          rawType === '2' && rejectedPaths.length > 0,
+        );
       pending = {};
 
       if (
@@ -348,21 +531,16 @@ function processWorkspaceTarArchive(
         continue;
       }
       const mode =
-        rejectedPaths.length > 0 && rawType === '5'
+        rejectedPaths.length > 0 && isDirectory
           ? parseTarOctal(header, 100, 8, 'mode')
           : undefined;
-      if (rawType === '5' && safeTarMemberRelPath(name) === null) {
-        assertTarMemberDoesNotOverlapRejectedPath(
-          { rawName: name, path: '', type: 'directory' },
-          rejectedPaths,
-          options.rootName,
-          mode,
-        );
-      }
-      const member = validateTarMember(name, rawType, options, linkName);
-      if (!member) {
-        continue;
-      }
+      const member = validateTarMember(
+        name,
+        output && isDirectory ? '5' : rawType,
+        options,
+        linkName,
+      );
+      if (output && isDirectory) header[156] = '5'.charCodeAt(0);
       assertTarMemberDoesNotOverlapRejectedPath(
         member,
         rejectedPaths,
@@ -378,13 +556,15 @@ function processWorkspaceTarArchive(
           mode,
         );
       }
+      if (operation === 'hydrate' && member.type === 'file') {
+        normalizeTarRegularHeader(header, name, isDirectory);
+      }
+      if (output) appendTarMember(output, header, member, linkName, payload);
+      if (!member.path) continue;
       checkArchiveMemberCount(members.length + 1, name, archiveLimits);
       if (member.type === 'file') {
         extractedBytes += size;
         checkArchiveExtractedBytes(extractedBytes, name, archiveLimits);
-        if (operation === 'hydrate') {
-          normalizeTarRegularHeader(header, name, isDirectory);
-        }
       }
 
       // Index one component at a time so deep names never require hashing every prefix.
@@ -433,17 +613,80 @@ function processWorkspaceTarArchive(
       cause: error instanceof Error ? error.message : String(error),
     });
   }
-  return bytes;
+  if (!output) return bytes;
+  const result = new Uint8Array(
+    output.reduce((size, chunk) => size + chunk.length, TAR_BLOCK_SIZE * 2),
+  );
+  let position = 0;
+  for (const chunk of output) {
+    result.set(chunk, position);
+    position += chunk.length;
+  }
+  return result;
+}
+
+// Rebuild PAX metadata from validated destinations so truncated fallback
+// names and old GNU sparse fields never reach extraction.
+function appendTarMember(
+  output: Uint8Array[],
+  header: Uint8Array,
+  member: TarMember,
+  link: string,
+  payload: Uint8Array,
+): void {
+  const encoder = new TextEncoder();
+  // PAX lengths include the decimal length itself and count bytes, including
+  // any literal newline in the value and the record terminator.
+  let overrides = '';
+  const encodeField = (key: 'path' | 'linkpath', value: string) => {
+    const field = encoder.encode(value);
+    if (field.length <= 100) return field;
+    const bodyLength = key.length + field.length + 3;
+    let size = bodyLength + 1;
+    while (size !== bodyLength + String(size).length) {
+      size = bodyLength + String(size).length;
+    }
+    overrides += `${size} ${key}=${value}\n`;
+    // A reader ignoring the extended header must not use a truncated path.
+    return encoder.encode('.');
+  };
+  const path = encodeField('path', member.rawName);
+  const target =
+    member.type === 'symlink' ? encodeField('linkpath', link) : undefined;
+  // Emit both overrides together so readers cannot discard the first one.
+  if (overrides) {
+    const data = encoder.encode(overrides);
+    if (data.length > MAX_PAX_OVERRIDE_HEADER_BYTES) {
+      throw tarError('<tar>', 'PAX header exceeds supported size');
+    }
+    const record = new Uint8Array(TAR_BLOCK_SIZE);
+    record.set(encoder.encode('PaxHeader'));
+    record.set(encoder.encode('0000644\0'), 100);
+    record.set(encoder.encode(data.length.toString(8).padStart(11, '0')), 124);
+    record[156] = 'x'.charCodeAt(0);
+    record.set(encoder.encode('ustar\0'), 257);
+    record.set(encoder.encode('00'), 263);
+    writeTarChecksum(record);
+    output.push(record, data);
+    const remainder = data.length % TAR_BLOCK_SIZE;
+    if (remainder) output.push(new Uint8Array(TAR_BLOCK_SIZE - remainder));
+  }
+  header.fill(0, 0, 100);
+  header.set(path);
+  header.fill(0, 157, 257);
+  if (target) header.set(target, 157);
+  header.set(encoder.encode('ustar\0'), 257);
+  header.set(encoder.encode('00'), 263);
+  header.fill(0, 345);
+  writeTarChecksum(header);
+  if (!output.length) assertUncompressedTarHeader(header);
+  output.push(header, payload);
+  const remainder = payload.length % TAR_BLOCK_SIZE;
+  if (remainder) output.push(new Uint8Array(TAR_BLOCK_SIZE - remainder));
 }
 
 function assertUncompressedTarHeader(header: Uint8Array): void {
-  // Require the POSIX or old GNU magic and version for format detection.
   const prefix = String.fromCharCode(...header);
-  const magic = prefix.slice(257, 265);
-  const isPosix = magic.startsWith('ustar\0') && magic.endsWith('00');
-  if (!isPosix && magic !== 'ustar  \0') {
-    throw tarError('<tar>', 'invalid tar magic');
-  }
 
   // libarchive accepts bytes through DEL in leading UU and Base64 lines.
   // The NUL in the TAR magic bounds this search to the first header.
@@ -539,8 +782,12 @@ function normalizeTarRegularHeader(
     }
     header.set(encoder.encode(`${permissions}\0`), 100);
   }
+  writeTarChecksum(header);
+}
+
+function writeTarChecksum(header: Uint8Array): void {
   header.set(
-    encoder.encode(
+    new TextEncoder().encode(
       `${tarHeaderChecksum(header).toString(8).padStart(6, '0')}\0 `,
     ),
     148,
@@ -568,9 +815,12 @@ export function workspaceTarExcludeArgs(manifest: Manifest): string[] {
     );
 }
 
-export function workspaceTarProtectedPaths(manifest: Manifest): string[] {
-  return [...manifest.ephemeralPersistencePaths()].sort((left, right) =>
-    left.localeCompare(right),
+export function workspaceTarProtectedPaths(
+  manifest: Manifest,
+  additionalMountPaths?: ReadonlySet<string>,
+): string[] {
+  return [...workspaceProtectedPaths(manifest, additionalMountPaths)].sort(
+    (left, right) => left.localeCompare(right),
   );
 }
 
@@ -594,11 +844,11 @@ function validateTarMember(
   typeFlag: string,
   options: WorkspaceTarValidationOptions,
   linkName: string,
-): TarMember | null {
+): TarMember {
   const relPath = safeTarMemberRelPath(name);
   if (relPath === null) {
     if (typeFlag === '5') {
-      return null;
+      return { rawName: name, path: '', type: 'directory' };
     }
     if (typeFlag === '2') {
       throw tarError(name, 'archive root symlink');
@@ -1002,22 +1252,28 @@ function readTarString(
   bytes: Uint8Array,
   start: number,
   length: number,
+  fatal = false,
 ): string {
   const field = bytes.subarray(start, start + length);
   const nul = field.indexOf(0);
   const content = nul === -1 ? field : field.subarray(0, nul);
   // Only NUL terminates the field. A leading BOM and trailing LF are literal.
-  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(content);
+  try {
+    return new TextDecoder('utf-8', { ignoreBOM: true, fatal }).decode(content);
+  } catch {
+    throw tarError('<tar>', 'invalid UTF-8 in tar path');
+  }
 }
 
 function joinTarName(name: string, prefix: string): string {
   return prefix ? `${prefix}/${name}` : name;
 }
 
-function remoteArchivePath(providerName: string): string {
+function remoteArchivePath(providerName: string, root: string): string {
+  const directory = root === '/tmp' ? '/var/tmp' : '/tmp';
   const suffix = Math.random().toString(16).slice(2);
   const provider = providerName.toLowerCase().replace(/[^a-z0-9]+/gu, '-');
-  return `/tmp/openai-agents-${provider}-${Date.now()}-${suffix}.tar`;
+  return `${directory}/openai-agents-${provider}-${Date.now()}-${suffix}.tar`;
 }
 
 function tarError(member: string, reason: string): SandboxArchiveError {

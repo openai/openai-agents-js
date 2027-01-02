@@ -1133,6 +1133,7 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
 
   private mountTransitionArchiveIo() {
     return {
+      mountsDetached: true,
       runCommand: async (command: string) =>
         await this.runRemoteCommandDirect(command, {
           kind: 'archive',
