@@ -31,8 +31,11 @@ export function isOfficialOpenAIEndpoint(
 
 const regionalHost = /^(ae|au|ca|eu|gb|in|jp|kr|sg|us)\.api\.openai\.com$/;
 
-export function isRegionalOpenAIBaseURL(baseURL: string): boolean {
-  const url = endpointURL(baseURL, 'http');
+export function isRegionalOpenAIBaseURL(
+  baseURL: string,
+  transport: 'http' | 'websocket' = 'http',
+): boolean {
+  const url = endpointURL(baseURL, transport);
   return (
     url !== undefined &&
     regionalHost.test(url.hostname) &&
