@@ -1,3 +1,5 @@
+import type { StreamedRunResult } from '../result';
+import { hasCommittedAgentToolOutcome } from './agentToolStream';
 import type { SnapshotPublication } from '../sandbox/internal/snapshotPersistence';
 import type { Agent, AgentOutputType } from '../agent';
 import { AgentsError, SystemError, UserError } from '../errors';
@@ -138,29 +140,41 @@ export function checkNonStreamingCancellation(
 // the append. Keep the named destination intact until a successful resume.
 export function freshSnapshotPublication(
   args: {
+    callerHasState: boolean;
     persistSession?: (options?: SessionPersistenceOptions) => Promise<void>;
     failure?: { error: unknown };
   } & (
     | {
-        stream: { cancelled: boolean; state: RunState<any, any> };
+        stream: StreamedRunResult<any, any>;
         modelStreamAborted: boolean;
       }
     | {
         state: RunState<any, any>;
         completed: boolean;
-        handlerAttempted: boolean;
         signal?: AbortSignal;
       }
   ),
 ): RunnerSnapshotPublication {
   const persist = args.persistSession;
+  // A handler may retain the state even if it throws another error.
+  const canRecover = (state: RunState<any, any>, error: unknown) =>
+    args.callerHasState ||
+    (error instanceof AgentsError && error.state === state);
   const publication: RunnerSnapshotPublication = {
     failure: args.failure,
     disposition(cleanupFailed) {
-      // The caller owns the stream state even if completion rejects.
+      const failure = publication.failure;
       if ('stream' in args) {
         if (!canResumeStreamInput(args.stream.state)) return 'skip';
-        return publication.failure ||
+        // An agent tool drains its own stream and may never deliver a result.
+        if (
+          !canRecover(args.stream.state, failure?.error) &&
+          (failure ||
+            (args.stream.cancelled &&
+              !hasCommittedAgentToolOutcome(args.stream)))
+        )
+          return 'skip';
+        return failure ||
           args.modelStreamAborted ||
           args.stream.cancelled ||
           persist
@@ -168,7 +182,6 @@ export function freshSnapshotPublication(
           : 'rotate';
       }
       if (publication.committedApproval) return 'fork';
-      const failure = publication.failure;
       if (
         args.completed &&
         !cleanupFailed &&
@@ -177,12 +190,7 @@ export function freshSnapshotPublication(
       ) {
         return persist || args.signal?.aborted ? 'fork' : 'rotate';
       }
-      // An error handler may retain the state even if it throws another error.
-      const error = failure?.error;
-      return args.handlerAttempted ||
-        (error instanceof AgentsError && error.state === args.state)
-        ? 'fork'
-        : 'skip';
+      return canRecover(args.state, failure?.error) ? 'fork' : 'skip';
     },
   };
   if (persist) {

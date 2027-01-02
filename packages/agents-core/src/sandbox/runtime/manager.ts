@@ -345,7 +345,12 @@ export class SandboxRuntimeManager<TContext> {
 
   /** @internal */
   hasFreshNamedSnapshot(): boolean {
-    if (this.runState || this.sandboxConfig?.sessionState) return false;
+    // A workflow can pause for approval before its first sandbox handoff.
+    if (
+      getSerializedSandboxState(this.runState) ||
+      this.sandboxConfig?.sessionState
+    )
+      return false;
     const client: SnapshotClient | undefined = this.sandboxConfig?.client;
     for (const key of this.ownedSessionAgentKeys) {
       const session = this.sessionsByAgentKey.get(key);

@@ -5326,6 +5326,159 @@ describe('sandbox runner integration', () => {
     return { client, snapshot, original, workspaceBaseDir };
   }
 
+  function approvalRouter(worker: SandboxAgent) {
+    const transfer = handoff(worker);
+    return new Agent({
+      name: 'Router',
+      handoffs: [transfer],
+      tools: [
+        tool({
+          name: 'confirm',
+          description: 'Confirm the request.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'ok',
+        }),
+      ],
+      model: new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'approval' })],
+        [functionCall(transfer.toolName, {}, { callId: 'transfer' })],
+      ]),
+    });
+  }
+
+  describe.each(['UnixLocal', 'Docker'] as const)('%s handoff', (backend) => {
+    it.each([
+      ['failure', false],
+      ['failure', true],
+      ['cancel', false],
+      ['cancel', true],
+      ['success', false],
+      ['success', true],
+    ] as const)(
+      'saves the first sandbox after approval on %s (stream=%s)',
+      async (outcome, stream) => {
+        const { client, snapshot, original, workspaceBaseDir } =
+          await seededSnapshot();
+        const Client = snapshotClientFor(backend);
+        const controller = new AbortController();
+        const failure = new Error('Model failed');
+        const stop = () => {
+          if (outcome === 'cancel') {
+            controller.abort();
+            throw controller.signal.reason;
+          }
+          throw failure;
+        };
+        const worker = new SandboxAgent({
+          name: 'Worker',
+          defaultManifest: new Manifest({
+            entries: { note: file({ content: 'edited' }) },
+          }),
+          model: new ScriptedModel([
+            outcome === 'success'
+              ? [fakeModelMessage('done')]
+              : stream
+                ? modelStreamResponder(stop)
+                : modelResponder(stop),
+          ]),
+        });
+        const agent = approvalRouter(worker);
+        const paused = await run(agent, 'Go');
+        const state = await RunState.fromString(agent, paused.state.toString());
+        state.approve(state.getInterruptions()[0]!);
+        const options = {
+          sandbox: { client: new Client({ workspaceBaseDir, snapshot }) },
+          signal: controller.signal,
+        };
+        if (stream) {
+          const result = await run(agent, state, { ...options, stream: true });
+          if (outcome === 'failure') {
+            await expect(result.completed).rejects.toBe(failure);
+          } else {
+            await result.completed;
+            expect(result.cancelled).toBe(outcome === 'cancel');
+          }
+        } else if (outcome === 'success') {
+          expect((await run(agent, state, options)).finalOutput).toBe('done');
+        } else if (outcome === 'cancel') {
+          await expect(run(agent, state, options)).rejects.toMatchObject({
+            name: 'AbortError',
+          });
+        } else {
+          await expect(run(agent, state, options)).rejects.toBe(failure);
+        }
+
+        async function readNote(id: string) {
+          const restored = await client.create({
+            snapshot: { ...snapshot, id, restoreOnCreate: true },
+          });
+          try {
+            return new TextDecoder().decode(
+              await restored.readFile({ path: 'note' }),
+            );
+          } finally {
+            await restored.close();
+          }
+        }
+
+        const { id } = JSON.parse(state.toString()).sandbox.sessionState
+          .snapshot;
+        if (outcome === 'success') {
+          expect(id).toBe(snapshot.id);
+        } else {
+          expect(await snapshot.store.load(snapshot)).toEqual(original);
+          expect(await readNote(snapshot.id)).toBe('original');
+          expect(id).not.toBe(snapshot.id);
+        }
+        expect(await readNote(id)).toBe('edited');
+      },
+    );
+  });
+
+  it.each(['failure', 'cancel'])(
+    'skips an unreachable recovery archive after an internal stream %s',
+    async (outcome) => {
+      const { client, snapshot, original } = await seededSnapshot();
+      const save = vi.spyOn(snapshot.store, 'save');
+      const controller = new AbortController();
+      const stop = vi.fn(() => {
+        if (outcome === 'cancel') {
+          controller.abort();
+          throw controller.signal.reason;
+        }
+        throw new Error('Worker failed');
+      });
+      const router = approvalRouter(
+        new SandboxAgent({
+          name: 'Worker',
+          model: new ScriptedModel([modelStreamResponder(stop)]),
+        }),
+      );
+      const agent = new Agent({
+        name: 'Parent',
+        tools: [
+          router.asTool({
+            toolName: 'delegate',
+            toolDescription: 'Delegate the request.',
+            onStream: () => {},
+            runOptions: { sandbox: { client }, signal: controller.signal },
+          }),
+        ],
+        model: new ScriptedModel([
+          [functionCall('delegate', { input: 'Go' }, { callId: 'delegate' })],
+          [fakeModelMessage('done')],
+        ]),
+      });
+      const paused = await run(agent, 'Go');
+      paused.state.approve(paused.interruptions[0]!);
+      await run(agent, paused.state);
+      expect(stop).toHaveBeenCalledOnce();
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      expect(save).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([false, true])(
     'protects a named snapshot on fresh model failure (stream=%s)',
     async (stream) => {
