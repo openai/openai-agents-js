@@ -96,13 +96,21 @@ When an output guardrail rejects a terminal function-tool result, the runner doe
 
 Sessions expose simple CRUD helpers so you can build "undo", "clear chat", or audit features.
 
+<Aside type="caution" title="Wait for runs to finish before editing history">
+
+Coordinate runs and history edits across all requests and workers that share the same session. If you call `clearSession()` during a run, the runner can still append items to the cleared history.
+
+For streaming runs, await `stream.completed` even after the last token arrives. If `interruptions` contains pending approvals, wait for the resumed run to finish before editing history.
+
+</Aside>
+
 <Code
   lang="typescript"
   code={manageHistory}
   title="Read and edit stored items"
 />
 
-`session.getItems()` returns the stored `AgentInputItem[]`. Call `popItem()` to remove the last entry—useful for user corrections before you rerun the agent.
+`session.getItems()` returns the stored `AgentInputItem[]`. `popItem()` removes only the last item. It does not undo an entire turn. Even after a run finishes, removing a tool result can leave its corresponding tool call without a result.
 
 ---
 
