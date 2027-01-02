@@ -66,6 +66,7 @@ import type { InputQueue } from './runInputQueue/inMemory';
 import type { RemoteConsumer } from './runInputQueue/remoteConsumer';
 import { RunResult, StreamedRunResult } from './result';
 import {
+  assertDistinctAgentToolSnapshots,
   assertPendingSessionCompactionTerminalAuthority,
   assertResumableCallbackOutputs,
   RunState,
@@ -935,6 +936,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         this.config.runHandoffInputGuardrails) === true;
     if (input instanceof RunState) {
       await input._assertHandoffGuardrails(runHandoffInputGuardrails);
+      assertDistinctAgentToolSnapshots(
+        input,
+        options.sandbox ?? this.config.sandbox,
+      );
     }
     if (
       input instanceof RunState &&

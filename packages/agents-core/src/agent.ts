@@ -1271,6 +1271,9 @@ export class Agent<
       },
     };
     registerAgentToolSourceAgent(agentTool, this, {
+      resumeSandbox: (sandbox) =>
+        runOptions?.sandbox ??
+        mergeAgentToolRunConfig({ sandbox }, runConfig).sandbox,
       checkDeadline: () => {
         if (
           requestsDeadline(this.modelSettings) ||

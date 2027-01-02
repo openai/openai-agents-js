@@ -32,7 +32,13 @@ import {
   markUnstableApprovalIds,
 } from './runStateIdentity';
 import { getToolSearchAgentName } from './runner/toolSearchAttribution';
-import { isProviderRecord } from './runner/providerRecords';
+import type { SandboxRunConfig } from './sandbox/client';
+import type { RemoteSnapshotStore } from './sandbox/snapshot';
+import { resumeSnapshotSpec } from './sandbox/internal/snapshotPersistence';
+import {
+  ChildCheckpointError,
+  isProviderRecord,
+} from './runner/providerRecords';
 import { rehydrateLegacyCompactionRunItems } from './runStateLegacyCompaction';
 export { buildAgentIdentityMap } from './runStateIdentity';
 import {
@@ -184,6 +190,7 @@ import {
 } from './toolInvocation';
 import {
   assertSandboxSaveSucceeded,
+  getPreviousSerializedSessionsByAgent,
   sanitizeSerializedSandboxState,
   type SerializedSandboxState,
 } from './sandbox/runtime/sessionState';
@@ -2399,6 +2406,42 @@ function readChildSnapshot(serialized: string) {
     }
   } catch {
     // Preserve the existing opaque nested state boundary.
+  }
+}
+
+// Check all pending owners together before dispatch. A failed worker can
+// otherwise consume one child and leave its sibling alone on the next retry.
+export function assertDistinctAgentToolSnapshots(
+  state: RunState<any, any>,
+  parent?: SandboxRunConfig,
+) {
+  if (state._pendingAgentToolRuns.size < 2) return;
+  const sources = new Map<RemoteSnapshotStore, Map<string, string>>();
+  for (const [key, run] of getPendingAgentToolRuns(state)) {
+    const config = getAgentToolHandoffConfig(run.tool)?.resumeSandbox(parent);
+    if (!config?.client || config.sessionState !== undefined) continue;
+    const spec = resumeSnapshotSpec(config.client, config);
+    if (spec?.type !== 'remote') continue;
+    const child = readChildSnapshot(state._pendingAgentToolRuns.get(key)!);
+    if (!child || !('sandbox' in child)) continue;
+    const sandbox = sandboxStateSchema.safeParse(child.sandbox).data;
+    if (!sandbox) continue;
+    const entries = getPreviousSerializedSessionsByAgent(
+      sandbox as SerializedSandboxState,
+      config.client,
+    );
+    let owners = sources.get(spec.store);
+    if (!owners) sources.set(spec.store, (owners = new Map()));
+    for (const entry of Object.values(entries)) {
+      // The manager adopts preserved sessions before using a provided session.
+      if (config.session && !entry.preservedOwnedSession) continue;
+      const snapshot = entry.sessionState.snapshot;
+      if (snapshot?.type !== 'remote') continue;
+      const owner = owners.get(snapshot.id);
+      if (owner !== undefined && owner !== key)
+        throw new ChildCheckpointError('sandbox');
+      owners.set(snapshot.id, key);
+    }
   }
 }
 
