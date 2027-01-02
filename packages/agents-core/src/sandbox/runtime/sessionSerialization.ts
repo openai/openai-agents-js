@@ -181,11 +181,27 @@ export async function serializeSandboxRuntimeState(args: {
   // A caller-provided session is one workspace, even when an inactive
   // handoff alias still references its previous checkpoint.
   if (ownedSessionAgentKeys.size > 0) {
+    // A cold continuation may reopen only one alias of a shared workspace.
+    // The untouched entries still need their source even when this save succeeds.
+    if (args.snapshotPublication) {
+      const retained = Object.values(sessionsByAgent).map(
+        ({ sessionState }) => sessionState.snapshot,
+      );
+      args.snapshotPublication.isRetained = (snapshot) =>
+        retained.some(
+          (current) =>
+            current?.type === snapshot.type &&
+            (snapshot.type === 'local'
+              ? current.path === snapshot.path
+              : current.id === snapshot.id),
+        );
+    }
     assertDistinctSnapshotIds(
       client,
       plansBySession.keys(),
       sessionsByAgent,
       unstartedSessions,
+      args.snapshotPublication?.isRetained,
     );
   }
 
@@ -264,6 +280,9 @@ export async function serializeSandboxRuntimeState(args: {
             }
           }
 
+          // Aliases share a workspace and its save options. Saving it again can
+          // retire the archive already referenced by an earlier agent's envelope.
+          let providerState: Record<string, unknown> | undefined;
           for (const plan of plans) {
             if (plan.skipSerialization) {
               continue;
@@ -288,7 +307,7 @@ export async function serializeSandboxRuntimeState(args: {
               }
               continue;
             }
-            const providerState = await serializeSessionState.call(
+            providerState ??= await serializeSessionState.call(
               client,
               session.state,
               {

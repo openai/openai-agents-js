@@ -265,6 +265,7 @@ export async function replaceLocalSnapshot<TState extends LocalSnapshotState>(
 ): Promise<void> {
   const previousSnapshot = state.snapshot;
   state.snapshot = snapshot;
+  if (previousSnapshot && publication?.isRetained?.(previousSnapshot)) return;
   // A later workspace save or session close can still fail. Keep each input
   // archive until the runner has successfully published the whole replacement.
   const retire = async (remove: () => Promise<void>) => {

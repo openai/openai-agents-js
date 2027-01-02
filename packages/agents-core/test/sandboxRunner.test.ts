@@ -2630,11 +2630,6 @@ describe('sandbox runner integration', () => {
         reuseLiveSession: false,
         willCloseAfterSerialize: true,
       },
-      {
-        preserveOwnedSession: true,
-        reuseLiveSession: false,
-        willCloseAfterSerialize: true,
-      },
     ]);
     expect(client.closeCalls).toEqual([sharedLiveSession.state.sessionId]);
 
@@ -2718,11 +2713,6 @@ describe('sandbox runner integration', () => {
     await firstManager.cleanup(state, { preserveOwnedSessions: true });
 
     expect(client.serializedOptions).toEqual([
-      {
-        preserveOwnedSession: true,
-        reuseLiveSession: false,
-        willCloseAfterSerialize: true,
-      },
       {
         preserveOwnedSession: true,
         reuseLiveSession: false,
@@ -6123,6 +6113,88 @@ describe('sandbox runner integration', () => {
     );
     expect(save).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { storage: 'remote', renew: false, stream: false },
+    { storage: 'remote', renew: false, stream: true },
+    { storage: 'local', renew: true, stream: false },
+    { storage: 'remote', renew: true, stream: false },
+  ])(
+    'resumes a shared owned handoff session after a Session-backed approval ($storage, renew=$renew, stream=$stream)',
+    async ({ storage, renew, stream }) => {
+      class SharedClient extends UnixLocalSandboxClient {
+        private shared?: ReturnType<UnixLocalSandboxClient['create']>;
+
+        override create(...args: Parameters<UnixLocalSandboxClient['create']>) {
+          return (this.shared ??= super.create(...args));
+        }
+      }
+
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const store = new InMemoryRemoteSnapshotStore();
+      const snapshot =
+        storage === 'local'
+          ? undefined
+          : { type: 'remote' as const, store, id: 'project' };
+      const client = new SharedClient({ workspaceBaseDir: first, snapshot });
+      const session = new MemorySession();
+      const { agent, worker } = approvalHandoff('run_llm_again', true);
+      const reasoning = {
+        experimental: { persistent: { deadline: '24h' as const } },
+      };
+      if (renew) {
+        worker.model = new ScriptedModel([
+          {
+            output: [fakeModelMessage('Paused')],
+            usage: new Usage(),
+            checkpointReason: 'reasoning_deadline_exceeded',
+          },
+          [functionCall('confirm', {}, { callId: 'approval' })],
+          [functionCall(handoff(agent).toolName, {}, { callId: 'return' })],
+        ]);
+      }
+      const runner = new Runner(renew ? { modelSettings: { reasoning } } : {});
+      const initial = { session, sandbox: { client } };
+      const paused = stream
+        ? await runner.run(agent, 'Hello', { ...initial, stream: true })
+        : await runner.run(agent, 'Hello', initial);
+      if ('completed' in paused) await paused.completed;
+      const saved = paused.state.toString();
+      const { Router, Worker } = JSON.parse(saved).sandbox.sessionsByAgent;
+      if (snapshot) expect(await store.exists(snapshot)).toBe(false);
+      const archive = Router.sessionState.snapshot;
+      expect(Worker.sessionState.snapshot.id).toBe(archive.id);
+      const exists = () =>
+        snapshot ? store.exists(archive) : existsSync(archive.path);
+      expect(await exists()).toBe(true);
+      await rm(first, { recursive: true });
+      let state = await RunState.fromString(agent, saved);
+      // Cold restore creates separate workspaces, so let the store allocate their next IDs.
+      const options = {
+        session,
+        sandbox: {
+          client: new UnixLocalSandboxClient({
+            workspaceBaseDir: root,
+            snapshot,
+          }),
+          snapshot: snapshot && { type: 'remote' as const, store },
+        },
+      };
+      if (renew) {
+        expect(paused.checkpointReason).toBe('reasoning_deadline_exceeded');
+        state.addInput([{ type: 'configuration_update', reasoning }]);
+        // Only Worker reopens before the approval. Router still needs the original archive.
+        const next = await runner.run(agent, state, options);
+        expect(await exists()).toBe(true);
+        state = await RunState.fromString(agent, next.state.toString());
+      }
+      state.approve(state.getInterruptions()[0]!);
+      const resumed = await runner.run(agent, state, options);
+      expect(resumed.finalOutput).toBe('returned');
+      expect(await exists()).toBe(false);
+    },
+  );
 
   it('keeps a named snapshot for one provided session across a handoff approval', async () => {
     const store = new InMemoryRemoteSnapshotStore();
