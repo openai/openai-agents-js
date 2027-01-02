@@ -1,7 +1,7 @@
-function endpointHostname(
+function endpointURL(
   baseURL: string | URL | undefined,
   transport: 'http' | 'websocket',
-): string | undefined {
+): URL | undefined {
   if (!baseURL) {
     return undefined;
   }
@@ -15,7 +15,7 @@ function endpointHostname(
       url.protocol === 'https:' ||
       (transport === 'websocket' && url.protocol === 'wss:')
     ) {
-      return url.hostname;
+      return url;
     }
   } catch {
     return undefined;
@@ -26,16 +26,24 @@ export function isOfficialOpenAIEndpoint(
   baseURL: string | URL | undefined,
   transport: 'http' | 'websocket',
 ): boolean {
-  return endpointHostname(baseURL, transport) === 'api.openai.com';
+  return endpointURL(baseURL, transport)?.hostname === 'api.openai.com';
+}
+
+const regionalHost = /^(ae|au|ca|eu|gb|in|jp|kr|sg|us)\.api\.openai\.com$/;
+
+export function isRegionalOpenAIBaseURL(baseURL: string): boolean {
+  const url = endpointURL(baseURL, 'http');
+  return (
+    url !== undefined &&
+    regionalHost.test(url.hostname) &&
+    (url.href === `${url.origin}/v1` || url.href === `${url.origin}/v1/`)
+  );
 }
 
 // Regional stream validation is independent of request defaults and trace ID policies.
 export function requiresChatCompletionFinishReason(
   responseURL: string,
 ): boolean {
-  const host = endpointHostname(responseURL, 'http');
-  return (
-    host === 'api.openai.com' ||
-    /^(ae|au|ca|eu|gb|in|jp|kr|sg|us)\.api\.openai\.com$/.test(host ?? '')
-  );
+  const host = endpointURL(responseURL, 'http')?.hostname;
+  return host === 'api.openai.com' || regionalHost.test(host ?? '');
 }

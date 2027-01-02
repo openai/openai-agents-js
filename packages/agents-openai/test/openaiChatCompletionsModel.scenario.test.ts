@@ -11,6 +11,7 @@ import OpenAI from 'openai';
 import * as AgentsCore from '@openai/agents-core';
 import { OpenAIChatCompletionsModel } from '../src/openaiChatCompletionsModel';
 import { CHAT_COMPLETIONS_EMPTY_TRUNCATION_ERROR } from '../src/openaiChatCompletionsTruncation';
+import { OpenAIProvider } from '../src/openaiProvider';
 import { HEADERS } from '../src/defaults';
 
 type ChunkDelta = {
@@ -35,6 +36,58 @@ function makeChunk(delta: ChunkDelta, usage?: any) {
     usage,
   } as any;
 }
+
+describe('regional Chat Completions handoffs', () => {
+  it.each([
+    ['https://JP.api.openai.com:443/v1/', undefined, 'none'],
+    ['https://eu.api.openai.com/v1', 'low', 'low'],
+    ['https://eu.api.openai.com.example.test/v1', undefined, undefined],
+  ] as const)(
+    'serializes default-model effort on %s',
+    async (baseURL, effort, expected) => {
+      vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+      // Intercept the serialized request after the provider selects the default model.
+      const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+        Response.json({
+          id: 'r',
+          choices: [{ message: { content: 'done' }, finish_reason: 'stop' }],
+        }),
+      );
+      vi.stubGlobal('fetch', fetch);
+      try {
+        const runner = new Runner({
+          modelProvider: new OpenAIProvider({
+            apiKey: 'test',
+            baseURL,
+            useResponses: false,
+          }),
+          tracingDisabled: true,
+        });
+        await runner.run(
+          new Agent({
+            name: 'Assistant',
+            handoffs: [new Agent({ name: 'Other' })],
+            modelSettings: effort && { reasoning: { effort } },
+          }),
+          'hello',
+        );
+        const [url, init] = fetch.mock.calls[0];
+        expect(String(url)).toBe(
+          new URL(baseURL).origin + '/v1/chat/completions',
+        );
+        const body = JSON.parse(String(init?.body));
+        expect(body.model).toBe('gpt-6-luna');
+        expect(body.tools).toMatchObject([
+          { type: 'function', function: { name: 'transfer_to_Other' } },
+        ]);
+        expect(body.reasoning_effort).toBe(expected);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+});
 
 describe('OpenAIChatCompletionsModel streaming scenarios', () => {
   beforeEach(() => {
@@ -276,7 +329,7 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
         body: { max_tokens: 128, stream_options: { include_usage: true } },
       },
     ]);
-    expect(requests[0]).not.toHaveProperty('body.reasoning_effort');
+    expect(requests[0]).toHaveProperty('body.reasoning_effort', 'none');
     expect(requests[0]).not.toHaveProperty('body.store');
     expect(result.state.usage).toMatchObject({ requests: 1, totalTokens: 3 });
     expect(execute).not.toHaveBeenCalled();
